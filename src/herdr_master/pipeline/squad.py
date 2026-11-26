@@ -45,6 +45,7 @@ from herdr_master.core.config import (
 from herdr_master.core.model_ratings import (
     ModelRating,
     ModelRatingsMap,
+    derive_recommended_roles,
     detect_model_family,
     effective_worker_tier,
     format_context_window,
@@ -81,6 +82,16 @@ MODE_ROLE_TIER_GUIDANCE: Dict[str, Dict[str, Tuple[int, ...]]] = {
     "quality": {"scout": (2,), "architect": (3,), "reviewer": (3,), "worker": (3, 2)},
     "fast": {"scout": (1,), "architect": (2, 3), "reviewer": (2, 1), "worker": (1, 2)},
 }
+_FRUGAL_ARCHITECT_EFFORT_ERROR = (
+    "Frugal Architect requires a rated, available Tier 2 model with non-low supported "
+    "effort (or fixed effort); add an eligible model to [models.available] or choose "
+    "another worker_mode."
+)
+_FRUGAL_ARCHITECT_EVIDENCE_ERROR = (
+    "Frugal Architect: no eligible Tier 2 candidate meets the registry Architect criterion "
+    "(intelligence >= 85 and coding >= 80). Add a suitable rated Tier 2 model to "
+    "[models.available], or pin an explicit architect that is adequate for this task."
+)
 _EFFORT_ORDER = ("low", "medium", "high", "max")
 MODE_ROLE_EFFORT: Dict[str, Dict[str, str]] = {
     "balanced": {"scout": "medium", "architect": "max", "reviewer": "high"},
@@ -154,10 +165,33 @@ _WORKER_MODE_GUIDANCE: Dict[str, str] = {
         "pick fastest within T1/T2 (highest speed with adequate coding skill and low effort)"
     ),
     "frugal": (
-        "always pick the cheapest option in the minimum viable tier (highest cost_efficiency; "
-        "price/quota matters even on subscription; low effort)"
+        "select sufficiently capable models for the task first, then minimize cost "
+        "within Tier 1 or Tier 2; Tier 3 is excluded. Architect is crucial: use Tier 2 "
+        "and appropriate non-low supported effort for the task; price/quota matters "
+        "even on subscription"
     ),
 }
+
+
+def _architect_evidence(rating: ModelRating) -> bool:
+    """Return whether the registry's own role derivation marks ``rating`` as Architect-capable.
+
+    Derived from current ratings rather than stored ``recommended_roles``, which may be stale.
+    This is a role-suitability proxy, not proof of adequacy for a specific task.
+    """
+    return "architect" in derive_recommended_roles(rating)
+
+
+def _coder_evidence_rank(rating: Optional[ModelRating], worker_mode: str) -> int:
+    """Frugal ranks explicit stored ``coder`` recommendations ahead of unknowns within a tier.
+
+    Empty ``recommended_roles`` means unknown, not inadequate, so unknowns keep rank 1 and
+    stay eligible. Coder evidence is never derived here: ``derive_recommended_roles`` has a
+    fallback that labels a weak model ``coder`` when no role criterion is met.
+    """
+    if worker_mode != "frugal" or rating is None:
+        return 0
+    return 0 if "coder" in rating.recommended_roles else 1
 
 
 def worker_mode_rank_score(rating: Optional[ModelRating], worker_mode: str = "balanced") -> float:
@@ -245,13 +279,14 @@ def preferred_coder_pool(
         ranked.append(
             (
                 tier_preference_rank(tier, mode),
+                _coder_evidence_rank(rating, mode),
                 -worker_mode_rank_score(rating, mode),
                 index,
                 binding,
             )
         )
-    ranked.sort(key=lambda item: item[:3])
-    return [item[3] for item in ranked]
+    ranked.sort(key=lambda item: item[:4])
+    return [item[4] for item in ranked]
 
 
 def format_mode_tier_guidance(worker_mode: str = "balanced") -> str:
@@ -294,9 +329,17 @@ def eligible_coder_pool(
         tier = effective_worker_tier(rating)
         if not worker_tier_allowed(tier, very_hard=very_hard, worker_mode=worker_mode):
             continue
-        ranked.append((tier, -worker_mode_rank_score(rating, worker_mode), index, binding))
-    ranked.sort(key=lambda item: item[:3])
-    return [item[3] for item in ranked]
+        ranked.append(
+            (
+                tier,
+                _coder_evidence_rank(rating, worker_mode),
+                -worker_mode_rank_score(rating, worker_mode),
+                index,
+                binding,
+            )
+        )
+    ranked.sort(key=lambda item: item[:4])
+    return [item[4] for item in ranked]
 
 
 def build_dynamic_coder_pool(
@@ -409,13 +452,16 @@ def build_dynamic_coder_pool(
         tier = effective_worker_tier(rating)
         if worker_tier_allowed(tier, very_hard=True, worker_mode=worker_mode):
             tiered[tier].append((index, h_kind, mid))
-    for tier_candidates in tiered.values():
-        tier_candidates.sort(
-            key=lambda row: (
-                -worker_mode_rank_score(lookup_rating(ratings, row[1], row[2]), worker_mode),
-                row[0],
-            )
+    def _tier_sort_key(row: tuple[int, str, str]) -> tuple[int, float, int]:
+        rating = lookup_rating(ratings, row[1], row[2])
+        return (
+            _coder_evidence_rank(rating, worker_mode),
+            -worker_mode_rank_score(rating, worker_mode),
+            row[0],
         )
+
+    for tier_candidates in tiered.values():
+        tier_candidates.sort(key=_tier_sort_key)
 
     quotas = MODE_WORKER_TIER_QUOTAS[worker_mode]
     selected: List[tuple[int, str, str]] = []
@@ -1026,6 +1072,11 @@ def select_dynamic_roles(
         effort = _resolve_role_effort(
             kind, model, MODE_ROLE_EFFORT[profile][role], mode=mode_key
         )
+        if profile == "frugal" and role == "architect" and effort == "low":
+            supported = infer_supported_efforts(kind, model, mode=mode_key)
+            effort = next((value for value in _EFFORT_ORDER[1:] if value in supported), None)
+            if effort is None:
+                return None
         try:
             if mode_key == "native":
                 if native_binding_error(kind, model, role=role, native_harness=host):
@@ -1045,6 +1096,7 @@ def select_dynamic_roles(
             tier
             for tier in MODE_TIER_PREFERENCE[profile]
             if tier not in preferred
+            and not (profile == "frugal" and role == "architect" and tier < 2)
             and worker_tier_allowed(tier, very_hard=True, worker_mode=profile)
         )
         ranked: List[tuple[bool, int, int, tuple[int, str, str, ModelRating]]] = []
@@ -1053,6 +1105,16 @@ def select_dynamic_roles(
                 continue
             for position, item in enumerate(_rows(tiers, role)):
                 ranked.append(((item[1], item[2]) in used, tier_rank, position, item))
+        if profile == "frugal" and role == "architect" and ranked:
+            # Route/effort eligibility first, then registry Architect evidence ahead of cost
+            # and reuse; within that class the existing reuse/tier/cost/index order decides.
+            eligible = [row for row in ranked if _role_slug(row[3], role) is not None]
+            if not eligible:
+                raise CatalogError(_FRUGAL_ARCHITECT_EFFORT_ERROR)
+            evidenced = [row for row in eligible if _architect_evidence(row[3][3])]
+            if not evidenced:
+                raise CatalogError(_FRUGAL_ARCHITECT_EVIDENCE_ERROR)
+            ranked = evidenced
         ranked.sort(key=lambda row: row[:3])
         for _, _, _, item in ranked:
             slug = _role_slug(item, role)
@@ -1071,9 +1133,11 @@ def select_dynamic_roles(
                     raise CatalogError(
                         f"Frugal mode excludes Tier 3 models, but {role} only had the Tier 3 "
                         f"product default '{binding.to_slug(include_effort=False)}'. "
-                        "Add a rated Tier 1 or Tier 2 model to [models.available] "
-                        "or choose another worker_mode."
+                        f"Add a rated {'Tier 2' if role == 'architect' else 'Tier 1 or Tier 2'} "
+                        "model to [models.available] or choose another worker_mode."
                     )
+                if role == "architect":
+                    raise CatalogError(_FRUGAL_ARCHITECT_EFFORT_ERROR)
 
 
 def resolve_squad(

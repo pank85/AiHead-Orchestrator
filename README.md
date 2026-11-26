@@ -133,13 +133,15 @@ You no longer need to maintain redundant static worker lists (`[models.worker_po
 
 | Mode | Behavior |
 | :--- | :--- |
-| **`frugal`** | **Cheapest** model in the minimum viable tier (`cost_efficiency` first, low effort). Scout T1 · Architect T2 · Reviewer T1–T2 (cross-family) · Workers T1, else T2. |
+| **`frugal`** | Choose sufficient capability for the task first, then minimize cost within T1–T2; T3 is excluded. Scout T1 · Architect T2 that the registry rates Architect-capable, with appropriate non-low supported effort (or fixed effort) · Reviewer T1–T2 (cross-family) · Workers T1, else T2, preferring stored `coder` recommendations. |
 | **`balanced`** *(default)* | **Best value** in the task's tier. Scout T1 (cheapest) · Reviewer T2 (best value, cross-family) · Architect a mid/value T3 (low/medium effort, or T2 for simple tasks) · Workers T2/T1 per task, T3 only for very hard work. |
 | **`quality`** | **Best capability** in the tier. Scout T2 · Architect top T3 · Reviewer top T3 (cross-family) · Workers T3/T2 per task. |
 | **`fast`** | **Fastest** model in T1/T2 with low effort. |
 | **`inherit`** *(Ergo & Orchestration default)* | Follows `ai_head.routing_profile` when dispatched by AiHead, or `balanced` standalone. |
 
 Tier 1 = **Cheap/Fast**, Tier 2 = **Everyday/All-rounder**, Tier 3 = **Frontier**. Set each model's tier in `aihead --setup` → `[6] Available` (`T`); built-in provider presets seed the initial tiers (Claude haiku/sonnet/opus, GPT luna/terra/sol, Gemini hydrogen/neon/carbon+argon). `cost_efficiency` counts even on subscription models because expensive models burn quota faster. **The Architect is never Tier 1 in any mode** (`validate-route` rejects it). These modes are a baseline: AiHead and the Architect make the final decision per task. Thinking effort is guidance, not a one-to-one lock. Option 1: tiers are enforced only on the controlled dispatch path (aihead worker dispatch); a direct agent launch is not intercepted or blocked.
+
+In `frugal`, the deterministic picks use the rating registry as a coarse capability signal, ahead of price: the default Architect must be a Tier 2 model that the registry's own role derivation calls Architect-capable (`intelligence` ≥ 85 and `coding` ≥ 80) — otherwise squad resolution fails with an actionable error instead of seating a cheap but unsuitable model. Tier is still chosen first, so cost only decides *among* capable candidates. The bounded worker pool keeps candidates whose stored `recommended_roles` explicitly include `coder` ahead of cheaper unproven ones inside the same tier; a model with no stored roles counts as unknown (kept, never labelled unsuitable). Both are registry proxies, not proof of task-specific adequacy — pin `architect = "..."` explicitly to override, and let the Architect make the per-task call from the rated pool.
 
 *(Legacy `.herdr-master.toml` files containing `[models.worker_pool]` or `worker_models` still load cleanly without error, and explicit one-off CLI `--workers` / `--models coder=...` overrides continue to work.)*
 

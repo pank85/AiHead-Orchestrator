@@ -24,12 +24,15 @@ from herdr_master.core.models import HarnessKind, Squad
 from herdr_master.pipeline.model_evaluator import evaluate_available_models
 from herdr_master.pipeline.squad import (
     build_dynamic_coder_pool,
+    format_mode_tier_guidance,
     resolve_squad,
     select_dynamic_roles,
     worker_mode_rank_score,
     worker_tier_allowed,
 )
-from herdr_master.pipeline.triage import RoutingPlan, select_triage_models, validate_route
+from herdr_master.pipeline.triage import (
+    RoutingPlan, TriageScoutReport, build_router_prompt, select_triage_models, validate_route,
+)
 
 
 def _rating(
@@ -43,6 +46,7 @@ def _rating(
     family: str = "openai",
     worker_tier: int | None = None,
     worker_tier_override: bool = False,
+    recommended_roles: list[str] | None = None,
 ) -> ModelRating:
     return ModelRating(
         intelligence=intelligence,
@@ -54,6 +58,7 @@ def _rating(
         family=family,
         worker_tier=worker_tier,
         worker_tier_override=worker_tier_override,
+        recommended_roles=recommended_roles or [],
     )
 
 
@@ -212,7 +217,7 @@ def test_select_dynamic_roles_changes_only_product_defaults() -> None:
                 intelligence=78, coding=80, agentic=78, speed=90, cost_efficiency=88
             ),
             "openai/gpt-6.1-sol": _rating(intelligence=93, coding=94, agentic=92),
-            "openai/gpt-6.1-terra": _rating(intelligence=84, coding=86, agentic=84),
+            "openai/gpt-6.1-terra": _rating(intelligence=86, coding=88, agentic=84),
         },
         "agy": {
             "gemini-4-hydrogen-low": _rating(
@@ -316,11 +321,9 @@ def test_select_dynamic_roles_falls_back_by_tier_reuse_and_ratings() -> None:
         r.model == "openai/gpt-6-luna" for r in (squad.scout, squad.architect, squad.reviewer)
     )
 
-    # Reuse fallback in frugal: one Tier 1 model serves every role instead of a Tier 3 default.
-    frugal_squad = Squad()
-    frugal_sources = _sources()
-    _select(frugal_squad, frugal_sources, available=luna_only, ratings=tier1, worker_mode="frugal")
-    assert [frugal_sources[role] for role in ("scout", "architect", "reviewer")] == ["dynamic"] * 3
+    # Frugal cannot fall back to Tier 1 for the Architect.
+    with pytest.raises(CatalogError, match="[Tt]ier 2.*[Aa]rchitect|[Aa]rchitect.*[Tt]ier 2"):
+        _select(Squad(), _sources(), available=luna_only, ratings=tier1, worker_mode="frugal")
 
     # Rated fallback: no [models.available] at all still adapts to already-rated models.
     rated_squad = Squad()
@@ -345,6 +348,217 @@ def test_select_dynamic_roles_falls_back_by_tier_reuse_and_ratings() -> None:
             ratings=tier3,
             worker_mode="frugal",
         )
+
+
+def test_frugal_guidance_prioritizes_capability_and_architect_effort() -> None:
+    guidance = format_mode_tier_guidance("frugal")
+    prompt = build_router_prompt("Implement a feature", TriageScoutReport(), "models", routing_profile="frugal")
+    for text in (guidance, prompt):
+        assert "sufficiently capable" in text
+        assert text.index("sufficiently capable") < text.index("minimize cost")
+        assert "Architect is crucial" in text
+        assert "non-low" in text
+        assert "Tier 3" in text and "exclud" in text
+
+
+def test_frugal_architect_uses_supported_non_low_effort_or_fails() -> None:
+    available = AvailableModels(herdr={"pi": ["openai/gpt-6.1-terra"]})
+    ratings = {"pi": {"openai/gpt-6.1-terra": _rating(
+        intelligence=86, coding=88, agentic=84, worker_tier=2
+    )}}
+    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=["low", "high"]):
+        squad = Squad()
+        _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+        assert squad.architect.effort.value == "high"
+    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=["low"]):
+        with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
+            _select(Squad(), _sources(), available=available, ratings=ratings, worker_mode="frugal")
+
+
+def test_frugal_explicit_architect_is_preserved() -> None:
+    squad = Squad()
+    squad.architect = squad.architect.model_copy(update={"kind": HarnessKind.PI, "model": "openai/gpt-6.1-terra"})
+    original = squad.architect
+    sources = _sources()
+    sources["architect"] = "override"
+    ratings = {"pi": {"openai/gpt-6.1-terra": _rating(
+        intelligence=84, coding=86, agentic=84, worker_tier=2
+    )}}
+    _select(squad, sources, available=AvailableModels(herdr={"pi": ["openai/gpt-6.1-terra"]}), ratings=ratings, worker_mode="frugal")
+    assert squad.architect == original
+    assert sources["architect"] == "override"
+
+
+def _frugal_architect_fixtures() -> tuple[AvailableModels, dict[str, dict[str, ModelRating]]]:
+    """Cheap-but-weak, adequate-but-pricey, and adequate-and-cheaper Tier 2 candidates."""
+    cheap, adequate, value = "openai/gpt-6-plain", "openai/gpt-6-solid", "openai/gpt-6-value"
+    ratings = {
+        "pi": {
+            cheap: _rating(
+                intelligence=40, coding=40, agentic=40, speed=75, cost_efficiency=100,
+                worker_tier=2,
+            ),
+            adequate: _rating(
+                intelligence=90, coding=90, agentic=90, speed=75, cost_efficiency=50,
+                worker_tier=2,
+            ),
+            value: _rating(
+                intelligence=86, coding=81, agentic=81, speed=75, cost_efficiency=90,
+                worker_tier=2,
+            ),
+        }
+    }
+    return AvailableModels(herdr={"pi": [cheap, adequate, value]}), ratings
+
+
+def test_frugal_architect_prefers_registry_capability_evidence_over_cost() -> None:
+    _, ratings = _frugal_architect_fixtures()
+    cheap, adequate = "openai/gpt-6-plain", "openai/gpt-6-solid"
+
+    # The cheap candidate is earlier and the adequate one is already used by the pinned
+    # reviewer, yet cost alone must not hand the Architect chair to a 40-rated model.
+    alpha = AvailableModels(herdr={"pi": [cheap, adequate]})
+    squad = Squad()
+    squad.reviewer = squad.reviewer.model_copy(
+        update={"kind": HarnessKind.PI, "model": adequate}
+    )
+    sources = _sources()
+    sources["reviewer"] = "override"
+    _select(squad, sources, available=alpha, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.model == adequate
+
+    # Among evidence-backed candidates, cost decides: the cheaper adequate model wins.
+    available, ratings = _frugal_architect_fixtures()
+    value = "openai/gpt-6-value"
+    squad = Squad()
+    _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.model == value
+    assert ratings["pi"][value].intelligence < ratings["pi"][adequate].intelligence
+    assert ratings["pi"][value].cost_efficiency > ratings["pi"][adequate].cost_efficiency
+
+
+def test_frugal_architect_without_registry_evidence_fails_with_actionable_error() -> None:
+    models = ["openai/gpt-6-weak-a", "openai/gpt-6-weak-b"]
+    ratings = {
+        "pi": {
+            models[0]: _rating(intelligence=84, coding=86, agentic=84, worker_tier=2),
+            models[1]: _rating(intelligence=82, coding=83, agentic=82, worker_tier=2),
+        }
+    }
+    with pytest.raises(CatalogError, match="registry Architect criterion"):
+        _select(
+            Squad(),
+            _sources(),
+            available=AvailableModels(herdr={"pi": models}),
+            ratings=ratings,
+            worker_mode="frugal",
+        )
+
+    native_ratings = {
+        "agy": {
+            "pro": _rating(intelligence=84, coding=86, agentic=84, family="google", worker_tier=2),
+            "flash": _rating(intelligence=83, coding=84, agentic=83, family="google", worker_tier=2),
+        }
+    }
+    with pytest.raises(CatalogError, match="registry Architect criterion"):
+        select_dynamic_roles(
+            Squad(),
+            _sources(),
+            available=AvailableModels(native={"agy": ["pro", "flash"]}),
+            ratings=native_ratings,
+            mode="native",
+            worker_mode="frugal",
+            native_harness="agy",
+        )
+
+
+def test_frugal_architect_accepts_fixed_effort_models() -> None:
+    available = AvailableModels(herdr={"pi": ["openai/gpt-6-solid"]})
+    ratings = {"pi": {"openai/gpt-6-solid": _rating(
+        intelligence=86, coding=88, agentic=86, worker_tier=2
+    )}}
+    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=[]):
+        squad = Squad()
+        _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.model == "openai/gpt-6-solid"
+    assert squad.architect.effort is None
+
+
+def test_frugal_worker_pool_keeps_coder_recommended_candidate_under_quota() -> None:
+    cheap = ["openai/gpt-6-cheap-a", "openai/gpt-6-cheap-b", "openai/gpt-6-cheap-c"]
+    doer, doer_pricey = "openai/gpt-6-doer", "openai/gpt-6-doer-pricey"
+    ratings = {
+        "pi": {
+            cheap[0]: _rating(intelligence=40, coding=40, agentic=40, speed=80, cost_efficiency=100, worker_tier=1),
+            cheap[1]: _rating(intelligence=40, coding=40, agentic=40, speed=78, cost_efficiency=99, worker_tier=1),
+            cheap[2]: _rating(intelligence=40, coding=40, agentic=40, speed=76, cost_efficiency=98, worker_tier=1),
+            doer: _rating(
+                intelligence=70, coding=90, agentic=90, speed=80, cost_efficiency=50,
+                worker_tier=1, recommended_roles=["coder"],
+            ),
+            doer_pricey: _rating(
+                intelligence=70, coding=90, agentic=90, speed=80, cost_efficiency=30,
+                worker_tier=1, recommended_roles=["coder"],
+            ),
+        }
+    }
+    pool, source, _ = build_dynamic_coder_pool(
+        available=AvailableModels(herdr={"pi": [*cheap, doer, doer_pricey]}),
+        ratings=ratings,
+        worker_mode="frugal",
+    )
+    models = [binding.model for binding in pool]
+    assert source == "available_rated"
+    assert doer in models and doer_pricey in models
+    assert models.index(doer) < models.index(doer_pricey)
+    assert [effective_worker_tier(ratings["pi"][m]) for m in models] == [1, 1, 1]
+    assert len(pool) == 3  # T1 quota 2 + backfill 1; the third cheap model stays out.
+    assert cheap[2] not in models
+
+
+def test_frugal_worker_pool_keeps_unknown_coder_metadata_eligible() -> None:
+    cheap, pricey, frontier = "openai/gpt-6-unknown-cheap", "openai/gpt-6-unknown-pricey", "openai/gpt-6-frontier"
+    ratings = {
+        "pi": {
+            cheap: _rating(intelligence=40, coding=40, agentic=40, speed=80, cost_efficiency=100, worker_tier=1),
+            pricey: _rating(intelligence=40, coding=40, agentic=40, speed=76, cost_efficiency=60, worker_tier=1),
+            frontier: _rating(
+                intelligence=95, coding=95, agentic=95, worker_tier=3, recommended_roles=["coder"]
+            ),
+        }
+    }
+    pool, _, _ = build_dynamic_coder_pool(
+        available=AvailableModels(herdr={"pi": [pricey, cheap, frontier]}),
+        ratings=ratings,
+        worker_mode="frugal",
+    )
+    models = [binding.model for binding in pool]
+    # Empty metadata is unknown, not inadequate: unknowns stay, ordered by the cost score.
+    assert models == [cheap, pricey]
+    assert frontier not in models  # Tier 3 exclusion still wins over coder metadata.
+
+
+@pytest.mark.parametrize("worker_mode", ["balanced", "quality", "fast"])
+def test_non_frugal_pool_ordering_ignores_coder_metadata(worker_mode: str) -> None:
+    plain, marked = "openai/gpt-6-plain", "openai/gpt-6-marked"
+    ratings = {
+        "pi": {
+            plain: _rating(intelligence=60, coding=60, agentic=60, speed=90, cost_efficiency=100, worker_tier=2),
+            marked: _rating(
+                intelligence=70, coding=75, agentic=70, speed=80, cost_efficiency=40,
+                worker_tier=2, recommended_roles=["coder"],
+            ),
+        }
+    }
+    pool, _, _ = build_dynamic_coder_pool(
+        available=AvailableModels(herdr={"pi": [marked, plain]}),
+        ratings=ratings,
+        worker_mode=worker_mode,
+    )
+    expected = max(
+        (plain, marked), key=lambda model: worker_mode_rank_score(ratings["pi"][model], worker_mode)
+    )
+    assert pool[0].model == expected
 
 
 def test_reviewer_cross_family_uses_canonical_family_detection() -> None:
@@ -453,12 +667,17 @@ def test_resolve_squad_frugal_skips_rated_pool_when_workers_supplied(
     project_dir.mkdir()
 
     cfg = HerdrMasterConfig()
-    cfg.models.available = AvailableModels(herdr={"pi": ["openai/gpt-6.1-sol"]})
+    cfg.models.available = AvailableModels(
+        herdr={"pi": ["openai/gpt-6.1-sol", "openai/gpt-6-terra"]}
+    )
     cfg.models.ratings = {
         "pi": {
             "openai/gpt-6.1-sol": _rating(
                 intelligence=93, coding=94, agentic=92, worker_tier=3
-            )
+            ),
+            "openai/gpt-6-terra": _rating(
+                intelligence=86, coding=84, agentic=82, worker_tier=2
+            ),
         }
     }
     cfg_path = save_project_config(cfg, project_dir / ".herdr-master.toml")

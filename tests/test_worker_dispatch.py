@@ -37,7 +37,7 @@ def _setup_worktree(tmp_path: Path) -> Path:
     worktree.mkdir()
     cfg = HerdrMasterConfig()
     cfg.models.available = AvailableModels(
-        herdr={"pi": ["openai/gpt-6-luna", "openai/gpt-6.1-sol"]}
+        herdr={"pi": ["openai/gpt-6-luna", "openai/gpt-6-terra", "openai/gpt-6.1-sol"]}
     )
     cfg.models.ratings = {
         "pi": {
@@ -50,6 +50,16 @@ def _setup_worktree(tmp_path: Path) -> Path:
                 context_handling=80,
                 family="openai",
                 worker_tier=1,
+            ),
+            "openai/gpt-6-terra": ModelRating(
+                intelligence=86,
+                coding=84,
+                agentic=82,
+                speed=80,
+                cost_efficiency=75,
+                context_handling=85,
+                family="openai",
+                worker_tier=2,
             ),
             "openai/gpt-6.1-sol": ModelRating(
                 intelligence=94,
