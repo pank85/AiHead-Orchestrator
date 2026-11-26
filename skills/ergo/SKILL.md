@@ -15,6 +15,11 @@ Launch with `aihead ergo "<intent>"` (or `aihead --ergo "<intent>"`); `herdm` is
 
 Run an Ergo pipeline for: `${@:-$ARGUMENTS}` (if no intent or spec path was supplied, ask what to build and stop).
 
+**When not to launch:** a small, well-scoped fix in the user's own ops/publisher scripts — one
+comparison, one label rule, a few lines in one file — is made directly on the checkout and tested.
+Commit or push only when explicitly requested. This exception applies to "these scripts";
+Ergo is for multi-file, ambiguous, or review-gated work.
+
 You are the orchestrator. **Never implement code directly in the main conversation.**
 
 **Dependencies:** `aihead` is always required (legacy `herdm` remains supported), and Herdr is required for the default mode (`--native` runs on the host's own subagents and needs no Herdr). If either is missing, STOP and report it — never substitute an embedded model table or a degraded single-context pipeline.
@@ -29,6 +34,59 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 - Running `/ergo` inside an already-open harness session: that session IS the Ergo coordinator. Never launch a coordinator pane and never call `aihead ergo` / `herdm ergo` just to obtain a coordinator; the `[ergo] coordinator` binding does not apply.
 - A coordinator pane is created only for a new pane/session launch (`aihead ergo`, `aihead --ergo`); that launch uses `[ergo] coordinator` or `--coordinator`, and falls back to the Scout binding when unset.
+
+### Launching from a non-Herdr origin (Telegram / CLI chat)
+
+When the conversation is not a Herdr pane there is no parent to notify — do not fabricate one. Create one
+workspace in the user's default session, start the coordinator there, and treat the run's `STATUS.md` as the
+origin channel:
+
+```bash
+herdr --session default workspace create --label <repo>-ergo --cwd <repo> --no-focus   # → workspace_id, root pane_id
+herdr --session default agent start <name> --kind pi --pane <pane> -- --provider <p> --model <m> --thinking <effort>
+herdr --session default agent prompt <pane> '<intent + constraints + "parentless root: use your own pane as the direct parent for every worker; record status and approval requests in RUN_DIR/STATUS.md; do not message other workspaces">'
+herdr --session default agent get <pane>    # must report working
+herdr --session default agent read <pane>   # prompt echoed + model footer, no startup/credit error
+```
+
+- `agent start` alone leaves `agent_status: idle`; only the prompt makes it `working`. Both steps are required
+  before reporting the run as started.
+- **Clear `PYTHONPATH` for every `aihead`/`herdr`/`pi` call** (`env -u PYTHONPATH …`). A leaked Hermes
+  site-packages path makes `aihead` die on import (`pydantic_core … cannot import name 'ArgsKwargs'`), which
+  reads as a broken install and invites the wrong workaround.
+- Poll by reading, never by waiting: `herdr agent get` for state, `herdr agent read` for the live tail,
+  `<worktree>/.orchestration/<run>/STATUS.md` for structured state, `children.tsv` to find worker panes.
+- A coordinator that "finished planning" is **not done** — it pauses at the plan approval gate. Relay that
+  gate to the user and send the literal `APPROVED <run> plan vN; manifest …; snapshot …` line back to the
+  coordinator pane; it cannot self-approve.
+
+### Provider rate limits mid-run
+
+- The pane footer shows the model actually running: `agent read` is the truth, not the approved plan.
+- "Provider X is rate-limited" is a hypothesis until the pane proves it. Check `herdr agent get`
+  (working/idle) and `agent read` for an actual limit error **before** touching a pane that is actively
+  producing work.
+- Swap a model only when the pane is stalled or errors. Smoke-test the replacement route first, preserve the
+  role brief and independence (a reviewer must not share the model family of the architect/coders), and
+  report the old→new binding.
+- Harness model catalogs differ. Verify with `<harness> models` before promising a model+harness pair; the
+  fix for a missing model is a route the harness lists, never an invented slug.
+
+### Cancelling a run
+
+- **There is no `herdr agent stop`.** Cancel by closing the run's workspace
+  (`herdr workspace close <workspace_id>`), which terminates the coordinator and its worker panes together.
+  Close only the workspace this run created; never sweep other workspaces.
+- **Check what would be lost first:** `git -C <worktree> status --short`, `git log --oneline -3`, and whether
+  the reviewed commit already landed on the target branch. A clean worktree whose HEAD equals the target is
+  safe to close; a dirty or unmerged worktree must have its run artifacts copied out before closing.
+- Closing a workspace does **not** delete the worktree or the `ergo/<run-id>` branch — remove those separately,
+  and only after confirming the work is integrated.
+- **"Cancel Ergo and do it yourself" is explicit authorization to leave the pipeline.** Close the run, confirm
+  nothing unmerged is lost, then work directly in the checkout. Do not re-spawn a fresh Ergo run for the same
+  intent, and do not leave the old coordinator alive to race the direct edits.
+- A long run can consume millions of tokens before its first landing. Report stage progress to the origin as it
+  happens rather than waiting for the final verdict.
 
 ---
 
@@ -381,6 +439,9 @@ Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve th
    - If conflicts arise, dispatch the affected **Coder** to resolve conflicts on `ergo/<run-id>`, run build/tests, and pass a scoped **Reviewer** (`MODE: fix-verification`) check on resolved files.
    - **NEVER run `git reset --hard`**. If a conflict is ambiguous, STOP and preserve state.
 4. **Squash-Merge in the Canonical Checkout**:
+   - **Landing preflight — the branch must have commits.** A worker forbidden all git operations leaves `ergo/<run-id>` at the base commit, so `git merge` answers `Already up to date` and silently lands nothing. Commit inside the worktree first. After the squash commit, verify its content against the reviewed branch diff; a squash commit has no second parent.
+   - **Stop if the target checkout is dirty.** Read `git status --short` first. Ask the user how to preserve pre-existing changes; never commit or overwrite them without explicit authorization. With cron wrappers executing `main`, uncommitted in-flight edits may already be live.
+   - **Resolve conflicts by keeping both features**, then attribute failures: run the offline suite and `comm -23 <(grep '^FAILED' post) <(grep '^FAILED' pre)`. Re-run the pre-merge commit in a throwaway worktree when a failure's origin is unclear — a checkpoint can already be red before the merge, and charging it to the merge is the wrong fix.
    - In canonical checkout: `git checkout <TARGET_BRANCH>` → `git merge --squash ergo/<run-id>` → **one** `git commit -m "<summary>"`.
 5. **Cleanup Temporary Traces (MANDATORY)**: **Post-integration cleanup is MANDATORY and automatic** — never optional and never a question to the user; do not ask "do you want cleanup". Cleanup is part of the definition of done. After the squash-merge lands, the parent closes the child tabs/panes it owns, removes the child worktrees with `git worktree remove`, deletes the temporary branches with `git branch -D`, and verifies `git branch --list` and `git worktree list` show no dangling branches or worktrees. Before deleting, confirm the work is genuinely integrated and that no unmerged, unowned or ambiguous content would be lost; if something cannot be verified, preserve it and report the blocker to the direct parent instead of deleting.
    - Remove worktree (`git worktree remove "$WORKTREE"`, never `--force`) and delete temp branch (`git branch -D ergo/<run-id>`) only after confirming the squash landed.
@@ -401,6 +462,8 @@ Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve th
 ## 6. Hard Rules
 
 - **NEVER skip the Scout, the Approval Gate, or the Reviewer.**
+- **A failed launcher never licenses direct edits.** If `aihead`/`herdr` breaks, fix it or report the blocker; falling back to editing files yourself replaces the reviewed pipeline with an unreviewed one. Revert anything already written.
+- **Never edit the checkout a scheduler executes** while the run is still in flight — with cron wrappers that exec `scripts/*.py` from `main`, saving a file is deploying.
 - **NEVER code directly in the orchestrator** — Coders only.
 - **Only the orchestrator spawns pipeline agents** — workers never spawn subagents.
 - **Mandatory Specialist Persona** — every task in `plan.md` must have a tailored `Expert Persona`, and every Coder prompt must start with `Adopt this expert persona: <Expert Persona>.`
