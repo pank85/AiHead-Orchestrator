@@ -32,3 +32,16 @@ product bugs, not operator mistakes.
   route … Use the native provider". If that refusal is deliberate it needs to be documented
   in the catalog docs and surfaced as a routing advisory before a run starts, so a user who
   does route OpenAI models through LiteLLM is not surprised at launch time.
+
+## 4. Known limitations accepted after the 2026-11-26 security review
+
+- **Core delegation inherits the harness permission model.** Containing it needs OS-level
+  sandboxing (tool allowlists plus filesystem/network/credential isolation) — a product
+  decision with its own budget, not a code defect. The project never passes permission-bypass
+  flags.
+- **Delegation objectives travel in argv.** These harness CLIs take the task as an argument;
+  the Core AiHead path already uses a private 0600 prompt file. Private delivery per harness is
+  a follow-up.
+- **Hardening note (non-blocking):** C1 control characters and surrogates pass the identifier
+  regex; no in-repo exploit path exists, but tightening the identifier class further is cheap
+  when that code is next touched.
