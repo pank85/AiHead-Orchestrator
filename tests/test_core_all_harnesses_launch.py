@@ -249,6 +249,73 @@ def test_ensure_core_aihead_enforces_core_model_allowlist(
     assert len(spawned) == 1
 
 
+def test_ensure_core_aihead_checks_allowlist_against_effective_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A base-slug allowlist entry must not authorize the effort variant it resolves to."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "agy")
+    _patch_which(monkeypatch, bin_dir)
+
+    async def fake_list(*, timeout: float = 5.0, executable: str = "hc") -> dict[str, Any]:
+        return {"terminals": []}
+
+    spawned: list[dict[str, Any]] = []
+
+    async def fake_request(
+        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0,
+        executable: str = "hc",
+    ) -> dict[str, Any]:
+        spawned.append(dict(params or {}))
+        return {"address": "core:head-1", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_list", fake_list)
+    monkeypatch.setattr(core_client, "request", fake_request)
+
+    def launch(config_path: Path) -> None:
+        asyncio.run(
+            core_aihead.ensure_core_aihead(
+                backend="core",
+                config_path=config_path,
+                cwd=project,
+                kind="agy",
+                model="gemini-3.8-flash",
+                effort="medium",
+            )
+        )
+
+    base_cfg = HerdrMasterConfig()
+    base_cfg.models.available = AvailableModels(core={"agy": ["gemini-3.8-flash"]})
+    base_path = save_project_config(base_cfg, project / "base.toml")
+    with pytest.raises(core_aihead.CoreAiHeadError, match="allowlist"):
+        launch(base_path)
+    assert spawned == []
+
+    exact_cfg = HerdrMasterConfig()
+    exact_cfg.models.available = AvailableModels(core={"agy": ["gemini-3.8-flash-medium"]})
+    exact_path = save_project_config(exact_cfg, project / "exact.toml")
+    launch(exact_path)
+    assert len(spawned) == 1
+    argv = spawned[0]["argv"]
+    assert argv[argv.index("--model") + 1] == "gemini-3.8-flash-medium"
+
+    # An explicit empty allowlist is still deny-all.
+    deny_cfg = HerdrMasterConfig()
+    deny_cfg.models.available = AvailableModels(core={"agy": []})
+    deny_path = save_project_config(deny_cfg, project / "deny.toml")
+    with pytest.raises(core_aihead.CoreAiHeadError, match="allowlist"):
+        launch(deny_path)
+    assert len(spawned) == 1
+
+    # No allowlist configured: unchanged behaviour.
+    unset_path = save_project_config(HerdrMasterConfig(), project / "unset.toml")
+    launch(unset_path)
+    assert len(spawned) == 2
+
+
 @pytest.mark.parametrize("kind,model,effort,_status", ALL_HARNESSES)
 def test_delegate_core_task_supports_all_8_harnesses(
     monkeypatch: pytest.MonkeyPatch,
@@ -387,6 +454,103 @@ def test_delegate_core_task_explicit_disable_beats_family_authorization(
                 model="gemini-3.8-flash-medium",
                 config_path=cfg_path,
             )
+        )
+    assert spawned == []
+
+
+def test_delegate_core_task_authorizes_the_effective_effort_variant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Requesting the Flash base with an effort must not authorize a disabled variant."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "agy")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-agy", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    disabled_cfg = project / "effective-disabled.toml"
+    disabled_cfg.write_text(
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\nenabled = true\n\n'
+        '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="agy",
+                model="gemini-3.8-flash",
+                effort="medium",
+                config_path=disabled_cfg,
+            )
+        )
+    assert spawned == []
+
+    enabled_cfg = project / "effective-enabled.toml"
+    enabled_cfg.write_text(
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\nenabled = true\n\n'
+        '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "Task",
+            cwd=project,
+            harness="agy",
+            model="gemini-3.8-flash-medium",
+            effort="medium",
+            config_path=enabled_cfg,
+        )
+    )
+    assert len(spawned) == 1
+    assert spawned[0][spawned[0].index("--model") + 1] == "gemini-3.8-flash-medium"
+
+
+def test_delegate_core_task_implicit_binding_effort_cannot_reach_a_disabled_variant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Implicit selection of a base binding never reaches its explicitly disabled variants.
+
+    Squad normalization strips worker effort, so the implicit launch identity equals the
+    binding model today. This pins the fail-closed property for the guard either way: a
+    base binding with disabled variants must reject, never silently launch a variant.
+    """
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "agy")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-agy", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    cfg_path = project / "implicit.toml"
+    cfg_path.write_text(
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash:medium"\nenabled = true\n\n'
+        '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError):
+        asyncio.run(
+            core_delegation.delegate_core_task("Task", cwd=project, harness="agy", config_path=cfg_path)
         )
     assert spawned == []
 
@@ -576,6 +740,69 @@ def test_delegate_and_send_never_retry_ambiguous_outcomes(
     with pytest.raises(core_delegation.CoreDelegationError, match="inspect before retrying"):
         asyncio.run(core_delegation.send_core_child("core:child-1", "hello"))
     assert send_calls == 1
+
+
+def test_launch_core_workflow_authorizes_the_effective_effort_variant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The workflow launch uses the same effective-model discipline as worker delegation."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "agy")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:head-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:ergo-1", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    def launch(config_path: Path) -> None:
+        asyncio.run(
+            core_delegation.launch_core_workflow(
+                "ergo",
+                "Build feature X",
+                cwd=project,
+                config_path=config_path,
+                harness="agy",
+                model="gemini-3.8-flash",
+                effort="high",
+            )
+        )
+
+    # A base-slug allowlist entry does not authorize the variant that effort selects.
+    base_cfg = project / "base-allow.toml"
+    base_cfg.write_text(
+        '[models.available.core]\nagy = ["gemini-3.8-flash"]\n', encoding="utf-8"
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="not permitted"):
+        launch(base_cfg)
+    assert spawned == []
+
+    # The exact effective slug in the allowlist does authorize the launch.
+    exact_cfg = project / "exact-allow.toml"
+    exact_cfg.write_text(
+        '[models.available.core]\nagy = ["gemini-3.8-flash-high"]\n', encoding="utf-8"
+    )
+    launch(exact_cfg)
+    assert len(spawned) == 1
+    assert spawned[0][spawned[0].index("--model") + 1] == "gemini-3.8-flash-high"
+
+    # A variant the resolved squad explicitly disables is never launched.
+    disabled_cfg = project / "squad-disabled.toml"
+    disabled_cfg.write_text(
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\nenabled = true\n\n'
+        '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-high"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
+        launch(disabled_cfg)
+    assert len(spawned) == 1
 
 
 @pytest.mark.parametrize("skill", ["ergo", "council", "herdr-master", "orchestration"])

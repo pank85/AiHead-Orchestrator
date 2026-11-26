@@ -248,6 +248,21 @@ def _normalize_model_for_harness(model: str, kind: str) -> str:
     return text
 
 
+def _effective_core_model(kind: str, model: str, effort: str | None) -> str:
+    """Resolve the exact model the launch argv will run, or fail closed."""
+    from herdr_master.core.catalog import CatalogError, effective_launch_model
+
+    try:
+        resolved = effective_launch_model(kind, model, effort)
+    except CatalogError as exc:
+        raise CoreDelegationError(f"Invalid Core binding for {kind}: {exc}") from exc
+    if resolved is None:
+        raise CoreDelegationError(
+            f"Core binding for {kind!r} does not resolve to a launchable model; refusing to launch"
+        )
+    return resolved
+
+
 def _build_core_launch_argv(
     *,
     kind: str,
@@ -371,29 +386,9 @@ async def delegate_core_task(
     )
 
     worker_effort = effort
+    requested_model: str | None = None
     if model is not None:
         requested_model = _normalize_model_for_harness(model, spec.kind)
-        if allowed is not None and requested_model not in allowed:
-            raise CoreDelegationError(
-                f"Model {model!r} is not permitted by allowlist for Core harness {spec.kind!r}"
-            )
-        disabled_match = [
-            w for w in all_kind_workers if not w.enabled and w.model == requested_model
-        ]
-        # The squad's explicit disable wins before any family/alias authorization.
-        if disabled_match:
-            raise CoreDelegationError(
-                f"Model {model!r} is disabled in resolved Core squad for harness {spec.kind!r}"
-            )
-        # Fail closed: a squad that binds this harness is authoritative for it, so an
-        # allowlisted model outside the enabled bindings is rejected, not launched.
-        if all_kind_workers and not any(
-            model_authorizes_binding(spec.kind, w.model, requested_model) for w in permitted_workers
-        ):
-            raise CoreDelegationError(
-                f"Model {model!r} is not authorized by any enabled binding in resolved Core "
-                f"squad for harness {spec.kind!r}"
-            )
         matched = [w for w in permitted_workers if w.model == requested_model]
         worker_model = requested_model
         if worker_effort is None and matched and matched[0].effort is not None:
@@ -411,6 +406,38 @@ async def delegate_core_task(
             f"No permitted enabled {spec.kind} worker binding in resolved Core squad"
         )
 
+    # Resolve the exact model the launcher will run before authorizing anything:
+    # effort turns a base family slug into one concrete variant.
+    effective_model = _effective_core_model(spec.kind, worker_model, worker_effort)
+    # Both the selected binding and the launch identity must survive the disable check,
+    # whether the caller named a model or the squad selected one implicitly.
+    authorized_models = {worker_model, effective_model}
+    disabled_match = [w for w in all_kind_workers if not w.enabled and w.model in authorized_models]
+    # The squad's explicit disable wins before any family/alias authorization.
+    if disabled_match:
+        requested_label = model if model is not None else worker_model
+        requested_note = (
+            "" if requested_label == effective_model else f" (requested as {requested_label!r})"
+        )
+        raise CoreDelegationError(
+            f"Model {effective_model!r}{requested_note} is disabled in resolved Core squad "
+            f"for harness {spec.kind!r}"
+        )
+    if allowed is not None and effective_model not in allowed:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} (effective for requested {worker_model!r}) is not "
+            f"permitted by allowlist for Core harness {spec.kind!r}"
+        )
+    # Fail closed: a squad that binds this harness is authoritative for it, so an
+    # allowlisted model outside the enabled bindings is rejected, not launched.
+    if all_kind_workers and not any(
+        model_authorizes_binding(spec.kind, w.model, effective_model) for w in permitted_workers
+    ):
+        raise CoreDelegationError(
+            f"Model {effective_model!r} is not authorized by any enabled binding in resolved "
+            f"Core squad for harness {spec.kind!r}"
+        )
+
     worker_exe = shutil.which(spec.kind)
     if not worker_exe:
         raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
@@ -422,7 +449,7 @@ async def delegate_core_task(
     )
     argv = _build_core_launch_argv(
         kind=spec.kind,
-        model=worker_model,
+        model=effective_model,
         effort=worker_effort,
         executable=str(Path(worker_exe).resolve()),
         prompt=prompt,
@@ -523,6 +550,7 @@ async def launch_core_workflow(
         find_project_config_path,
         load_project_config,
     )
+    from herdr_master.pipeline.squad import resolve_squad
 
     skill_key = str(skill).strip().lower()
     if skill_key not in _CORE_WORKFLOW_SKILLS:
@@ -584,11 +612,6 @@ async def launch_core_workflow(
         raise CoreDelegationError(
             f"Harness {spec.kind!r} requires an explicit --model for Core {skill_key} launch"
         )
-    if allowed is not None and resolved_model not in allowed:
-        raise CoreDelegationError(
-            f"Model {resolved_model!r} is not permitted by allowlist for Core harness {spec.kind!r}"
-        )
-
     resolved_effort = effort
     if (
         resolved_effort is None
@@ -597,6 +620,30 @@ async def launch_core_workflow(
         and head_binding.effort is not None
     ):
         resolved_effort = head_binding.effort.value
+
+    # Same effective-model discipline as worker delegation: resolve once, then authorize
+    # and launch exactly that model. Effort turns a base slug into one concrete variant.
+    effective_model = _effective_core_model(spec.kind, resolved_model, resolved_effort)
+    if allowed is not None and effective_model not in allowed:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} (effective for requested {resolved_model!r}) is not "
+            f"permitted by allowlist for Core harness {spec.kind!r}"
+        )
+    try:
+        workflow_squad = resolve_squad(effective_cfg_path or project, mode="core")
+    except Exception as exc:
+        raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
+    disabled_match = [
+        w
+        for w in workflow_squad.squad.worker_pool
+        if w.kind.value == spec.kind
+        and not w.enabled
+        and w.model in {resolved_model, effective_model}
+    ]
+    if disabled_match:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} is disabled in resolved Core squad for harness {spec.kind!r}"
+        )
 
     resolved_parent = (
         parent.strip()
@@ -626,7 +673,7 @@ async def launch_core_workflow(
     )
     argv = _build_core_launch_argv(
         kind=spec.kind,
-        model=resolved_model,
+        model=effective_model,
         effort=resolved_effort,
         executable=str(Path(harness_exe).resolve()),
         prompt=prompt,

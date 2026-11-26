@@ -1044,6 +1044,26 @@ def _launch_model(argv: list[str]) -> str | None:
     return argv[index + 1]
 
 
+def effective_launch_model(kind: str, model: str, effort: str | None) -> str | None:
+    """Return the exact model identity the launch argv will use.
+
+    Applies the same resolution as the argv builder: the agy Flash family expands
+    a base slug plus effort into one variant, and provider/model harnesses split
+    the pair. Authorization must check this identity, never the requested slug,
+    because the requested base can differ from the model that actually runs.
+    Returns ``None`` when the recipe carries no ``--model`` token.
+    """
+    args = build_agent_args(get_harness(kind).kind, model, effort, skip_permissions=False)
+    launch = _launch_model(args)
+    if launch is None:
+        return None
+    if "--provider" in args:
+        provider_index = args.index("--provider") + 1
+        if provider_index < len(args):
+            return f"{args[provider_index]}/{launch}"
+    return launch
+
+
 def describe_herdr_agent(
     kind: str,
     model: str,

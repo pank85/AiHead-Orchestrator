@@ -16,6 +16,7 @@ import uuid
 from herdr_master.core.catalog import (
     CatalogError,
     build_core_argv,
+    effective_launch_model,
     get_harness,
     supported_harnesses,
 )
@@ -151,11 +152,26 @@ async def ensure_core_aihead(
     if config.models.harnesses.get(spec.kind) is False:
         raise CoreAiHeadError(f"harness '{spec.kind}' is disabled in project config")
     # Same Core allowlist policy as worker delegation: an explicit empty list denies all.
+    # The allowlist is checked against the model the argv builder will actually launch:
+    # effort can turn a base slug into a different variant.
     allowed = core_allowlist_for_harness(config.models.available, spec.kind)
-    if model is not None and allowed is not None and model not in allowed:
-        raise CoreAiHeadError(
-            f"model '{model}' is not permitted by the Core allowlist for harness '{spec.kind}'"
-        )
+    effective_model = None
+    if model is not None:
+        try:
+            effective_model = effective_launch_model(spec.kind, model, effort)
+        except CatalogError as exc:
+            raise CoreAiHeadError(f"invalid Core AiHead model '{model}': {exc}") from exc
+    if allowed is not None:
+        if effective_model is None:
+            raise CoreAiHeadError(
+                f"cannot resolve a model to check against the Core allowlist for "
+                f"harness '{spec.kind}'"
+            )
+        if effective_model not in allowed:
+            raise CoreAiHeadError(
+                f"model '{effective_model}' is not permitted by the Core allowlist for "
+                f"harness '{spec.kind}'"
+            )
     exe = which(spec.kind)
     if not exe:
         raise CoreAiHeadError(f"{spec.kind} executable not found")
@@ -172,7 +188,7 @@ async def ensure_core_aihead(
             )
             argv = build_core_argv(
                 spec.kind,
-                model,
+                effective_model if effective_model is not None else model,
                 effort,
                 executable=resolved_exe,
                 query_path=str(query_path),
@@ -182,7 +198,7 @@ async def ensure_core_aihead(
         else:
             argv = build_core_argv(
                 spec.kind,
-                model,
+                effective_model if effective_model is not None else model,
                 effort,
                 executable=resolved_exe,
                 prompt_text=prompt,
