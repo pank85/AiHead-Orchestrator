@@ -255,3 +255,81 @@ def test_setup_tui_harnesses_tab_and_agy_grouped_models(isolated_home: Path) -> 
     app.handle_key("s")
     reloaded = load_project_config(cfg_path)
     assert reloaded.models.harnesses[first_harness] is False
+
+
+def test_setup_tui_refreshes_pi_once_without_changing_allowlist(isolated_home: Path) -> None:
+    from herdr_master.cli.setup_catalog import ChoiceOption, ModelCatalog
+    from herdr_master.cli.setup_tui import SetupTuiApp
+
+    catalog = ModelCatalog(
+        herdr_harnesses=[ChoiceOption("pi", "pi")], native_harnesses=[],
+        herdr_models={"pi": [ChoiceOption("old", "old")]}, native_models={},
+    )
+    from herdr_master.core.catalog import HarnessKind
+    from herdr_master.core.models import HarnessBinding
+
+    cfg_path = isolated_home / ".herdr-master.toml"
+    cfg = HerdrMasterConfig()
+    cfg.models.available = AvailableModels(herdr={"pi": ["saved-model"]})
+    cfg.ai_head.binding = HarnessBinding(kind=HarnessKind.PI, model="saved-model")
+    save_project_config(cfg, cfg_path)
+    calls = []
+
+    def discover(kind: str):
+        calls.append(kind)
+        return [ChoiceOption("new-model", "new-model")]
+
+    app = SetupTuiApp(
+        config_path=cfg_path, catalog=catalog, cfg=cfg, discover_harness_fn=discover
+    )
+    assert calls == ["pi"]
+    assert app.cfg.ai_head.binding.model == "saved-model"
+    assert app.dirty is False
+    assert app.cfg.models.available.herdr["pi"] == ["saved-model"]
+    assert {str(option.value) for option in app.catalog.models("pi", mode="herdr")} == {
+        "old", "new-model"
+    }
+    app._ensure_harness_discovered("pi")
+    assert calls == ["pi"]
+    SetupTuiApp(catalog=catalog, cfg=cfg, discover_harness_fn=discover)
+    assert calls == ["pi", "pi"]
+    assert cfg.models.available.herdr["pi"] == ["saved-model"]
+    app.handle_key("s")
+    reloaded = load_project_config(cfg_path)
+    assert reloaded.ai_head.binding.model == "saved-model"
+    assert reloaded.models.available.herdr["pi"] == ["saved-model"]
+
+
+def test_setup_tui_pi_discovery_is_best_effort_and_injected_catalog_can_skip_probe() -> None:
+    from herdr_master.cli.setup_catalog import ChoiceOption, ModelCatalog
+    from herdr_master.cli.setup_tui import SetupTuiApp
+
+    catalog = ModelCatalog(
+        herdr_harnesses=[ChoiceOption("pi", "pi")], native_harnesses=[],
+        herdr_models={"pi": [ChoiceOption("existing", "existing")]}, native_models={},
+    )
+    calls = []
+    app = SetupTuiApp(catalog=catalog, discover_harness_fn=lambda kind: calls.append(kind) or [])
+    assert calls == ["pi"]
+    assert [str(option.value) for option in app.catalog.models("pi", mode="herdr")] == ["existing"]
+
+    empty_cfg = HerdrMasterConfig()
+    empty_cfg.models.available = AvailableModels(herdr={"pi": []})
+    empty_app = SetupTuiApp(
+        catalog=catalog,
+        cfg=empty_cfg,
+        discover_harness_fn=lambda _kind: [ChoiceOption("fresh", "fresh")],
+    )
+    assert empty_app.cfg.models.available.herdr["pi"] == []
+    assert {str(option.value) for option in empty_app.catalog.models("pi", mode="herdr")} == {
+        "existing", "fresh"
+    }
+
+    no_probe = SetupTuiApp(catalog=catalog)
+    assert no_probe._lazy_discovery_enabled is False
+
+    def fail(_kind: str):
+        raise FileNotFoundError("pi unavailable")
+
+    # A failed optional probe must not prevent setup startup.
+    SetupTuiApp(catalog=catalog, discover_harness_fn=fail)
