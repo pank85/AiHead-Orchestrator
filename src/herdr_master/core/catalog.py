@@ -7,6 +7,7 @@ no per-host or native default squad.
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any, Literal
@@ -692,7 +693,38 @@ def _require_model(kind: str, model: str) -> str:
             f"Harness {kind} requires an explicit --model. "
             "There is no default model and no fabricated fallback."
         )
+    _validate_identifier(kind, "model", text)
     return text
+
+
+# Every model/provider value becomes exactly one argv token. Anything that could be
+# read as a flag, split a token, or smuggle control characters is rejected here.
+_IDENTIFIER_FORBIDDEN = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _validate_identifier(kind: str, what: str, value: str) -> None:
+    """Reject a model or provider value that is not safe as a single argv token."""
+    if not value or _IDENTIFIER_FORBIDDEN.search(value) or value.startswith("-"):
+        raise CatalogError(
+            f"Harness {kind} {what} {value!r} is not a valid identifier: "
+            "it must not be empty, start with '-', or contain whitespace or control characters."
+        )
+
+
+def model_authorizes_binding(kind: str, binding_model: str, requested_model: str) -> bool:
+    """True when a squad binding on ``binding_model`` also authorizes ``requested_model``.
+
+    Only agy has a Flash family that is one binding with an effort knob: the catalog
+    expands the base slug plus effort into the exact variant, so the base authorizes
+    its variants. Every other harness authorizes exact matches only.
+    """
+    if binding_model == requested_model:
+        return True
+    return (
+        kind == "agy"
+        and binding_model == _FLASH_BASE
+        and requested_model in _FLASH_BY_EFFORT.values()
+    )
 
 
 def _normalize_opencode_model(model: str) -> str:
@@ -746,6 +778,8 @@ def _pi_model_args(model: str, effort: str | None) -> list[str]:
         provider, rest = exact.split("/", 1)
         if not provider or not rest:
             raise CatalogError(f"Pi model '{exact}' must be provider/model.")
+        _validate_identifier("pi", "provider", provider)
+        _validate_identifier("pi", "model", rest)
         if provider.lower() == "litellm":
             raise CatalogError(
                 f"Refusing LiteLLM route for '{exact}'. Use the native provider "
@@ -767,6 +801,8 @@ def _hermes_model_args(model: str, effort: str | None) -> list[str]:
         provider, rest = exact.split("/", 1)
         if not provider or not rest:
             raise CatalogError(f"Hermes model '{exact}' must be provider/model.")
+        _validate_identifier("hermes", "provider", provider)
+        _validate_identifier("hermes", "model", rest)
         args.extend(["--provider", provider, "--model", rest])
     else:
         args.extend(["--model", exact])
@@ -830,6 +866,12 @@ _CORE_BYPASS_FLAGS = frozenset(
 )
 
 
+def _core_bypass_error(kind: str) -> CatalogError:
+    return CatalogError(
+        f"Harness '{kind}' cannot emit permission-bypass flags when skip_permissions=False."
+    )
+
+
 def build_core_argv(
     kind: str,
     model: str,
@@ -853,15 +895,18 @@ def build_core_argv(
         raise CatalogError(f"Harness '{spec.kind}' requires a non-empty executable.")
     policy = spec.core
     effort_key = normalize_effort(effort)
+    if not skip_permissions and any(
+        isinstance(item, str) and item.strip() in _CORE_BYPASS_FLAGS
+        for item in (model, effort)
+    ):
+        raise _core_bypass_error(spec.kind)
     agent_args = list(
         build_agent_args(spec.kind, model, effort_key, skip_permissions=skip_permissions)
     )
     if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
         agent_args.extend([policy.effort_flag, effort_key])
     if not skip_permissions and any(item in _CORE_BYPASS_FLAGS for item in agent_args):
-        raise CatalogError(
-            f"Harness '{spec.kind}' cannot emit permission-bypass flags when skip_permissions=False."
-        )
+        raise _core_bypass_error(spec.kind)
 
     if policy.prompt_delivery == "query_file":
         if prompt_text is not None and query_path is None:

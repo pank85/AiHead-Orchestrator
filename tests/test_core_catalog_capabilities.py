@@ -12,6 +12,7 @@ from herdr_master.core.catalog import (
     CatalogError,
     CorePolicy,
     HarnessKind,
+    build_agent_args,
     build_core_argv,
     catalog_document,
     core_capability_matrix,
@@ -254,6 +255,42 @@ def test_cli_catalog_agent_mode_core_and_show_json() -> None:
 
     with pytest.raises(CatalogError, match="Core binding"):
         qualify_binding_slug("o3", mode="core", native_harness=None)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["-rf", "--dangerously-skip-permissions", "claude sonnet", "openai\n/gpt-5"],
+)
+def test_argv_builders_reject_injectable_model_identifiers(model: str) -> None:
+    """Finding 1: a model is one argv token, so flag/space/control shapes never build."""
+    with pytest.raises(CatalogError):
+        build_core_argv(
+            "pi", model, None, executable="/bin/pi", prompt_text="hi", skip_permissions=False
+        )
+    with pytest.raises(CatalogError):
+        build_agent_args("pi", model, None, skip_permissions=False)
+
+
+def test_argv_builders_reject_injectable_model_segments() -> None:
+    """Finding 1: the provider and model halves of ``provider/model`` are validated too."""
+    for model in ("openai/-rf", "x/--auto", "-x/gpt-5", "openai/gpt\t5"):
+        with pytest.raises(CatalogError):
+            build_agent_args("pi", model, None, skip_permissions=False)
+
+
+def test_argv_builders_accept_normal_slugs() -> None:
+    argv = build_core_argv(
+        "pi", "xai/grok-4.7", "high", executable="/bin/pi", prompt_text="hi", skip_permissions=False
+    )
+    assert argv[:5] == ["/bin/pi", "--provider", "xai", "--model", "grok-4.7"]
+    assert build_agent_args("pi", "xai/grok-4.7", "high", skip_permissions=False) == [
+        "--provider",
+        "xai",
+        "--model",
+        "grok-4.7",
+        "--thinking",
+        "high",
+    ]
 
 
 def test_core_argv_rejects_shell_wrapper_and_bypass_flags() -> None:

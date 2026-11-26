@@ -21,6 +21,7 @@ from herdr_master.core.catalog import (
 )
 from herdr_master.core.config import load_project_config
 from herdr_master.herdr import core_client
+from herdr_master.herdr.core_delegation import core_allowlist_for_harness
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
 
 
@@ -149,6 +150,12 @@ async def ensure_core_aihead(
         )
     if config.models.harnesses.get(spec.kind) is False:
         raise CoreAiHeadError(f"harness '{spec.kind}' is disabled in project config")
+    # Same Core allowlist policy as worker delegation: an explicit empty list denies all.
+    allowed = core_allowlist_for_harness(config.models.available, spec.kind)
+    if model is not None and allowed is not None and model not in allowed:
+        raise CoreAiHeadError(
+            f"model '{model}' is not permitted by the Core allowlist for harness '{spec.kind}'"
+        )
     exe = which(spec.kind)
     if not exe:
         raise CoreAiHeadError(f"{spec.kind} executable not found")

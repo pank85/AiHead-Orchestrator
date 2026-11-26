@@ -179,6 +179,76 @@ def test_ensure_core_aihead_rejects_disabled_harness(
         )
 
 
+def test_ensure_core_aihead_enforces_core_model_allowlist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Finding 5: the head resolves its model against the Core allowlist before spawning."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "claude")
+    _patch_which(monkeypatch, bin_dir)
+
+    async def fake_list(*, timeout: float = 5.0, executable: str = "hc") -> dict[str, Any]:
+        return {"terminals": []}
+
+    spawned: list[dict[str, Any]] = []
+
+    async def fake_request(
+        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0,
+        executable: str = "hc",
+    ) -> dict[str, Any]:
+        spawned.append(dict(params or {}))
+        return {"address": "core:head-1", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_list", fake_list)
+    monkeypatch.setattr(core_client, "request", fake_request)
+
+    allowed_cfg = HerdrMasterConfig()
+    allowed_cfg.models.available = AvailableModels(core={"claude": ["claude-sonnet-4-6"]})
+    allowed_path = save_project_config(allowed_cfg, project / "allowed.toml")
+
+    result = asyncio.run(
+        core_aihead.ensure_core_aihead(
+            backend="core",
+            config_path=allowed_path,
+            cwd=project,
+            kind="claude",
+            model="claude-sonnet-4-6",
+        )
+    )
+    assert result.created is True
+    assert len(spawned) == 1
+
+    with pytest.raises(core_aihead.CoreAiHeadError, match="allowlist"):
+        asyncio.run(
+            core_aihead.ensure_core_aihead(
+                backend="core",
+                config_path=allowed_path,
+                cwd=project,
+                kind="claude",
+                model="claude-opus-9",
+            )
+        )
+
+    # An explicit empty allowlist is deny-all, not "unset".
+    deny_cfg = HerdrMasterConfig()
+    deny_cfg.models.available = AvailableModels(core={"claude": []})
+    deny_path = save_project_config(deny_cfg, project / "deny.toml")
+    with pytest.raises(core_aihead.CoreAiHeadError, match="allowlist"):
+        asyncio.run(
+            core_aihead.ensure_core_aihead(
+                backend="core",
+                config_path=deny_path,
+                cwd=project,
+                kind="claude",
+                model="claude-sonnet-4-6",
+            )
+        )
+    assert len(spawned) == 1
+
+
 @pytest.mark.parametrize("kind,model,effort,_status", ALL_HARNESSES)
 def test_delegate_core_task_supports_all_8_harnesses(
     monkeypatch: pytest.MonkeyPatch,
@@ -235,6 +305,128 @@ def test_delegate_core_task_supports_all_8_harnesses(
         assert "hc send core:parent-1" in qpath.read_text(encoding="utf-8")
     else:
         assert any("hc send core:parent-1" in item for item in argv)
+
+
+def test_delegate_core_task_requested_model_must_come_from_a_squad_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Finding 3: an allowlisted model still needs an enabled squad binding to launch."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "pi")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-pi", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    cfg_path = project / "binding.toml"
+    cfg_path.write_text(
+        '[models.available.core]\npi = ["m1", "m2"]\n\n'
+        '[models.worker_pool.a]\nbinding = "pi:m1"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="not authorized"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="pi", model="m2", config_path=cfg_path
+            )
+        )
+    assert spawned == []
+
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "Task", cwd=project, harness="pi", model="m1", config_path=cfg_path
+        )
+    )
+    assert len(spawned) == 1
+    assert spawned[0][spawned[0].index("--model") + 1] == "m1"
+
+
+def test_delegate_core_task_explicit_disable_beats_family_authorization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An enabled sibling of the same family must not authorize an explicitly disabled model."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "agy")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-agy", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    # The agy Flash base binding authorizes its effort variants, so the enabled
+    # ``gemini-3.8-flash`` binding would otherwise cover the disabled variant.
+    cfg_path = project / "family.toml"
+    cfg_path.write_text(
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\nenabled = true\n\n'
+        '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="agy",
+                model="gemini-3.8-flash-medium",
+                config_path=cfg_path,
+            )
+        )
+    assert spawned == []
+
+
+def test_delegate_core_task_flash_family_alias_is_agy_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A non-agy binding sharing the Flash slug must not authorize agy effort variants."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "pi")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-pi", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    cfg_path = project / "non-agy-family.toml"
+    cfg_path.write_text(
+        '[models.worker_pool.a]\nbinding = "pi:gemini-3.8-flash"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="not authorized"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="pi",
+                model="gemini-3.8-flash-medium",
+                config_path=cfg_path,
+            )
+        )
+    assert spawned == []
 
 
 def test_delegate_core_task_allowlist_precedence_and_disabled_harness(

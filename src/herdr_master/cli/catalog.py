@@ -74,6 +74,22 @@ def _emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
+# C0 controls, DEL and C1 controls, escaped to visible ``\xNN`` text.
+_CONTROL_ESCAPES = {
+    code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F, *range(0x80, 0xA0))
+}
+
+
+def _safe(value: object) -> str:
+    """Render an untrusted value for the terminal, with control characters made visible.
+
+    Plan fields, model ids and reasons come from caller JSON and config files; a raw ESC
+    or newline there could drive the terminal. Human output uses this; JSON keeps the
+    real value unchanged.
+    """
+    return ("" if value is None else str(value)).translate(_CONTROL_ESCAPES)
+
+
 def inherit_backend(ctx: typer.Context, backend: Optional[str]) -> str:
     """Resolve a subcommand backend, inheriting the group ``--backend`` when unset."""
     if backend:
@@ -848,11 +864,11 @@ def validate_route_cmd(
             _emit(res.model_dump())
         else:
             status = "valid" if res.valid else "invalid"
-            lines = [f"status={status} workflow={plan.workflow}"]
+            lines = [f"status={status} workflow={_safe(plan.workflow)}"]
             for err in res.errors:
-                lines.append(f"error: {err}")
+                lines.append(f"error: {_safe(err)}")
             for adv in res.advisories:
-                lines.append(f"advisory: {adv}")
+                lines.append(f"advisory: {_safe(adv)}")
             sys.stdout.write("\n".join(lines) + "\n")
         if not res.valid:
             raise typer.Exit(1)
@@ -909,6 +925,7 @@ def proposal_cmd(
             ratings=effective.ratings,
             agy_mode=cfg.orchestration.agy_mode,
             backend=effective_backend,
+            disabled_harnesses=effective.disabled_harnesses,
         )
         gating = payload.get("gating") or {}
         valid = bool(gating.get("valid"))
@@ -916,33 +933,35 @@ def proposal_cmd(
             _emit(payload)
         else:
             lines = [
-                f"workflow={payload.get('workflow')} "
-                f"({payload.get('workflow_source')}) mode={payload.get('mode')}"
+                f"workflow={_safe(payload.get('workflow'))} "
+                f"({_safe(payload.get('workflow_source'))}) mode={_safe(payload.get('mode'))}"
             ]
             for role in payload.get("roles") or []:
                 effort = role.get("effort")
-                bound = f"{role.get('harness')}:{role.get('model')}"
+                bound = f"{_safe(role.get('harness'))}:{_safe(role.get('model'))}"
                 lines.append(
-                    f"  {role.get('role')}: {bound}{':' + effort if effort else ''} "
-                    f"[{role.get('source')}]"
+                    f"  {_safe(role.get('role'))}: {bound}"
+                    f"{':' + _safe(effort) if effort else ''} "
+                    f"[{_safe(role.get('source'))}]"
                 )
             workers = payload.get("workers") or {}
             lines.append(
-                f"workers={workers.get('mode')} ({workers.get('source')}) "
+                f"workers={_safe(workers.get('mode'))} ({_safe(workers.get('source'))}) "
                 f"shortlist={len(workers.get('shortlist') or [])}"
             )
             for dev in payload.get("deviations") or []:
                 lines.append(
-                    f"deviation {dev.get('field')}: {dev.get('default')} -> "
-                    f"{dev.get('chosen')} [{dev.get('source')}] {dev.get('reason')}"
+                    f"deviation {_safe(dev.get('field'))}: {_safe(dev.get('default'))} -> "
+                    f"{_safe(dev.get('chosen'))} [{_safe(dev.get('source'))}] "
+                    f"{_safe(dev.get('reason'))}"
                 )
             lines.append(f"status={'valid' if valid else 'invalid'}")
             for adv in gating.get("advisories") or []:
-                lines.append(f"advisory: {adv}")
+                lines.append(f"advisory: {_safe(adv)}")
             sys.stdout.write("\n".join(lines) + "\n")
         if not valid:
             for err in gating.get("errors") or []:
-                sys.stderr.write(f"error: {err}\n")
+                sys.stderr.write(f"error: {_safe(err)}\n")
             sys.stderr.flush()
             raise typer.Exit(1)
 

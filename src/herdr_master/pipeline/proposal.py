@@ -14,7 +14,7 @@ native-target run that wants ``orchestration`` says so explicitly.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -64,6 +64,7 @@ def build_proposal(
     ratings: Optional[ModelRatingsMap] = None,
     agy_mode: str = "subagents",
     backend: str = "herdr",
+    disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """Compose the proposal payload for ``request``. Never raises for routing problems."""
     plan = request.plan
@@ -71,9 +72,25 @@ def build_proposal(
     advisories: List[str] = []
     deviations: List[Dict[str, Any]] = []
 
+    # One effective mode for the route check, squad resolution and the reported mode, so
+    # the proposal can never validate against one mode and resolve in another.
+    mode = _effective_mode(plan, backend)
+    mode_mismatch = plan.target_mode != mode
+    if mode_mismatch:
+        errors.append(
+            f"target_mode: workflow '{plan.workflow}' on backend "
+            f"'{backend.strip().lower()}' runs in mode '{mode}', but target_mode is "
+            f"'{plan.target_mode}'; set target_mode='{mode}'."
+        )
+
     # 1-2. Real gates first: the plan's own bindings are validated by triage's route check.
     route = validate_route(
-        plan, available=available, ratings=ratings, agy_mode=agy_mode, backend=backend
+        plan,
+        available=available,
+        ratings=ratings,
+        agy_mode=agy_mode,
+        backend=backend,
+        disabled_harnesses=disabled_harnesses,
     )
     errors.extend(route.errors)
     advisories.extend(route.advisories)
@@ -103,16 +120,12 @@ def build_proposal(
 
     if plan.workflow in _PIPELINE_WORKFLOWS:
         resolved = base = None
-        if plan.workflow == "orchestration" and plan.target_mode != "native":
-            # validate_route gates orchestration as native; resolving a herdr squad here
-            # would report one model while the launch uses another.
-            errors.append(
-                f"target_mode: workflow 'orchestration' requires target_mode='native', got "
-                f"'{plan.target_mode}'."
-            )
-        elif route.valid:
+        # A plan naming another mode was already rejected: its bindings belong to that
+        # mode, so resolving them here would report what would not run.
+        if route.valid and not mode_mismatch:
             resolved, base = _resolve(
                 plan,
+                mode=mode,
                 project_path=project_path,
                 run_squad_path=run_squad_path,
                 errors=errors,
@@ -155,22 +168,22 @@ def build_proposal(
             mode_key = resolved.mode
             native_harness = resolved.native_harness
         else:
-            roles = _plan_roles(plan)
+            roles = _plan_roles(plan, mode)
             workers = _empty_workers(plan)
             worker_mode = plan.worker_mode
             default_worker_mode = PRODUCT_DEFAULT_WORKER_MODE
-            mode_key = plan.target_mode
-            native_harness = plan.target_harness if mode_key == "native" else None
+            mode_key = mode
+            native_harness = plan.target_harness if mode == "native" else None
     else:
         # council / direct / herdr-master are not squads: report the plan's own bindings.
-        roles = _plan_roles(plan)
+        roles = _plan_roles(plan, mode)
         workers = _empty_workers(plan)
         worker_mode = plan.worker_mode
         default_worker_mode = PRODUCT_DEFAULT_WORKER_MODE
-        mode_key = plan.target_mode
-        native_harness = plan.target_harness if mode_key == "native" else None
+        mode_key = mode
+        native_harness = plan.target_harness if mode == "native" else None
         if plan.workflow == "direct":
-            _check_direct_floor(plan, ratings, errors)
+            _check_direct_floor(plan, ratings, errors, mode=mode)
 
     if worker_mode != default_worker_mode and plan.workflow in _WORKER_WORKFLOWS:
         deviations.append(
@@ -203,9 +216,21 @@ def build_proposal(
     }
 
 
+def _effective_mode(plan: RoutingPlan, backend: str) -> str:
+    """The single mode validation, resolution and reporting all use.
+
+    Native ``orchestration`` runs inside one harness's own subagents whatever the active
+    backend is; every other workflow runs on that backend (``core`` or ``herdr``).
+    """
+    if plan.workflow == "orchestration":
+        return "native"
+    return "core" if backend.strip().lower() == "core" else "herdr"
+
+
 def _resolve(
     plan: RoutingPlan,
     *,
+    mode: str,
     project_path: Optional[Path],
     run_squad_path: Optional[Path],
     errors: List[str],
@@ -219,7 +244,6 @@ def _resolve(
     ordinary case, not a caller override. Deviations are read from the final
     resolution's ``sources``, never by diffing the two squads.
     """
-    mode = plan.target_mode
     native_harness = plan.target_harness if mode == "native" else None
     try:
         base = resolve_squad(
@@ -300,7 +324,7 @@ def _resolved_workers(resolved: ResolvedSquad) -> Dict[str, Any]:
     }
 
 
-def _plan_roles(plan: RoutingPlan) -> List[Dict[str, Any]]:
+def _plan_roles(plan: RoutingPlan, mode: str) -> List[Dict[str, Any]]:
     """Roles straight from the plan (no squad resolution), all sourced ``override``."""
     names: List[Tuple[str, Optional[str]]] = []
     if plan.workflow == "council":
@@ -319,7 +343,6 @@ def _plan_roles(plan: RoutingPlan) -> List[Dict[str, Any]]:
     else:  # unresolved pipeline (route invalid): show what the plan asked for
         names = [(role, getattr(plan, role)) for role in _PLAN_ROLES]
 
-    mode = plan.target_mode
     native_harness = plan.target_harness if mode == "native" else None
     rows: List[Dict[str, Any]] = []
     for role, raw in names:
@@ -347,6 +370,8 @@ def _check_direct_floor(
     plan: RoutingPlan,
     ratings: Optional[ModelRatingsMap],
     errors: List[str],
+    *,
+    mode: str,
 ) -> None:
     """The no-Architect route still owes the frugal/quality Tier 2 floor."""
     if plan.worker_mode not in ("frugal", "quality") or not plan.direct_binding:
@@ -354,8 +379,8 @@ def _check_direct_floor(
     try:
         qualified = qualify_binding_slug(
             plan.direct_binding,
-            mode=plan.target_mode,
-            native_harness=plan.target_harness if plan.target_mode == "native" else None,
+            mode=mode,
+            native_harness=plan.target_harness if mode == "native" else None,
         )
         binding = parse_binding(qualified, label="direct_binding")
     except (CatalogError, InvalidBindingSlugError):

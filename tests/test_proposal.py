@@ -343,6 +343,48 @@ def test_orchestration_requires_native_target_mode(isolated_home: Path) -> None:
     assert not any(row["source"] == "product_default" for row in out["roles"])
 
 
+def test_disabled_harness_blocks_a_non_squad_workflow(isolated_home: Path) -> None:
+    """council/direct/herdr-master resolve no squad, so the disabled flag must reach them."""
+    plan = RoutingPlan(
+        workflow="council",
+        target_mode="herdr",
+        coordinator="agy:gemini-4-neon-medium",
+        scout="pi:openai/gpt-6-luna",
+        council_members=["pi:openai/gpt-6.1-sol", "agy:gemini-4-neon-medium"],
+    )
+    request = ProposalRequest(
+        plan=plan, planning_only=True, reasons={"workflow": "only a plan is needed"}
+    )
+    assert build_proposal(request)["gating"]["valid"] is True
+
+    blocked = build_proposal(request, disabled_harnesses={"pi"})
+    assert blocked["gating"]["valid"] is False
+    assert any("disabled" in err and "pi" in err for err in blocked["gating"]["errors"])
+
+
+def test_target_mode_must_match_the_backend(isolated_home: Path) -> None:
+    """Validation and resolution must not run in different modes."""
+    # A herdr plan on the core backend would validate core but resolve a herdr squad.
+    core_backend = build_proposal(ProposalRequest(plan=_ergo_plan()), backend="core")
+    assert core_backend["gating"]["valid"] is False
+    assert any(
+        err.startswith("target_mode:") and "core" in err
+        for err in core_backend["gating"]["errors"]
+    )
+    assert core_backend["mode"] == "core"  # the mode validation actually used
+    assert all(row["source"] == "override" for row in core_backend["roles"])
+
+    # The reverse: a core plan on the herdr backend.
+    core_plan = _ergo_plan(target_mode="core")
+    herdr_backend = build_proposal(ProposalRequest(plan=core_plan))
+    assert herdr_backend["gating"]["valid"] is False
+    assert any(
+        err.startswith("target_mode:") and "herdr" in err
+        for err in herdr_backend["gating"]["errors"]
+    )
+    assert herdr_backend["mode"] == "herdr"
+
+
 def test_direct_route_reports_the_gated_reviewer(isolated_home: Path) -> None:
     ratings = {"agy": {"gemini-4-neon-medium": _rating(2)}}
     plan = RoutingPlan(

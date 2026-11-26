@@ -420,6 +420,38 @@ def test_catalog_proposal_accepts_a_bare_routing_plan(
     assert json.loads(res.stdout)["workflow"] == "ergo"
 
 
+def test_catalog_proposal_human_output_escapes_control_characters(
+    isolated_home: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Untrusted plan values must not reach the terminal as raw control bytes."""
+    monkeypatch.chdir(tmp_path)
+    doc = {
+        "plan": {
+            "workflow": "direct",
+            "target_mode": "herdr",
+            "direct_binding": "agy:gemini-4-neon-medium\x1b[31mred",
+        },
+        "trivial": True,
+        "reasons": {"workflow": "one mechanical edit\x07\x1b]0;pwned\x07"},
+    }
+
+    human = CliRunner().invoke(
+        aihead_app, ["catalog", "proposal", "--from-json", "-"], input=json.dumps(doc)
+    )
+    assert "\x1b" not in human.stdout
+    assert "\x07" not in human.output
+    assert "\\x1b" in human.stdout  # the visible escaped form is still shown
+    assert "\\x07" in human.stdout
+
+    machine = _invoke_proposal(doc)
+    payload = json.loads(machine.stdout)
+    workflow = next(dev for dev in payload["deviations"] if dev["field"] == "workflow")
+    assert workflow["reason"] == "one mechanical edit\x07\x1b]0;pwned\x07"
+    # The model id is either reported or rejected, and JSON keeps its real bytes.
+    seen = [row["model"] for row in payload["roles"]] + payload["gating"]["errors"]
+    assert any("\x1b[31mred" in str(value) for value in seen)
+
+
 def test_aihead_skill_text_names_the_proposal_protocol() -> None:
     text = load_skill_body("aihead")
     assert "aihead catalog proposal" in text

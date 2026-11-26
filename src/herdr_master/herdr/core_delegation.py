@@ -215,7 +215,7 @@ async def run_core_one_child_workflow(
     )
 
 
-def _core_allowlist_for_harness(available: Any, kind: str) -> list[str] | None:
+def core_allowlist_for_harness(available: Any, kind: str) -> list[str] | None:
     """Resolve the Core allowlist for a harness, preserving explicit empty lists."""
     from herdr_master.core.available_models import enabled_model_ids
 
@@ -305,7 +305,12 @@ async def delegate_core_task(
     query_dir: str | Path | None = None,
 ) -> CoreDelegationResult:
     """Spawn an owned Core worker non-blocking with catalog-resolved binding."""
-    from herdr_master.core.catalog import CatalogError, get_harness, supported_harnesses
+    from herdr_master.core.catalog import (
+        CatalogError,
+        get_harness,
+        model_authorizes_binding,
+        supported_harnesses,
+    )
     from herdr_master.core.config import (
         HerdrMasterConfig,
         find_project_config_path,
@@ -354,7 +359,7 @@ async def delegate_core_task(
     if cfg.models.harnesses.get(spec.kind) is False:
         raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
 
-    allowed = _core_allowlist_for_harness(cfg.models.available, spec.kind)
+    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
     all_kind_workers = [
         w for w in resolved_squad.squad.worker_pool if w.kind.value == spec.kind and w.model
     ]
@@ -375,9 +380,19 @@ async def delegate_core_task(
         disabled_match = [
             w for w in all_kind_workers if not w.enabled and w.model == requested_model
         ]
-        if disabled_match and not any(w.model == requested_model for w in permitted_workers):
+        # The squad's explicit disable wins before any family/alias authorization.
+        if disabled_match:
             raise CoreDelegationError(
                 f"Model {model!r} is disabled in resolved Core squad for harness {spec.kind!r}"
+            )
+        # Fail closed: a squad that binds this harness is authoritative for it, so an
+        # allowlisted model outside the enabled bindings is rejected, not launched.
+        if all_kind_workers and not any(
+            model_authorizes_binding(spec.kind, w.model, requested_model) for w in permitted_workers
+        ):
+            raise CoreDelegationError(
+                f"Model {model!r} is not authorized by any enabled binding in resolved Core "
+                f"squad for harness {spec.kind!r}"
             )
         matched = [w for w in permitted_workers if w.model == requested_model]
         worker_model = requested_model
@@ -557,7 +572,7 @@ async def launch_core_workflow(
     if cfg.models.harnesses.get(spec.kind) is False:
         raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
 
-    allowed = _core_allowlist_for_harness(cfg.models.available, spec.kind)
+    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
     head_binding = cfg.ai_head.binding
     if model is not None:
         resolved_model = _normalize_model_for_harness(model, spec.kind)
