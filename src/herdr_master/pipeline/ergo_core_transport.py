@@ -1,9 +1,9 @@
 """Pinned herdr-core RPC identity and one parameterized Ergo launch adapter.
 
 Catalog membership is not a verified route. ``route_verified`` stays false for
-Pi, AGY, Claude, OpenCode, and Hermes. Ordinary launches omit permission-skip
-flags. Ambiguous spawn or send outcomes are not retried, and a shell ``line``
-is never used.
+all Core catalog harnesses until live-verified. Ordinary launches omit
+permission-skip flags. Ambiguous spawn or send outcomes are not retried, and a
+shell ``line`` is never used.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from herdr_master.core.catalog import (
     CatalogError,
-    build_agent_args,
+    build_core_argv,
     effort_phrase,
     get_harness,
     normalize_effort,
@@ -92,13 +92,6 @@ _ROLE_POLICY = {
     "reviewer": "Read-only. Do not modify source files.",
     "coder": "Write only inside the worktree.",
     "master": "Read-only. Do not modify source files.",
-}
-_PROMPT_SEPARATORS = {
-    "pi": "--",
-    "claude": "--",
-    "agy": "--prompt-interactive",
-    "opencode": "--prompt",
-    "hermes": "--query-file",
 }
 
 ConnectFn = Callable[[CoreEndpoint], Awaitable[Any]]
@@ -222,23 +215,31 @@ class CoreSendReceipt:
 def descriptor_for(kind: str) -> CoreHarnessDescriptor:
     """Build the one descriptor type from the catalog spec. Unsupported kinds fail closed."""
     allowed = supported_harnesses(mode="core")
-    spec = get_harness(kind)
-    if spec.kind not in allowed:
+    try:
+        spec = get_harness(kind)
+    except CatalogError as exc:
+        raise CoreTransportError(
+            "unsupported_harness",
+            f"Harness '{kind}' has no Core Ergo descriptor. "
+            f"Expected one of: {', '.join(allowed)}.",
+        ) from exc
+    if not spec.supports_core or spec.core is None or spec.kind not in allowed:
         raise CoreTransportError(
             "unsupported_harness",
             f"Harness '{spec.kind}' has no Core Ergo descriptor. "
             f"Expected one of: {', '.join(allowed)}.",
         )
+    policy = spec.core
     return CoreHarnessDescriptor(
         kind=spec.kind,
         executable=spec.kind,
-        effort_flag=spec.herdr.effort_flag,
-        prompt_effort=spec.herdr.prompt_effort,
+        effort_flag=policy.effort_flag,
+        prompt_effort=policy.prompt_effort,
         permission_flags=(),
-        prompt_separator=_PROMPT_SEPARATORS[spec.kind],
+        prompt_separator=policy.prompt_separator,
         prompt_visibility=PROMPT_VISIBILITY,
-        route_verified=False,
-        interactive=True,
+        route_verified=policy.route_verified,
+        interactive=policy.interactive,
     )
 
 
@@ -1049,26 +1050,38 @@ def _core_argv(
 ) -> tuple[str, ...]:
     kind = descriptor.kind
     effort_key = normalize_effort(effort)
-    agent_args = list(build_agent_args(kind, model, effort_key, skip_permissions=False))
-    if (
-        descriptor.effort_flag
-        and effort_key
-        and descriptor.effort_flag not in agent_args
-    ):
-        agent_args.extend([descriptor.effort_flag, effort_key])
-    text = _bootstrap_text(
-        role, brief_path, effort_key, prefix_effort=descriptor.prompt_effort
-    )
-    if kind == "hermes":
-        if not query_path:
-            raise CoreTransportError("invalid_request", "Hermes query file is required.")
-        argv = (executable, "chat", *agent_args, "--query-file", query_path)
-    elif kind == "agy":
-        argv = (executable, *agent_args, "--prompt-interactive", text)
-    elif kind == "opencode":
-        argv = (executable, *agent_args, "--prompt", text)
-    else:
-        argv = (executable, *agent_args, "--", text)
+    try:
+        if kind == "hermes":
+            if not query_path:
+                raise CoreTransportError("invalid_request", "Hermes query file is required.")
+            argv = tuple(
+                build_core_argv(
+                    kind,
+                    model,
+                    effort_key,
+                    executable=executable,
+                    query_path=query_path,
+                    skip_permissions=False,
+                )
+            )
+        else:
+            text = _bootstrap_text(role, brief_path, effort_key, prefix_effort=False)
+            argv = tuple(
+                build_core_argv(
+                    kind,
+                    model,
+                    effort_key,
+                    executable=executable,
+                    prompt_text=text,
+                    skip_permissions=False,
+                )
+            )
+    except CatalogError as exc:
+        if "permission-bypass" in str(exc):
+            raise CoreTransportError(
+                "permission_bypass", "unsafe launch flags are not allowed."
+            ) from exc
+        raise
     if any(item in _BYPASS_FLAGS or item in {"sh", "-c"} for item in argv):
         raise CoreTransportError("permission_bypass", "unsafe launch flags are not allowed.")
     return argv

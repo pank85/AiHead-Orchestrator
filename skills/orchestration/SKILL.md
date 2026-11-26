@@ -9,6 +9,8 @@ metadata:
 
 # /orchestration — Self-Contained Subagent Pipeline
 
+**Core boundary:** `/orchestration` runs purely on host-native subagents and is applicable in Herdr Core whenever the host harness exposes a native subagent tool (`supports_native=True`). When delegated from a Core parent (`HC_TERMINAL_ID` is set), route parent decisions, blockers, and completion via `hc send <direct-parent-terminal-id>` rather than `herdr agent prompt`, and follow [`backends/core.md`](backends/core.md). Outside Core, follow the standard workflow below.
+
 Launch with `aihead orchestration "<intent>"` (or `aihead --orchestration "<intent>"`); `herdm` is deprecated.
 
 Run the orchestration pipeline for: `${@:-$ARGUMENTS}` (if no intent or spec path was supplied, ask what to build and stop).

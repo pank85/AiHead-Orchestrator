@@ -18,8 +18,10 @@ from herdr_master.core.available_models import enabled_model_ids
 from herdr_master.core.catalog import (
     CatalogError,
     catalog_document,
+    describe_core_agent,
     qualify_binding_slug,
     supported_harnesses,
+    validate_mode,
 )
 from herdr_master.core.config import (
     find_project_config_path,
@@ -72,6 +74,18 @@ def _emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
+def inherit_backend(ctx: typer.Context, backend: Optional[str]) -> str:
+    """Resolve a subcommand backend, inheriting the group ``--backend`` when unset."""
+    if backend:
+        return backend
+    cur: Optional[typer.Context] = ctx
+    while cur is not None:
+        if isinstance(cur.obj, dict) and "backend" in cur.obj:
+            return "core" if str(cur.obj["backend"]) == "core" else "herdr"
+        cur = cur.parent
+    return "herdr"
+
+
 def _fail(message: str, code: int = 1) -> None:
     text = message.strip()
     sys.stderr.write(text + "\n")
@@ -115,7 +129,7 @@ def show_cmd(
 @catalog_app.command("squad")
 def squad_cmd(
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
-    mode: Annotated[str, typer.Option("--mode", help="herdr or native.")] = "herdr",
+    mode: Annotated[str, typer.Option("--mode", help="herdr, native, or core.")] = "herdr",
     harness: Annotated[
         Optional[str],
         typer.Option("--harness", help="Native host. Required for --mode native."),
@@ -230,7 +244,7 @@ def squad_cmd(
 @catalog_app.command("agent")
 def agent_cmd(
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
-    mode: Annotated[str, typer.Option("--mode", help="herdr or native.")] = "herdr",
+    mode: Annotated[str, typer.Option("--mode", help="herdr, native, or core.")] = "herdr",
     harness: Annotated[
         Optional[str],
         typer.Option("--harness", help="Native host. Required for --mode native."),
@@ -244,14 +258,23 @@ def agent_cmd(
         typer.Option("--role", help="scout, architect, coder, reviewer, master, or watcher."),
     ] = None,
 ) -> None:
-    """Resolve one binding to Herdr argv or a native invocation descriptor."""
+    """Resolve one binding to Herdr argv, Core argv, or a native invocation descriptor."""
 
     def run() -> None:
         if not binding or not role:
             _fail("--binding and --role are required.")
-        qualified = qualify_binding_slug(binding, mode=mode, native_harness=harness)
+        mode_key = validate_mode(mode)
+        qualified = qualify_binding_slug(binding, mode=mode_key, native_harness=harness)
         parsed = parse_binding(qualified)
-        payload = describe_agent(parsed, mode=mode, role=role, native_harness=harness)
+        if mode_key == "core":
+            payload = describe_core_agent(
+                parsed.kind.value,
+                parsed.model,
+                parsed.effort.value if parsed.effort else None,
+                role,
+            )
+        else:
+            payload = describe_agent(parsed, mode=mode_key, role=role, native_harness=harness)
         if json_output:
             _emit(payload)
             return
@@ -785,6 +808,7 @@ def triage_models_cmd(
 
 @catalog_app.command("validate-route")
 def validate_route_cmd(
+    ctx: typer.Context,
     from_json: Annotated[
         str,
         typer.Option("--from-json", help="RoutingPlan JSON path, or - for stdin."),
@@ -794,12 +818,13 @@ def validate_route_cmd(
         typer.Option("--project", help="Project TOML or directory."),
     ] = None,
     backend: Annotated[
-        str,
-        typer.Option("--backend", help="Active backend: herdr or core."),
-    ] = "herdr",
+        Optional[str],
+        typer.Option("--backend", help="Active backend: herdr or core (inherits the group flag)."),
+    ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
 ) -> None:
     """Deterministically validate a Stage-2 RoutingPlan against allowlists and catalog rules."""
+    effective_backend = inherit_backend(ctx, backend)
 
     def run() -> None:
         raw_text = sys.stdin.read() if from_json == "-" else Path(from_json).read_text("utf-8")
@@ -816,7 +841,7 @@ def validate_route_cmd(
             available=effective.available,
             ratings=effective.ratings,
             agy_mode=cfg.orchestration.agy_mode,
-            backend=backend,
+            backend=effective_backend,
             disabled_harnesses=effective.disabled_harnesses,
         )
         if json_output:

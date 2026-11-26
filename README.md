@@ -417,7 +417,22 @@ After the first confirmed child is registered, the spawning coordinator starts o
 - **User-facing inspection tabs**: Approved plans (`Plan: <short>`), completion summaries (`Update: <short>`), escalations (`Info: <short>`), and blocking questions (`Q: <short>`) open in interactive tabs in the coordinator workspace.
 - **Zero fabricated models**: Every automated routing decision passes through `validate_route()` against `[models.available]` and `core/catalog.py`.
 - **Mandatory squash-merge & cleanup**: Completed feature branches are squash-merged into `develop` once review and tests pass, followed by automatic worktree, branch, and tab cleanup.
-- **Experimental Herdr Core (`--backend core`)**: Supported for Pi AiHead launch (`aihead --backend core --harness pi`) and `aihead core terminals`; `validate_route --backend core` fails closed on legacy Herdr-only workflows (`/ergo`, `/council`, `/herdr-master`).
+- **Herdr Core (`--backend core`)**: Implemented and simulated-verified (isolated `FakeCore` + fake executables) across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`) for Core AiHead, `aihead core capabilities`, `aihead core work`, and Core workflow dispatch (`--ergo`, `--council`, `--orchestration` on native-capable hosts, `--herdr-master`). Live-agent verification is still pending: `route_verified=false` for every harness until a real interactive launch is confirmed.
+
+#### Herdr Core Backend & Harness Capability Matrix
+
+| Harness | Core Head & Worker | Prompt Delivery & Visibility | Effort Flag / Prefix | Native `/orchestration` | Simulated Verification | Live-Agent Verification |
+|---|---|---|---|---|---|---|
+| `agy` | ✅ | `--prompt-interactive` (`argv`) | `--effort` | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `pi` | ✅ | `--` positional (`argv`) | `--thinking` | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `claude` | ✅ | `--` positional (`argv`) | Prompt prefix | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `opencode` | ✅ | `--prompt` (`argv`) | Prompt prefix | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `codex` | ✅ | `--` positional (`argv`) | — | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `gemini` | ✅ | `--prompt-interactive` (`argv`) | — | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `hermes` | ✅ | `--query-file` (mode-`0600` file, `query_file`) | `--reasoning` | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `kilo` | ✅ | `--` positional (`argv`) | Prompt prefix | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+
+> **Prompt visibility & verification note**: In Core terminal metadata, `argv`-delivered prompts are visible in `terminal.list`/`terminal.get` `argv`, whereas `hermes` writes prompts to a private mode-`0600` file inside a mode-`0700` directory (`prompt_visibility="query_file"`). All 8 harnesses are verified against an isolated `FakeCore` Unix-socket server and fake executables; `route_verified` remains `false` until live-agent interactive verification is completed.
 
 ---
 

@@ -57,6 +57,9 @@ SEPARATORS = {
     "agy": "--prompt-interactive",
     "opencode": "--prompt",
     "hermes": "--query-file",
+    "codex": "--",
+    "gemini": "--prompt-interactive",
+    "kilo": "--",
 }
 RECIPES = (
     ("pi", "openai-codex/gpt-6.1-sol", "high"),
@@ -64,6 +67,9 @@ RECIPES = (
     ("claude", "claude-sonnet", "high"),
     ("opencode", "openai/gpt", "low"),
     ("hermes", "openai/gpt", "medium"),
+    ("codex", "o3", None),
+    ("gemini", "gemini-2.5-pro", None),
+    ("kilo", "kilo/kilo-auto/free", "high"),
 )
 ROLES = ("scout", "architect", "coder", "reviewer")
 
@@ -178,7 +184,7 @@ def _adapter(
     tmp_path: Path,
     script: list[tuple[str, Any]],
     *,
-    kinds: tuple[str, ...] = ("pi", "agy", "claude", "opencode", "hermes"),
+    kinds: tuple[str, ...] = ("pi", "agy", "claude", "opencode", "hermes", "codex", "gemini", "kilo"),
 ) -> tuple[CoreErgoAdapter, ConnectingCore, list[int]]:
     connects: list[int] = []
     conn = ConnectingCore(script, connects)
@@ -226,7 +232,9 @@ async def _launch(adapter: CoreErgoAdapter, kind: str, brief: Path, **overrides:
     return await adapter.launch(**params)
 
 
-@pytest.mark.parametrize("kind", ["pi", "agy", "claude", "opencode", "hermes"])
+@pytest.mark.parametrize(
+    "kind", ["agy", "pi", "claude", "opencode", "codex", "gemini", "hermes", "kilo"]
+)
 def test_one_descriptor_type_for_each_core_harness(kind: str) -> None:
     descriptor = descriptor_for(kind)
     assert type(descriptor) is type(core_descriptors()[0])
@@ -238,12 +246,17 @@ def test_one_descriptor_type_for_each_core_harness(kind: str) -> None:
     assert descriptor.permission_flags == ()
 
 
-def test_descriptors_follow_catalog_order_and_reject_unverified_kinds() -> None:
+def test_descriptors_follow_catalog_order_and_reject_unknown_kinds() -> None:
     assert [item.kind for item in core_descriptors()] == supported_harnesses(mode="core")
+    assert len(core_descriptors()) == 8
     for kind in ("codex", "gemini", "kilo"):
-        with pytest.raises(CoreTransportError) as caught:
-            descriptor_for(kind)
-        assert caught.value.code == "unsupported_harness"
+        descriptor = descriptor_for(kind)
+        assert descriptor.kind == kind
+        assert descriptor.route_verified is False
+        assert descriptor.permission_flags == ()
+    with pytest.raises(CoreTransportError) as caught:
+        descriptor_for("unknown-harness")
+    assert caught.value.code == "unsupported_harness"
 
 
 def test_pin_rpc_requires_generation_core_id_plain_mode_and_methods() -> None:
@@ -292,7 +305,7 @@ def test_terminal_pin_keeps_fixed_start_fields() -> None:
 
 def test_launch_cannot_enable_permission_bypass() -> None:
     assert "skip_permissions" not in CoreErgoAdapter.launch.__annotations__
-    for kind in ("agy", "claude", "hermes", "pi", "opencode"):
+    for kind in ("agy", "claude", "hermes", "pi", "opencode", "codex", "gemini", "kilo"):
         assert descriptor_for(kind).permission_flags == ()
         argv = build_agent_args(kind, "openai/gpt", None, skip_permissions=False)
         assert "--yolo" not in argv
@@ -328,7 +341,7 @@ async def test_matrix_uses_private_brief_ref_and_one_connection(
     if kind == "hermes":
         query = os.fspath(brief.parent / "hermes-query-1")
         argv = [executable, "chat", *agent_args, "--query-file", query]
-    elif kind == "agy":
+    elif kind in {"agy", "gemini"}:
         argv = [executable, *agent_args, "--prompt-interactive", text]
     elif kind == "opencode":
         argv = [executable, *agent_args, "--prompt", text]
@@ -350,7 +363,11 @@ async def test_matrix_uses_private_brief_ref_and_one_connection(
     assert SECRET not in json.dumps(sent)
     assert SECRET not in json.dumps(conn.calls[2][1]["labels"])
     assert "sh" not in sent and "-c" not in sent
-    assert "--yolo" not in sent and "--dangerously-skip-permissions" not in sent
+    assert (
+        "--yolo" not in sent
+        and "--dangerously-skip-permissions" not in sent
+        and "--auto" not in sent
+    )
     assert launch.state == LAUNCH_STATE_AWAITING_START
     assert launch.prompt_status == PROMPT_STATUS_BRIEF_REF
     assert launch.descriptor.route_verified is False

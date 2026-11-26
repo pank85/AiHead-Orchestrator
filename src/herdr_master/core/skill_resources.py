@@ -88,13 +88,21 @@ def load_skill_body(name: str) -> str:
     return strip_yaml_front_matter(get_skill_source(name).read_text(encoding="utf-8"))
 
 
+def load_core_backend_overlay(skill_name: str) -> str:
+    """Load the Core-specific backend overlay for a canonical skill."""
+    skill = _validate_skill_name(skill_name)
+    skills_root = _skills_root()
+    path = skills_root / skill / "backends" / "core.md"
+    if not path.is_file():
+        raise SkillResourceError(
+            f"Core backend instructions for '{skill}' are missing at {path}."
+        )
+    return path.read_text(encoding="utf-8")
+
+
 def load_ergo_core_overlay() -> str:
     """Load the Core-specific Ergo instructions from source or wheel resources."""
-    skills_root = _source_checkout_skills() or _bundled_skills_dir()
-    path = skills_root / "ergo" / "backends" / "core.md"
-    if not path.is_file():
-        raise SkillResourceError(f"Ergo Core backend instructions are missing at {path}.")
-    return path.read_text(encoding="utf-8")
+    return load_core_backend_overlay("ergo")
 
 
 def get_herdr_ask_script() -> Path:

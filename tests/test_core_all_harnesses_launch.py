@@ -1,0 +1,685 @@
+"""Hermetic tests for all-harness Core AiHead, delegation, workflow launchers, and CLI routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from herdr_master.cli.main import aihead_app
+from herdr_master.core.available_models import AvailableModels
+from herdr_master.core.catalog import HarnessKind, supported_harnesses
+from herdr_master.core.config import HerdrMasterConfig, save_project_config
+from herdr_master.herdr import core_aihead, core_client, core_delegation
+from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
+
+ALL_HARNESSES = [
+    ("agy", "gemini-3.8-flash-medium", "medium", "argv_unconfirmed"),
+    ("pi", "xai/grok-4.7", "high", "argv_unconfirmed"),
+    ("claude", "claude-sonnet-4-6", "medium", "argv_unconfirmed"),
+    ("opencode", "openai/gpt-5", "high", "argv_unconfirmed"),
+    ("codex", "gpt-5", None, "argv_unconfirmed"),
+    ("gemini", "gemini-2.5-pro", None, "argv_unconfirmed"),
+    ("hermes", "openai/gpt-5", "medium", "query_file_unconfirmed"),
+    ("kilo", "kilo-fast", "low", "argv_unconfirmed"),
+]
+
+BYPASS_FLAGS = {
+    "--yolo",
+    "--dangerously-skip-permissions",
+    "--auto",
+    "--print",
+    "--oneshot",
+}
+
+
+def _install_fake_harness(bin_dir: Path, kind: str) -> Path:
+    exe = bin_dir / kind
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    return exe
+
+
+def _patch_which(monkeypatch: pytest.MonkeyPatch, bin_dir: Path) -> None:
+    def fake_which(name: str) -> str | None:
+        candidate = bin_dir / name
+        return str(candidate) if candidate.exists() else None
+
+    monkeypatch.setattr(core_aihead, "which", fake_which)
+    monkeypatch.setattr(core_delegation.shutil, "which", fake_which)
+
+
+@pytest.mark.parametrize("kind,model,effort,expected_status", ALL_HARNESSES)
+def test_ensure_core_aihead_launches_all_8_harnesses_safely(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+    model: str,
+    effort: str | None,
+    expected_status: str,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exe = _install_fake_harness(bin_dir, kind)
+    _patch_which(monkeypatch, bin_dir)
+    qdir = tmp_path / "queries"
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_list(*, timeout: float = 5.0, executable: str = "hc") -> dict[str, Any]:
+        return {"terminals": []}
+
+    async def fake_request(
+        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0, executable: str = "hc"
+    ) -> dict[str, Any]:
+        calls.append((method, dict(params or {})))
+        return {"address": f"core:{kind}-1", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_list", fake_list)
+    monkeypatch.setattr(core_client, "request", fake_request)
+
+    result = asyncio.run(
+        core_aihead.ensure_core_aihead(
+            backend="core",
+            cwd=project,
+            kind=kind,
+            model=model,
+            effort=effort,
+            dangerously_skip_permissions=True,  # Must still omit bypass flags!
+            query_dir=qdir,
+        )
+    )
+
+    assert result.created is True
+    assert result.state == "live"
+    assert result.prompt_status == expected_status
+    assert len(calls) == 1
+    method, params = calls[0]
+    assert method == "terminal.run"
+    argv = params["argv"]
+    assert argv[0] == str(exe.resolve())
+    assert not any(flag in BYPASS_FLAGS for flag in argv)
+    assert params["labels"]["aihead.role"] == "head"
+    assert params["no_parent"] is True
+
+    if kind == "hermes":
+        assert argv[1] == "chat"
+        assert "--query-file" in argv
+        qpath = Path(argv[argv.index("--query-file") + 1])
+        assert qpath.exists()
+        assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
+        assert "You are AiHead" in qpath.read_text(encoding="utf-8")
+
+
+def test_ensure_core_aihead_reuses_and_never_retries_ambiguous_spawn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "claude")
+    _patch_which(monkeypatch, bin_dir)
+
+    spawn_attempts = 0
+
+    async def fake_list(*, timeout: float = 5.0, executable: str = "hc") -> dict[str, Any]:
+        return {"terminals": []}
+
+    async def failing_request(
+        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0, executable: str = "hc"
+    ) -> dict[str, Any]:
+        nonlocal spawn_attempts
+        spawn_attempts += 1
+        raise core_client.CoreClientError("timeout waiting for response")
+
+    monkeypatch.setattr(core_client, "terminal_list", fake_list)
+    monkeypatch.setattr(core_client, "request", failing_request)
+
+    with pytest.raises(core_aihead.CoreAiHeadError, match="inspect before retrying"):
+        asyncio.run(
+            core_aihead.ensure_core_aihead(
+                backend="core", cwd=project, kind="claude", model="claude-sonnet-4-6"
+            )
+        )
+    assert spawn_attempts == 1
+
+
+def test_ensure_core_aihead_rejects_disabled_harness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    cfg = HerdrMasterConfig()
+    cfg.models.harnesses = {"claude": False}
+    cfg_path = save_project_config(cfg, project / ".herdr-master.toml")
+
+    async def fake_list(*, timeout: float = 5.0, executable: str = "hc") -> dict[str, Any]:
+        return {"terminals": []}
+
+    monkeypatch.setattr(core_client, "terminal_list", fake_list)
+
+    with pytest.raises(core_aihead.CoreAiHeadError, match="disabled"):
+        asyncio.run(
+            core_aihead.ensure_core_aihead(
+                backend="core",
+                config_path=cfg_path,
+                cwd=project,
+                kind="claude",
+                model="claude-sonnet-4-6",
+            )
+        )
+
+
+@pytest.mark.parametrize("kind,model,effort,_status", ALL_HARNESSES)
+def test_delegate_core_task_supports_all_8_harnesses(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kind: str,
+    model: str,
+    effort: str | None,
+    _status: str,
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exe = _install_fake_harness(bin_dir, kind)
+    _patch_which(monkeypatch, bin_dir)
+    qdir = tmp_path / "queries"
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        captured.append({"argv": argv, **kwargs})
+        return {"address": f"core:worker-{kind}", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    res = asyncio.run(
+        core_delegation.delegate_core_task(
+            "Implement safety checks",
+            cwd=project,
+            harness=kind,
+            model=model,
+            effort=effort,
+            query_dir=qdir,
+        )
+    )
+    assert res.address == f"core:worker-{kind}"
+    assert res.state == "live"
+    assert len(captured) == 1
+    call = captured[0]
+    argv = call["argv"]
+    assert argv[0] == str(exe.resolve())
+    assert not any(flag in BYPASS_FLAGS for flag in argv)
+    assert call["parent"] == "core:parent-1"
+    assert call["no_parent"] is False
+    assert call["labels"] == {
+        "aihead.role": "worker",
+        "aihead.parent": "core:parent-1",
+        "aihead.harness": kind,
+    }
+    if kind == "hermes":
+        qpath = Path(argv[argv.index("--query-file") + 1])
+        assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
+        assert "hc send core:parent-1" in qpath.read_text(encoding="utf-8")
+    else:
+        assert any("hc send core:parent-1" in item for item in argv)
+
+
+def test_delegate_core_task_allowlist_precedence_and_disabled_harness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "claude")
+    _install_fake_harness(bin_dir, "pi")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    # Explicit empty core allowlist blocks claude even when herdr allowlist allows it.
+    cfg = HerdrMasterConfig()
+    cfg.models.available = AvailableModels(
+        core={"claude": []},
+        herdr={"claude": ["claude-sonnet-4-6"]},
+    )
+    cfg_path = save_project_config(cfg, project / ".herdr-master.toml")
+
+    with pytest.raises(core_delegation.CoreDelegationError, match="not permitted"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="claude",
+                model="claude-sonnet-4-6",
+                config_path=cfg_path,
+            )
+        )
+
+    # Disabled harness fails closed.
+    cfg2 = HerdrMasterConfig()
+    cfg2.models.harnesses = {"pi": False}
+    cfg2_path = save_project_config(cfg2, project / "disabled.toml")
+    with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="pi",
+                config_path=cfg2_path,
+            )
+        )
+
+
+def test_delegate_core_task_fails_closed_on_unpermitted_or_disabled_bindings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review F1: squad bindings exist for the harness but none is enabled+permitted."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "pi")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    spawned: list[list[str]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        spawned.append(argv)
+        return {"address": "core:worker-pi", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    # (a) the allowlisted model is disabled and no enabled permitted worker matches.
+    disabled_cfg = project / "disabled-binding.toml"
+    disabled_cfg.write_text(
+        '[models.available.core]\npi = ["m1"]\n\n'
+        '[models.worker_pool.a]\nbinding = "pi:m1"\nenabled = false\n\n'
+        '[models.worker_pool.b]\nbinding = "pi:m2"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="No permitted enabled pi"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="pi", config_path=disabled_cfg
+            )
+        )
+
+    # (b) an enabled worker exists but the allowlist names a different model.
+    mismatch_cfg = project / "mismatch.toml"
+    mismatch_cfg.write_text(
+        '[models.available.core]\npi = ["m1"]\n\n'
+        '[models.worker_pool.a]\nbinding = "pi:m2"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(core_delegation.CoreDelegationError, match="No permitted enabled pi"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="pi", config_path=mismatch_cfg
+            )
+        )
+
+    assert spawned == []
+
+    # The allowlist fallback still applies when the squad has no binding for the harness.
+    no_binding_cfg = project / "no-binding.toml"
+    no_binding_cfg.write_text(
+        '[models.available.core]\npi = ["m9"]\n\n'
+        '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\n',
+        encoding="utf-8",
+    )
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "Task", cwd=project, harness="pi", config_path=no_binding_cfg
+        )
+    )
+    assert len(spawned) == 1
+    assert spawned[0][spawned[0].index("--model") + 1] == "m9"
+
+
+def test_delegate_and_send_never_retry_ambiguous_outcomes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _install_fake_harness(bin_dir, "pi")
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:parent-1")
+
+    run_calls = 0
+
+    async def ambiguous_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        nonlocal run_calls
+        run_calls += 1
+        return {"address": "core:child-1", "state": "live", "reason": "spawn_pending"}
+
+    monkeypatch.setattr(core_client, "terminal_run", ambiguous_run)
+    with pytest.raises(core_delegation.CoreDelegationError, match="pending"):
+        asyncio.run(core_delegation.delegate_core_task("Task", cwd=project, harness="pi"))
+    assert run_calls == 1
+
+    send_calls = 0
+
+    async def ambiguous_send(target: str, text: str, **kwargs: Any) -> Any:
+        nonlocal send_calls
+        send_calls += 1
+        raise core_client.CoreClientError("ambiguous send timeout")
+
+    monkeypatch.setattr(core_client, "terminal_send", ambiguous_send)
+    with pytest.raises(core_delegation.CoreDelegationError, match="inspect before retrying"):
+        asyncio.run(core_delegation.send_core_child("core:child-1", "hello"))
+    assert send_calls == 1
+
+
+@pytest.mark.parametrize("skill", ["ergo", "council", "herdr-master", "orchestration"])
+def test_launch_core_workflow_all_skills_and_native_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, skill: str
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for kind in supported_harnesses(mode="core"):
+        _install_fake_harness(bin_dir, kind)
+    _patch_which(monkeypatch, bin_dir)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core:head-1")
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        captured.append({"argv": argv, **kwargs})
+        return {"address": f"core:{skill}-1", "state": "live"}
+
+    monkeypatch.setattr(core_client, "terminal_run", fake_run)
+
+    res = asyncio.run(
+        core_delegation.launch_core_workflow(
+            skill,
+            "Build feature X",
+            cwd=project,
+            harness="claude",
+            model="claude-sonnet-4-6",
+        )
+    )
+    assert res.address == f"core:{skill}-1"
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["parent"] == "core:head-1"
+    assert call["labels"]["aihead.role"] == "coordinator"
+    assert call["labels"]["aihead.workflow"] == skill
+    assert "aihead.project" in call["labels"]
+    assert not any(flag in BYPASS_FLAGS for flag in call["argv"])
+
+
+@pytest.mark.parametrize("non_native_kind,model", [
+    ("codex", "gpt-5"),
+    ("gemini", "gemini-2.5-pro"),
+    ("hermes", "openai/gpt-5"),
+    ("kilo", "kilo-fast"),
+])
+def test_launch_core_workflow_orchestration_fails_closed_for_non_native_harnesses(
+    tmp_path: Path, non_native_kind: str, model: str
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    with pytest.raises(core_delegation.CoreDelegationError, match="native-subagent-capable"):
+        asyncio.run(
+            core_delegation.launch_core_workflow(
+                "orchestration",
+                "Run native pipeline",
+                cwd=project,
+                harness=non_native_kind,
+                model=model,
+                allow_standalone=True,
+            )
+        )
+
+
+def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:
+    prompt = build_core_aihead_prompt(origin_cwd="/tmp/repo")
+    for required in (
+        "aihead core capabilities",
+        "aihead core work",
+        "aihead core ergo",
+        "aihead council-state",
+        "Core Herdr-Master",
+        "/orchestration",
+        "route_verified",
+        "query-file",
+        "inspect",
+        "own",
+    ):
+        assert required.lower() in prompt.lower()
+
+
+def test_cli_core_capabilities_and_workflow_routes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner = CliRunner()
+
+    cap_json = runner.invoke(aihead_app, ["core", "capabilities", "--json"])
+    assert cap_json.exit_code == 0, cap_json.output
+    data = json.loads(cap_json.stdout)
+    assert data["supported_harnesses"] == [k.value for k in HarnessKind]
+    assert data["all_routes_verified"] is False
+
+    cap_text = runner.invoke(aihead_app, ["core", "capabilities"])
+    assert cap_text.exit_code == 0, cap_text.output
+    assert "hermes" in cap_text.stdout
+
+    # Fail-closed Core routes for setup, menu, tui, workspace
+    for args in (
+        ["--backend", "core", "--setup"],
+        ["--backend", "core", "--menu"],
+        ["--backend", "core", "setup"],
+        ["--backend", "core", "tui"],
+        ["--backend", "core", "workspace"],
+    ):
+        res = runner.invoke(aihead_app, args)
+        assert res.exit_code != 0, f"Expected failure for {args}, got: {res.output}"
+
+    # Mock launch_core_workflow for CLI dispatch tests
+    dispatched: list[tuple[str, str, str | None]] = []
+
+    async def fake_launch_workflow(
+        skill: str, intent: str, *, harness: str | None = None, **kwargs: Any
+    ) -> core_delegation.CoreDelegationResult:
+        dispatched.append((skill, intent, harness))
+        return core_delegation.CoreDelegationResult(address=f"core:{skill}-99", state="live")
+
+    monkeypatch.setattr(core_delegation, "launch_core_workflow", fake_launch_workflow)
+
+    for args, expected_skill in (
+        (["--backend", "core", "--ergo", "Ship API", "--no-attach", "--cwd", str(tmp_path)], "ergo"),
+        (["--backend", "core", "--council", "Design DB", "--no-attach", "--cwd", str(tmp_path)], "council"),
+        (["--backend", "core", "--orchestration", "Refactor auth", "--no-attach", "--cwd", str(tmp_path)], "orchestration"),
+        (["--backend", "core", "--herdr-master", "--no-attach", "--cwd", str(tmp_path)], "herdr-master"),
+        (["--backend", "core", "ergo", "Ship API", "--no-attach"], "ergo"),
+        (["--backend", "core", "council", "Design DB", "--no-attach"], "council"),
+        (["--backend", "core", "orchestration", "Refactor auth", "--no-attach"], "orchestration"),
+        (["--backend", "core", "master", "start", "--no-attach"], "herdr-master"),
+    ):
+        res = runner.invoke(aihead_app, args)
+        assert res.exit_code == 0, f"{args} failed: {res.output}"
+        assert f"Started Core {expected_skill} terminal: core:{expected_skill}-99" in res.stdout
+
+    assert [item[0] for item in dispatched] == [
+        "ergo",
+        "council",
+        "orchestration",
+        "herdr-master",
+        "ergo",
+        "council",
+        "orchestration",
+        "herdr-master",
+    ]
+
+
+def test_cli_core_rejects_overrides_it_cannot_honor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review F4: Core workflow branches must abort instead of discarding overrides."""
+    runner = CliRunner()
+    launched: list[str] = []
+
+    async def fake_launch_workflow(
+        skill: str, intent: str, *, harness: str | None = None, **kwargs: Any
+    ) -> core_delegation.CoreDelegationResult:
+        launched.append(skill)
+        return core_delegation.CoreDelegationResult(address=f"core:{skill}-99", state="live")
+
+    monkeypatch.setattr(core_delegation, "launch_core_workflow", fake_launch_workflow)
+
+    for args, rejected in (
+        (["ergo", "Ship API", "--models", "architect=agy:x"], "--models"),
+        (["ergo", "Ship API", "--scout", "agy:x"], "--scout"),
+        (["orchestration", "Refactor", "--workers", "agy:x"], "--workers"),
+        (["orchestration", "Refactor", "--coder", "agy:x"], "--coder"),
+        (["council", "Design DB", "--roster", "member-1,member-2"], "--roster"),
+        (["council", "Design DB", "--label", "custom"], "--label"),
+    ):
+        res = runner.invoke(aihead_app, ["--backend", "core", *args, "--no-attach"])
+        assert res.exit_code != 0, f"{args} should abort: {res.output}"
+        assert rejected in res.output
+
+    assert launched == []
+
+    # Supported Core options keep working.
+    res = runner.invoke(
+        aihead_app,
+        [
+            "--backend", "core", "ergo", "Ship API",
+            "--coordinator", "agy:gemini-3.8-flash-medium:high", "--no-attach",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert launched == ["ergo"]
+
+
+def test_cli_core_backend_inherited_by_triage_and_validate_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review F5: a group-level --backend core must reach subcommand routing."""
+    from types import SimpleNamespace
+
+    from herdr_master.cli import catalog as catalog_cli
+    from herdr_master.core.config import HerdrMasterConfig
+    from herdr_master.pipeline import triage as triage_mod
+
+    runner = CliRunner()
+    seen: dict[str, Any] = {}
+
+    def fake_run_triage(task: str, **kwargs: Any) -> Any:
+        seen["triage_backend"] = kwargs.get("backend")
+        return SimpleNamespace(ok=True, routing_plan=None, error=None)
+
+    monkeypatch.setattr(triage_mod, "run_triage", fake_run_triage)
+
+    res = runner.invoke(aihead_app, ["--backend", "core", "triage", "--task", "route me"])
+    assert res.exit_code == 0, res.output
+    assert seen["triage_backend"] == "core"
+
+    res = runner.invoke(aihead_app, ["triage", "--task", "route me"])
+    assert res.exit_code == 0, res.output
+    assert seen["triage_backend"] == "herdr"
+
+    res = runner.invoke(
+        aihead_app, ["--backend", "core", "triage", "--backend", "herdr", "--task", "x"]
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["triage_backend"] == "herdr"
+
+    def fake_validate_route(plan: Any, **kwargs: Any) -> Any:
+        seen["validate_backend"] = kwargs.get("backend")
+        return SimpleNamespace(valid=True, model_dump=lambda: {}, errors=[], advisories=[])
+
+    monkeypatch.setattr(catalog_cli, "validate_route", fake_validate_route)
+    monkeypatch.setattr(catalog_cli, "find_project_config_path", lambda *a, **k: None)
+    monkeypatch.setattr(
+        catalog_cli, "load_effective_project_config", lambda *a, **k: HerdrMasterConfig()
+    )
+    monkeypatch.setattr(
+        catalog_cli,
+        "load_effective_models_state",
+        lambda *a, **k: SimpleNamespace(available=None, ratings={}, disabled_harnesses=None),
+    )
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text('{"workflow": "ergo"}\n', encoding="utf-8")
+
+    res = runner.invoke(
+        aihead_app,
+        ["--backend", "core", "catalog", "validate-route", "--from-json", str(plan_file)],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["validate_backend"] == "core"
+
+    res = runner.invoke(
+        aihead_app, ["catalog", "validate-route", "--from-json", str(plan_file)]
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["validate_backend"] == "herdr"
+
+
+def test_core_support_claims_stay_simulated() -> None:
+    """Review F3: docs must not claim live Core verification for unstarted harnesses."""
+    repo_root = Path(__file__).resolve().parents[1]
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    prefix = "- **Herdr Core (`--backend core`)**"
+    core_bullet = next(line for line in readme.splitlines() if line.startswith(prefix))
+    assert "simulated-verified" in core_bullet
+    assert "route_verified=false" in core_bullet
+
+    todo = (repo_root / "todos/herdr-core-all-harnesses.md").read_text(encoding="utf-8")
+    extended = next(line for line in todo.splitlines() if "Extend AiHead, Ergo, Council" in line)
+    assert "simulated" in extended
+
+
+def test_cli_core_work_accepts_non_pi_harness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner = CliRunner()
+    captured: dict[str, Any] = {}
+
+    async def fake_delegate(objective: str, **kwargs: Any) -> core_delegation.CoreDelegationResult:
+        captured["objective"] = objective
+        captured.update(kwargs)
+        return core_delegation.CoreDelegationResult(address="core:claude-1", state="live")
+
+    monkeypatch.setattr(core_delegation, "delegate_core_task", fake_delegate)
+
+    res = runner.invoke(
+        aihead_app,
+        [
+            "core",
+            "work",
+            "Write unit tests",
+            "--cwd",
+            str(tmp_path),
+            "--harness",
+            "claude",
+            "--model",
+            "claude-sonnet-4-6",
+            "--parent",
+            "core:head-1",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["address"] == "core:claude-1"
+    assert captured["harness"] == "claude"
+    assert captured["model"] == "claude-sonnet-4-6"

@@ -771,7 +771,7 @@ def test_dynamic_coder_pool_and_triage_route_validation() -> None:
     assert validate_route(hallucinated, available=available, ratings=ratings).valid is False
 
     core_ergo = validate_route(valid_ergo, available=available, ratings=ratings, backend="core")
-    assert core_ergo.valid is False
+    assert core_ergo.valid is True
 
     # Disabled harness is excluded from dynamic coder pool and rejected by validate_route
     filtered_pool, _, _ = build_dynamic_coder_pool(

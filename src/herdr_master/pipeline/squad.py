@@ -19,6 +19,7 @@ from herdr_master.core.catalog import (
     CatalogError,
     HarnessKind,
     LaunchMode,
+    describe_core_agent,
     describe_herdr_agent,
     describe_native_agent,
     ensure_herdr_routable,
@@ -385,6 +386,8 @@ def build_dynamic_coder_pool(
                     if native_binding_error(kind_str, model_id, role="coder", native_harness=host):
                         return
             else:
+                if mode_key == "core" and kind_str not in supported_harnesses(mode="core"):
+                    return
                 ensure_herdr_routable(kind_str, model_id, None, role="worker", require_effort=False)
         except CatalogError:
             return
@@ -413,6 +416,36 @@ def build_dynamic_coder_pool(
                     f"No [models.available] allowlist configured for {host}; "
                     "using rated models. Configure Available models in `aihead --setup`."
                 )
+    elif mode_key == "core":
+        core_map = (
+            available.core
+            if (available is not None and available.core is not None)
+            else (available.herdr if available is not None else None)
+        )
+        if core_map:
+            core_supported = set(supported_harnesses(mode="core"))
+            ordered_harnesses = [
+                k.value
+                for k in HarnessKind
+                if k.value in core_map and k.value in core_supported
+            ]
+            ordered_harnesses.extend(
+                k for k in core_map if k not in ordered_harnesses and k in core_supported
+            )
+            for h_kind in ordered_harnesses:
+                for mid in core_map.get(h_kind, ()):
+                    add_candidate(h_kind, mid)
+        else:
+            source_tag = "rated_fallback"
+            if ratings:
+                for h_kind in supported_harnesses(mode="core"):
+                    for mid in ratings.get(h_kind, {}):
+                        add_candidate(h_kind, mid)
+                if pairs:
+                    advisories.append(
+                        "No [models.available] allowlist configured; using rated models. "
+                        "Configure Available models in `aihead --setup`."
+                    )
     else:
         if available is not None and available.herdr:
             ordered_harnesses = [
@@ -894,6 +927,8 @@ def _finalize(
         host = None
         for role in _ROLE_KEYS:
             binding = getattr(squad, role)
+            if mode_key == "core":
+                _ensure_core_kind(binding.kind.value)
             ensure_herdr_routable(
                 binding.kind.value,
                 binding.model,
@@ -999,6 +1034,22 @@ def select_dynamic_roles(
             allowed = enabled_model_ids(available, "herdr", host)
         unrestricted = allowed is None
         pairs = [(host, mid) for mid in (allowed or ())]
+    elif mode_key == "core":
+        core_map = (
+            available.core
+            if (available is not None and available.core is not None)
+            else (available.herdr if available is not None else None)
+        )
+        if core_map is None:
+            unrestricted = True
+        else:
+            core_supported = set(supported_harnesses(mode="core"))
+            pairs = [
+                (kind, mid)
+                for kind, models in core_map.items()
+                if kind in core_supported
+                for mid in models
+            ]
     elif available is None or available.herdr is None:
         unrestricted = True
     else:
@@ -1009,7 +1060,7 @@ def select_dynamic_roles(
         ]
     if unrestricted:
         # Rated fallback: no [models.available] allowlist, so adapt to already-rated models.
-        kinds = [host] if mode_key == "native" else supported_harnesses(mode="herdr")
+        kinds = [host] if mode_key == "native" else supported_harnesses(mode=mode_key)
         pairs = [
             (kind, mid)
             for kind in kinds
@@ -1017,8 +1068,11 @@ def select_dynamic_roles(
         ]
 
     candidates: List[tuple[int, str, str, ModelRating]] = []
+    core_allowed = set(supported_harnesses(mode="core")) if mode_key == "core" else None
     for kind, model in pairs:
         if kind in disabled:
+            continue
+        if core_allowed is not None and kind not in core_allowed:
             continue
         rating = lookup_rating(ratings, kind, model)
         if rating is None:
@@ -1409,11 +1463,7 @@ def describe_agent(
         )
     if mode_key == "core":
         _ensure_core_kind(binding.kind.value)
-        desc = describe_herdr_agent(binding.kind.value, binding.model, effort, role)
-        if desc["role"] == "watcher":
-            raise CatalogError("Core watcher descriptors are not supported; use hc wait directly.")
-        desc["mode"] = "core"
-        return desc
+        return describe_core_agent(binding.kind.value, binding.model, effort, role)
     return describe_herdr_agent(binding.kind.value, binding.model, effort, role)
 
 
