@@ -11,7 +11,12 @@ from typer.testing import CliRunner
 
 from herdr_master.cli.main import aihead_app
 from herdr_master.core.available_models import AvailableModels
-from herdr_master.core.config import HerdrMasterConfig, save_project_config
+from herdr_master.core.config import (
+    ErgoConfig,
+    HerdrMasterConfig,
+    load_project_config,
+    save_project_config,
+)
 from herdr_master.core.model_ratings import ModelRating
 from herdr_master.pipeline.worker_dispatch import (
     Difficulty,
@@ -163,6 +168,12 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
     )
     assert task_hard.id == "task-1"
 
+    # Frugal mode excludes Tier 3 even when task difficulty is very hard.
+    m_frugal_hard = make_manifest("frugal", "openai/gpt-6.1-sol", _hard_difficulty())
+    with pytest.raises(WorkerDispatchError) as exc_info:
+        validate_worker_assignment(m_frugal_hard, approve(m_frugal_hard), "task-1", snap, run_policy)
+    assert exc_info.value.code == "ineligible_tier"
+
     # Approval digest mismatch fails closed
     bad_approval = WorkerApproval(
         schema_version=1,
@@ -173,6 +184,28 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
     )
     with pytest.raises(WorkerDispatchError):
         validate_worker_assignment(m_qual_t3, bad_approval, "task-1", snap, run_policy)
+
+
+def test_create_run_policy_frugal_excludes_tier_three_from_pool(
+    isolated_home: Path,
+) -> None:
+    worktree = _setup_worktree(isolated_home)
+    cfg_path = worktree / ".herdr-master.toml"
+    cfg = load_project_config(cfg_path)
+    cfg.ergo = ErgoConfig(worker_mode="frugal")
+    save_project_config(cfg, cfg_path)
+
+    run_policy = create_run_policy(
+        run_id="run-frugal",
+        worktree=worktree,
+        mode="herdr",
+        native_host=None,
+        run_squad_path=None,
+        workers_override=None,
+    )
+
+    assert all(route.model != "openai/gpt-6.1-sol" for route in run_policy.worker_pool)
+    assert any(route.model == "openai/gpt-6-luna" for route in run_policy.worker_pool)
 
 
 def test_worker_cli_snapshot_policy_validate_approval_dispatch(

@@ -45,8 +45,10 @@ from herdr_master.core.config import (
 from herdr_master.core.model_ratings import (
     ModelRating,
     ModelRatingsMap,
+    detect_model_family,
     effective_worker_tier,
     format_context_window,
+    infer_supported_efforts,
     lookup_rating,
 )
 from herdr_master.core.models import HarnessBinding, Squad
@@ -59,17 +61,32 @@ WORKER_TIER_LABELS: Dict[int, str] = {
     2: "decent/all-around",
     3: "frontier/clever",
 }
-MODE_TIER_PREFERENCE: Dict[str, Tuple[int, int, int]] = {
+MODE_TIER_PREFERENCE: Dict[str, Tuple[int, ...]] = {
     "balanced": (2, 1, 3),
-    "frugal": (1, 2, 3),
+    "frugal": (1, 2),
     "quality": (3, 2, 1),
     "fast": (1, 2, 3),
 }
+_TIER_BUCKET_LABELS = {1: "fast", 2: "all-rounder", 3: "frontier"}
+MODE_WORKER_TIER_QUOTAS = {
+    "frugal": {1: 2, 2: 1, 3: 0},
+    "balanced": {1: 1, 2: 1, 3: 1},
+    "quality": {1: 1, 2: 1, 3: 1},
+    "fast": {1: 1, 2: 1, 3: 1},
+}
+_UNRATED_FALLBACK_CAP = 3
 MODE_ROLE_TIER_GUIDANCE: Dict[str, Dict[str, Tuple[int, ...]]] = {
     "balanced": {"scout": (1,), "architect": (3, 2), "reviewer": (2,), "worker": (2, 1)},
     "frugal": {"scout": (1,), "architect": (2,), "reviewer": (1, 2), "worker": (1, 2)},
     "quality": {"scout": (2,), "architect": (3,), "reviewer": (3,), "worker": (3, 2)},
     "fast": {"scout": (1,), "architect": (2, 3), "reviewer": (2, 1), "worker": (1, 2)},
+}
+_EFFORT_ORDER = ("low", "medium", "high", "max")
+MODE_ROLE_EFFORT: Dict[str, Dict[str, str]] = {
+    "balanced": {"scout": "medium", "architect": "max", "reviewer": "high"},
+    "quality": {"scout": "high", "architect": "max", "reviewer": "max"},
+    "frugal": {"scout": "low", "architect": "medium", "reviewer": "medium"},
+    "fast": {"scout": "low", "architect": "medium", "reviewer": "low"},
 }
 _COMPACT_ROLES = {
     "scout": "scout",
@@ -201,6 +218,8 @@ def worker_tier_allowed(
     mode = validate_routing_profile(worker_mode)
     if tier not in (1, 2, 3):
         return False
+    if tier == 3 and mode == "frugal":
+        return False
     return tier != 3 or very_hard or mode == "quality"
 
 
@@ -273,7 +292,7 @@ def eligible_coder_pool(
         if rating is None:
             continue
         tier = effective_worker_tier(rating)
-        if tier not in (1, 2, 3) or (tier == 3 and not very_hard):
+        if not worker_tier_allowed(tier, very_hard=very_hard, worker_mode=worker_mode):
             continue
         ranked.append((tier, -worker_mode_rank_score(rating, worker_mode), index, binding))
     ranked.sort(key=lambda item: item[:3])
@@ -377,22 +396,63 @@ def build_dynamic_coder_pool(
     if not pairs:
         return [], source_tag, advisories
 
-    # Sort candidates by worker_mode preference (rated models first, preserving order on ties)
-    indexed = list(enumerate(pairs))
-    indexed.sort(
-        key=lambda item: (
-            -worker_mode_rank_score(lookup_rating(ratings, item[1][0], item[1][1]), worker_mode),
-            item[0],
+    worker_mode = validate_routing_profile(worker_mode)
+    tiered: Dict[int, List[tuple[int, str, str]]] = {1: [], 2: [], 3: []}
+    unrated: List[tuple[int, str, str]] = []
+    has_rated_candidate = False
+    for index, (h_kind, mid) in enumerate(pairs):
+        rating = lookup_rating(ratings, h_kind, mid)
+        if rating is None:
+            unrated.append((index, h_kind, mid))
+            continue
+        has_rated_candidate = True
+        tier = effective_worker_tier(rating)
+        if worker_tier_allowed(tier, very_hard=True, worker_mode=worker_mode):
+            tiered[tier].append((index, h_kind, mid))
+    for tier_candidates in tiered.values():
+        tier_candidates.sort(
+            key=lambda row: (
+                -worker_mode_rank_score(lookup_rating(ratings, row[1], row[2]), worker_mode),
+                row[0],
+            )
         )
-    )
+
+    quotas = MODE_WORKER_TIER_QUOTAS[worker_mode]
+    selected: List[tuple[int, str, str]] = []
+    for tier in MODE_TIER_PREFERENCE[worker_mode]:
+        selected.extend(tiered[tier][:quotas[tier]])
+    selected_keys = {(h, m) for _, h, m in selected}
+    for tier in MODE_TIER_PREFERENCE[worker_mode]:
+        for row in tiered[tier]:
+            if len(selected) >= 3:
+                break
+            if (row[1], row[2]) not in selected_keys:
+                selected.append(row)
+                selected_keys.add((row[1], row[2]))
+    if not selected and not has_rated_candidate and unrated:
+        selected = unrated[:_UNRATED_FALLBACK_CAP]
+    if worker_mode == "frugal" and not selected and any(
+        lookup_rating(ratings, h, m) is not None for h, m in pairs
+    ):
+        source_tag = "frugal_excluded"
+        advisories.append(
+            "Frugal mode excludes Tier 3 models; no eligible Tier 1 or Tier 2 coder "
+            "models were rated."
+        )
     pool: List[HarnessBinding] = []
-    for order_idx, (_, (h_kind, mid)) in enumerate(indexed):
+    for order_idx, (_, h_kind, mid) in enumerate(selected):
+        rating = lookup_rating(ratings, h_kind, mid)
+        label = (
+            f"{_TIER_BUCKET_LABELS[effective_worker_tier(rating)]}-worker-{order_idx + 1}"
+            if rating is not None
+            else f"unrated-worker-{order_idx + 1}"
+        )
         pool.append(
             HarnessBinding(
                 kind=HarnessKind(h_kind),
                 model=mid,
                 effort=None,
-                label=f"worker-{order_idx + 1}",
+                label=label,
                 enabled=True,
                 order=order_idx,
             )
@@ -853,6 +913,169 @@ def _finalize(
     )
 
 
+def _resolve_role_effort(kind: str, model: str, desired: str, *, mode: str) -> Optional[str]:
+    """Pick the closest supported effort at or below ``desired`` (None when fixed)."""
+    allowed = [e for e in _EFFORT_ORDER if e in infer_supported_efforts(kind, model, mode=mode)]
+    if not allowed:
+        return None
+    if desired in allowed:
+        return desired
+    target = _EFFORT_ORDER.index(desired) if desired in _EFFORT_ORDER else len(_EFFORT_ORDER) - 1
+    at_or_below = [e for e in allowed if _EFFORT_ORDER.index(e) <= target]
+    return at_or_below[-1] if at_or_below else allowed[0]
+
+
+def select_dynamic_roles(
+    squad: Squad,
+    sources: Dict[str, str],
+    *,
+    available: Optional[AvailableModels],
+    ratings: Optional[ModelRatingsMap],
+    mode: LaunchMode,
+    worker_mode: str,
+    native_harness: Optional[str] = None,
+    agy_mode: str = "subagents",
+    disabled_harnesses: Optional[List[str] | set[str] | frozenset[str]] = None,
+) -> None:
+    """Adapt only product-default roles to the current run's rated model set."""
+    mode_key = validate_mode(mode)
+    profile = validate_routing_profile(worker_mode)
+    host = get_harness(native_harness).kind if native_harness else None
+    disabled = {str(item).lower() for item in (disabled_harnesses or ())}
+    if mode_key == "native" and host is None:
+        return
+    pairs: List[tuple[str, str]] = []
+    unrestricted = False
+    if mode_key == "native":
+        pool_mode = "herdr" if host == "agy" and agy_mode == "swarm" else "native"
+        allowed = enabled_model_ids(available, pool_mode, host)
+        if allowed is None and pool_mode == "native" and host != "agy":
+            allowed = enabled_model_ids(available, "herdr", host)
+        unrestricted = allowed is None
+        pairs = [(host, mid) for mid in (allowed or ())]
+    elif available is None or available.herdr is None:
+        unrestricted = True
+    else:
+        pairs = [
+            (kind, mid)
+            for kind, models in available.herdr.items()
+            for mid in models
+        ]
+    if unrestricted:
+        # Rated fallback: no [models.available] allowlist, so adapt to already-rated models.
+        kinds = [host] if mode_key == "native" else supported_harnesses(mode="herdr")
+        pairs = [
+            (kind, mid)
+            for kind in kinds
+            for mid in (ratings or {}).get(kind, {})
+        ]
+
+    candidates: List[tuple[int, str, str, ModelRating]] = []
+    for kind, model in pairs:
+        if kind in disabled:
+            continue
+        rating = lookup_rating(ratings, kind, model)
+        if rating is None:
+            continue
+        try:
+            if mode_key == "native":
+                if native_binding_error(kind, model, role="coder", native_harness=host):
+                    continue
+            else:
+                ensure_herdr_routable(kind, model, None, role="worker", require_effort=False)
+        except CatalogError:
+            continue
+        candidates.append((len(candidates), kind, model, rating))
+
+    if profile == "frugal":
+        for role in _ROLE_KEYS:
+            if sources.get(role) in {"project", "run_snapshot", "override"}:
+                pinned = getattr(squad, role)
+                rating = lookup_rating(ratings, pinned.kind.value, pinned.model)
+                if rating is not None and effective_worker_tier(rating) == 3:
+                    raise CatalogError(
+                        f"Pinned {role} model '{pinned.to_slug(include_effort=False)}' is Tier 3, "
+                        "which conflicts with frugal mode. Choose a Tier 1 or Tier 2 model."
+                    )
+    used: set[tuple[str, str]] = {
+        (getattr(squad, role).kind.value, getattr(squad, role).model)
+        for role in _ROLE_KEYS
+        if sources.get(role) != "product_default"
+    }
+
+    def _rows(tiers: tuple[int, ...], role: str) -> List[tuple[int, str, str, ModelRating]]:
+        rows = [item for item in candidates if effective_worker_tier(item[3]) in tiers]
+        if role == "reviewer":
+            architect_family = detect_model_family(
+                squad.architect.kind.value, squad.architect.model
+            )
+            cross_family = [item for item in rows if item[3].family != architect_family]
+            if cross_family:
+                rows = cross_family
+        rows.sort(
+            key=lambda item: (
+                tiers.index(effective_worker_tier(item[3])),
+                -worker_mode_rank_score(item[3], profile),
+                item[0],
+            )
+        )
+        return rows
+
+    def _role_slug(item: tuple[int, str, str, ModelRating], role: str) -> Optional[str]:
+        _, kind, model, _ = item
+        effort = _resolve_role_effort(
+            kind, model, MODE_ROLE_EFFORT[profile][role], mode=mode_key
+        )
+        try:
+            if mode_key == "native":
+                if native_binding_error(kind, model, role=role, native_harness=host):
+                    return None
+            else:
+                ensure_herdr_routable(kind, model, effort, role=role, require_effort=True)
+        except CatalogError:
+            return None
+        return f"{kind}:{model}" + (f":{effort}" if effort else "")
+
+    for role in ("architect", "reviewer", "scout"):
+        if sources.get(role) != "product_default":
+            continue
+        preferred = MODE_ROLE_TIER_GUIDANCE[profile][role]
+        # Tier fallback: widen to the mode's remaining tiers, never Tier 3 in frugal.
+        remaining = tuple(
+            tier
+            for tier in MODE_TIER_PREFERENCE[profile]
+            if tier not in preferred
+            and worker_tier_allowed(tier, very_hard=True, worker_mode=profile)
+        )
+        ranked: List[tuple[bool, int, int, tuple[int, str, str, ModelRating]]] = []
+        for tier_rank, tiers in enumerate((preferred, remaining)):
+            if not tiers:
+                continue
+            for position, item in enumerate(_rows(tiers, role)):
+                ranked.append(((item[1], item[2]) in used, tier_rank, position, item))
+        ranked.sort(key=lambda row: row[:3])
+        for _, _, _, item in ranked:
+            slug = _role_slug(item, role)
+            if slug is None:
+                continue
+            _apply_role_slug(
+                squad, sources, role, slug, "dynamic", mode=mode_key, native_harness=host
+            )
+            used.add((item[1], item[2]))
+            break
+        else:
+            if profile == "frugal":
+                binding = getattr(squad, role)
+                rating = lookup_rating(ratings, binding.kind.value, binding.model)
+                if rating is not None and effective_worker_tier(rating) == 3:
+                    raise CatalogError(
+                        f"Frugal mode excludes Tier 3 models, but {role} only had the Tier 3 "
+                        f"product default '{binding.to_slug(include_effort=False)}'. "
+                        "Add a rated Tier 1 or Tier 2 model to [models.available] "
+                        "or choose another worker_mode."
+                    )
+
+
 def resolve_squad(
     project_path: Optional[Path] = None,
     *,
@@ -933,19 +1156,6 @@ def resolve_squad(
 
     if project["worker_pool"] is not None:
         _apply_worker_bindings(squad, sources, project["worker_pool"], "project")
-    elif effective_models is not None:
-        dyn_pool, dyn_source, dyn_advisories = build_dynamic_coder_pool(
-            available=effective_models.available,
-            ratings=effective_ratings,
-            mode=mode_key,
-            native_harness=host,
-            agy_mode=agy_mode,
-            worker_mode=resolved_worker_mode,
-            disabled_harnesses=effective_models.disabled_harnesses,
-        )
-        extra_advisories.extend(dyn_advisories)
-        if dyn_pool:
-            _apply_worker_bindings(squad, sources, dyn_pool, dyn_source)
 
     if run_squad_path is not None:
         snapshot = _run_layer(Path(run_squad_path))
@@ -980,6 +1190,39 @@ def resolve_squad(
                 _workers_from_override(overrides["workers"], mode=mode_key, native_harness=host),
                 "override",
             )
+    # Only derive the rated pool when no layer above supplied workers, so --workers and
+    # --run-squad never fail (e.g. frugal exclusion) and are never overridden.
+    if effective_models is not None and sources["workers"] == "product_default":
+        dyn_pool, dyn_source, dyn_advisories = build_dynamic_coder_pool(
+            available=effective_models.available,
+            ratings=effective_ratings,
+            mode=mode_key,
+            native_harness=host,
+            agy_mode=agy_mode,
+            worker_mode=resolved_worker_mode,
+            disabled_harnesses=effective_models.disabled_harnesses,
+        )
+        extra_advisories.extend(dyn_advisories)
+        if dyn_pool:
+            _apply_worker_bindings(squad, sources, dyn_pool, dyn_source)
+        elif dyn_source == "frugal_excluded":
+            raise CatalogError(
+                "Frugal mode excludes Tier 3 models and no Tier 1 or Tier 2 coder model is "
+                "rated. Add an eligible model to [models.available] or choose another worker_mode; "
+                "the product default pool is not used in frugal mode."
+            )
+    if effective_models is not None:
+        select_dynamic_roles(
+            squad,
+            sources,
+            available=effective_models.available,
+            ratings=effective_ratings,
+            mode=mode_key,
+            worker_mode=resolved_worker_mode,
+            native_harness=host,
+            agy_mode=agy_mode,
+            disabled_harnesses=effective_models.disabled_harnesses,
+        )
     return _finalize(
         squad,
         sources,

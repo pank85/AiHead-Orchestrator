@@ -114,22 +114,32 @@ Do NOT maintain or consult hardcoded default model tables. The single authority 
    - **`--models` spec grammar**: role entries are WHITESPACE-separated and each is `role:binding` with COLONS — e.g. `scout:agy:gemini-3.8-flash-medium:medium architect:opencode:openai/gpt-6.1-sol reviewer:agy:gemini-4-argon-high:high`. `workers`/`coders` bindings are COMMA-separated with no spaces (e.g. `workers:agy:gemini-3.8-flash,opencode:openai/gpt-6.1-sol`). The resolver rejects `role=binding` with `Unknown role '<role>=<kind>'` — do not copy `role=...` examples from docs. Validate the whole spec BEFORE launching with `aihead catalog squad --mode herdr --models "<spec>" --json` and confirm every overridden role reports `sources: override` and the payload reports `advisories: []`.
    - If `aihead` is not found in the environment, **STOP and report an actionable installation prerequisite error** (e.g. install `aihead` via `uv` or activate a virtualenv containing `herdr-master`). Never fall back to an embedded table.
 
-2. **Authoritative Product Default Squad (returned by `aihead catalog squad`)**:
-   - **Scout**: `agy:gemini-3.8-flash-medium`, effort `medium` (Herdr argv: `--model gemini-3.8-flash-medium --effort medium`)
-   - **Architect**: `pi:openai-codex/gpt-6.1-sol:max` (Herdr argv: `--provider openai-codex --model gpt-6.1-sol --thinking max`)
-   - **Reviewer**: `pi:xai/grok-4.7:high` (Herdr argv: `--provider xai --model grok-4.7 --thinking high`)
-   - **Worker Pool**: Exactly two ordered routes (pool entries have no fixed effort; the Architect assigns effort dynamically per task):
+2. **Resolved Squad (returned by `aihead catalog squad`)**:
+   - The command returns the run's **resolved** composition, not the static defaults verbatim: product defaults are only the base for roles still on `sources: product_default`, and AiHead adapts those from the rated catalog (see §0.3 and "Manifest-driven model selection"). The base product defaults are:
+     - **Scout**: `agy:gemini-3.8-flash-medium`, effort `medium` (Herdr argv: `--model gemini-3.8-flash-medium --effort medium`)
+     - **Architect**: `pi:openai-codex/gpt-6.1-sol:max` (Herdr argv: `--provider openai-codex --model gpt-6.1-sol --thinking max`)
+     - **Reviewer**: `pi:xai/grok-4.7:high` (Herdr argv: `--provider xai --model grok-4.7 --thinking high`)
+   - **Worker Pool**: the bounded **≤3-model rated shortlist** described in §0.3, labelled `fast-worker-N` / `all-rounder-worker-N` / `frontier-worker-N`, with no fixed effort — the Architect assigns effort dynamically per task. Only an explicit pin (project config, run snapshot, `--workers`, or `--models workers:`) replaces it. The static product bootstrap routes the resolver starts from are:
      - `agy:gemini-3.8-flash`: simple, mechanical, well-scoped work (per task: `low`, `medium`, or `high`, resolved to exact `gemini-3.8-flash-low`, `gemini-3.8-flash-medium`, or `gemini-3.8-flash-high` with matching `--effort`)
      - `pi:xai/grok-4.7`: complex, architectural, or subtle work (`--provider xai --model grok-4.7 --thinking <level>`)
    *Note*: `claude:claude-3-opus` and `agy:gemini-4-argon-high` are NOT defaults anywhere.
 
-3. **`ALLOWED CODER MODELS` Block (Dynamic Rated Pool)**:
-   Extract `.allowed_coder_models` directly from `aihead catalog squad [--worker-mode <mode>] --json` output. Unless explicit `--workers` overrides were passed, this block is built dynamically from effective `[models.available]` + `[models.ratings]` across enabled harnesses and ranked by `worker_mode` (`balanced` | `quality` | `fast` | `frugal`, inheriting `ai_head.routing_profile` when set to `inherit`). Paste this block verbatim into the Architect prompt so the Architect selects the best worker model and per-task effort using the stored ratings. Do not craft your own model list.
+3. **`ALLOWED CODER MODELS` Block (bounded per-run rated shortlist)**:
+   Extract `.allowed_coder_models` directly from `aihead catalog squad [--worker-mode <mode>] --json` output. Unless the pool was pinned explicitly (project/run-snapshot file, `--workers`, or `--models workers:`), the resolver builds a **bounded shortlist of at most 3 rated worker models for this run** from effective `[models.available]` + `[models.ratings]` across enabled harnesses, ranked by `worker_mode` (`balanced` | `quality` | `fast` | `frugal`, inheriting `ai_head.routing_profile` when set to `inherit`). Entries carry a tier-bucket label (`fast-worker-N`, `all-rounder-worker-N`, `frontier-worker-N`). Paste this block verbatim into the Architect prompt so the Architect picks one shortlisted model and an effort per task. Do not craft your own model list.
 
-   The block reports `worker_tier` alongside `billing_tier`; these are distinct.
-   Harnesses disabled in `[models.harnesses]` (`aihead --setup` → `[7] Harnesses`) are excluded from `ALLOWED CODER MODELS` and blocked on dispatch; never select a disabled harness.
+   Shortlist composition per mode (tier buckets: Tier 1 = cheap/fast, Tier 2 = everyday/all-rounder, Tier 3 = frontier):
 
-   Tier 1 = Cheap/Fast, Tier 2 = Everyday/All-rounder, Tier 3 = Frontier
+   | `worker_mode` | Quota (fast / all-rounder / frontier) | Selection order |
+   | :--- | :--- | :--- |
+   | `frugal` | 2 / 1 / **0** | T1 → T2 |
+   | `balanced` | 1 / 1 / 1 | T2 → T1 → T3 |
+   | `quality` | 1 / 1 / 1 | T3 → T2 → T1 |
+   | `fast` | 1 / 1 / 1 | T1 → T2 → T3 |
+
+   - Unmet quota is backfilled from the remaining eligible tiers in that mode's order, never past 3 models, and never with a Tier 3 model in `frugal`.
+   - Unrated models are used only when the run has **no** rated candidate at all (fallback cap 3, labelled `unrated-worker-N`); unknown, disabled, unroutable, and unrated routes never qualify otherwise.
+   - The block reports `worker_tier` alongside `billing_tier`; these are distinct.
+   - Harnesses disabled in `[models.harnesses]` (`aihead --setup` → `[7] Harnesses`) are excluded from `ALLOWED CODER MODELS` and blocked on dispatch; never select a disabled harness.
 
    Mode & intra-tier guidance (baseline outline — AiHead/Architect make the final call; `cost_efficiency` / price matters even on subscription limits):
    - `frugal`: always pick the **cheapest** model in the minimum viable tier (T1 default, T2 only if required; low effort). Roles: Scout T1 cheapest, Architect T2 cheapest, Reviewer T1–T2 cheapest cross-family.
@@ -146,6 +156,34 @@ Do NOT maintain or consult hardcoded default model tables. The single authority 
    ```
    - In Herdr mode, use the resolved model and effort arguments; reject permission bypass flags unless separately and explicitly authorized by the user for the exact action and target. Use the resulting `argv` array in `herdr agent start <name> --kind <kind> --pane <pane-id> -- <argv...>`. Scope Hermes catalog checks strictly to when a Hermes child route is selected: when a Hermes child binding is requested, verify Hermes is present in the active catalog (via `aihead catalog show --json`). If the active catalog lacks `hermes`, report that Hermes catalog support is not yet integrated into the active environment and STOP for that Hermes route rather than fabricating launch arguments. Standard non-Hermes roles (e.g. default agy/pi roles) do not require Hermes in the catalog and proceed normally. When Hermes is supported and selected, child sessions use `--kind hermes -- --provider <provider> --model <model> --reasoning <effort>` (skip flags such as `--yolo` must not be used for ordinary launches; use `--no-skip-permissions` where supported). Skipping tool prompts cannot approve the Plan Approval Gate, Reviewer verdict, or landing. Provider/model splits on the first slash; do not use `--thinking`, `--resume`, or `--continue`.
    - In Native mode, the returned descriptor contains `tool`, `kwargs`, `setup`, `prompt_param`, and optional `effort_prefix`. Use these verbatim.
+
+### Manifest-driven model selection (the standard Ergo flow)
+
+Model selection is resolved per run from the manifest of available, rated models — it is the default, not an option. One resolver pass produces the run's composition, and that exact composition is what later gets approved and dispatched.
+
+1. **Per-run role resolution.** For every role still on `sources: product_default`, AiHead resolves Scout, Architect, and Reviewer from `[models.available]` + `[models.ratings]` using the active `worker_mode`'s role tier guidance, in the order **architect → reviewer → scout**, skipping any binding already used by another role. The Reviewer also prefers a model family different from the resolved Architect's.
+2. **A bounded worker shortlist.** The run's worker pool is the ≤3-model shortlist described in §0.3, labelled `fast-worker-N` / `all-rounder-worker-N` / `frontier-worker-N`. The Architect — not the coordinator and not AiHead — chooses one shortlisted model and an effort per task in `plan.md`.
+3. **Explicit pins are preserved verbatim.** Roles and worker lists whose source is `override` (`--models`/`--scout`/`--architect`/`--workers`/`--reviewer`), `run_snapshot` (`--run-squad`), or `project` (`.herdr-master.toml`) are never rewritten by dynamic selection. `aihead catalog squad --json` shows the source per role; a pinned list is dispatched exactly as pinned.
+4. **Conflicts fail visibly, never silently.**
+   - `frugal` excludes the frontier tier entirely, even for a task whose difficulty facts mark it very hard.
+   - A pinned Tier 3 role in `frugal` raises a routing error naming the binding and telling you to pick Tier 1 or Tier 2; it is not downgraded behind your back.
+   - `frugal` with only Tier 3 models rated raises `CatalogError` (non-zero exit): `aihead catalog squad` fails with "Frugal mode excludes Tier 3 models and no Tier 1 or Tier 2 coder model is rated." instead of returning an empty pool plus an advisory or quietly dispatching a frontier model. A role that finds no eligible rated candidate and keeps a Tier 3 product default fails the same way.
+   - Dynamic selection **skips silently**, with no advisory or report, any candidate that is disabled in `[models.harnesses]`, unroutable, unrated, or cannot carry a resolved effort — such entries never become a candidate and are never re-labelled.
+
+5. **The controlled gate.** Every Coder launch is the exact composition you approved, bound by digests:
+
+   | Step | Command | Binds |
+   | :--- | :--- | :--- |
+   | 1. Policy snapshot | `aihead worker snapshot --worktree "$WORKTREE" --output "$RUN_DIR/policy_snapshot.json"` | effective `[models.available]`, harnesses, ratings |
+   | 2. Run policy | `aihead worker run-policy create … --output "$RUN_DIR/run_policy.json"` | run id, worktree, mode, the resolved worker pool, explicit-override provenance |
+   | 3. Manifest | Architect writes `RUN_DIR/worker_manifest.json` | `snapshot_digest`, `run_policy_path` + `run_policy_digest`, `worker_mode`, tasks with harness/model/effort and the four strict difficulty facts |
+   | 4. Validate | `aihead worker manifest validate --manifest …` | recomputes digests and task eligibility — preflight only, not approval |
+   | 5. Approval | `aihead worker approval create … --manifest-digest … --snapshot-digest … --confirm-approved` | the exact manifest and snapshot digests the approver saw |
+   | 6. Dispatch | `aihead worker dispatch --manifest … --task-id … --approval …` | re-derives the policy snapshot and compares it to the manifest and approval digests |
+
+   The validator digests are SHA-256 over canonical JSON and are real: if `[models.available]`, the ratings, the run policy, or the manifest changed after approval, dispatch fails with `approval_mismatch` (or `run_policy_unbound` for a policy mismatch) and no Coder starts. Re-approve, never bypass. Exact commands and rejection codes are in Step 5.
+
+   Eligibility is enforced at dispatch whatever the pool's origin: a pinned list skips dynamic selection, not the dispatch checks. Disabled harnesses (`harness_disabled`), workers outside the approved run pool (`not_in_worker_pool`), allowlist misses (`not_allowed`), unrated workers (`unknown_tier`), and Tier 3 workers that are not eligible for the task's difficulty facts or `worker_mode` (`ineligible_tier`; always in `frugal`) are still rejected on pinned lists.
 
 ### Route preflight — smoke-test every distinct route before spawning
 
@@ -329,7 +367,7 @@ Track one checklist item per step and complete in order:
   1. Disjoint **Files** ownership
   2. `INDEPENDENT` or `DEPENDS ON: <task#>`
   3. A mandatory, domain-specific **Expert Persona**
-  4. An explicit **Coder Model** chosen strictly from the pasted `ALLOWED CODER MODELS` block.
+  4. An explicit **Coder Model** chosen from the pasted `ALLOWED CODER MODELS` shortlist (the ≤3 models AiHead resolved for this run) plus a per-task effort.
   If any task omits an `Expert Persona` or names a model outside the allowed list, **reject the plan and send the Architect back to fix it**. Do not edit `plan.md` yourself to invent models or personas.
 
 ### Step 4: User Approval Gate (NEVER skip)
@@ -468,6 +506,7 @@ Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve th
 - **Only the orchestrator spawns pipeline agents** — workers never spawn subagents.
 - **Mandatory Specialist Persona** — every task in `plan.md` must have a tailored `Expert Persona`, and every Coder prompt must start with `Adopt this expert persona: <Expert Persona>.`
 - **Explicit Allowed Models Only** — every subagent/Herdr tab gets an explicit model from the active mode's allowed list; any call without a model or outside the list is a pipeline failure.
+- **Model selection is manifest-driven** — AiHead resolves the run's Scout/Architect/Reviewer and its ≤3-model rated worker shortlist; the Architect picks per task from that shortlist. Explicit pins are preserved verbatim, and a pin that conflicts with the mode (e.g. a Tier 3 role under `frugal`) fails visibly instead of being silently swapped. `frugal` never includes a frontier worker.
 - **Disjoint file ownership** — two parallel coders never touch the same file; overlapping tasks must be serialized (`DEPENDS ON`) or repartitioned.
 - **Read-only roles stay read-only** — Scout, Architect, and Reviewer must never modify repository source files.
 - **NEVER run `git reset --hard`** — sync `<TARGET_BRANCH>` inside `ergo/<run-id>` first and resolve conflicts via Coder + Reviewer; if unresolvable, STOP and preserve state.

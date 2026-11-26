@@ -660,23 +660,6 @@ def _handoff_context(
     }
     if allocated.parent_pane_id is not None:
         context["parent_pane_id"] = allocated.parent_pane_id
-    if squad is not None:
-        context["squad"] = _squad_payload(squad)
-        context["allowed_coder_models"] = format_allowed_coder_models(
-            squad,
-            mode=mode,
-            native_harness=native_harness,
-        )
-    if models is not None:
-        context["models"] = models
-    if native_harness is not None:
-        context["native_harness"] = native_harness
-    if dangerously_skip_permissions is not None:
-        context["dangerously_skip_permissions"] = dangerously_skip_permissions
-    if council is not None:
-        context["council"] = council
-    if ai_head is not None:
-        context["ai_head"] = ai_head
     config = load_effective_project_config(cwd)
     models_state = load_effective_models_state(cwd, project_cfg=config)
     is_orchestration = entrypoint == "orchestration"
@@ -688,13 +671,32 @@ def _handoff_context(
         ),
         ai_head_profile=config.ai_head.routing_profile,
     )
+    if squad is not None:
+        context["squad"] = _squad_payload(squad)
+        context["allowed_coder_models"] = format_allowed_coder_models(
+            squad,
+            mode=mode,
+            native_harness=native_harness,
+            ratings=models_state.ratings,
+            worker_mode=worker_mode,
+        )
+    if models is not None:
+        context["models"] = models
+    if native_harness is not None:
+        context["native_harness"] = native_harness
+    if dangerously_skip_permissions is not None:
+        context["dangerously_skip_permissions"] = dangerously_skip_permissions
+    if council is not None:
+        context["council"] = council
+    if ai_head is not None:
+        context["ai_head"] = ai_head
     context["worker_mode"] = worker_mode
     context["ratings"] = {
         harness: {
             model: rating.model_dump(exclude_none=True)
-            for model, rating in ratings.items()
+            for model, rating in model_ratings.items()
         }
-        for harness, ratings in models_state.ratings.items()
+        for harness, model_ratings in models_state.ratings.items()
     }
     if is_orchestration:
         context["agy_mode"] = config.orchestration.agy_mode
