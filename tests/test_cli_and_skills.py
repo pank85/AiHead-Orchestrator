@@ -11,6 +11,7 @@ from herdr_master.cli.main import aihead_app
 from herdr_master.core.available_models import AvailableModels
 from herdr_master.core.config import HerdrMasterConfig, load_project_config, save_project_config
 from herdr_master.core.model_ratings import ModelRating
+from herdr_master.core.models import Squad
 from herdr_master.core.skill_resources import load_skill_body, render_skill_for_harness
 
 
@@ -333,3 +334,96 @@ def test_setup_tui_pi_discovery_is_best_effort_and_injected_catalog_can_skip_pro
 
     # A failed optional probe must not prevent setup startup.
     SetupTuiApp(catalog=catalog, discover_harness_fn=fail)
+
+
+def _default_plan(**overrides) -> dict:
+    """An ergo plan that echoes the product defaults, like an ordinary job would."""
+    squad = Squad()
+    plan = {
+        "workflow": "ergo",
+        "target_mode": "herdr",
+        "scout": squad.scout.to_slug(),
+        "architect": squad.architect.to_slug(),
+        "reviewer": squad.reviewer.to_slug(),
+    }
+    plan.update(overrides)
+    return plan
+
+
+def _proposal_doc(**overrides) -> dict:
+    doc = {"plan": _default_plan()}
+    doc.update(overrides)
+    return doc
+
+
+def _invoke_proposal(document: dict, *extra: str):
+    return CliRunner().invoke(
+        aihead_app,
+        ["catalog", "proposal", "--from-json", "-", "--json", *extra],
+        input=json.dumps(document),
+    )
+
+
+def test_catalog_proposal_cli_payload_and_exit_codes(
+    isolated_home: Path, tmp_path: Path, monkeypatch
+) -> None:
+    # Discovery walks up from cwd: keep it out of the host repo's ~/.herdr-master.toml.
+    monkeypatch.chdir(tmp_path)
+    # Ordinary work: defaults are pre-selected and the payload carries the contract keys.
+    res = _invoke_proposal(_proposal_doc())
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["workflow"] == "ergo"
+    assert payload["workflow_source"] == "product_default"
+    assert {role["source"] for role in payload["roles"]} == {"product_default"}
+    assert payload["workers"]["mode"] == "balanced"
+    assert payload["deviations"] == []
+    assert payload["gating"]["valid"] is True
+
+    # An override without a reason is invalid: exit 1 and the error names the field.
+    doc = _proposal_doc()
+    doc["plan"]["architect"] = "agy:gemini-3.8-flash-high"
+    res = _invoke_proposal(doc)
+    assert res.exit_code == 1, res.output
+    payload = json.loads(res.stdout)
+    assert payload["gating"]["valid"] is False
+    assert any("architect" in err for err in payload["gating"]["errors"])
+    assert "architect" in res.stderr
+
+    # The same override with a reason is accepted and reported.
+    doc["reasons"] = {"architect": "cheap well-scoped refactor, Tier 2 meets the floor"}
+    res = _invoke_proposal(doc)
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["gating"]["valid"] is True
+    arch = next(dev for dev in payload["deviations"] if dev["field"] == "architect")
+    assert arch["reason"] == "cheap well-scoped refactor, Tier 2 meets the floor"
+
+    # Human-readable mode summarizes without JSON.
+    res = CliRunner().invoke(
+        aihead_app,
+        ["catalog", "proposal", "--from-json", "-"],
+        input=json.dumps(_proposal_doc()),
+    )
+    assert res.exit_code == 0, res.output
+    assert "workflow=ergo" in res.stdout
+    assert "status=valid" in res.stdout
+
+
+def test_catalog_proposal_accepts_a_bare_routing_plan(
+    isolated_home: Path, tmp_path: Path, monkeypatch
+) -> None:
+    # Discovery walks up from cwd: keep it out of the host repo's ~/.herdr-master.toml.
+    monkeypatch.chdir(tmp_path)
+    res = _invoke_proposal(_default_plan())
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["workflow"] == "ergo"
+
+
+def test_aihead_skill_text_names_the_proposal_protocol() -> None:
+    text = load_skill_body("aihead")
+    assert "aihead catalog proposal" in text
+    assert "proposal → (accept / change) → run" in text
+    # Trivial work has a single-agent route that skips the workflow skills.
+    assert "single-agent route" in text
+    assert "no skill" in text

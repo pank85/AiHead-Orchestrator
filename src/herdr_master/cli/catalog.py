@@ -858,3 +858,92 @@ def validate_route_cmd(
             raise typer.Exit(1)
 
     _guard(run)
+
+
+@catalog_app.command("proposal")
+def proposal_cmd(
+    ctx: typer.Context,
+    from_json: Annotated[
+        str,
+        typer.Option("--from-json", help="ProposalRequest JSON path, or - for stdin."),
+    ],
+    project: Annotated[
+        Optional[Path],
+        typer.Option("--project", help="Project TOML or directory."),
+    ] = None,
+    run_squad: Annotated[
+        Optional[Path],
+        typer.Option("--run-squad", help="Run squad snapshot TOML."),
+    ] = None,
+    backend: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Active backend: herdr or core (inherits the group flag)."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
+) -> None:
+    """Compose the per-job proposal: workflow, bindings, workers, deviations, gating."""
+    effective_backend = inherit_backend(ctx, backend)
+
+    def run() -> None:
+        # Lazy: proposal.py imports triage/squad, and this module already imports both.
+        from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
+
+        raw_text = sys.stdin.read() if from_json == "-" else Path(from_json).read_text("utf-8")
+        document = json.loads(raw_text)
+        # Lenience: an already-produced RoutingPlan file is a bare plan document.
+        if "plan" not in document and "workflow" in document:
+            document = {"plan": document}
+        request = ProposalRequest.model_validate(document)
+        resolved_path = _resolve_explicit_project_path(project) or find_project_config_path()
+        cfg = (
+            load_effective_project_config(resolved_path)
+            if resolved_path and resolved_path.is_file()
+            else load_effective_project_config()
+        )
+        effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        payload = build_proposal(
+            request,
+            project_path=resolved_path,
+            run_squad_path=run_squad,
+            available=effective.available,
+            ratings=effective.ratings,
+            agy_mode=cfg.orchestration.agy_mode,
+            backend=effective_backend,
+        )
+        gating = payload.get("gating") or {}
+        valid = bool(gating.get("valid"))
+        if json_output:
+            _emit(payload)
+        else:
+            lines = [
+                f"workflow={payload.get('workflow')} "
+                f"({payload.get('workflow_source')}) mode={payload.get('mode')}"
+            ]
+            for role in payload.get("roles") or []:
+                effort = role.get("effort")
+                bound = f"{role.get('harness')}:{role.get('model')}"
+                lines.append(
+                    f"  {role.get('role')}: {bound}{':' + effort if effort else ''} "
+                    f"[{role.get('source')}]"
+                )
+            workers = payload.get("workers") or {}
+            lines.append(
+                f"workers={workers.get('mode')} ({workers.get('source')}) "
+                f"shortlist={len(workers.get('shortlist') or [])}"
+            )
+            for dev in payload.get("deviations") or []:
+                lines.append(
+                    f"deviation {dev.get('field')}: {dev.get('default')} -> "
+                    f"{dev.get('chosen')} [{dev.get('source')}] {dev.get('reason')}"
+                )
+            lines.append(f"status={'valid' if valid else 'invalid'}")
+            for adv in gating.get("advisories") or []:
+                lines.append(f"advisory: {adv}")
+            sys.stdout.write("\n".join(lines) + "\n")
+        if not valid:
+            for err in gating.get("errors") or []:
+                sys.stderr.write(f"error: {err}\n")
+            sys.stderr.flush()
+            raise typer.Exit(1)
+
+    _guard(run)

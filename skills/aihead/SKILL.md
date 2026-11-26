@@ -166,7 +166,62 @@ The fundamental difference between AiHead and Herdr-Master is:
 
 ## 2. Request Triage & Execution Decision Framework
 
-When presented with any user request, problem statement, or objective, AiHead examines it immediately and decides which execution path to take:
+Every non-trivial user request, problem statement, or objective runs one ordered protocol:
+**proposal → (accept / change) → run**. Pure conversational Q&A, status checks, and explicit
+user-pinned commands keep the fast-path bypass in the automode steps below. A trivial mechanical
+job is announced as the single-agent route and dispatched directly, with no workflow skill.
+
+**Default state is the configured defaults, pre-selected.** AiHead does not change a binding
+because it can. It changes a role, model, effort, worker mode, or workflow only when it can state
+a reason, and it always shows the user what changed and why.
+
+1. **Proposal.** Resolve the effective composition first — workflow, each role binding, worker
+   pool — by the precedence in **Root launcher flags and role defaults** and **Coordinator
+   bindings** above (inline overrides → `--run-squad` snapshot → project `.herdr-master.toml` →
+   product defaults). Present it with the required announcement surface:
+
+   ```bash
+   aihead catalog proposal --from-json - --json
+   ```
+
+   With automode on, the resolved Stage-2 `RoutingPlan` `{"plan": …}` is the input. The payload
+   carries `workflow` and its `workflow_source`, every role with harness/model/effort and its
+   `source`, the worker pool, one `deviations` row per change with its reason, and
+   `gating.valid` / `gating.errors` / `gating.advisories`. Field contract:
+   `.ai/proposal-contract.md`. For the pipeline workflows (`ergo`, `orchestration`) the coordinator
+   binding is validated but not reported in the payload — it applies only to a delegated launch,
+   per **Coordinator bindings** above. For `council` and `herdr-master` the coordinator comes from
+   the plan, so its binding is reported as a `coordinator` role row with `source: "override"`.
+2. **Accept or change.** The user accepts, or changes any role, model, effort, or workflow; apply
+   the change and re-print the proposal. A rejected proposal returns to the user for direction —
+   never silently substitute a different composition and proceed.
+3. **Run.** Dispatch the composition shown, per §3. The proposal is an announcement, not an approval
+   gate: with no deviations AiHead proceeds under §1 autonomy; every deviation is stated with its
+   reason before dispatch. If the user asks to review first, nothing dispatches until they answer.
+
+**The proposal is advisory, not a gate.** It reports `gating.valid` and `gating.errors`; it does
+not enforce them. The launchers and `aihead catalog validate-route` remain the enforcer, so a
+green payload is not permission to skip preflight, and an invalid one does not by itself stop a
+run that the launcher accepts.
+
+### Route selection
+
+| Situation | Route |
+| :--- | :--- |
+| Plan + implementation + review — multiple concerns, new behavior across files, UI, architecture | `ergo` — **product default** |
+| Cohesive work inside one harness's own native subagents | `orchestration` |
+| Only a plan is needed — no implementation to dispatch | `council` — **planning only** |
+| Trivial mechanical change in one file, no design and no new behavior | `direct` — one model/harness, **no skill** |
+
+`ergo` is the product-default workflow, so it is what AiHead proposes unless the job plainly does
+not fit. Choosing `orchestration` on a native host, or any other route, is a deviation and needs a
+reason — as does every binding, worker-mode, or workflow change. Each deviation appears in
+`deviations[]` with the reason that justified it and is stated to the user in the same
+announcement. `council` produces `RUN_DIR/final_plan.md` only; implementing that plan then goes
+through `ergo`/`orchestration` or is done directly. `/herdr-master` remains available for
+coordinating multiple distinct tasks or parallel workstreams across worktrees; it composes no
+squad, so its proposal reports the plan's `coordinator` binding (source `override`), the workflow
+and route gating, and an empty worker shortlist.
 
 **Routing rule:** Before every user job, choose the execution path and its harness/model from the available routes defined by `skills/ergo/SKILL.md` and `skills/orchestration/SKILL.md`; never choose the parent pane's model merely because it is open.
 
@@ -176,7 +231,7 @@ When presented with any user request, problem statement, or objective, AiHead ex
 - One worker is permitted only for an atomic mechanical change in one file, with no design and no new behavior. Its binding still comes from the resolved catalog, not the parent pane.
 - Match role to work: mechanical → resolved scout or project simple worker; implementation → an allowed coder model; architecture → architect binding; review → reviewer binding.
 - **Bulk read-only work → `scout`, never `worker`.** Scanning, inventorying, classifying, or extracting from many files or documents (audits, sweeps, migrations, obligation or requirement extraction) is not implementation work even when it ends by writing a summary file. Resolve it to the scout role at the profile's cheapest viable tier and low effort — on `pi` native subagents that is the `scout` template (`thinking: low`). Frontier models and high effort belong to the judgment step that consumes the scan, never to producing it.
-- AiHead selects among resolved routes without asking. If the catalog cannot resolve a required route, stop and ask rather than substitute.
+- AiHead selects among resolved routes itself — the proposal presents that choice; the user is not asked to choose a route from scratch, but may change any part of it at the proposal step. If the catalog cannot resolve a required route, stop and ask rather than substitute.
 - Before dispatch, resolve effective `ai_head.automode` and `ai_head.routing_profile` (`balanced` | `quality` | `fast` | `frugal`) from the applicable configuration and any launch override, including inherited configuration; record their source. When `automode` is enabled:
   1. **Fast-path bypass**: Skip two-stage triage for pure conversational Q&A, status checks, or explicit user-pinned commands (e.g. `/ergo --models ...`).
   2. **Incremental preflight evaluation**: Run `aihead catalog available --json`; if `unrated_models` is non-empty, run `aihead catalog evaluate` once so newly added available models are rated before routing.
@@ -189,6 +244,8 @@ When presented with any user request, problem statement, or objective, AiHead ex
   4. **Deterministic validation gate**: Validate every Stage-2 `RoutingPlan` via `aihead catalog validate-route --from-json - --json` before dispatching (at most 1 bounded repair round on validation errors; fail closed on second failure). Never invent a model ID.
   5. **Dynamic Architect workers**: Do not hand-maintain static worker pools for `/ergo` or `/orchestration` — pass the resolved `worker_mode` (`balanced` | `quality` | `fast` | `frugal`) and let the Architect pick per-task workers dynamically from rated `[models.available]` (all enabled harnesses for `/ergo`; active harness only for `/orchestration`).
   Smoke-test each distinct chosen route and report warnings, including a reviewer from the same model family as the architect. `/ergo` may mix harnesses as `role:binding`; `/orchestration` stays one native harness with `role=model` ids. When automode is off, use the saved squad unless the user requests a different composition; never invent model IDs.
+
+Route details:
 
 1. **Simple Direct Agent (Single-Agent Focus)**:
    - **Criteria**: Only an atomic mechanical change in one file, with no design and no new behavior. Small tasks may also use `/orchestration` when appropriate.
