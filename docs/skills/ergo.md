@@ -60,6 +60,10 @@ Useful flags: `--models` (compact `role:binding` list), `--scout` / `--architect
   (`invoke_subagent` in agy, `subagent` in pi/opencode, `Agent` in claude). Because the product
   squad mixes agy and Pi, `--native` requires compatible role overrides or a run snapshot; an
   incompatible inherited binding is rejected rather than rewritten.
+- **Core (`HC_TERMINAL_ID` or `--backend core`).** Read `skills/ergo/backends/core.md` or run
+  `aihead core ergo instructions`. Use Core-only commands; `aihead core ergo preflight` requires
+  `--project` and `--squad` and fails closed when required Core controls are incomplete. Do not
+  fall back to Herdr workspaces, legacy launch commands, or native subagents.
 
 If you want the pipeline with no Herdr at all and no overrides to manage, use
 [`/orchestration`](orchestration.md) instead.

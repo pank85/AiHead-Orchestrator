@@ -29,6 +29,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import signal
 import stat
 import tempfile
@@ -686,6 +687,166 @@ async def _herdr_command(*args: str) -> tuple[int, dict]:
     return proc.returncode, payload
 
 
+class CoreAdapter:
+    """Observe pinned Core terminal incarnations without treating errors as absence."""
+
+    def __init__(self, transport, rpc, parent, children):
+        self.transport = transport
+        self.rpc = rpc
+        self.parent = parent
+        self.children = dict(children)
+
+    async def _probe(self, identity, expected):
+        if (
+            identity.transport != "core"
+            or identity.target != expected.address
+            or identity.generation != str(expected.created_ms)
+        ):
+            return _Probe(ChildStatus.UNKNOWN)
+        try:
+            current = await self.transport.get_terminal(self.rpc, expected.address)
+        except Exception:
+            return _Probe(ChildStatus.UNKNOWN)
+        if current is None:
+            return _Probe(ChildStatus.ABSENT)
+        if not expected.matches(current):
+            return _Probe(ChildStatus.REPLACED)
+        if not current.labels.contains(expected.labels.as_dict()):
+            return _Probe(ChildStatus.UNKNOWN)
+        if current.state == "live":
+            return _Probe(ChildStatus.ALIVE, str(current.created_ms))
+        if current.state == "finished":
+            return _Probe(ChildStatus.EXITED, str(current.created_ms))
+        return _Probe(ChildStatus.UNKNOWN)
+
+    async def bind_parent(self, identity):
+        if (await self.probe_parent(identity)) is not ChildStatus.ALIVE:
+            raise ValueError("Core parent is not the pinned live terminal")
+        return identity
+
+    async def probe_parent(self, identity):
+        return (await self._probe(identity, self.parent)).status
+
+    async def probe_child(self, identity):
+        expected = self.children.get(identity.target)
+        if expected is None or expected.parent != self.parent.address:
+            return _Probe(ChildStatus.UNKNOWN)
+        return await self._probe(identity, expected)
+
+    async def notify_parent(self, parent, event):
+        if await self.probe_parent(parent) is not ChildStatus.ALIVE:
+            raise ValueError("Core parent is unavailable")
+        await self.transport.send(
+            self.rpc,
+            self.parent,
+            f"Core child {event.child.identity.target} ({event.child.role}) "
+            f"is {event.status.value}; inspect its durable outcome.",
+        )
+
+
+async def run_core_watcher(state, transport, rpc, *, ready=None, stop=None, interval_seconds=600):
+    """Supervise a bound Core run; a reserved alert is never automatically resent."""
+    if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+        raise ValueError("watcher interval must be positive and finite")
+    state._check_transport(transport, rpc)
+    stop = stop or asyncio.Event()
+    with state.watcher_owner() as directory:
+        if state.watcher_stop_requested() or stop.is_set():
+            return
+        parent = await transport.get_terminal(rpc, state.binding.parent)
+        if (
+            parent is None
+            or parent.state != "live"
+            or str(parent.created_ms) != state.binding.parent_generation
+        ):
+            raise ValueError("Core parent is not the pinned live terminal")
+        name = ".core-ready-" + secrets.token_hex(16)
+        fd = os.open(
+            name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory
+        )
+        try:
+            os.write(fd, state.binding.run_id.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.replace(name, "core-watch.ready", src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        if ready is not None:
+            ready.set()
+        try:
+            deadline = 0.0
+            loop = asyncio.get_running_loop()
+            while not stop.is_set() and not state.watcher_stop_requested():
+                if loop.time() < deadline:
+                    await _wait_for_stop(stop, min(1.0, deadline - loop.time()))
+                    continue
+                deadline = loop.time() + interval_seconds
+                try:
+                    owner = await transport.get_terminal(rpc, parent.address)
+                except Exception:
+                    owner = False
+                if owner is None or (
+                    owner is not False and (not parent.matches(owner) or owner.state == "finished")
+                ):
+                    return
+                if owner is not False and owner.state == "live":
+                    for record in state.attempts():
+                        if (
+                            record.state not in {"awaiting_start", "prompt_accepted"}
+                            or not record.address
+                            or not record.generation
+                        ):
+                            continue
+                        try:
+                            child = await transport.get_terminal(rpc, record.address)
+                        except Exception:
+                            continue
+                        status = None
+                        if child is None:
+                            status = "absent"
+                        elif str(child.created_ms) != record.generation:
+                            status = "replaced"
+                        elif (
+                            child.parent == parent.address
+                            and child.labels.contains(state.labels(record))
+                            and child.state == "finished"
+                        ):
+                            status = "exited"
+                        if status is None:
+                            continue
+                        try:
+                            current = await transport.get_terminal(rpc, parent.address)
+                            if (
+                                current is None
+                                or not parent.matches(current)
+                                or current.state != "live"
+                            ):
+                                continue
+                            if state.reserve_alert(record.role, record.task_id, record.attempt):
+                                await transport.send(
+                                    rpc,
+                                    parent,
+                                    f"Core child {record.address} ({record.role}) "
+                                    f"is {status}; inspect its durable outcome.",
+                                )
+                        except Exception:
+                            _LOG.warning(
+                                "Core alert unavailable or uncertain; not replaying", exc_info=True
+                            )
+                delay = min(interval_seconds, 1.0)
+                await _wait_for_stop(stop, delay)
+        finally:
+            try:
+                os.unlink("core-watch.ready", dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
 class HerdrAdapter:
     """Exact pane inspection and a one-shot prompt to the pinned parent."""
 
@@ -810,10 +971,31 @@ async def _run_shell(
             loop.remove_signal_handler(sig)
 
 
+def _run_core_shell(run_dir, run_id, parent_terminal):
+    from ..herdr.core_client import CoreEndpoint
+    from .core_run_state import CoreRunState
+    from .ergo_core_transport import CoreErgoAdapter, CoreRpcPin, CoreTransportError
+
+    try:
+        state = CoreRunState.load(run_dir, run_id=run_id, parent=parent_terminal)
+        endpoint = state.binding.endpoint
+        pin = state.binding.rpc or {}
+        core = CoreEndpoint(Path(endpoint["socket_path"]), endpoint["dev"], endpoint["ino"])
+        rpc = CoreRpcPin(pin["generation"], "", pin["core_id"], "", frozenset(), False)
+        adapter = CoreErgoAdapter(core, trusted_executables={"watch": Path("/dev/null")})
+        asyncio.run(run_core_watcher(state, adapter, rpc))
+    except (OSError, ValueError, KeyError, TypeError, CoreTransportError) as exc:
+        _LOG.error("Core watcher stopped: %s", exc)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--parent-pane", required=True)
+    parser.add_argument("--backend", choices=("herdr", "core"), default="herdr")
+    parser.add_argument("--parent-pane")
+    parser.add_argument("--parent-terminal")
     parser.add_argument(
         "--parent-generation", help="previously observed terminal ID or agent session value"
     )
@@ -822,6 +1004,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
         parser.error("--startup-timeout must be positive and finite")
+    if args.backend == "core":
+        if (
+            not args.run_id
+            or not args.parent_terminal
+            or args.parent_pane
+            or args.parent_generation
+        ):
+            parser.error(
+                "Core requires --run-id and --parent-terminal, without Herdr parent arguments"
+            )
+        return _run_core_shell(args.run_dir, args.run_id, args.parent_terminal)
+    if not args.parent_pane or args.parent_terminal:
+        parser.error("Herdr requires --parent-pane and excludes --parent-terminal")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
         asyncio.run(

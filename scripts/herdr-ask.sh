@@ -45,7 +45,11 @@ if [[ -n "$TYPE" ]]; then
 elif [[ -z "$TAG" || -n "$TAB_ID" ]]; then
   echo "Provide --tag, or --type with --tab-id" >&2; exit 2
 fi
-cat "$FILE"
+if [[ "$BACKEND" == core ]]; then
+  python3 -I -c 'import sys, unicodedata; s = open(sys.argv[1], encoding="utf-8", errors="replace").read(); sys.stdout.write("".join(c for c in s if c in "\n\t" or unicodedata.category(c) != "Cc"))' "$FILE"
+else
+  cat "$FILE"
+fi
 echo ""
 if [[ -z "$ANSWER" ]]; then
   if [[ "$INFO" -eq 1 ]]; then HINT="Enter = οκ, ή γράψε ερώτηση: "; else HINT="Η απάντησή σου (μία γραμμή): "; fi

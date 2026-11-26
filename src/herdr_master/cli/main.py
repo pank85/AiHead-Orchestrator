@@ -27,6 +27,7 @@ from rich.console import Console
 
 from herdr_master.cli.aihead_setup import run_aihead_setup
 from herdr_master.cli.catalog import catalog_app
+from herdr_master.cli.ergo_core import app as ergo_core_app
 from herdr_master.cli.skills import install_skills as run_install_skills
 from herdr_master.cli.skills import skills_app
 from herdr_master.cli.worker import worker_app
@@ -118,6 +119,7 @@ aihead_app.add_typer(skills_app, name="skills")
 aihead_app.add_typer(catalog_app, name="catalog")
 aihead_app.add_typer(worker_app, name="worker")
 aihead_app.add_typer(core_app, name="core")
+core_app.add_typer(ergo_core_app, name="ergo")
 
 console = Console()
 
@@ -1948,8 +1950,9 @@ def launch_standalone_aihead(
         "head", "ergo", "council", "orchestration", "master", "pipeline", "tui",
         "workspace", "aihead-cli",
     }
+    # HC_TERMINAL_SOCKET is set for Core terminals that predate HC_TERMINAL_ID.
     if (
-        os.environ.get("HC_TERMINAL_ID")
+        (os.environ.get("HC_TERMINAL_ID") or os.environ.get("HC_TERMINAL_SOCKET"))
         and backend == "legacy"
         and ctx.get_parameter_source("backend").name == "DEFAULT"
         and (

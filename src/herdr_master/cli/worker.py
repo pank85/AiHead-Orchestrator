@@ -47,12 +47,18 @@ def _failure(exc: Exception) -> None:
 
 
 def _load_manifest(path: Path):
-    from herdr_master.pipeline.worker_dispatch import WorkerManifest
+    from herdr_master.pipeline.worker_dispatch import load_worker_manifest
 
-    return WorkerManifest.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    return load_worker_manifest(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _versioned_schema(*models: type) -> dict[str, object]:
+    return {"oneOf": [model.model_json_schema() for model in models]}
 
 
 def _inspect_manifest(manifest):
+    if getattr(manifest, "schema_version", None) == 2:
+        return _inspect_core_manifest(manifest)
     from herdr_master.core.model_ratings import (
         effective_worker_tier,
         lookup_rating,
@@ -117,6 +123,72 @@ def _inspect_manifest(manifest):
     }
 
 
+def _inspect_core_manifest(manifest):
+    from herdr_master.core.model_ratings import (
+        effective_worker_tier,
+        lookup_rating,
+        validate_ratings_map,
+    )
+    from herdr_master.pipeline.squad import tier_preference_rank
+    from herdr_master.pipeline.worker_dispatch import (
+        CoreWorkerApproval,
+        WorkerDispatchError,
+        canonical_digest,
+        classify_difficulty,
+        load_core_run_policy,
+        policy_snapshot,
+        validate_core_assignment,
+    )
+
+    run_policy = load_core_run_policy(manifest)
+    snapshot = policy_snapshot(Path(manifest.worktree))
+    snapshot_digest = canonical_digest(snapshot)
+    manifest_digest = canonical_digest(manifest.model_dump(mode="json"))
+    if snapshot_digest != manifest.snapshot_digest:
+        raise WorkerDispatchError("policy_drift", "Current policy differs from manifest snapshot.")
+    preflight = CoreWorkerApproval.model_validate(
+        {
+            "schema_version": 2,
+            "approver_type": "human",
+            "approver": "preflight only",
+            "manifest_digest": manifest_digest,
+            "snapshot_digest": snapshot_digest,
+            "run_id": manifest.run_id,
+        }
+    )
+    ratings = validate_ratings_map(snapshot["ratings"])
+    tasks = []
+    for task in manifest.tasks:
+        validate_core_assignment(manifest, preflight, task.id, snapshot, run_policy)
+        rating = lookup_rating(ratings, task.kind, task.model)
+        tier = effective_worker_tier(rating) if rating is not None else None
+        tasks.append(
+            {
+                "id": task.id,
+                "scope": task.scope,
+                "kind": task.kind,
+                "model": task.model,
+                "worker_tier": tier,
+                "tier_preference_rank": tier_preference_rank(tier, manifest.worker_mode)
+                if tier is not None
+                else None,
+                "effort": task.effort,
+                "very_hard": classify_difficulty(task.difficulty),
+                "difficulty": task.difficulty.model_dump(mode="json"),
+            }
+        )
+    return {
+        "backend": "core",
+        "worker_mode": manifest.worker_mode,
+        "enforcement_scope": "controlled_dispatch_only",
+        "manifest_digest": manifest_digest,
+        "snapshot_digest": snapshot_digest,
+        "manifest": manifest.model_dump(mode="json"),
+        "run_policy": run_policy.model_dump(mode="json"),
+        "tasks": tasks,
+    }
+
+
 @worker_app.command("snapshot")
 def snapshot_cmd(
     worktree: Annotated[Path, typer.Option("--worktree", help="Absolute project worktree.")],
@@ -143,16 +215,17 @@ def snapshot_cmd(
 @run_policy_app.command("schema")
 def run_policy_schema_cmd() -> None:
     """Print the required resolved run-policy JSON schema."""
-    from herdr_master.pipeline.worker_dispatch import WorkerRunPolicy
+    from herdr_master.pipeline.worker_dispatch import CoreWorkerRunPolicy, WorkerRunPolicy
 
-    sys.stdout.write(json.dumps(WorkerRunPolicy.model_json_schema(), indent=2) + "\n")
+    schema = _versioned_schema(WorkerRunPolicy, CoreWorkerRunPolicy)
+    sys.stdout.write(json.dumps(schema, indent=2) + "\n")
 
 
 @run_policy_app.command("create")
 def run_policy_create_cmd(
     run_id: Annotated[str, typer.Option("--run-id", help="Exact existing run ID.")],
     worktree: Annotated[Path, typer.Option("--worktree", help="Absolute run worktree.")],
-    mode: Annotated[str, typer.Option("--mode", help="Actual run mode: herdr or native.")],
+    mode: Annotated[str, typer.Option("--mode", help="Actual run mode: herdr, native, or core.")],
     output: Annotated[Path, typer.Option("--output", help="New absolute run-policy file.")],
     native_host: Annotated[
         str | None, typer.Option("--native-host", help="Actual native host, if any.")
@@ -164,6 +237,33 @@ def run_policy_create_cmd(
         str | None,
         typer.Option("--workers", help="Exact explicit workers override used by the run."),
     ] = None,
+    run_dir: Annotated[Path | None, typer.Option("--run-dir", help="Core run directory.")] = None,
+    branch: Annotated[str | None, typer.Option("--branch", help="Core worktree branch.")] = None,
+    parent_terminal: Annotated[
+        str | None, typer.Option("--parent-terminal", help="Exact Core parent terminal.")
+    ] = None,
+    parent_generation: Annotated[
+        str | None, typer.Option("--parent-generation", help="Exact Core parent generation.")
+    ] = None,
+    endpoint_socket: Annotated[
+        str | None, typer.Option("--endpoint-socket", help="Absolute Core socket path.")
+    ] = None,
+    endpoint_identity: Annotated[
+        str | None, typer.Option("--endpoint-identity", help="Exact Core identity.")
+    ] = None,
+    endpoint_session: Annotated[
+        str | None, typer.Option("--endpoint-session", help="Optional Core session label.")
+    ] = None,
+    endpoint_dev: Annotated[
+        int | None, typer.Option("--endpoint-dev", help="Pinned Core socket device id.")
+    ] = None,
+    endpoint_ino: Annotated[
+        int | None, typer.Option("--endpoint-ino", help="Pinned Core socket inode.")
+    ] = None,
+    endpoint_generation: Annotated[
+        int | None,
+        typer.Option("--endpoint-generation", help="Pinned Core RPC generation."),
+    ] = None,
 ) -> None:
     """Resolve a record from actual run inputs; caller-supplied provenance is not authenticated."""
     from herdr_master.pipeline.worker_dispatch import (
@@ -173,14 +273,46 @@ def run_policy_create_cmd(
     )
 
     try:
-        if not run_id.strip() or mode not in ("herdr", "native"):
-            raise ValueError("A nonblank --run-id and --mode herdr or native are required.")
+        if not run_id.strip() or mode not in ("herdr", "native", "core"):
+            raise ValueError("A nonblank --run-id and --mode herdr, native, or core are required.")
         if not worktree.is_absolute() or not worktree.is_dir() or not output.is_absolute():
             raise ValueError(
                 "--worktree must be an existing absolute directory and --output absolute."
             )
         if run_squad is not None and not run_squad.is_absolute():
             raise ValueError("--run-squad must be absolute.")
+        core_flags = (
+            run_dir,
+            branch,
+            parent_terminal,
+            parent_generation,
+            endpoint_socket,
+            endpoint_identity,
+            endpoint_session,
+            endpoint_dev,
+            endpoint_ino,
+            endpoint_generation,
+        )
+        if mode == "core":
+            if native_host:
+                raise ValueError("Core mode does not take --native-host.")
+            required = (
+                branch,
+                run_dir,
+                parent_terminal,
+                parent_generation,
+                endpoint_socket,
+                endpoint_identity,
+            )
+            pins = (endpoint_dev, endpoint_ino, endpoint_generation)
+            if not all(required) or any(type(pin) is not int or pin < 0 for pin in pins):
+                raise ValueError(
+                    "Core run policy requires --run-dir, --branch, --parent-terminal, "
+                    "--parent-generation, --endpoint-socket, --endpoint-identity, "
+                    "--endpoint-dev, --endpoint-ino, and --endpoint-generation."
+                )
+        elif any(flag is not None for flag in core_flags):
+            raise ValueError("Core identity flags are only valid with --mode core.")
         policy = create_run_policy(
             run_id=run_id,
             worktree=worktree,
@@ -188,6 +320,16 @@ def run_policy_create_cmd(
             native_host=native_host,
             run_squad_path=run_squad,
             workers_override=workers,
+            run_dir=run_dir,
+            branch=branch,
+            parent_terminal_id=parent_terminal,
+            parent_generation=parent_generation,
+            endpoint_socket=endpoint_socket,
+            endpoint_identity=endpoint_identity,
+            endpoint_session=endpoint_session,
+            endpoint_dev=endpoint_dev,
+            endpoint_ino=endpoint_ino,
+            endpoint_generation=endpoint_generation,
         )
         document = policy.model_dump(mode="json")
         _write_new_json(output, document)
@@ -211,12 +353,12 @@ def run_policy_digest_cmd(
     path: Annotated[Path, typer.Option("--file", help="Resolved run-policy JSON file.")],
 ) -> None:
     """Compute a record digest; full provenance validation needs a bound manifest."""
-    from herdr_master.pipeline.worker_dispatch import WorkerRunPolicy, canonical_digest
+    from herdr_master.pipeline.worker_dispatch import canonical_digest, load_run_policy_document
 
     try:
         if not path.is_absolute():
             raise ValueError("Run policy file path must be absolute.")
-        policy = WorkerRunPolicy.model_validate(json.loads(path.read_text(encoding="utf-8")))
+        policy = load_run_policy_document(json.loads(path.read_text(encoding="utf-8")))
         sys.stdout.write(
             json.dumps(
                 {
@@ -235,9 +377,10 @@ def run_policy_digest_cmd(
 @manifest_app.command("schema")
 def manifest_schema_cmd() -> None:
     """Print the exact versioned manifest JSON schema; no approval is created."""
-    from herdr_master.pipeline.worker_dispatch import WorkerManifest
+    from herdr_master.pipeline.worker_dispatch import CoreWorkerManifest, WorkerManifest
 
-    sys.stdout.write(json.dumps(WorkerManifest.model_json_schema(), indent=2) + "\n")
+    schema = _versioned_schema(WorkerManifest, CoreWorkerManifest)
+    sys.stdout.write(json.dumps(schema, indent=2) + "\n")
 
 
 @manifest_app.command("validate")
@@ -299,15 +442,37 @@ def approval_create_cmd(
                 "approval_mismatch",
                 "Externally approved digests do not match the current manifest and policy.",
             )
-        approval = WorkerApproval.model_validate(
-            {
-                "schema_version": 1,
-                "approver_type": approver_type,
-                "approver": approver,
-                "manifest_digest": manifest_digest,
-                "snapshot_digest": snapshot_digest,
-            }
-        )
+        if document.schema_version == 2:
+            from herdr_master.pipeline.worker_dispatch import (
+                CoreWorkerApproval,
+                assert_new_approval_path,
+            )
+
+            if approver_type != "human":
+                raise WorkerDispatchError(
+                    "invalid_approver", "Core approval requires an explicit human approver."
+                )
+            assert_new_approval_path(output, document.run_dir)
+            approval = CoreWorkerApproval.model_validate(
+                {
+                    "schema_version": 2,
+                    "approver_type": "human",
+                    "approver": approver,
+                    "manifest_digest": manifest_digest,
+                    "snapshot_digest": snapshot_digest,
+                    "run_id": document.run_id,
+                }
+            )
+        else:
+            approval = WorkerApproval.model_validate(
+                {
+                    "schema_version": 1,
+                    "approver_type": approver_type,
+                    "approver": approver,
+                    "manifest_digest": manifest_digest,
+                    "snapshot_digest": snapshot_digest,
+                }
+            )
         _write_new_json(output, approval.model_dump(mode="json"))
         sys.stdout.write(
             json.dumps({"ok": True, "output": str(output), "identity_authenticated": False}) + "\n"

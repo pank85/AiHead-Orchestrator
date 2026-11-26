@@ -9,7 +9,7 @@ metadata:
 
 # /ergo — Scout → Architect → Parallel Specialist Coders → Reviewer Loop
 
-**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, STOP and report that Ergo is not yet supported in Herdr Core, even with `--native`. Do not launch agents or use legacy Herdr operations as a fallback. Native Ergo outside Core remains supported as described below.
+**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, follow [`backends/core.md`](backends/core.md). Core uses its own capability-gated workflow; never fall back to legacy Herdr operations or native subagents. Native Ergo outside Core remains supported as described below.
 
 Launch with `aihead ergo "<intent>"` (or `aihead --ergo "<intent>"`); `herdm` is deprecated.
 
@@ -26,7 +26,7 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 - **Default Mode (Herdr Cross-Harness)**: Plain `/ergo` defaults to Herdr mode. The mixed agy/Pi product default squad cannot run through a single host's native subagent tool, so every pipeline role runs as an interactive Herdr agent tab inside one Herdr workspace. `--herdr` is an explicit alias for this default.
 - **Explicit `--native` Mode**: When `--native` is explicitly passed (e.g. `/ergo --native ...`), the pipeline runs using the parent harness's native subagent tool (`invoke_subagent` in `agy`, `subagent` in `pi`/`opencode`, `Agent` in `claude`). There is no alternate native default squad; `--native` requires explicit compatible role/worker overrides or a compatible run snapshot, and any inherited product binding incompatible with the native host is rejected by the resolver.
-- **Herdr Core (`--backend core`)**: Ergo is not yet supported in Core, including with `--native`; follow the Core boundary above.
+- **Herdr Core (`--backend core`)**: Use the Core-specific commands and capability gates in [`backends/core.md`](backends/core.md); never invoke legacy Herdr or native execution as a fallback.
 - **`--models` Inline Role & Worker Overrides**: Overrides any role (`scout`, `architect`, `reviewer`) or worker pool (`workers` / `coders`). Works in both default Herdr mode and `--native` mode.
 - **`--ai-head` / `--no-ai-head` AiHead Consultation**: Configures autonomous technical decision consultation via AiHead (see §3).
 
@@ -274,7 +274,7 @@ Every initial Herdr task or native tool prompt must use this mandatory recipe (a
 #### Native parent variant
 > Your only supervisor is the Ergo Orchestrator that invoked this native tool call. Return all questions, decisions, approval requests, blockers and completion with the requested artifact payload only to that exact invoker via this tool's native result/message channel. Never contact the user, call Herdr, or route to a grandparent. If the tool has no child-to-parent mid-run messaging, return the blocker rather than waiting or seeking another route.
 
-> **Herdr Core (`--backend core`)**: Ergo workflows are not yet Core-compatible; use legacy Herdr TUI or CLI mode.
+> **Herdr Core (`--backend core`)**: Do not use this Herdr pane-launch recipe. Follow [`backends/core.md`](backends/core.md) and stop when the installed Core capability gates are not satisfied.
 
 ---
 
