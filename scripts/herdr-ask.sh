@@ -51,13 +51,66 @@ else
   cat "$FILE"
 fi
 echo ""
+ORIG_STTY=""
+restore_stty() {
+  if [[ -n "$ORIG_STTY" ]]; then
+    stty "$ORIG_STTY" 2>/dev/null || true
+    ORIG_STTY=""
+  fi
+}
+is_utf8_locale() {
+  local charmap=""
+  if command -v locale >/dev/null 2>&1; then
+    charmap="$(locale charmap 2>/dev/null || true)"
+    [[ "$charmap" == "UTF-8" ]] && return 0
+  fi
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf8*) return 0 ;;
+  esac
+  return 1
+}
+is_valid_utf8() {
+  if command -v iconv >/dev/null 2>&1; then
+    printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$1" | python3 -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' >/dev/null 2>&1
+    return $?
+  fi
+  return 2
+}
+if [[ -t 0 ]]; then
+  ORIG_STTY="$(stty -g 2>/dev/null || true)"
+  stty iutf8 2>/dev/null || true
+  trap 'restore_stty' EXIT
+  trap 'restore_stty; trap - INT; kill -s INT $$' INT
+  trap 'restore_stty; trap - TERM; kill -s TERM $$' TERM
+  trap 'restore_stty; trap - HUP; kill -s HUP $$' HUP
+fi
 if [[ -z "$ANSWER" ]]; then
   if [[ "$INFO" -eq 1 ]]; then HINT="Enter = οκ, ή γράψε ερώτηση: "; else HINT="Η απάντησή σου (μία γραμμή): "; fi
   while [[ -z "$ANSWER" ]]; do
-    if ! IFS= read -r -p "$HINT" ANSWER; then
-      echo "Ακυρώθηκε (EOF)." >&2; exit 1
+    if [[ -t 0 ]] && is_utf8_locale; then
+      if ! IFS= read -re -p "$HINT" ANSWER; then
+        echo "Ακυρώθηκε (EOF)." >&2; exit 1
+      fi
+    else
+      if ! IFS= read -r -p "$HINT" ANSWER; then
+        echo "Ακυρώθηκε (EOF)." >&2; exit 1
+      fi
     fi
     if [[ "$INFO" -eq 1 && -z "$ANSWER" ]]; then ANSWER="οκ"; fi
+    if [[ -n "$ANSWER" ]]; then
+      v_rc=0
+      is_valid_utf8 "$ANSWER" || v_rc=$?
+      if [[ "$v_rc" -eq 1 ]]; then
+        echo "Μη έγκυρο UTF-8 στην απάντηση. Δοκίμασε ξανά." >&2
+        if [[ -t 0 ]]; then ANSWER=""; else exit 1; fi
+      elif [[ "$v_rc" -eq 2 ]]; then
+        echo "Προειδοποίηση: δεν υπάρχει iconv/python3 για έλεγχο UTF-8 (μη επαληθευμένο)." >&2
+      fi
+    fi
   done
 fi
 if [[ "$TYPE" == Q ]]; then
@@ -66,6 +119,14 @@ elif [[ -n "$TYPE" ]]; then
   PAYLOAD="User ack/reply for ${TYPE} tab ${TAB_ID}: ${ANSWER}"
 else
   PAYLOAD="${TAG}: ${ANSWER}"
+fi
+p_rc=0
+is_valid_utf8 "$PAYLOAD" || p_rc=$?
+if [[ "$p_rc" -eq 1 ]]; then
+  echo "Μη έγκυρο UTF-8 στο payload. Αποστολή ακυρώθηκε." >&2
+  exit 1
+elif [[ "$p_rc" -eq 2 ]]; then
+  echo "Προειδοποίηση: δεν υπάρχει iconv/python3 για έλεγχο UTF-8 στο payload (μη επαληθευμένο)." >&2
 fi
 ec=0
 if [[ "$BACKEND" == core ]]; then
