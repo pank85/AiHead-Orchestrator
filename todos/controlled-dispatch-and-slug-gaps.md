@@ -3,28 +3,29 @@
 Both found while running real AiHead jobs; both block legitimate use, so they are
 product bugs, not operator mistakes.
 
-## 1. Controlled dispatch hard-injects `--dangerously-skip-permissions`
+## 1. Controlled dispatch hard-injects `--dangerously-skip-permissions` — FIXED (cd0898f)
 
-- `src/herdr_master/pipeline/worker_dispatch.py:483` calls
-  `describe_herdr_agent(task.kind, task.model, task.effort, "worker")`, which inherits
-  `skip_permissions=True` (`core/catalog.py:713`).
-- Every `agy`/`claude` task approved through `aihead worker dispatch` therefore gets a
-  permission-bypass flag, with no manifest field or CLI flag to opt out. The only compliant
-  option today is to skip controlled dispatch entirely, which also skips the digest gate.
-- Same file already uses `build_agent_args(..., skip_permissions=False)` at lines 625 and
-  714, so the fix is to thread an explicit `skip_permissions` (default `False`) through the
-  dispatch descriptor and expose it in the manifest schema.
-- Repro: approve any agy/claude manifest, run `aihead worker dispatch`, inspect the launched
-  argv — the bypass flag is present.
+- Was: `worker_dispatch.py` inherited `skip_permissions=True` from
+  `describe_herdr_agent`, so every `agy`/`claude` task approved through
+  `aihead worker dispatch` carried a bypass flag with no way to opt out.
+- Now: dispatch passes `skip_permissions=False`, refuses any descriptor whose argv carries
+  a flag from the shared `CORE_BYPASS_FLAGS` (typed `permission_bypass_refused`, checked
+  before an attempt is reserved), and the worker route note no longer teaches the flag for
+  any harness in any mode. Deliberate choice: no manifest opt-in — controlled dispatch
+  never grants a bypass.
+- Still open (separate change, by design for now): `describe_herdr_agent` /
+  `build_agent_args` default to `skip_permissions=True` for direct human/Ralph launches;
+  `aihead catalog agent` still prints the flag. Changing that default needs its own review.
 
-## 2. Dynamic selection can pick a model id the slug parser rejects
+## 2. Dynamic selection can pick a model id the slug parser rejects — FIXED (cd0898f)
 
-- With an invalid/unset `[ergo]` section in a hand-written run squad, dynamic role selection
-  produced `hermes:custom:litellm/hermes-flash:medium`; `parse_slug_components` rejects the
-  extra colon, so the run dies at launch instead of resolving.
-- Fix: either sanitise/normalise provider ids containing `:` when composing slugs, or have
-  dynamic selection validate the composed slug before it becomes a candidate (skip it the
-  same way disabled/unrated routes are skipped).
+- Was: a model id containing `:` (`hermes:custom:litellm/hermes-flash`) composed a slug the
+  parser rejected (crash at launch), or — worse — one it parsed as a *different* triple
+  (`codex:vendor:low` → model `vendor`, effort `low`), which could bind an unrated model and
+  invent an effort that satisfied the frugal Architect floor.
+- Now: the composed slug is round-tripped and rejected unless the parsed kind, model and
+  effort match the intended candidate exactly; such candidates are skipped like any other
+  unusable route, with no id rewriting, and the existing per-mode failures are unchanged.
 
 ## 3. `aihead catalog agent` refuses `pi:litellm/*` (design question, not confirmed a bug)
 
