@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from herdr_master.cli.catalog import catalog_app
 from herdr_master.core.catalog import (
+    CORE_BYPASS_FLAGS,
     CatalogError,
     CorePolicy,
     HarnessKind,
@@ -20,6 +21,7 @@ from herdr_master.core.catalog import (
     get_harness,
     qualify_binding_slug,
     supported_harnesses,
+    worker_route_note,
 )
 from herdr_master.pipeline.ergo_core_transport import (
     CoreTransportError,
@@ -64,6 +66,25 @@ def test_supported_harnesses_core_derived_from_specs() -> None:
     expected = [member.value for member in HarnessKind]
     assert supported_harnesses(mode="core") == expected
     assert len(expected) == 8
+
+
+ROUTE_NOTE_MODELS = {
+    "agy": "gemini-3.8-flash-medium",
+    "pi": "openai-codex/gpt-6.1-sol",
+    "claude": "claude-sonnet",
+    "opencode": "openai/gpt",
+    "codex": "gpt-6",
+    "gemini": "gemini-3.8-flash",
+    "hermes": "openai/gpt",
+    "kilo": "claude-sonnet",
+}
+
+
+@pytest.mark.parametrize("mode", ["herdr", "core", "native"])
+def test_worker_route_note_never_teaches_permission_bypass(mode: str) -> None:
+    for kind in ALL_HARNESSES:
+        note = worker_route_note(kind, ROUTE_NOTE_MODELS[kind], mode=mode)
+        assert not set(note.split()) & CORE_BYPASS_FLAGS, (mode, kind, note)
 
 
 @pytest.mark.parametrize(

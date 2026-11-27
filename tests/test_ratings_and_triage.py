@@ -350,6 +350,69 @@ def test_select_dynamic_roles_falls_back_by_tier_reuse_and_ratings() -> None:
         )
 
 
+def test_select_dynamic_roles_skips_model_ids_with_colons() -> None:
+    # hermes custom:litellm/hermes-flash cannot be written as a slug; skip it, do not rewrite it.
+    colon = "custom:litellm/hermes-flash"
+    available = AvailableModels(
+        herdr={"hermes": [colon], "pi": ["openai/gpt-6.1-sol"]}
+    )
+    ratings = {
+        "hermes": {colon: _rating(intelligence=99, coding=99, agentic=99, worker_tier=3)},
+        "pi": {
+            "openai/gpt-6.1-sol": _rating(
+                intelligence=93, coding=94, agentic=92, worker_tier=3
+            )
+        },
+    }
+    squad = Squad()
+    sources = _sources()
+    _select(squad, sources, available=available, ratings=ratings)
+
+    assert sources["architect"] == "dynamic"
+    assert squad.architect.kind.value == "pi"
+    assert squad.architect.model == "openai/gpt-6.1-sol"
+
+
+def test_select_dynamic_roles_colon_only_candidate_fails_with_existing_error() -> None:
+    colon = "custom:litellm/hermes-flash"
+    available = AvailableModels(herdr={"hermes": [colon]})
+    ratings = {"hermes": {colon: _rating(intelligence=90, coding=90, agentic=90, worker_tier=2)}}
+
+    # Frugal keeps its existing actionable failure instead of a slug parse crash.
+    with pytest.raises(CatalogError, match="Frugal Architect requires"):
+        _select(Squad(), _sources(), available=available, ratings=ratings, worker_mode="frugal")
+
+    # Balanced keeps its existing fallback: the product default stays in place.
+    squad = Squad()
+    sources = _sources()
+    _select(squad, sources, available=available, ratings=ratings)
+    assert sources["architect"] == "product_default"
+
+
+def test_select_dynamic_roles_rejects_slug_that_parses_lossily() -> None:
+    # codex:vendor:low parses as model "vendor" with effort low; that is not the candidate.
+    ratings = {"codex": {"vendor:low": _rating(
+        intelligence=90, coding=90, agentic=90, worker_tier=2
+    )}}
+    available = AvailableModels(herdr={"codex": ["vendor:low"]})
+    squad = Squad()
+    with pytest.raises(CatalogError, match="Frugal Architect requires"):
+        _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.model != "vendor"
+
+    # A legitimate effort-carrying agy candidate still resolves exactly as before.
+    agy = AvailableModels(herdr={"agy": ["gemini-4-hydrogen"]})
+    agy_ratings = {"agy": {"gemini-4-hydrogen": _rating(
+        intelligence=93, coding=94, agentic=92, family="google", worker_tier=3
+    )}}
+    effort_squad = Squad()
+    _select(effort_squad, _sources(), available=agy, ratings=agy_ratings)
+    assert effort_squad.architect.kind.value == "agy"
+    assert effort_squad.architect.model == "gemini-4-hydrogen"
+    assert effort_squad.architect.effort is not None
+    assert effort_squad.architect.effort.value == "max"
+
+
 def test_frugal_guidance_prioritizes_capability_and_architect_effort() -> None:
     guidance = format_mode_tier_guidance("frugal")
     prompt = build_router_prompt("Implement a feature", TriageScoutReport(), "models", routing_profile="frugal")

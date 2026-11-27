@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 from herdr_master.core.catalog import (
+    CORE_BYPASS_FLAGS,
     CatalogError,
     build_core_argv,
     effort_phrase,
@@ -64,15 +65,6 @@ FIXED_BOOTSTRAP = (
 )
 _NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _TERMINAL_STATES = frozenset({"live", "finished"})
-_BYPASS_FLAGS = frozenset(
-    {
-        "--yolo",
-        "--dangerously-skip-permissions",
-        "--auto",
-        "--print",
-        "--oneshot",
-    }
-)
 _RESERVED_LABELS = frozenset(
     {
         "herdr.kind",
@@ -1082,7 +1074,7 @@ def _core_argv(
                 "permission_bypass", "unsafe launch flags are not allowed."
             ) from exc
         raise
-    if any(item in _BYPASS_FLAGS or item in {"sh", "-c"} for item in argv):
+    if any(item in CORE_BYPASS_FLAGS or item in {"sh", "-c"} for item in argv):
         raise CoreTransportError("permission_bypass", "unsafe launch flags are not allowed.")
     return argv
 

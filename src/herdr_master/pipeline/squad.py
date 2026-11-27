@@ -54,7 +54,7 @@ from herdr_master.core.model_ratings import (
     lookup_rating,
 )
 from herdr_master.core.models import HarnessBinding, Squad
-from herdr_master.core.slug import InvalidBindingSlugError, parse_binding
+from herdr_master.core.slug import InvalidBindingSlugError, parse_binding, parse_slug_components
 
 _ROLE_KEYS = ("scout", "architect", "reviewer")
 _SOURCE_KEYS = ("scout", "architect", "reviewer", "workers")
@@ -1131,15 +1131,26 @@ def select_dynamic_roles(
             effort = next((value for value in _EFFORT_ORDER[1:] if value in supported), None)
             if effort is None:
                 return None
+        slug = f"{kind}:{model}" + (f":{effort}" if effort else "")
         try:
             if mode_key == "native":
                 if native_binding_error(kind, model, role=role, native_harness=host):
                     return None
             else:
                 ensure_herdr_routable(kind, model, effort, role=role, require_effort=True)
-        except CatalogError:
+            # Accept the slug only if it round-trips to exactly the intended candidate; a
+            # colon-bearing model id can otherwise parse into a different model and an
+            # invented effort. Such candidates are skipped, never rewritten.
+            parsed_kind, parsed_model, parsed_effort = parse_slug_components(slug)
+            if (
+                parsed_kind.value != get_harness(kind).kind
+                or parsed_model != model
+                or (parsed_effort.value if parsed_effort else None) != effort
+            ):
+                return None
+        except (CatalogError, InvalidBindingSlugError):
             return None
-        return f"{kind}:{model}" + (f":{effort}" if effort else "")
+        return slug
 
     for role in ("architect", "reviewer", "scout"):
         if sources.get(role) != "product_default":

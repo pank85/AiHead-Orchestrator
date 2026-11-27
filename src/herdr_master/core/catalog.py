@@ -855,7 +855,8 @@ def build_agent_args(
     return args
 
 
-_CORE_BYPASS_FLAGS = frozenset(
+# Shared cross-module contract: no controlled launch or routing note may teach these.
+CORE_BYPASS_FLAGS = frozenset(
     {
         "--yolo",
         "--dangerously-skip-permissions",
@@ -896,8 +897,7 @@ def build_core_argv(
     policy = spec.core
     effort_key = normalize_effort(effort)
     if not skip_permissions and any(
-        isinstance(item, str) and item.strip() in _CORE_BYPASS_FLAGS
-        for item in (model, effort)
+        isinstance(item, str) and item.strip() in CORE_BYPASS_FLAGS for item in (model, effort)
     ):
         raise _core_bypass_error(spec.kind)
     agent_args = list(
@@ -905,7 +905,7 @@ def build_core_argv(
     )
     if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
         agent_args.extend([policy.effort_flag, effort_key])
-    if not skip_permissions and any(item in _CORE_BYPASS_FLAGS for item in agent_args):
+    if not skip_permissions and any(item in CORE_BYPASS_FLAGS for item in agent_args):
         raise _core_bypass_error(spec.kind)
 
     if policy.prompt_delivery == "query_file":
@@ -1395,15 +1395,10 @@ def worker_route_note(
             f"route: {route} --reasoning <low|medium|high|max>"
         )
     if kind_key == "claude":
-        route = (
-            f"--model {model}"
-            if mode_key == "core"
-            else f"--model {model} --dangerously-skip-permissions"
-        )
         return (
             "per-task efforts: low, medium, high, max via prompt prefix "
             "(think / think hard / think harder / ultrathink); "
-            f"route: {route}"
+            f"route: --model {model}"
         )
     if kind_key in {"opencode", "kilo"}:
         return (

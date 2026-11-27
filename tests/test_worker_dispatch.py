@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from herdr_master.cli.main import aihead_app
 from herdr_master.core.available_models import AvailableModels
+from herdr_master.core.catalog import CORE_BYPASS_FLAGS
 from herdr_master.core.config import (
     ErgoConfig,
     HerdrMasterConfig,
@@ -24,6 +25,7 @@ from herdr_master.pipeline.worker_dispatch import (
     WorkerDispatchError,
     WorkerManifest,
     WorkerTask,
+    _worker_descriptor,
     canonical_digest,
     classify_difficulty,
     create_run_policy,
@@ -98,6 +100,32 @@ def _hard_difficulty() -> Difficulty:
 def test_difficulty_classifier() -> None:
     assert classify_difficulty(_routine_difficulty()) is False
     assert classify_difficulty(_hard_difficulty()) is True
+
+
+def test_dispatch_descriptor_never_grants_permission_bypass() -> None:
+    for kind, model, effort in (
+        ("claude", "claude-sonnet", "high"),
+        ("agy", "gemini-3.8-flash-medium", None),
+    ):
+        descriptor = _worker_descriptor(kind, model, effort)
+        assert not set(descriptor["argv"]) & CORE_BYPASS_FLAGS
+
+
+def test_dispatch_descriptor_refuses_permission_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_describe(*args: object, **kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {
+            "kind": "claude",
+            "argv": ["--model", "claude-sonnet", "--dangerously-skip-permissions"],
+        }
+
+    monkeypatch.setattr("herdr_master.pipeline.worker_dispatch.describe_herdr_agent", fake_describe)
+    with pytest.raises(WorkerDispatchError) as exc_info:
+        _worker_descriptor("claude", "claude-sonnet", None)
+    assert exc_info.value.code == "permission_bypass_refused"
+    assert calls[0]["skip_permissions"] is False
 
 
 def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(

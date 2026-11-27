@@ -30,7 +30,12 @@ from pydantic import (
 )
 
 from herdr_master.core.available_models import enabled_model_ids
-from herdr_master.core.catalog import CatalogError, describe_herdr_agent, ensure_herdr_routable
+from herdr_master.core.catalog import (
+    CORE_BYPASS_FLAGS,
+    CatalogError,
+    describe_herdr_agent,
+    ensure_herdr_routable,
+)
 from herdr_master.core.config import load_effective_models_state
 from herdr_master.core.model_ratings import effective_worker_tier, lookup_rating
 
@@ -460,6 +465,17 @@ def _read_json(path: Path) -> object:
         raise WorkerDispatchError("invalid_file", f"Cannot read {path}: {exc}") from exc
 
 
+def _worker_descriptor(kind: str, model: str, effort: str | None) -> dict[str, object]:
+    """Worker launch descriptor. Controlled dispatch never grants a permission bypass."""
+    descriptor = describe_herdr_agent(kind, model, effort, "worker", skip_permissions=False)
+    if any(item in CORE_BYPASS_FLAGS for item in descriptor["argv"]):
+        raise WorkerDispatchError(
+            "permission_bypass_refused",
+            "Refusing to launch a worker with a permission-bypass flag.",
+        )
+    return descriptor
+
+
 async def _start_worker(
     manifest: WorkerManifest, approval: WorkerApproval, task_id: str
 ) -> dict[str, object]:
@@ -480,7 +496,7 @@ async def _start_worker(
         policy_snapshot(Path(manifest.worktree)),
         load_run_policy(manifest),
     )
-    descriptor = describe_herdr_agent(task.kind, task.model, task.effort, "worker")
+    descriptor = _worker_descriptor(task.kind, task.model, task.effort)
     key = canonical_digest([manifest.run_id, task.id, task.attempt])
     directory = Path.home() / ".local" / "state" / "herdr-master" / "worker-dispatch"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
