@@ -16,8 +16,8 @@ The fundamental difference between Herdr-Master and AiHead is their posture towa
 |                               Human Operator                                |
 +─────────────────────────────────────────────────────────────────────────────+
                                        ▲
-                        Q: <short> /   │   Update: <short>
-                        Decisions      │   Summaries
+                        Q: / Plan: /   │   Update: <short>
+                        Decisions      │   Completed Summaries
                                        ▼
 +─────────────────────────────────────────────────────────────────────────────+
 |                     Herdr-Master Coordinator Session                        |
@@ -76,18 +76,22 @@ The parent registers its first confirmed child and detaches one `python -m herdr
 
 ---
 
-## 4. User Communication: Question Tabs vs. Update Tabs
+## 4. User Communication: Questions, Plans, and Completed-Work Summaries Only
 
-All communication directed to the human developer occurs strictly inside the **coordinator workspace** (`$HERDR_WORKSPACE_ID`), never in a background job workspace:
+User-facing tabs open strictly inside the **coordinator workspace** (`$HERDR_WORKSPACE_ID`), never in a background job workspace, and **ONLY** for three things: blocking **Questions (`Q:`)**, **Plans (`Plan:`)**, and **Completed-Work Summaries (`Update:`)**. Intermediate progress and minor status updates (e.g. job dispatched, Scout/Architect/Coders/Reviewer started, review iterations) stay concise in the main chat and **never** open a new tab.
 
 ### Question Tabs (`Q: <short>`)
 - Created when human decision-making is necessary (ambiguity, destructive operations, trade-offs).
-- Spawned with `--focus` using a dedicated coding agent of the coordinator's harness (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --label "Q: <short>" --focus`).
+- Spawned with `--focus` (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --label "Q: <short>" --focus`).
 - Context and questions are written to a file and presented to the user.
 - **Lifecycle**: Waits for the user to answer. When the answer arrives, forwards response to the child pane and **closes the tab immediately** (`herdr tab close <tab-id>`).
 
-### Interactive Update Tabs (`Update: <short>`)
-- Created with `--focus` upon job completion to brief the user on the outcome, commit SHA, and test verification proofs.
+### Plan Tabs (`Plan: <short>`)
+- Created with `--focus` to present a plan for user review or inspection.
+- **Interactive Lifecycle**: Stays open waiting for the user to inspect, close, acknowledge (`ok`/`ack` closes it), or reply with adjustments.
+
+### Completed-Work Summary Tabs (`Update: <short>`)
+- Created with `--focus` **only** upon job completion to brief the user on the completed work, commit SHA, and test verification proofs (never for intermediate progress milestones).
 - **Interactive Lifecycle**: Stays **open** waiting for the user to see it, close it themselves, or reply:
   - If the user sends a pure acknowledgement (e.g., `"ok"`, `"ack"`), the coordinator closes the tab (`herdr tab close <tab-id>`).
   - If the user replies with follow-up tasks, the coordinator acts on them and keeps the session active.

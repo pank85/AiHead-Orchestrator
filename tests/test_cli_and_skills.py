@@ -459,3 +459,22 @@ def test_aihead_skill_text_names_the_proposal_protocol() -> None:
     # Trivial work has a single-agent route that skips the workflow skills.
     assert "single-agent route" in text
     assert "no skill" in text
+
+
+def test_aihead_and_herdr_master_restrict_user_tabs_to_questions_plans_and_summaries() -> None:
+    from herdr_master.pipeline.ai_head import build_interactive_ai_head_prompt
+
+    aihead_skill = load_skill_body("aihead")
+    master_skill = load_skill_body("herdr-master")
+    interactive_prompt = build_interactive_ai_head_prompt()
+
+    for doc in (aihead_skill, master_skill, interactive_prompt):
+        assert "Q: <short>" in doc
+        assert "Plan: <short>" in doc
+        assert "Update: <short>" in doc
+        assert "intermediate progress" in doc.lower()
+        assert "coders" in doc.lower()
+        assert "Plan/Update/Info" not in doc
+        assert "Plan:/Update:/Info:" not in doc
+        assert "Info: <short>" not in doc
+        assert "essential-info" not in doc

@@ -71,9 +71,10 @@ folder and starts a master there.
 2. **Isolate** — new branch and worktree based on `develop`, never reusing or overwriting one.
 3. **Dispatch** — one new Herdr workspace per job (`herdr workspace create --no-focus`) with a
    self-contained prompt: objective, constraints, owned files, target branch, acceptance criteria,
-   verification. Sub-jobs of that job stay in that job workspace. Questions and updates for the user
-   open a new tab in the coordinator workspace; when the user answers, the main session records it,
-   closes that tab, and forwards the answer.
+   verification. Sub-jobs of that job stay in that job workspace. Only user-facing questions (`Q:`),
+   plans (`Plan:`), and completed-work summaries (`Update:`) open a new tab in the coordinator
+   workspace (intermediate progress like coders starting stays in the main chat); when the user
+   answers a question, the main session records it, closes that tab, and forwards the answer.
 4. **Monitor reactively** — one bounded async watcher per child running `herdr agent wait`, no
    polling loops. It ends its turn and resumes when a child finishes or asks something.
 5. **Review gate** — checks the full diff, requirements completeness, pattern conformance,
