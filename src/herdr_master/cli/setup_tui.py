@@ -243,6 +243,7 @@ class SetupTuiApp:
             "1-6/↑↓ section  Tab/Enter edit  ←→ cycle  Space/Enter pick  S save  Q quit"
         )
         self.status_is_error: bool = False
+        self._ensure_harness_discovered("pi")
 
     def _load_initial_state(
         self,
@@ -340,7 +341,10 @@ class SetupTuiApp:
         if not kind_key or kind_key in self._discovered_harnesses:
             return
         self._discovered_harnesses.add(kind_key)
-        live = self._discover_harness_fn(kind_key)
+        try:
+            live = self._discover_harness_fn(kind_key)
+        except Exception:
+            return
         if live:
             self.catalog.merge_live_models(kind_key, live)
 

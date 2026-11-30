@@ -215,6 +215,96 @@ async def run_core_one_child_workflow(
     )
 
 
+def core_allowlist_for_harness(available: Any, kind: str) -> list[str] | None:
+    """Resolve the Core allowlist for a harness, preserving explicit empty lists."""
+    from herdr_master.core.available_models import enabled_model_ids
+
+    if available is None:
+        return None
+    if available.core is not None:
+        return enabled_model_ids(available, "core", kind)
+    return enabled_model_ids(available, "herdr", kind)
+
+
+def _normalize_model_for_harness(model: str, kind: str) -> str:
+    """Strip matching ``kind:`` prefix and reject mismatched harness prefixes."""
+    from herdr_master.core.models import HarnessKind
+
+    text = model.strip()
+    if not text:
+        raise CoreDelegationError("model must be a non-empty string")
+    if ":" in text:
+        prefix, rest = text.split(":", 1)
+        prefix_key = prefix.strip().lower()
+        known = {member.value for member in HarnessKind}
+        if prefix_key in known:
+            if prefix_key != kind:
+                raise CoreDelegationError(
+                    f"Model {model!r} belongs to harness {prefix_key!r}, not {kind!r}"
+                )
+            text = rest.strip()
+            if not text:
+                raise CoreDelegationError(f"Model {model!r} is missing a model identifier")
+    return text
+
+
+def _effective_core_model(kind: str, model: str, effort: str | None) -> str:
+    """Resolve the exact model the launch argv will run, or fail closed."""
+    from herdr_master.core.catalog import CatalogError, effective_launch_model
+
+    try:
+        resolved = effective_launch_model(kind, model, effort)
+    except CatalogError as exc:
+        raise CoreDelegationError(f"Invalid Core binding for {kind}: {exc}") from exc
+    if resolved is None:
+        raise CoreDelegationError(
+            f"Core binding for {kind!r} does not resolve to a launchable model; refusing to launch"
+        )
+    return resolved
+
+
+def _build_core_launch_argv(
+    *,
+    kind: str,
+    model: str,
+    effort: str | None,
+    executable: str,
+    prompt: str,
+    prefix: str,
+    query_dir: str | Path | None = None,
+) -> list[str]:
+    """Build Core launch argv via catalog, using private query files for query_file harnesses."""
+    from herdr_master.core.catalog import CatalogError, build_core_argv, get_harness
+    from herdr_master.herdr.core_aihead import write_private_core_query_file
+
+    spec = get_harness(kind)
+    if not spec.supports_core or spec.core is None:
+        raise CoreDelegationError(f"Harness {kind!r} is not supported in Core mode")
+    try:
+        if spec.core.prompt_delivery == "query_file":
+            query_path = write_private_core_query_file(
+                prompt, prefix=prefix, query_dir=query_dir
+            )
+            return build_core_argv(
+                spec.kind,
+                model,
+                effort,
+                executable=executable,
+                query_path=str(query_path),
+                skip_permissions=False,
+            )
+        return build_core_argv(
+            spec.kind,
+            model,
+            effort,
+            executable=executable,
+            prompt_text=prompt,
+            skip_permissions=False,
+        )
+    except CatalogError as exc:
+        raise CoreDelegationError(f"Invalid Core binding for {spec.kind}: {exc}") from exc
+
+
 async def delegate_core_task(
     objective: str,
     *,
@@ -227,27 +317,36 @@ async def delegate_core_task(
     parent: str | None = None,
     timeout: float = 10.0,
     executable: str = "hc",
+    query_dir: str | Path | None = None,
 ) -> CoreDelegationResult:
-    """Spawn an owned Core worker (pi only) non-blocking with catalog-resolved binding."""
-    from herdr_master.core.available_models import enabled_model_ids
-    from herdr_master.core.catalog import CatalogError, build_agent_args
+    """Spawn an owned Core worker non-blocking with catalog-resolved binding."""
+    from herdr_master.core.catalog import (
+        CatalogError,
+        get_harness,
+        model_authorizes_binding,
+        supported_harnesses,
+    )
     from herdr_master.core.config import (
         HerdrMasterConfig,
         find_project_config_path,
         load_project_config,
     )
-    from herdr_master.core.models import HarnessKind
     from herdr_master.pipeline.squad import resolve_squad
 
     if not isinstance(objective, str) or not objective.strip():
         raise CoreDelegationError("objective must be a non-empty string")
-    if harness != "pi":
-        raise CoreDelegationError(
-            f"Core delegation only supports harness 'pi', got {harness!r}"
-        )
-    pi_exe = shutil.which("pi")
-    if not pi_exe:
-        raise CoreDelegationError("pi executable not found on PATH")
+    try:
+        spec = get_harness(harness)
+    except CatalogError as exc:
+        raise CoreDelegationError(f"Unsupported Core harness {harness!r}: {exc}") from exc
+    if (
+        not spec.supports_core
+        or spec.core is None
+        or not spec.core.worker_supported
+        or spec.kind not in supported_harnesses(mode="core")
+    ):
+        raise CoreDelegationError(f"Harness {spec.kind!r} does not support Core worker delegation")
+
     resolved_parent = (
         parent.strip()
         if isinstance(parent, str)
@@ -272,51 +371,331 @@ async def delegate_core_task(
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core worker configuration: {exc}") from exc
 
-    enabled_workers = [w for w in resolved_squad.squad.worker_pool if w.enabled]
-    pi_workers = [w for w in enabled_workers if w.kind == HarnessKind.PI and w.model]
-    allowed_pi = enabled_model_ids(cfg.models.available, "core", HarnessKind.PI)
-    if allowed_pi is not None:
-        pi_workers = [w for w in pi_workers if w.model in allowed_pi]
-    if not pi_workers:
-        raise CoreDelegationError(
-            "No permitted enabled Pi worker binding in resolved Core squad"
-        )
-    if model:
-        matches = [
-            w
-            for w in pi_workers
-            if w.model == model or f"{w.kind.value}:{w.model}" == model
-        ]
-        if not matches:
-            raise CoreDelegationError(
-                f"Model {model!r} is not a permitted enabled Pi worker in resolved Core squad"
-            )
-        worker = matches[0]
+    if cfg.models.harnesses.get(spec.kind) is False:
+        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
+
+    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
+    all_kind_workers = [
+        w for w in resolved_squad.squad.worker_pool if w.kind.value == spec.kind and w.model
+    ]
+    enabled_workers = [w for w in all_kind_workers if w.enabled]
+    permitted_workers = (
+        [w for w in enabled_workers if w.model in allowed]
+        if allowed is not None
+        else list(enabled_workers)
+    )
+
+    worker_effort = effort
+    requested_model: str | None = None
+    if model is not None:
+        requested_model = _normalize_model_for_harness(model, spec.kind)
+        matched = [w for w in permitted_workers if w.model == requested_model]
+        worker_model = requested_model
+        if worker_effort is None and matched and matched[0].effort is not None:
+            worker_effort = matched[0].effort.value
+    elif permitted_workers:
+        worker = permitted_workers[0]
+        worker_model = worker.model
+        if worker_effort is None and worker.effort is not None:
+            worker_effort = worker.effort.value
+    elif allowed and not all_kind_workers:
+        # No squad binding at all for this harness: the allowlist is the only source.
+        worker_model = allowed[0]
     else:
-        worker = pi_workers[0]
-    worker_model = worker.model
-    worker_effort = effort or (worker.effort.value if worker.effort is not None else None)
-    try:
-        agent_args = build_agent_args(
-            HarnessKind.PI,
-            worker_model,
-            worker_effort,
-            skip_permissions=cfg.ai_head.dangerously_skip_permissions,
+        raise CoreDelegationError(
+            f"No permitted enabled {spec.kind} worker binding in resolved Core squad"
         )
-    except CatalogError as exc:
-        raise CoreDelegationError(f"Invalid Pi worker binding: {exc}") from exc
+
+    # Resolve the exact model the launcher will run before authorizing anything:
+    # effort turns a base family slug into one concrete variant.
+    effective_model = _effective_core_model(spec.kind, worker_model, worker_effort)
+    # Both the selected binding and the launch identity must survive the disable check,
+    # whether the caller named a model or the squad selected one implicitly.
+    authorized_models = {worker_model, effective_model}
+    disabled_match = [w for w in all_kind_workers if not w.enabled and w.model in authorized_models]
+    # The squad's explicit disable wins before any family/alias authorization.
+    if disabled_match:
+        requested_label = model if model is not None else worker_model
+        requested_note = (
+            "" if requested_label == effective_model else f" (requested as {requested_label!r})"
+        )
+        raise CoreDelegationError(
+            f"Model {effective_model!r}{requested_note} is disabled in resolved Core squad "
+            f"for harness {spec.kind!r}"
+        )
+    if allowed is not None and effective_model not in allowed:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} (effective for requested {worker_model!r}) is not "
+            f"permitted by allowlist for Core harness {spec.kind!r}"
+        )
+    # Fail closed: a squad that binds this harness is authoritative for it, so an
+    # allowlisted model outside the enabled bindings is rejected, not launched.
+    if all_kind_workers and not any(
+        model_authorizes_binding(spec.kind, w.model, effective_model) for w in permitted_workers
+    ):
+        raise CoreDelegationError(
+            f"Model {effective_model!r} is not authorized by any enabled binding in resolved "
+            f"Core squad for harness {spec.kind!r}"
+        )
+
+    worker_exe = shutil.which(spec.kind)
+    if not worker_exe:
+        raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+
     prompt = (
         f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
         f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
         f"Task:\n{objective}"
     )
+    argv = _build_core_launch_argv(
+        kind=spec.kind,
+        model=effective_model,
+        effort=worker_effort,
+        executable=str(Path(worker_exe).resolve()),
+        prompt=prompt,
+        prefix=f"worker-{spec.kind}",
+        query_dir=query_dir,
+    )
     return await delegate_core_child(
-        [pi_exe, *agent_args, "--", prompt],
+        argv,
         cwd=cwd,
         name=name,
-        labels={"aihead.role": "worker", "aihead.parent": resolved_parent},
+        labels={
+            "aihead.role": "worker",
+            "aihead.parent": resolved_parent,
+            "aihead.harness": spec.kind,
+        },
         parent=resolved_parent,
         allow_standalone=False,
+        wait=False,
+        timeout=timeout,
+        executable=executable,
+    )
+
+
+_CORE_WORKFLOW_SKILLS = ("ergo", "council", "herdr-master", "orchestration")
+
+
+def _build_core_workflow_prompt(
+    *,
+    skill: str,
+    intent: str,
+    project: Path,
+    harness: str,
+    parent: str | None,
+) -> str:
+    """Build Core-specific bootstrap instructions for a launched workflow coordinator."""
+    lines = [
+        f"You are launching the /{skill} workflow coordinator on Herdr Core (harness: {harness}).",
+        f"Working Directory: {project}",
+        "CORE SAFETY CONTRACT:",
+        "- Do NOT run legacy `herdr` workspace, tab, or pane commands.",
+        "- Inspect terminal state before retrying; never blindly retry ambiguous spawn or send outcomes.",
+        "- Clean up only terminals you own (`hc kill <address>`).",
+        "- Never pass permission-bypass flags (`--yolo`, `--dangerously-skip-permissions`, `--auto`).",
+    ]
+    if skill == "ergo":
+        lines.append(
+            "WORKFLOW PROTOCOL: Follow the Core Ergo protocol using "
+            "`aihead core ergo preflight|init|spawn|status|reconcile|cleanup` and "
+            "`aihead worker dispatch`."
+        )
+    elif skill == "council":
+        lines.append(
+            "WORKFLOW PROTOCOL: Follow the Core Council protocol using `aihead council-state` "
+            "and Core child terminals (`hc run --bg`, `hc send`, `hc wait`, `hc read`)."
+        )
+    elif skill == "herdr-master":
+        lines.append(
+            "WORKFLOW PROTOCOL: Follow the Core Herdr-Master protocol using isolated git "
+            "worktrees, Core child terminals with direct-parent `$HC_TERMINAL_ID`, `hc send`, "
+            "`hc wait`, Master Final Review Gate, and owned-only `hc kill`."
+        )
+    elif skill == "orchestration":
+        lines.append(
+            "WORKFLOW PROTOCOL: Run `/orchestration` purely on this host's native subagent tool. "
+            "Do not invoke legacy `herdr` commands."
+        )
+    if parent:
+        lines.append(
+            f"DIRECT-PARENT REPORTING: Report completion, blockers, or decisions to your direct "
+            f'parent terminal {parent} using: hc send {parent} "<message>"'
+        )
+    if intent.strip():
+        lines.append(f"OBJECTIVE:\n{intent.strip()}")
+    return "\n\n".join(lines)
+
+
+async def launch_core_workflow(
+    skill: str,
+    intent: str,
+    *,
+    cwd: str | Path,
+    config_path: Path | None = None,
+    harness: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    parent: str | None = None,
+    allow_standalone: bool = False,
+    executable: str = "hc",
+    timeout: float = 10.0,
+    query_dir: str | Path | None = None,
+) -> CoreDelegationResult:
+    """Launch a Core workflow coordinator (ergo, council, herdr-master, or orchestration)."""
+    from hashlib import sha256
+
+    from herdr_master.core.catalog import CatalogError, get_harness, supported_harnesses
+    from herdr_master.core.config import (
+        HerdrMasterConfig,
+        find_project_config_path,
+        load_project_config,
+    )
+    from herdr_master.pipeline.squad import resolve_squad
+
+    skill_key = str(skill).strip().lower()
+    if skill_key not in _CORE_WORKFLOW_SKILLS:
+        raise CoreDelegationError(
+            f"Unsupported Core workflow {skill!r}. Expected one of: "
+            + ", ".join(_CORE_WORKFLOW_SKILLS)
+        )
+    if skill_key != "herdr-master" and (not isinstance(intent, str) or not intent.strip()):
+        raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
+
+    project = Path(cwd).expanduser().resolve()
+    if not project.is_dir():
+        raise CoreDelegationError(f"project directory does not exist: {project}")
+
+    effective_cfg_path = config_path or find_project_config_path(project)
+    try:
+        cfg = (
+            load_project_config(effective_cfg_path)
+            if effective_cfg_path is not None
+            else HerdrMasterConfig()
+        )
+    except Exception as exc:
+        raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
+
+    resolved_kind = harness
+    if resolved_kind is None:
+        if skill_key == "orchestration":
+            resolved_kind = cfg.orchestration.effective_default_harness.value
+        else:
+            resolved_kind = cfg.ai_head.binding.kind.value
+    try:
+        spec = get_harness(resolved_kind)
+    except CatalogError as exc:
+        raise CoreDelegationError(f"Unsupported Core harness {resolved_kind!r}: {exc}") from exc
+    if (
+        not spec.supports_core
+        or spec.core is None
+        or not spec.core.head_supported
+        or spec.kind not in supported_harnesses(mode="core")
+    ):
+        raise CoreDelegationError(f"Harness {spec.kind!r} cannot host a Core {skill_key} workflow")
+    if skill_key == "orchestration" and not spec.supports_native:
+        raise CoreDelegationError(
+            f"Core orchestration requires a native-subagent-capable harness; "
+            f"harness '{spec.kind}' does not support native subagents"
+        )
+    if cfg.models.harnesses.get(spec.kind) is False:
+        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
+
+    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
+    head_binding = cfg.ai_head.binding
+    if model is not None:
+        resolved_model = _normalize_model_for_harness(model, spec.kind)
+    elif head_binding.kind.value == spec.kind and head_binding.model:
+        resolved_model = head_binding.model
+    elif allowed:
+        resolved_model = allowed[0]
+    else:
+        raise CoreDelegationError(
+            f"Harness {spec.kind!r} requires an explicit --model for Core {skill_key} launch"
+        )
+    resolved_effort = effort
+    if (
+        resolved_effort is None
+        and head_binding.kind.value == spec.kind
+        and head_binding.model == resolved_model
+        and head_binding.effort is not None
+    ):
+        resolved_effort = head_binding.effort.value
+
+    # Same effective-model discipline as worker delegation: resolve once, then authorize
+    # and launch exactly that model. Effort turns a base slug into one concrete variant.
+    effective_model = _effective_core_model(spec.kind, resolved_model, resolved_effort)
+    if allowed is not None and effective_model not in allowed:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} (effective for requested {resolved_model!r}) is not "
+            f"permitted by allowlist for Core harness {spec.kind!r}"
+        )
+    try:
+        workflow_squad = resolve_squad(effective_cfg_path or project, mode="core")
+    except Exception as exc:
+        raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
+    disabled_match = [
+        w
+        for w in workflow_squad.squad.worker_pool
+        if w.kind.value == spec.kind
+        and not w.enabled
+        and w.model in {resolved_model, effective_model}
+    ]
+    if disabled_match:
+        raise CoreDelegationError(
+            f"Model {effective_model!r} is disabled in resolved Core squad for harness {spec.kind!r}"
+        )
+
+    resolved_parent = (
+        parent.strip()
+        if isinstance(parent, str)
+        else os.environ.get("HC_TERMINAL_ID", "").strip()
+    )
+    if allow_standalone:
+        if isinstance(parent, str) and parent.strip():
+            raise CoreDelegationError("cannot combine explicit parent with allow_standalone=True")
+        resolved_parent = ""
+    elif not resolved_parent:
+        raise CoreDelegationError(
+            "Core workflow launch requires a direct parent (HC_TERMINAL_ID or explicit parent) "
+            "or allow_standalone=True"
+        )
+
+    harness_exe = shutil.which(spec.kind)
+    if not harness_exe:
+        raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+
+    prompt = _build_core_workflow_prompt(
+        skill=skill_key,
+        intent=intent or "",
+        project=project,
+        harness=spec.kind,
+        parent=resolved_parent or None,
+    )
+    argv = _build_core_launch_argv(
+        kind=spec.kind,
+        model=effective_model,
+        effort=resolved_effort,
+        executable=str(Path(harness_exe).resolve()),
+        prompt=prompt,
+        prefix=f"workflow-{skill_key}-{spec.kind}",
+        query_dir=query_dir,
+    )
+    digest = sha256(str(project).encode("utf-8")).hexdigest()
+    labels: dict[str, str] = {
+        "aihead.role": "coordinator",
+        "aihead.workflow": skill_key,
+        "aihead.project": digest,
+    }
+    if resolved_parent:
+        labels["aihead.parent"] = resolved_parent
+
+    return await delegate_core_child(
+        argv,
+        cwd=project,
+        name=f"aihead-{skill_key}-{digest[:12]}",
+        labels=labels,
+        parent=resolved_parent or None,
+        allow_standalone=allow_standalone,
         wait=False,
         timeout=timeout,
         executable=executable,

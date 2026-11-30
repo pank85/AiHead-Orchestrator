@@ -9,11 +9,16 @@ metadata:
 
 # /ergo — Scout → Architect → Parallel Specialist Coders → Reviewer Loop
 
-**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, STOP and report that Ergo is not yet supported in Herdr Core, even with `--native`. Do not launch agents or use legacy Herdr operations as a fallback. Native Ergo outside Core remains supported as described below.
+**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, follow [`backends/core.md`](backends/core.md). Core uses its own capability-gated workflow; never fall back to legacy Herdr operations or native subagents. Native Ergo outside Core remains supported as described below.
 
 Launch with `aihead ergo "<intent>"` (or `aihead --ergo "<intent>"`); `herdm` is deprecated.
 
 Run an Ergo pipeline for: `${@:-$ARGUMENTS}` (if no intent or spec path was supplied, ask what to build and stop).
+
+**When not to launch:** a small, well-scoped fix in the user's own ops/publisher scripts — one
+comparison, one label rule, a few lines in one file — is made directly on the checkout and tested.
+Commit or push only when explicitly requested. This exception applies to "these scripts";
+Ergo is for multi-file, ambiguous, or review-gated work.
 
 You are the orchestrator. **Never implement code directly in the main conversation.**
 
@@ -21,7 +26,7 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 - **Default Mode (Herdr Cross-Harness)**: Plain `/ergo` defaults to Herdr mode. The mixed agy/Pi product default squad cannot run through a single host's native subagent tool, so every pipeline role runs as an interactive Herdr agent tab inside one Herdr workspace. `--herdr` is an explicit alias for this default.
 - **Explicit `--native` Mode**: When `--native` is explicitly passed (e.g. `/ergo --native ...`), the pipeline runs using the parent harness's native subagent tool (`invoke_subagent` in `agy`, `subagent` in `pi`/`opencode`, `Agent` in `claude`). There is no alternate native default squad; `--native` requires explicit compatible role/worker overrides or a compatible run snapshot, and any inherited product binding incompatible with the native host is rejected by the resolver.
-- **Herdr Core (`--backend core`)**: Ergo is not yet supported in Core, including with `--native`; follow the Core boundary above.
+- **Herdr Core (`--backend core`)**: Supports all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `gemini`, `kilo`) via capability-gated Core commands (`preflight`, `init`, `spawn`, `status`, `reconcile`, `cleanup`, `aihead worker dispatch`) in [`backends/core.md`](backends/core.md). Keep capability claims honest (`route_verified=False` until live-verified) and never invoke legacy Herdr or native execution as a fallback.
 - **`--models` Inline Role & Worker Overrides**: Overrides any role (`scout`, `architect`, `reviewer`) or worker pool (`workers` / `coders`). Works in both default Herdr mode and `--native` mode.
 - **`--ai-head` / `--no-ai-head` AiHead Consultation**: Configures autonomous technical decision consultation via AiHead (see §3).
 
@@ -29,6 +34,59 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 - Running `/ergo` inside an already-open harness session: that session IS the Ergo coordinator. Never launch a coordinator pane and never call `aihead ergo` / `herdm ergo` just to obtain a coordinator; the `[ergo] coordinator` binding does not apply.
 - A coordinator pane is created only for a new pane/session launch (`aihead ergo`, `aihead --ergo`); that launch uses `[ergo] coordinator` or `--coordinator`, and falls back to the Scout binding when unset.
+
+### Launching from a non-Herdr origin (Telegram / CLI chat)
+
+When the conversation is not a Herdr pane there is no parent to notify — do not fabricate one. Create one
+workspace in the user's default session, start the coordinator there, and treat the run's `STATUS.md` as the
+origin channel:
+
+```bash
+herdr --session default workspace create --label <repo>-ergo --cwd <repo> --no-focus   # → workspace_id, root pane_id
+herdr --session default agent start <name> --kind pi --pane <pane> -- --provider <p> --model <m> --thinking <effort>
+herdr --session default agent prompt <pane> '<intent + constraints + "parentless root: use your own pane as the direct parent for every worker; record status and approval requests in RUN_DIR/STATUS.md; do not message other workspaces">'
+herdr --session default agent get <pane>    # must report working
+herdr --session default agent read <pane>   # prompt echoed + model footer, no startup/credit error
+```
+
+- `agent start` alone leaves `agent_status: idle`; only the prompt makes it `working`. Both steps are required
+  before reporting the run as started.
+- **Clear `PYTHONPATH` for every `aihead`/`herdr`/`pi` call** (`env -u PYTHONPATH …`). A leaked Hermes
+  site-packages path makes `aihead` die on import (`pydantic_core … cannot import name 'ArgsKwargs'`), which
+  reads as a broken install and invites the wrong workaround.
+- Poll by reading, never by waiting: `herdr agent get` for state, `herdr agent read` for the live tail,
+  `<worktree>/.orchestration/<run>/STATUS.md` for structured state, `children.tsv` to find worker panes.
+- A coordinator that "finished planning" is **not done** — it pauses at the plan approval gate. Relay that
+  gate to the user and send the literal `APPROVED <run> plan vN; manifest …; snapshot …` line back to the
+  coordinator pane; it cannot self-approve.
+
+### Provider rate limits mid-run
+
+- The pane footer shows the model actually running: `agent read` is the truth, not the approved plan.
+- "Provider X is rate-limited" is a hypothesis until the pane proves it. Check `herdr agent get`
+  (working/idle) and `agent read` for an actual limit error **before** touching a pane that is actively
+  producing work.
+- Swap a model only when the pane is stalled or errors. Smoke-test the replacement route first, preserve the
+  role brief and independence (a reviewer must not share the model family of the architect/coders), and
+  report the old→new binding.
+- Harness model catalogs differ. Verify with `<harness> models` before promising a model+harness pair; the
+  fix for a missing model is a route the harness lists, never an invented slug.
+
+### Cancelling a run
+
+- **There is no `herdr agent stop`.** Cancel by closing the run's workspace
+  (`herdr workspace close <workspace_id>`), which terminates the coordinator and its worker panes together.
+  Close only the workspace this run created; never sweep other workspaces.
+- **Check what would be lost first:** `git -C <worktree> status --short`, `git log --oneline -3`, and whether
+  the reviewed commit already landed on the target branch. A clean worktree whose HEAD equals the target is
+  safe to close; a dirty or unmerged worktree must have its run artifacts copied out before closing.
+- Closing a workspace does **not** delete the worktree or the `ergo/<run-id>` branch — remove those separately,
+  and only after confirming the work is integrated.
+- **"Cancel Ergo and do it yourself" is explicit authorization to leave the pipeline.** Close the run, confirm
+  nothing unmerged is lost, then work directly in the checkout. Do not re-spawn a fresh Ergo run for the same
+  intent, and do not leave the old coordinator alive to race the direct edits.
+- A long run can consume millions of tokens before its first landing. Report stage progress to the origin as it
+  happens rather than waiting for the final verdict.
 
 ---
 
@@ -56,22 +114,32 @@ Do NOT maintain or consult hardcoded default model tables. The single authority 
    - **`--models` spec grammar**: role entries are WHITESPACE-separated and each is `role:binding` with COLONS — e.g. `scout:agy:gemini-3.8-flash-medium:medium architect:opencode:openai/gpt-6.1-sol reviewer:agy:gemini-4-argon-high:high`. `workers`/`coders` bindings are COMMA-separated with no spaces (e.g. `workers:agy:gemini-3.8-flash,opencode:openai/gpt-6.1-sol`). The resolver rejects `role=binding` with `Unknown role '<role>=<kind>'` — do not copy `role=...` examples from docs. Validate the whole spec BEFORE launching with `aihead catalog squad --mode herdr --models "<spec>" --json` and confirm every overridden role reports `sources: override` and the payload reports `advisories: []`.
    - If `aihead` is not found in the environment, **STOP and report an actionable installation prerequisite error** (e.g. install `aihead` via `uv` or activate a virtualenv containing `herdr-master`). Never fall back to an embedded table.
 
-2. **Authoritative Product Default Squad (returned by `aihead catalog squad`)**:
-   - **Scout**: `agy:gemini-3.8-flash-medium`, effort `medium` (Herdr argv: `--model gemini-3.8-flash-medium --effort medium`)
-   - **Architect**: `pi:openai-codex/gpt-6.1-sol:max` (Herdr argv: `--provider openai-codex --model gpt-6.1-sol --thinking max`)
-   - **Reviewer**: `pi:xai/grok-4.7:high` (Herdr argv: `--provider xai --model grok-4.7 --thinking high`)
-   - **Worker Pool**: Exactly two ordered routes (pool entries have no fixed effort; the Architect assigns effort dynamically per task):
+2. **Resolved Squad (returned by `aihead catalog squad`)**:
+   - The command returns the run's **resolved** composition, not the static defaults verbatim: product defaults are only the base for roles still on `sources: product_default`, and AiHead adapts those from the rated catalog (see §0.3 and "Manifest-driven model selection"). The base product defaults are:
+     - **Scout**: `agy:gemini-3.8-flash-medium`, effort `medium` (Herdr argv: `--model gemini-3.8-flash-medium --effort medium`)
+     - **Architect**: `pi:openai-codex/gpt-6.1-sol:max` (Herdr argv: `--provider openai-codex --model gpt-6.1-sol --thinking max`)
+     - **Reviewer**: `pi:xai/grok-4.7:high` (Herdr argv: `--provider xai --model grok-4.7 --thinking high`)
+   - **Worker Pool**: the bounded **≤3-model rated shortlist** described in §0.3, labelled `fast-worker-N` / `all-rounder-worker-N` / `frontier-worker-N`, with no fixed effort — the Architect assigns effort dynamically per task. Only an explicit pin (project config, run snapshot, `--workers`, or `--models workers:`) replaces it. The static product bootstrap routes the resolver starts from are:
      - `agy:gemini-3.8-flash`: simple, mechanical, well-scoped work (per task: `low`, `medium`, or `high`, resolved to exact `gemini-3.8-flash-low`, `gemini-3.8-flash-medium`, or `gemini-3.8-flash-high` with matching `--effort`)
      - `pi:xai/grok-4.7`: complex, architectural, or subtle work (`--provider xai --model grok-4.7 --thinking <level>`)
    *Note*: `claude:claude-3-opus` and `agy:gemini-4-argon-high` are NOT defaults anywhere.
 
-3. **`ALLOWED CODER MODELS` Block (Dynamic Rated Pool)**:
-   Extract `.allowed_coder_models` directly from `aihead catalog squad [--worker-mode <mode>] --json` output. Unless explicit `--workers` overrides were passed, this block is built dynamically from effective `[models.available]` + `[models.ratings]` across enabled harnesses and ranked by `worker_mode` (`balanced` | `quality` | `fast` | `frugal`, inheriting `ai_head.routing_profile` when set to `inherit`). Paste this block verbatim into the Architect prompt so the Architect selects the best worker model and per-task effort using the stored ratings. Do not craft your own model list.
+3. **`ALLOWED CODER MODELS` Block (bounded per-run rated shortlist)**:
+   Extract `.allowed_coder_models` directly from `aihead catalog squad [--worker-mode <mode>] --json` output. Unless the pool was pinned explicitly (project/run-snapshot file, `--workers`, or `--models workers:`), the resolver builds a **bounded shortlist of at most 3 rated worker models for this run** from effective `[models.available]` + `[models.ratings]` across enabled harnesses, ranked by `worker_mode` (`balanced` | `quality` | `fast` | `frugal`, inheriting `ai_head.routing_profile` when set to `inherit`). Entries carry a tier-bucket label (`fast-worker-N`, `all-rounder-worker-N`, `frontier-worker-N`). Paste this block verbatim into the Architect prompt so the Architect picks one shortlisted model and an effort per task. Do not craft your own model list.
 
-   The block reports `worker_tier` alongside `billing_tier`; these are distinct.
-   Harnesses disabled in `[models.harnesses]` (`aihead --setup` → `[7] Harnesses`) are excluded from `ALLOWED CODER MODELS` and blocked on dispatch; never select a disabled harness.
+   Shortlist composition per mode (tier buckets: Tier 1 = cheap/fast, Tier 2 = everyday/all-rounder, Tier 3 = frontier):
 
-   Tier 1 = Cheap/Fast, Tier 2 = Everyday/All-rounder, Tier 3 = Frontier
+   | `worker_mode` | Quota (fast / all-rounder / frontier) | Selection order |
+   | :--- | :--- | :--- |
+   | `frugal` | 2 / 1 / **0** | T1 → T2 |
+   | `balanced` | 1 / 1 / 1 | T2 → T1 → T3 |
+   | `quality` | 1 / 1 / 1 | T3 → T2 → T1 |
+   | `fast` | 1 / 1 / 1 | T1 → T2 → T3 |
+
+   - Unmet quota is backfilled from the remaining eligible tiers in that mode's order, never past 3 models, and never with a Tier 3 model in `frugal`.
+   - Unrated models are used only when the run has **no** rated candidate at all (fallback cap 3, labelled `unrated-worker-N`); unknown, disabled, unroutable, and unrated routes never qualify otherwise.
+   - The block reports `worker_tier` alongside `billing_tier`; these are distinct.
+   - Harnesses disabled in `[models.harnesses]` (`aihead --setup` → `[7] Harnesses`) are excluded from `ALLOWED CODER MODELS` and blocked on dispatch; never select a disabled harness.
 
    Mode & intra-tier guidance (baseline outline — AiHead/Architect make the final call; `cost_efficiency` / price matters even on subscription limits):
    - `frugal`: always pick the **cheapest** model in the minimum viable tier (T1 default, T2 only if required; low effort). Roles: Scout T1 cheapest, Architect T2 cheapest, Reviewer T1–T2 cheapest cross-family.
@@ -88,6 +156,34 @@ Do NOT maintain or consult hardcoded default model tables. The single authority 
    ```
    - In Herdr mode, use the resolved model and effort arguments; reject permission bypass flags unless separately and explicitly authorized by the user for the exact action and target. Use the resulting `argv` array in `herdr agent start <name> --kind <kind> --pane <pane-id> -- <argv...>`. Scope Hermes catalog checks strictly to when a Hermes child route is selected: when a Hermes child binding is requested, verify Hermes is present in the active catalog (via `aihead catalog show --json`). If the active catalog lacks `hermes`, report that Hermes catalog support is not yet integrated into the active environment and STOP for that Hermes route rather than fabricating launch arguments. Standard non-Hermes roles (e.g. default agy/pi roles) do not require Hermes in the catalog and proceed normally. When Hermes is supported and selected, child sessions use `--kind hermes -- --provider <provider> --model <model> --reasoning <effort>` (skip flags such as `--yolo` must not be used for ordinary launches; use `--no-skip-permissions` where supported). Skipping tool prompts cannot approve the Plan Approval Gate, Reviewer verdict, or landing. Provider/model splits on the first slash; do not use `--thinking`, `--resume`, or `--continue`.
    - In Native mode, the returned descriptor contains `tool`, `kwargs`, `setup`, `prompt_param`, and optional `effort_prefix`. Use these verbatim.
+
+### Manifest-driven model selection (the standard Ergo flow)
+
+Model selection is resolved per run from the manifest of available, rated models — it is the default, not an option. One resolver pass produces the run's composition, and that exact composition is what later gets approved and dispatched.
+
+1. **Per-run role resolution.** For every role still on `sources: product_default`, AiHead resolves Scout, Architect, and Reviewer from `[models.available]` + `[models.ratings]` using the active `worker_mode`'s role tier guidance, in the order **architect → reviewer → scout**, skipping any binding already used by another role. The Reviewer also prefers a model family different from the resolved Architect's.
+2. **A bounded worker shortlist.** The run's worker pool is the ≤3-model shortlist described in §0.3, labelled `fast-worker-N` / `all-rounder-worker-N` / `frontier-worker-N`. The Architect — not the coordinator and not AiHead — chooses one shortlisted model and an effort per task in `plan.md`.
+3. **Explicit pins are preserved verbatim.** Roles and worker lists whose source is `override` (`--models`/`--scout`/`--architect`/`--workers`/`--reviewer`), `run_snapshot` (`--run-squad`), or `project` (`.herdr-master.toml`) are never rewritten by dynamic selection. `aihead catalog squad --json` shows the source per role; a pinned list is dispatched exactly as pinned.
+4. **Conflicts fail visibly, never silently.**
+   - `frugal` excludes the frontier tier entirely, even for a task whose difficulty facts mark it very hard.
+   - A pinned Tier 3 role in `frugal` raises a routing error naming the binding and telling you to pick Tier 1 or Tier 2; it is not downgraded behind your back.
+   - `frugal` with only Tier 3 models rated raises `CatalogError` (non-zero exit): `aihead catalog squad` fails with "Frugal mode excludes Tier 3 models and no Tier 1 or Tier 2 coder model is rated." instead of returning an empty pool plus an advisory or quietly dispatching a frontier model. A role that finds no eligible rated candidate and keeps a Tier 3 product default fails the same way.
+   - Dynamic selection **skips silently**, with no advisory or report, any candidate that is disabled in `[models.harnesses]`, unroutable, unrated, or cannot carry a resolved effort — such entries never become a candidate and are never re-labelled.
+
+5. **The controlled gate.** Every Coder launch is the exact composition you approved, bound by digests:
+
+   | Step | Command | Binds |
+   | :--- | :--- | :--- |
+   | 1. Policy snapshot | `aihead worker snapshot --worktree "$WORKTREE" --output "$RUN_DIR/policy_snapshot.json"` | effective `[models.available]`, harnesses, ratings |
+   | 2. Run policy | `aihead worker run-policy create … --output "$RUN_DIR/run_policy.json"` | run id, worktree, mode, the resolved worker pool, explicit-override provenance |
+   | 3. Manifest | Architect writes `RUN_DIR/worker_manifest.json` | `snapshot_digest`, `run_policy_path` + `run_policy_digest`, `worker_mode`, tasks with harness/model/effort and the four strict difficulty facts |
+   | 4. Validate | `aihead worker manifest validate --manifest …` | recomputes digests and task eligibility — preflight only, not approval |
+   | 5. Approval | `aihead worker approval create … --manifest-digest … --snapshot-digest … --confirm-approved` | the exact manifest and snapshot digests the approver saw |
+   | 6. Dispatch | `aihead worker dispatch --manifest … --task-id … --approval …` | re-derives the policy snapshot and compares it to the manifest and approval digests |
+
+   The validator digests are SHA-256 over canonical JSON and are real: if `[models.available]`, the ratings, the run policy, or the manifest changed after approval, dispatch fails with `approval_mismatch` (or `run_policy_unbound` for a policy mismatch) and no Coder starts. Re-approve, never bypass. Exact commands and rejection codes are in Step 5.
+
+   Eligibility is enforced at dispatch whatever the pool's origin: a pinned list skips dynamic selection, not the dispatch checks. Disabled harnesses (`harness_disabled`), workers outside the approved run pool (`not_in_worker_pool`), allowlist misses (`not_allowed`), unrated workers (`unknown_tier`), and Tier 3 workers that are not eligible for the task's difficulty facts or `worker_mode` (`ineligible_tier`; always in `frugal`) are still rejected on pinned lists.
 
 ### Route preflight — smoke-test every distinct route before spawning
 
@@ -216,7 +312,7 @@ Every initial Herdr task or native tool prompt must use this mandatory recipe (a
 #### Native parent variant
 > Your only supervisor is the Ergo Orchestrator that invoked this native tool call. Return all questions, decisions, approval requests, blockers and completion with the requested artifact payload only to that exact invoker via this tool's native result/message channel. Never contact the user, call Herdr, or route to a grandparent. If the tool has no child-to-parent mid-run messaging, return the blocker rather than waiting or seeking another route.
 
-> **Herdr Core (`--backend core`)**: Ergo workflows are not yet Core-compatible; use legacy Herdr TUI or CLI mode.
+> **Herdr Core (`--backend core`)**: Do not use this Herdr pane-launch recipe. Follow [`backends/core.md`](backends/core.md) and stop when the installed Core capability gates are not satisfied.
 
 ---
 
@@ -271,7 +367,7 @@ Track one checklist item per step and complete in order:
   1. Disjoint **Files** ownership
   2. `INDEPENDENT` or `DEPENDS ON: <task#>`
   3. A mandatory, domain-specific **Expert Persona**
-  4. An explicit **Coder Model** chosen strictly from the pasted `ALLOWED CODER MODELS` block.
+  4. An explicit **Coder Model** chosen from the pasted `ALLOWED CODER MODELS` shortlist (the ≤3 models AiHead resolved for this run) plus a per-task effort.
   If any task omits an `Expert Persona` or names a model outside the allowed list, **reject the plan and send the Architect back to fix it**. Do not edit `plan.md` yourself to invent models or personas.
 
 ### Step 4: User Approval Gate (NEVER skip)
@@ -381,6 +477,9 @@ Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve th
    - If conflicts arise, dispatch the affected **Coder** to resolve conflicts on `ergo/<run-id>`, run build/tests, and pass a scoped **Reviewer** (`MODE: fix-verification`) check on resolved files.
    - **NEVER run `git reset --hard`**. If a conflict is ambiguous, STOP and preserve state.
 4. **Squash-Merge in the Canonical Checkout**:
+   - **Landing preflight — the branch must have commits.** A worker forbidden all git operations leaves `ergo/<run-id>` at the base commit, so `git merge` answers `Already up to date` and silently lands nothing. Commit inside the worktree first. After the squash commit, verify its content against the reviewed branch diff; a squash commit has no second parent.
+   - **Stop if the target checkout is dirty.** Read `git status --short` first. Ask the user how to preserve pre-existing changes; never commit or overwrite them without explicit authorization. With cron wrappers executing `main`, uncommitted in-flight edits may already be live.
+   - **Resolve conflicts by keeping both features**, then attribute failures: run the offline suite and `comm -23 <(grep '^FAILED' post) <(grep '^FAILED' pre)`. Re-run the pre-merge commit in a throwaway worktree when a failure's origin is unclear — a checkpoint can already be red before the merge, and charging it to the merge is the wrong fix.
    - In canonical checkout: `git checkout <TARGET_BRANCH>` → `git merge --squash ergo/<run-id>` → **one** `git commit -m "<summary>"`.
 5. **Cleanup Temporary Traces (MANDATORY)**: **Post-integration cleanup is MANDATORY and automatic** — never optional and never a question to the user; do not ask "do you want cleanup". Cleanup is part of the definition of done. After the squash-merge lands, the parent closes the child tabs/panes it owns, removes the child worktrees with `git worktree remove`, deletes the temporary branches with `git branch -D`, and verifies `git branch --list` and `git worktree list` show no dangling branches or worktrees. Before deleting, confirm the work is genuinely integrated and that no unmerged, unowned or ambiguous content would be lost; if something cannot be verified, preserve it and report the blocker to the direct parent instead of deleting.
    - Remove worktree (`git worktree remove "$WORKTREE"`, never `--force`) and delete temp branch (`git branch -D ergo/<run-id>`) only after confirming the squash landed.
@@ -401,10 +500,13 @@ Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve th
 ## 6. Hard Rules
 
 - **NEVER skip the Scout, the Approval Gate, or the Reviewer.**
+- **A failed launcher never licenses direct edits.** If `aihead`/`herdr` breaks, fix it or report the blocker; falling back to editing files yourself replaces the reviewed pipeline with an unreviewed one. Revert anything already written.
+- **Never edit the checkout a scheduler executes** while the run is still in flight — with cron wrappers that exec `scripts/*.py` from `main`, saving a file is deploying.
 - **NEVER code directly in the orchestrator** — Coders only.
 - **Only the orchestrator spawns pipeline agents** — workers never spawn subagents.
 - **Mandatory Specialist Persona** — every task in `plan.md` must have a tailored `Expert Persona`, and every Coder prompt must start with `Adopt this expert persona: <Expert Persona>.`
 - **Explicit Allowed Models Only** — every subagent/Herdr tab gets an explicit model from the active mode's allowed list; any call without a model or outside the list is a pipeline failure.
+- **Model selection is manifest-driven** — AiHead resolves the run's Scout/Architect/Reviewer and its ≤3-model rated worker shortlist; the Architect picks per task from that shortlist. Explicit pins are preserved verbatim, and a pin that conflicts with the mode (e.g. a Tier 3 role under `frugal`) fails visibly instead of being silently swapped. `frugal` never includes a frontier worker.
 - **Disjoint file ownership** — two parallel coders never touch the same file; overlapping tasks must be serialized (`DEPENDS ON`) or repartitioned.
 - **Read-only roles stay read-only** — Scout, Architect, and Reviewer must never modify repository source files.
 - **NEVER run `git reset --hard`** — sync `<TARGET_BRANCH>` inside `ergo/<run-id>` first and resolve conflicts via Coder + Reviewer; if unresolvable, STOP and preserve state.

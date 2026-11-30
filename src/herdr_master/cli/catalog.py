@@ -18,8 +18,10 @@ from herdr_master.core.available_models import enabled_model_ids
 from herdr_master.core.catalog import (
     CatalogError,
     catalog_document,
+    describe_core_agent,
     qualify_binding_slug,
     supported_harnesses,
+    validate_mode,
 )
 from herdr_master.core.config import (
     find_project_config_path,
@@ -72,6 +74,34 @@ def _emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
+# C0 controls, DEL and C1 controls, escaped to visible ``\xNN`` text.
+_CONTROL_ESCAPES = {
+    code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F, *range(0x80, 0xA0))
+}
+
+
+def _safe(value: object) -> str:
+    """Render an untrusted value for the terminal, with control characters made visible.
+
+    Plan fields, model ids and reasons come from caller JSON and config files; a raw ESC
+    or newline there could drive the terminal. Human output uses this; JSON keeps the
+    real value unchanged.
+    """
+    return ("" if value is None else str(value)).translate(_CONTROL_ESCAPES)
+
+
+def inherit_backend(ctx: typer.Context, backend: Optional[str]) -> str:
+    """Resolve a subcommand backend, inheriting the group ``--backend`` when unset."""
+    if backend:
+        return backend
+    cur: Optional[typer.Context] = ctx
+    while cur is not None:
+        if isinstance(cur.obj, dict) and "backend" in cur.obj:
+            return "core" if str(cur.obj["backend"]) == "core" else "herdr"
+        cur = cur.parent
+    return "herdr"
+
+
 def _fail(message: str, code: int = 1) -> None:
     text = message.strip()
     sys.stderr.write(text + "\n")
@@ -115,7 +145,7 @@ def show_cmd(
 @catalog_app.command("squad")
 def squad_cmd(
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
-    mode: Annotated[str, typer.Option("--mode", help="herdr or native.")] = "herdr",
+    mode: Annotated[str, typer.Option("--mode", help="herdr, native, or core.")] = "herdr",
     harness: Annotated[
         Optional[str],
         typer.Option("--harness", help="Native host. Required for --mode native."),
@@ -230,7 +260,7 @@ def squad_cmd(
 @catalog_app.command("agent")
 def agent_cmd(
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
-    mode: Annotated[str, typer.Option("--mode", help="herdr or native.")] = "herdr",
+    mode: Annotated[str, typer.Option("--mode", help="herdr, native, or core.")] = "herdr",
     harness: Annotated[
         Optional[str],
         typer.Option("--harness", help="Native host. Required for --mode native."),
@@ -244,14 +274,23 @@ def agent_cmd(
         typer.Option("--role", help="scout, architect, coder, reviewer, master, or watcher."),
     ] = None,
 ) -> None:
-    """Resolve one binding to Herdr argv or a native invocation descriptor."""
+    """Resolve one binding to Herdr argv, Core argv, or a native invocation descriptor."""
 
     def run() -> None:
         if not binding or not role:
             _fail("--binding and --role are required.")
-        qualified = qualify_binding_slug(binding, mode=mode, native_harness=harness)
+        mode_key = validate_mode(mode)
+        qualified = qualify_binding_slug(binding, mode=mode_key, native_harness=harness)
         parsed = parse_binding(qualified)
-        payload = describe_agent(parsed, mode=mode, role=role, native_harness=harness)
+        if mode_key == "core":
+            payload = describe_core_agent(
+                parsed.kind.value,
+                parsed.model,
+                parsed.effort.value if parsed.effort else None,
+                role,
+            )
+        else:
+            payload = describe_agent(parsed, mode=mode_key, role=role, native_harness=harness)
         if json_output:
             _emit(payload)
             return
@@ -785,6 +824,7 @@ def triage_models_cmd(
 
 @catalog_app.command("validate-route")
 def validate_route_cmd(
+    ctx: typer.Context,
     from_json: Annotated[
         str,
         typer.Option("--from-json", help="RoutingPlan JSON path, or - for stdin."),
@@ -794,12 +834,13 @@ def validate_route_cmd(
         typer.Option("--project", help="Project TOML or directory."),
     ] = None,
     backend: Annotated[
-        str,
-        typer.Option("--backend", help="Active backend: herdr or core."),
-    ] = "herdr",
+        Optional[str],
+        typer.Option("--backend", help="Active backend: herdr or core (inherits the group flag)."),
+    ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
 ) -> None:
     """Deterministically validate a Stage-2 RoutingPlan against allowlists and catalog rules."""
+    effective_backend = inherit_backend(ctx, backend)
 
     def run() -> None:
         raw_text = sys.stdin.read() if from_json == "-" else Path(from_json).read_text("utf-8")
@@ -816,20 +857,112 @@ def validate_route_cmd(
             available=effective.available,
             ratings=effective.ratings,
             agy_mode=cfg.orchestration.agy_mode,
-            backend=backend,
+            backend=effective_backend,
             disabled_harnesses=effective.disabled_harnesses,
         )
         if json_output:
             _emit(res.model_dump())
         else:
             status = "valid" if res.valid else "invalid"
-            lines = [f"status={status} workflow={plan.workflow}"]
+            lines = [f"status={status} workflow={_safe(plan.workflow)}"]
             for err in res.errors:
-                lines.append(f"error: {err}")
+                lines.append(f"error: {_safe(err)}")
             for adv in res.advisories:
-                lines.append(f"advisory: {adv}")
+                lines.append(f"advisory: {_safe(adv)}")
             sys.stdout.write("\n".join(lines) + "\n")
         if not res.valid:
+            raise typer.Exit(1)
+
+    _guard(run)
+
+
+@catalog_app.command("proposal")
+def proposal_cmd(
+    ctx: typer.Context,
+    from_json: Annotated[
+        str,
+        typer.Option("--from-json", help="ProposalRequest JSON path, or - for stdin."),
+    ],
+    project: Annotated[
+        Optional[Path],
+        typer.Option("--project", help="Project TOML or directory."),
+    ] = None,
+    run_squad: Annotated[
+        Optional[Path],
+        typer.Option("--run-squad", help="Run squad snapshot TOML."),
+    ] = None,
+    backend: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Active backend: herdr or core (inherits the group flag)."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
+) -> None:
+    """Compose the per-job proposal: workflow, bindings, workers, deviations, gating."""
+    effective_backend = inherit_backend(ctx, backend)
+
+    def run() -> None:
+        # Lazy: proposal.py imports triage/squad, and this module already imports both.
+        from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
+
+        raw_text = sys.stdin.read() if from_json == "-" else Path(from_json).read_text("utf-8")
+        document = json.loads(raw_text)
+        # Lenience: an already-produced RoutingPlan file is a bare plan document.
+        if "plan" not in document and "workflow" in document:
+            document = {"plan": document}
+        request = ProposalRequest.model_validate(document)
+        resolved_path = _resolve_explicit_project_path(project) or find_project_config_path()
+        cfg = (
+            load_effective_project_config(resolved_path)
+            if resolved_path and resolved_path.is_file()
+            else load_effective_project_config()
+        )
+        effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        payload = build_proposal(
+            request,
+            project_path=resolved_path,
+            run_squad_path=run_squad,
+            available=effective.available,
+            ratings=effective.ratings,
+            agy_mode=cfg.orchestration.agy_mode,
+            backend=effective_backend,
+            disabled_harnesses=effective.disabled_harnesses,
+        )
+        gating = payload.get("gating") or {}
+        valid = bool(gating.get("valid"))
+        if json_output:
+            _emit(payload)
+        else:
+            lines = [
+                f"workflow={_safe(payload.get('workflow'))} "
+                f"({_safe(payload.get('workflow_source'))}) mode={_safe(payload.get('mode'))}"
+            ]
+            for role in payload.get("roles") or []:
+                effort = role.get("effort")
+                bound = f"{_safe(role.get('harness'))}:{_safe(role.get('model'))}"
+                lines.append(
+                    f"  {_safe(role.get('role'))}: {bound}"
+                    f"{':' + _safe(effort) if effort else ''} "
+                    f"[{_safe(role.get('source'))}]"
+                )
+            workers = payload.get("workers") or {}
+            lines.append(
+                f"workers={_safe(workers.get('mode'))} ({_safe(workers.get('source'))}) "
+                f"shortlist={len(workers.get('shortlist') or [])}"
+            )
+            for dev in payload.get("deviations") or []:
+                lines.append(
+                    f"deviation {_safe(dev.get('field'))}: {_safe(dev.get('default'))} -> "
+                    f"{_safe(dev.get('chosen'))} [{_safe(dev.get('source'))}] "
+                    f"{_safe(dev.get('reason'))}"
+                )
+            lines.append(f"status={'valid' if valid else 'invalid'}")
+            for adv in gating.get("advisories") or []:
+                lines.append(f"advisory: {_safe(adv)}")
+            sys.stdout.write("\n".join(lines) + "\n")
+        if not valid:
+            for err in gating.get("errors") or []:
+                sys.stderr.write(f"error: {_safe(err)}\n")
+            sys.stderr.flush()
             raise typer.Exit(1)
 
     _guard(run)

@@ -133,13 +133,15 @@ You no longer need to maintain redundant static worker lists (`[models.worker_po
 
 | Mode | Behavior |
 | :--- | :--- |
-| **`frugal`** | **Cheapest** model in the minimum viable tier (`cost_efficiency` first, low effort). Scout T1 · Architect T2 · Reviewer T1–T2 (cross-family) · Workers T1, else T2. |
+| **`frugal`** | Choose sufficient capability for the task first, then minimize cost within T1–T2; T3 is excluded. Scout T1 · Architect T2 that the registry rates Architect-capable, with appropriate non-low supported effort (or fixed effort) · Reviewer T1–T2 (cross-family) · Workers T1, else T2, preferring stored `coder` recommendations. |
 | **`balanced`** *(default)* | **Best value** in the task's tier. Scout T1 (cheapest) · Reviewer T2 (best value, cross-family) · Architect a mid/value T3 (low/medium effort, or T2 for simple tasks) · Workers T2/T1 per task, T3 only for very hard work. |
 | **`quality`** | **Best capability** in the tier. Scout T2 · Architect top T3 · Reviewer top T3 (cross-family) · Workers T3/T2 per task. |
 | **`fast`** | **Fastest** model in T1/T2 with low effort. |
 | **`inherit`** *(Ergo & Orchestration default)* | Follows `ai_head.routing_profile` when dispatched by AiHead, or `balanced` standalone. |
 
 Tier 1 = **Cheap/Fast**, Tier 2 = **Everyday/All-rounder**, Tier 3 = **Frontier**. Set each model's tier in `aihead --setup` → `[6] Available` (`T`); built-in provider presets seed the initial tiers (Claude haiku/sonnet/opus, GPT luna/terra/sol, Gemini hydrogen/neon/carbon+argon). `cost_efficiency` counts even on subscription models because expensive models burn quota faster. **The Architect is never Tier 1 in any mode** (`validate-route` rejects it). These modes are a baseline: AiHead and the Architect make the final decision per task. Thinking effort is guidance, not a one-to-one lock. Option 1: tiers are enforced only on the controlled dispatch path (aihead worker dispatch); a direct agent launch is not intercepted or blocked.
+
+In `frugal`, the deterministic picks use the rating registry as a coarse capability signal, ahead of price: the default Architect must be a Tier 2 model that the registry's own role derivation calls Architect-capable (`intelligence` ≥ 85 and `coding` ≥ 80) — otherwise squad resolution fails with an actionable error instead of seating a cheap but unsuitable model. Tier is still chosen first, so cost only decides *among* capable candidates. The bounded worker pool keeps candidates whose stored `recommended_roles` explicitly include `coder` ahead of cheaper unproven ones inside the same tier; a model with no stored roles counts as unknown (kept, never labelled unsuitable). Both are registry proxies, not proof of task-specific adequacy — pin `architect = "..."` explicitly to override, and let the Architect make the per-task call from the rated pool.
 
 *(Legacy `.herdr-master.toml` files containing `[models.worker_pool]` or `worker_models` still load cleanly without error, and explicit one-off CLI `--workers` / `--models coder=...` overrides continue to work.)*
 
@@ -415,7 +417,22 @@ After the first confirmed child is registered, the spawning coordinator starts o
 - **User-facing inspection tabs**: Approved plans (`Plan: <short>`), completion summaries (`Update: <short>`), escalations (`Info: <short>`), and blocking questions (`Q: <short>`) open in interactive tabs in the coordinator workspace.
 - **Zero fabricated models**: Every automated routing decision passes through `validate_route()` against `[models.available]` and `core/catalog.py`.
 - **Mandatory squash-merge & cleanup**: Completed feature branches are squash-merged into `develop` once review and tests pass, followed by automatic worktree, branch, and tab cleanup.
-- **Experimental Herdr Core (`--backend core`)**: Supported for Pi AiHead launch (`aihead --backend core --harness pi`) and `aihead core terminals`; `validate_route --backend core` fails closed on legacy Herdr-only workflows (`/ergo`, `/council`, `/herdr-master`).
+- **Herdr Core (`--backend core`)**: Implemented and simulated-verified (isolated `FakeCore` + fake executables) across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`) for Core AiHead, `aihead core capabilities`, `aihead core work`, and Core workflow dispatch (`--ergo`, `--council`, `--orchestration` on native-capable hosts, `--herdr-master`). Live-agent verification is still pending: `route_verified=false` for every harness until a real interactive launch is confirmed.
+
+#### Herdr Core Backend & Harness Capability Matrix
+
+| Harness | Core Head & Worker | Prompt Delivery & Visibility | Effort Flag / Prefix | Native `/orchestration` | Simulated Verification | Live-Agent Verification |
+|---|---|---|---|---|---|---|
+| `agy` | ✅ | `--prompt-interactive` (`argv`) | `--effort` | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `pi` | ✅ | `--` positional (`argv`) | `--thinking` | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `claude` | ✅ | `--` positional (`argv`) | Prompt prefix | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `opencode` | ✅ | `--prompt` (`argv`) | Prompt prefix | ✅ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `codex` | ✅ | `--` positional (`argv`) | — | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `gemini` | ✅ | `--prompt-interactive` (`argv`) | — | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `hermes` | ✅ | `--query-file` (mode-`0600` file, `query_file`) | `--reasoning` | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+| `kilo` | ✅ | `--` positional (`argv`) | Prompt prefix | ❌ | ✅ (`FakeCore` + fake exe) | ⏳ Pending (`route_verified=false`) |
+
+> **Prompt visibility & verification note**: In Core terminal metadata, `argv`-delivered prompts are visible in `terminal.list`/`terminal.get` `argv`, whereas `hermes` writes prompts to a private mode-`0600` file inside a mode-`0700` directory (`prompt_visibility="query_file"`). All 8 harnesses are verified against an isolated `FakeCore` Unix-socket server and fake executables; `route_verified` remains `false` until live-agent interactive verification is completed.
 
 ---
 

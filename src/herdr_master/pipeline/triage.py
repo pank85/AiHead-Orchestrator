@@ -97,7 +97,7 @@ class RoutingPlan(BaseModel):
     needs_user: bool = False
     question: Optional[str] = None
     rationale: str = ""
-    target_mode: Literal["herdr", "native"] = "herdr"
+    target_mode: Literal["herdr", "native", "core"] = "herdr"
     target_harness: Optional[str] = None
     worker_mode: Literal["balanced", "quality", "fast", "frugal"] = "balanced"
 
@@ -340,7 +340,7 @@ def _check_allowlist_and_route(
     raw_slug: str,
     *,
     role: str,
-    mode: Literal["herdr", "native"],
+    mode: Literal["herdr", "native", "core"],
     target_harness: Optional[str],
     agy_mode: str,
     available: Optional[AvailableModels],
@@ -394,6 +394,36 @@ def _check_allowlist_and_route(
                 return None
         return binding
 
+    if mode == "core":
+        try:
+            spec = get_harness(kind)
+        except CatalogError as err:
+            errors.append(f"{role}: {err}")
+            return None
+        if not spec.supports_core or spec.core is None:
+            errors.append(
+                f"{role}: harness '{kind}' is not supported in Core mode "
+                f"(supported: {', '.join(supported_harnesses(mode='core'))})."
+            )
+            return None
+        if available is not None and available.core is not None:
+            allow = enabled_model_ids(available, "core", kind)
+            allow_scope = "core"
+        else:
+            allow = enabled_model_ids(available, "herdr", kind)
+            allow_scope = "herdr"
+        if allow is not None and model not in allow:
+            errors.append(
+                f"{role}: model '{model}' is not in [models.available.{allow_scope}.{kind}]."
+            )
+            return None
+        try:
+            ensure_herdr_routable(kind, model, effort, role=role, require_effort=False)
+        except CatalogError as err:
+            errors.append(f"{role}: {err}")
+            return None
+        return binding
+
     # Herdr mode
     allow = enabled_model_ids(available, "herdr", kind)
     if allow is not None and model not in allow:
@@ -420,13 +450,8 @@ def validate_route(
     errors: List[str] = []
     advisories: List[str] = []
     backend_key = backend.strip().lower()
+    route_mode: Literal["herdr", "core"] = "core" if backend_key == "core" else "herdr"
     disabled_set = frozenset(str(h).strip().lower() for h in (disabled_harnesses or ()))
-
-    if backend_key == "core" and plan.workflow in ("ergo", "council", "herdr-master"):
-        errors.append(
-            f"Workflow '/{plan.workflow}' is not supported on Herdr Core (--backend core). "
-            "Use 'direct', '/orchestration' (if native subagents exist), or legacy Herdr."
-        )
 
     if plan.needs_user:
         if not (plan.question and plan.question.strip()):
@@ -448,7 +473,7 @@ def validate_route(
             _check_allowlist_and_route(
                 plan.direct_binding,
                 role="direct_binding",
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -459,7 +484,7 @@ def validate_route(
             _check_allowlist_and_route(
                 plan.direct_reviewer,
                 role="direct_reviewer",
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -497,6 +522,7 @@ def validate_route(
                         agy_mode=agy_mode,
                         available=available,
                         errors=errors,
+                        disabled_harnesses=disabled_set,
                     )
                     if role_name == "architect":
                         arch_binding = bound
@@ -512,7 +538,7 @@ def validate_route(
             bound = _check_allowlist_and_route(
                 raw_slug,
                 role=role_name,
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -527,7 +553,7 @@ def validate_route(
             _check_allowlist_and_route(
                 plan.coordinator,
                 role="coordinator",
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -544,7 +570,7 @@ def validate_route(
             _check_allowlist_and_route(
                 raw_slug,
                 role=role_name,
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -559,7 +585,7 @@ def validate_route(
                 bound = _check_allowlist_and_route(
                     m_slug,
                     role=f"council_member_{idx + 1}",
-                    mode="herdr",
+                    mode=route_mode,
                     target_harness=None,
                     agy_mode=agy_mode,
                     available=available,
@@ -579,7 +605,7 @@ def validate_route(
             _check_allowlist_and_route(
                 plan.coordinator,
                 role="coordinator",
-                mode="herdr",
+                mode=route_mode,
                 target_harness=None,
                 agy_mode=agy_mode,
                 available=available,
@@ -655,6 +681,7 @@ def build_router_prompt(
     from herdr_master.pipeline.squad import format_mode_tier_guidance
 
     profile = validate_routing_profile(routing_profile)
+    backend_key = backend.strip().lower()
     mode_guidance = format_mode_tier_guidance(profile)
     repair_block = ""
     if previous_errors:
@@ -663,6 +690,14 @@ def build_router_prompt(
             "\nPREVIOUS ROUTE VALIDATION FAILED — FIX EVERY ERROR BELOW:\n"
             f"{joined}\n"
         )
+    backend_constraints = (
+        f"- backend: {backend} (Herdr Core: direct, orchestration [native-capable host only], "
+        "ergo, council, and herdr-master are supported; use target_mode='core' for Core "
+        "workflows and target_mode='native' for orchestration)\n"
+        f"- Core-supported harnesses: {', '.join(supported_harnesses(mode='core'))}\n"
+        if backend_key == "core"
+        else f"- backend: {backend}\n"
+    )
 
     return (
         "You are Stage-2 Routing Decider for AiHead.\n"
@@ -671,7 +706,7 @@ def build_router_prompt(
         "Do NOT specify static worker lists for /ergo or /orchestration — the Architect picks "
         "per-task workers dynamically from Available models + ratings using `worker_mode`.\n\n"
         f"ACTIVE CONSTRAINTS:\n"
-        f"- backend: {backend} (if 'core', do NOT choose ergo/council/herdr-master)\n"
+        f"{backend_constraints}"
         f"- routing_profile: {profile}\n"
         f"- orchestration agy_mode: {agy_mode}\n"
         f"- native-capable harnesses for /orchestration: "
@@ -698,7 +733,7 @@ def build_router_prompt(
         '  "needs_user": <bool>,\n'
         '  "question": "<string or null>",\n'
         '  "rationale": "<concise plain-language rationale>",\n'
-        '  "target_mode": "herdr" | "native",\n'
+        '  "target_mode": "herdr" | "native" | "core",\n'
         '  "target_harness": "<native harness for orchestration, else null>",\n'
         '  "worker_mode": "balanced" | "quality" | "fast" | "frugal",\n'
         '  "coordinator": "<harness:model[:effort] or null>",\n'
@@ -765,17 +800,29 @@ def _rated_models_map(
     available: Optional[AvailableModels],
     ratings: Optional[ModelRatingsMap],
     catalog: ModelCatalog,
+    *,
+    backend: str = "herdr",
 ) -> Dict[str, List[str]]:
     models_by_harness: Dict[str, List[str]] = {}
-    for mode in ("herdr", "native"):
+    backend_key = backend.strip().lower()
+    modes: Tuple[str, ...] = ("core", "native") if backend_key == "core" else ("herdr", "native")
+    for mode in modes:
         for harness in supported_harnesses(mode=mode):
-            allow = enabled_model_ids(available, mode, harness)
+            if mode == "core":
+                if available is not None and available.core is not None:
+                    allow = enabled_model_ids(available, "core", harness)
+                else:
+                    allow = enabled_model_ids(available, "herdr", harness)
+                catalog_mode = "herdr"
+            else:
+                allow = enabled_model_ids(available, mode, harness)
+                catalog_mode = mode
             ids = (
                 list(allow)
                 if allow is not None
                 else (
                     list((ratings or {}).get(harness, {}).keys())
-                    or [str(opt.value) for opt in catalog.models(harness, mode=mode)[:5]]
+                    or [str(opt.value) for opt in catalog.models(harness, mode=catalog_mode)[:5]]
                 )
             )
             bucket = models_by_harness.setdefault(harness, [])
@@ -858,7 +905,9 @@ def run_triage(
         )
 
     # Stage 2: Strong Routing Decider + Deterministic Validation Gate (max 1 bounded retry)
-    models_map = _rated_models_map(effective.available, effective.ratings, catalog)
+    models_map = _rated_models_map(
+        effective.available, effective.ratings, catalog, backend=backend
+    )
     rated_table = format_rated_models_table(models_map, effective.ratings)
 
     prev_errors: Optional[List[str]] = None

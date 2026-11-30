@@ -73,9 +73,14 @@ packages = ["src/herdr_master"]
 [tool.hatch.build.targets.wheel.force-include]
 "skills/aihead/SKILL.md" = "herdr_master/_skills/aihead/SKILL.md"
 "skills/council/SKILL.md" = "herdr_master/_skills/council/SKILL.md"
+"skills/council/backends/core.md" = "herdr_master/_skills/council/backends/core.md"
 "skills/ergo/SKILL.md" = "herdr_master/_skills/ergo/SKILL.md"
+"skills/ergo/backends/core.md" = "herdr_master/_skills/ergo/backends/core.md"
+"scripts/herdr-ask.sh" = "herdr_master/_scripts/herdr-ask.sh"
 "skills/herdr-master/SKILL.md" = "herdr_master/_skills/herdr-master/SKILL.md"
+"skills/herdr-master/backends/core.md" = "herdr_master/_skills/herdr-master/backends/core.md"
 "skills/orchestration/SKILL.md" = "herdr_master/_skills/orchestration/SKILL.md"
+"skills/orchestration/backends/core.md" = "herdr_master/_skills/orchestration/backends/core.md"
 "skills/orchestration/harnesses/agy.md" = "herdr_master/_skills/orchestration/harnesses/agy.md"
 
 [tool.ruff]

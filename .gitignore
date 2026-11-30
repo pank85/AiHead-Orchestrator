@@ -41,3 +41,7 @@ venv.bak/
 .idea/
 *.swp
 *.swo
+
+# local Ergo/core run artifacts
+.ergo/
+.archive/

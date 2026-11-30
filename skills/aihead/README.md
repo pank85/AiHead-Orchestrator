@@ -142,36 +142,41 @@ Whenever a child pipeline submits a plan (from an Architect in `/ergo`, `/orches
 
 ---
 
-## 6. Interactive Update Tabs vs. Question Tabs
+## 6. User Tabs: Questions, Plans, and Completed-Work Summaries Only
 
-All user-facing communication opens in **AiHead's coordinator workspace** (`$HERDR_WORKSPACE_ID`), never in a background job workspace:
+User-facing tabs open in **AiHead's coordinator workspace** (`$HERDR_WORKSPACE_ID`), never in a background job workspace, and **ONLY** for three things: blocking **Questions (`Q:`)**, **Plans (`Plan:`)**, and **Completed-Work Summaries (`Update:`)**. Intermediate progress and minor status updates (e.g., job dispatched, Scout/Architect/Coders/Reviewer started, review iterations, or routine choices) stay concise in the main chat and **never** open a new tab.
 
 ```
 +─────────────────────────────────────────────────────────────────────────────+
 | AiHead Coordinator Workspace ($HERDR_WORKSPACE_ID)                          |
 |                                                                             |
-| [Tab 1: ai-head] (Main Director Chat)                                      |
+| [Tab 1: ai-head] (Main Director Chat — progress & status stay here)        |
 |                                                                             |
 | [Tab 2: Q: <short>] (Question Tab)                                          |
-|   - Dedicated coding agent of same harness                                  |
-|   - Poses blocking question with context file                               |
+|   - Poses blocking question / decision / escalation with context file       |
 |   - Auto-closed immediately when user answers                               |
 |                                                                             |
-| [Tab 3: Update: <short>] (Interactive Update Tab)                           |
-|   - Dedicated coding agent of same harness with --focus                     |
+| [Tab 3: Plan: <short>] (Plan Tab)                                           |
+|   - Presents plain-language plan for inspection (non-blocking if approved)  |
+|   - Stays OPEN for user acknowledgement, questions, or follow-ups           |
+|                                                                             |
+| [Tab 4: Update: <short>] (Completed-Work Summary Tab)                       |
 |   - Presents completed job summary, squash SHA, verification                |
 |   - Stays OPEN for user acknowledgement, questions, or follow-ups           |
 +─────────────────────────────────────────────────────────────────────────────+
 ```
 
 ### Question Tabs (`Q: <short>`)
-- Opened with `--focus` when human input is strictly required (unresolvable business ambiguity, destructive operations).
-- Uses a dedicated CLI coding agent of the same harness as the coordinator.
-- Writes the question prompt to a file (never bare CLI args).
+- Opened with `--focus` when human input is strictly required (unresolvable ambiguity, architectural escalations needing a decision, destructive operations).
+- Writes the question prompt to a file (never bare CLI args) and displays it via `scripts/herdr-ask.sh`.
 - **Lifecycle**: Waits for user input. When answered, forwards response to the waiting job pane and **closes immediately** (`herdr tab close <tab-id>`).
 
-### Interactive Update Tabs (`Update: <short>`)
-- Opened with `--focus` when a delegated job finishes, providing a plain-language briefing, commit SHA, and verification proof.
+### Plan Tabs (`Plan: <short>`)
+- Opened with `--focus` to present a plan in plain language (including auto-approved plans).
+- **Interactive Lifecycle**: Non-blocking when auto-approved; stays open for user review, acknowledgement (`ok`/`thanks` closes it), or follow-up adjustments.
+
+### Completed-Work Summary Tabs (`Update: <short>`)
+- Opened with `--focus` **only** when a delegated job finishes, providing a plain-language summary, commit SHA, and verification proof (never for intermediate stage progress like "coders started").
 - **Interactive Lifecycle**: Stays **open** waiting for the user to see it, close it themselves, or reply:
   - If the user sends a pure acknowledgement (e.g., `"ok"`, `"thanks"`), the coordinator closes the tab (`herdr tab close <tab-id>`).
   - If the user provides follow-up tasks or questions, the coordinator acts on them and keeps the session active.

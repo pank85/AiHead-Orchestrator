@@ -1,0 +1,628 @@
+import os
+import pty
+import select
+import subprocess
+import termios
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from herdr_master.cli.main import aihead_app
+from herdr_master.core import skill_resources
+
+
+def test_preflight_rejects_missing_core_context_without_writes(monkeypatch, tmp_path):
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    squad = tmp_path / "squad.toml"
+    squad.write_text("")
+    result = CliRunner().invoke(
+        aihead_app, ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad)]
+    )
+    assert result.exit_code != 0
+    assert "HC_TERMINAL_ID" in result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["squad.toml"]
+
+
+def test_preflight_fails_closed_if_pinned_endpoint_unavailable(monkeypatch, tmp_path):
+    monkeypatch.setenv("HC_TERMINAL_ID", "core1:1")
+    monkeypatch.setenv("HC_SESSION", "test")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    squad = tmp_path / "squad.toml"
+    squad.write_text("")
+    result = CliRunner().invoke(
+        aihead_app, ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad)]
+    )
+    assert result.exit_code != 0
+    assert "socket" in result.output.lower()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["squad.toml"]
+
+
+def test_preflight_uses_pinned_socket_without_launch(monkeypatch, tmp_path):
+    from herdr_master.herdr import core_client
+
+    events = []
+
+    class Connection:
+        async def call(self, method, params=None):
+            events.append(method)
+            return {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    async def connect(path, *, timeout):
+        events.append(str(path))
+        return Connection()
+
+    monkeypatch.setattr(core_client, "open_pinned_core", connect)
+    monkeypatch.setenv("HC_TERMINAL_ID", "core1:1")
+    monkeypatch.setenv("HC_SESSION", "test")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    squad = tmp_path / "squad.toml"
+    squad.write_text("")
+    result = CliRunner().invoke(
+        aihead_app, ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad)]
+    )
+    assert result.exit_code != 0
+    assert events == [str(tmp_path / "herdr-core/test.sock"), "hello"]
+
+
+def test_status_rejects_replaced_parent_before_reading_attempts(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from herdr_master.pipeline import core_run_state, ergo_core_transport
+
+    state = SimpleNamespace(binding=SimpleNamespace(
+        endpoint={"socket_path": "/tmp/core.sock", "dev": 1, "ino": 2},
+        rpc={"generation": 1, "version": "1", "core_id": "a", "core_name": "a",
+             "methods": [], "framed": False},
+        parent="core:1", parent_generation="1", run_id="a" * 32,
+    ))
+    state.attempts = lambda: pytest.fail("unverified parent read attempts")
+    monkeypatch.setattr(core_run_state.CoreRunState, "load_for_coordinator", lambda path: state)
+
+    async def replaced(self, rpc, address):
+        return SimpleNamespace(state="live", created_ms=2)
+
+    monkeypatch.setattr(ergo_core_transport.CoreErgoAdapter, "get_terminal", replaced)
+    result = CliRunner().invoke(aihead_app, ["core", "ergo", "status", "--run-dir", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "parent" in result.output.lower()
+
+
+def test_reconcile_adopts_only_unique_child_and_never_discloses_launch_token(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.pipeline.core_run_state import CoreRunBinding, CoreRunState
+    from herdr_master.pipeline.ergo_core_transport import (
+        CoreErgoAdapter,
+        CoreTerminalIdentity,
+        CoreTerminalLabels,
+    )
+
+    tmp_path.chmod(0o700)
+    binding = CoreRunBinding(
+        "a" * 32, {"socket_path": "/tmp/core.sock", "dev": 1, "ino": 2},
+        "parent", "1", "/work", "branch",
+        {"generation": 1, "version": "1", "core_id": "core", "core_name": "core",
+         "methods": [], "framed": False},
+    )
+    state = CoreRunState.create(tmp_path, binding)
+    attempt = state.reserve("scout", "task", 1)
+    parent = CoreTerminalIdentity(
+        "parent", 1, None, (), "/work", "shell", "live", CoreTerminalLabels(())
+    )
+    child = CoreTerminalIdentity(
+        "child", 2, "parent", (), "/work", "worker", "live",
+        CoreTerminalLabels(tuple(sorted(state.labels(attempt).items()))),
+    )
+
+    async def get_terminal(self, rpc, address):
+        return parent if address == "parent" else child
+
+    async def list_terminals(self, rpc):
+        return (child,)
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    monkeypatch.setattr(CoreErgoAdapter, "get_terminal", get_terminal)
+    monkeypatch.setattr(CoreErgoAdapter, "list_terminals", list_terminals)
+    result = CliRunner().invoke(
+        aihead_app, ["core", "ergo", "reconcile", "--run-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["adopted"][0]["address"] == "child"
+    assert attempt.launch_token not in result.output
+    assert state.attempts()[0].state == "awaiting_start"
+
+
+def test_instructions_returns_packaged_core_overlay(monkeypatch):
+    monkeypatch.setattr(
+        skill_resources, "load_ergo_core_overlay", lambda: "core overlay contents", raising=False
+    )
+    result = CliRunner().invoke(aihead_app, ["core", "ergo", "instructions"])
+    assert result.exit_code == 0
+    assert "core overlay contents" in result.stdout
+
+
+def test_instructions_fails_closed_when_overlay_missing(monkeypatch):
+    def missing():
+        raise FileNotFoundError("missing Core overlay")
+
+    monkeypatch.setattr(skill_resources, "load_ergo_core_overlay", missing, raising=False)
+    result = CliRunner().invoke(aihead_app, ["core", "ergo", "instructions"])
+    assert result.exit_code != 0
+    assert "missing Core overlay" in result.output
+
+
+def test_core_inspection_does_not_render_terminal_control_bytes(tmp_path):
+    message = tmp_path / "plan.md"
+    message.write_bytes(b"Plan\x1b]0;injected\x07\n")
+    stub = tmp_path / "hc"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    script = Path(__file__).resolve().parents[1] / "scripts/herdr-ask.sh"
+    result = subprocess.run(
+        ["bash", str(script), "--file", str(message), "--to", "terminal", "--tag", "tag",
+         "--backend", "core", "--answer", "ack"],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+    )
+    assert result.returncode == 0
+    assert b"\x1b]0;injected\x07" not in result.stdout
+    assert b"Plan" in result.stdout
+
+
+@pytest.mark.skip(reason="Separate Greek input investigation; implementation not in Core CLI scope")
+@pytest.mark.parametrize("backend,command,arg", [("herdr", "herdr", "6"), ("core", "hc", "3")])
+def test_greek_input_erase_preserves_utf8_on_terminal(tmp_path, backend, command, arg):
+    message = tmp_path / "message.md"
+    message.write_text("message")
+    result_file = tmp_path / "payload"
+    stub = tmp_path / command
+    stub.write_text(f'#!/bin/sh\nprintf %s "${arg}" > "$RESULT_FILE"\n')
+    stub.chmod(0o755)
+    master, slave = pty.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[0] &= ~0x4000  # Linux IUTF8: reproduce a terminal without UTF-8 erase.
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    script = Path(__file__).resolve().parents[1] / "scripts/herdr-ask.sh"
+    proc = subprocess.Popen(
+        ["bash", str(script), "--file", str(message), "--to", "terminal", "--tag", "tag",
+         "--backend", backend],
+        stdin=slave, stdout=subprocess.DEVNULL, stderr=slave,
+        env={**os.environ, "LC_ALL": "C", "PATH": f"{tmp_path}:{os.environ['PATH']}",
+             "RESULT_FILE": str(result_file)},
+    )
+    try:
+        assert select.select([master], [], [], 5)[0]
+        os.read(master, 4096)
+        os.write(master, "αβ".encode() + b"\x7f\n")
+        assert proc.wait(timeout=5) == 0
+        assert result_file.read_bytes().decode("utf-8") == "tag: α"
+        assert not termios.tcgetattr(slave)[0] & 0x4000
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def test_cleanup_delegates_to_owned_state(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.pipeline.core_run_state import CoreRunBinding, CoreRunState
+
+    tmp_path.chmod(0o700)
+    binding = CoreRunBinding(
+        "a" * 32, {"socket_path": "/tmp/core.sock", "dev": 1, "ino": 2},
+        "parent", "1", "/work", "branch",
+        {"generation": 1, "version": "1", "core_id": "core", "core_name": "core",
+         "methods": [], "framed": False},
+    )
+    CoreRunState.create(tmp_path, binding)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+
+    async def cleanup(self, adapter, rpc):
+        assert self.binding == binding
+        return ["child"]
+
+    monkeypatch.setattr(CoreRunState, "cleanup_owned", cleanup)
+    result = CliRunner().invoke(
+        aihead_app, ["core", "ergo", "cleanup", "--run-dir", str(tmp_path)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "run_id": binding.run_id,
+        "cleaned": ["child"],
+        "abandoned": [],
+    }
+
+
+HELLO = {
+    "generation": 1,
+    "version": "1",
+    "core": {"id": "core", "name": "core"},
+    "methods": [
+        "hello", "terminal.run", "terminal.get", "terminal.send",
+        "terminal.wait", "terminal.read", "terminal.list", "terminal.kill",
+    ],
+    "features": [],
+    "framed": False,
+}
+SQUAD = {
+    "schema_version": 1,
+    "mode": "herdr",
+    "native_harness": None,
+    "worker_mode": "balanced",
+    "sources": {},
+    "advisories": [],
+    "squad": {
+        "scout": {"kind": "pi", "model": "m", "effort": None, "label": None,
+                  "description": None, "enabled": True, "order": 1},
+        "architect": {"kind": "pi", "model": "m", "effort": None, "label": None,
+                      "description": None, "enabled": True, "order": 2},
+        "reviewer": {"kind": "pi", "model": "m", "effort": None, "label": None,
+                     "description": None, "enabled": True, "order": 3},
+        "worker_pool": [],
+    },
+    "roles": {},
+    "workers": [],
+    "allowed_coder_models": "",
+}
+
+
+def _terminal(address, created_ms, parent, *, state="live", labels=None, argv=None, cwd="/work"):
+    return {
+        "address": address,
+        "created_ms": created_ms,
+        "parent": parent,
+        "argv": list(argv or ()),
+        "cwd": cwd,
+        "identity": "agent",
+        "state": state,
+        "labels": dict(labels or {}),
+    }
+
+
+def _binding(tmp_path, **overrides):
+    from herdr_master.pipeline.core_run_state import CoreRunBinding
+
+    data = {
+        "run_id": "a" * 32,
+        "endpoint": {"socket_path": "/tmp/core.sock", "dev": 1, "ino": 2},
+        "parent": "parent",
+        "parent_generation": "1",
+        "worktree": "/work",
+        "branch": "branch",
+        "rpc": {"generation": 1, "version": "1", "core_id": "core", "core_name": "core",
+                "methods": [], "framed": False},
+        "squad": SQUAD,
+        "phase_recipes": {"phases": ["scout", "architect", "reviewer"]},
+    }
+    data.update(overrides)
+    return CoreRunBinding(
+        data["run_id"], data["endpoint"], data["parent"], data["parent_generation"],
+        data["worktree"], data["branch"], data["rpc"], data["squad"],
+        data["phase_recipes"], data.get("project"), data.get("brief_paths"),
+        data.get("report_paths"),
+    )
+
+
+def _create_run(tmp_path, **overrides):
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    tmp_path.chmod(0o700)
+    return CoreRunState.create(tmp_path, _binding(tmp_path, **overrides))
+
+
+class _Conn:
+    """Minimal pinned connection double: records calls and replays canned results."""
+
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    async def call(self, method, params=None):
+        self.calls.append((method, params))
+        result = self.results[method]
+        return result(params) if callable(result) else result
+
+    async def aclose(self):
+        pass
+
+
+def test_preflight_reports_binding_and_launch_separately_without_writes(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.core import skill_resources
+    from herdr_master.herdr import core_client
+    from herdr_master.pipeline import squad as squad_module
+    from herdr_master.pipeline import worker_dispatch
+
+    script = tmp_path / "herdr-ask.sh"
+    script.write_text("#!/bin/sh\n")
+    conn = _Conn({
+        "hello": HELLO,
+        "terminal.get": _terminal("parent", 1, None),
+    })
+
+    async def connect(path, *, timeout):
+        conn.calls.append(("connect", str(path)))
+        return conn
+
+    class Resolved:
+        def to_dict(self):
+            return SQUAD
+
+    monkeypatch.setattr(core_client, "open_pinned_core", connect)
+    monkeypatch.setattr(core_client, "resolve_session_socket", lambda: tmp_path / "core.sock")
+    monkeypatch.setattr(squad_module, "resolve_squad", lambda *a, **k: Resolved())
+    monkeypatch.setattr(worker_dispatch, "resolve_core_executable", lambda kind: "/bin/bash")
+    monkeypatch.setattr(
+        worker_dispatch, "core_launch_fingerprint", lambda *a: "f" * 64
+    )
+    monkeypatch.setattr(skill_resources, "get_herdr_ask_script", lambda: script)
+    monkeypatch.setattr(ergo_core.shutil, "which", lambda name: "/bin/hc")
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+
+    squad_file = tmp_path / "squad.toml"
+    squad_file.write_text("")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["parent"] == {"address": "parent", "generation": "1"}
+    assert report["binding"]["scout"]["kind"] == "pi"
+    assert report["launch"]["scout"] == {
+        "executable": "/bin/bash", "model": "m", "effort": None, "fingerprint": "f" * 64,
+    }
+    assert report["helpers"]["ask_script"] == str(script)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["herdr-ask.sh", "squad.toml"]
+
+
+def test_init_persists_frozen_binding_and_refuses_non_git_worktree(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.herdr import core_client
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    report = {
+        "status": "ok",
+        "endpoint": {"socket_path": "/tmp/core.sock", "identity": "core", "generation": 1,
+                     "version": "1", "methods": ["hello"]},
+        "parent": {"address": "parent", "generation": "1"},
+        "squad_snapshot": SQUAD,
+    }
+
+    async def preflight(project, squad):
+        return report
+
+    monkeypatch.setattr(ergo_core, "_preflight", preflight)
+    monkeypatch.setattr(
+        core_client, "pin_endpoint", lambda path: core_client.CoreEndpoint(path, 1, 2)
+    )
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    run_dir = tmp_path / "run"
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+
+    def no_git(*args, **kwargs):
+        raise OSError("not a repository")
+
+    monkeypatch.setattr(ergo_core.subprocess, "run", no_git)
+    refused = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "init", "--run-dir", str(run_dir), "--worktree", str(worktree),
+         "--squad", str(tmp_path / "squad.toml")],
+    )
+    assert refused.exit_code != 0
+    assert not (run_dir / "core-run.json").exists()
+
+    monkeypatch.setattr(
+        ergo_core.subprocess, "run",
+        lambda *a, **k: type("Done", (), {"stdout": "ergo/core-support\n"})(),
+    )
+    created = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "init", "--run-dir", str(run_dir), "--worktree", str(worktree),
+         "--squad", str(tmp_path / "squad.toml")],
+    )
+    assert created.exit_code == 0, created.output
+    receipt = json.loads(created.stdout)
+    assert receipt["branch"] == "ergo/core-support"
+    assert receipt["phases"] == ["scout", "architect", "reviewer"]
+    stored = CoreRunState.load(run_dir, run_id=receipt["run_id"], parent="parent")
+    assert stored.binding.squad == SQUAD
+    assert stored.binding.worktree == str(worktree)
+
+
+def test_spawn_requires_watcher_ready_and_phase_prerequisites(monkeypatch, tmp_path):
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    state = _create_run(tmp_path)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    brief = tmp_path / "briefs" / "scout-1.md"
+    brief.parent.mkdir(mode=0o700)
+    brief.write_text("scout brief")
+
+    blocked = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "spawn", "--run-dir", str(tmp_path), "--role", "scout",
+         "--brief", str(brief), "--attempt", "1"],
+    )
+    assert blocked.exit_code != 0
+    assert "watcher" in blocked.output.lower()
+    assert state.attempts() == []
+
+    monkeypatch.setattr(CoreRunState, "watcher_ready", lambda self: True)
+    early = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "spawn", "--run-dir", str(tmp_path), "--role", "architect",
+         "--brief", str(brief), "--attempt", "1"],
+    )
+    assert early.exit_code != 0
+    assert "phase prerequisites" in early.output.lower()
+    assert state.attempts() == []
+
+
+def test_spawn_rejects_brief_outside_run_and_unknown_role(monkeypatch, tmp_path):
+    _create_run(tmp_path)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    outside = tmp_path / "brief.md"
+    outside.write_text("x")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "spawn", "--run-dir", str(tmp_path), "--role", "scout",
+         "--brief", str(outside), "--attempt", "1"],
+    )
+    assert result.exit_code != 0
+    bad_role = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "spawn", "--run-dir", str(tmp_path), "--role", "coder",
+         "--brief", str(outside), "--attempt", "1"],
+    )
+    assert bad_role.exit_code != 0
+    assert "role" in bad_role.output.lower()
+
+
+def test_inspect_starts_one_display_only_terminal_with_fixed_argv(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.herdr import core_client
+
+    _create_run(tmp_path)
+    plan = tmp_path / "plan.md"
+    plan.write_text("# plan\n")
+
+    captured = {}
+    conn = _Conn({
+        "hello": HELLO,
+        "terminal.get": _terminal("parent", 1, None),
+        "terminal.run": lambda params: captured.setdefault(
+            "params", params
+        ) and None or _terminal("child", 2, "parent", state="live"),
+    })
+
+    async def open_endpoint(endpoint, *, timeout):
+        return conn
+
+    monkeypatch.setattr(core_client, "open_pinned_endpoint", open_endpoint)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "inspect", "--run-dir", str(tmp_path), "--type", "Plan",
+         "--file", str(plan)],
+    )
+
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.stdout)
+    params = captured["params"]
+    assert params["argv"][1] == "--file" and params["argv"][2] == str(plan)
+    assert "--answer" not in params["argv"]
+    assert "--backend" in params["argv"] and "core" in params["argv"]
+    assert params["parent"] == "parent"
+    assert params["labels"]["herdr.task"] == receipt["request_id"]
+    assert len([c for c in conn.calls if c[0] == "terminal.run"]) == 1
+
+
+def test_inspect_rejects_paths_outside_the_run(monkeypatch, tmp_path):
+    _create_run(tmp_path)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    outside = tmp_path.parent / "outside.md"
+    outside.write_text("# x")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "inspect", "--run-dir", str(tmp_path), "--file", str(outside)],
+    )
+    assert result.exit_code != 0
+
+
+def test_notify_rejects_a_terminal_that_does_not_own_the_attempt(monkeypatch, tmp_path):
+    state = _create_run(tmp_path)
+    state.reserve("scout", "scout", 1)
+    monkeypatch.setenv("HC_TERMINAL_ID", "impostor")
+    artifact = tmp_path / "report.md"
+    artifact.write_text("# report")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "notify", "--run-dir", str(tmp_path), "--run-id", "a" * 32,
+         "--parent", "parent", "--role", "scout", "--task", "scout", "--attempt", "1",
+         "--artifact", str(artifact)],
+    )
+    assert result.exit_code != 0
+    assert "owning attempt" in result.output.lower()
+
+
+def _attempt_record(role, state, digest=None, address="child"):
+    from herdr_master.pipeline.core_run_state import CoreAttempt
+
+    return CoreAttempt(role, role, 1, "t" * 64, None, address, "2", state, digest)
+
+
+def test_accept_report_accepts_owned_report_and_refuses_replay(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    state = _create_run(tmp_path)
+    state.reserve("scout", "scout", 1)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-scout-1.md").write_text("# scout findings\n")
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    monkeypatch.setattr(
+        CoreRunState, "attempts", lambda self: [_attempt_record("scout", "prompt_accepted")]
+    )
+
+    first = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1"],
+    )
+    assert first.exit_code == 0, first.output
+    assert json.loads(first.stdout)["verdict"] == "accepted"
+
+    monkeypatch.setattr(
+        CoreRunState,
+        "attempts",
+        lambda self: [_attempt_record("scout", "reported", "d" * 64)],
+    )
+    replay = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1"],
+    )
+    assert replay.exit_code != 0
+    assert "already reported" in replay.output.lower()
+
+
+def test_accept_report_requires_an_explicit_reviewer_verdict(monkeypatch, tmp_path):
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    state = _create_run(tmp_path)
+    state.reserve("reviewer", "reviewer", 1)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "reviewer-reviewer-1.md").write_text("looks fine to me\n")
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    monkeypatch.setattr(
+        CoreRunState, "attempts", lambda self: [_attempt_record("reviewer", "prompt_accepted")]
+    )
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "reviewer",
+         "--task", "reviewer", "--attempt", "1"],
+    )
+    assert result.exit_code != 0
+    assert "APPROVED" in result.output

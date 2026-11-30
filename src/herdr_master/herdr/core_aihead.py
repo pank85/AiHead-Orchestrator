@@ -1,17 +1,28 @@
 """Experimental, explicitly selected Core-hosted AiHead lifecycle.
 
-Pi receives the initial prompt as an argument, which Core exposes in terminal
-metadata. A successful spawn does not establish that Pi processed the prompt.
+Harnesses receive the initial prompt via argv or a private mode-0600 query file
+(for query_file harnesses such as Hermes). Core exposes terminal argv in
+metadata. A successful spawn does not establish that the harness processed the
+prompt.
 """
 
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
 from shutil import which
+import uuid
 
-from herdr_master.core.catalog import build_agent_args, supported_harnesses
+from herdr_master.core.catalog import (
+    CatalogError,
+    build_core_argv,
+    effective_launch_model,
+    get_harness,
+    supported_harnesses,
+)
 from herdr_master.core.config import load_project_config
 from herdr_master.herdr import core_client
+from herdr_master.herdr.core_delegation import core_allowlist_for_harness
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
 
 
@@ -27,16 +38,55 @@ class CoreAiHeadResult:
     prompt_status: str
 
 
+def write_private_core_query_file(
+    prompt: str,
+    *,
+    prefix: str = "core-query",
+    query_dir: str | Path | None = None,
+) -> Path:
+    """Write a prompt to a mode-0600 file inside a mode-0700 state directory."""
+    target_dir = (
+        Path(query_dir).expanduser().resolve()
+        if query_dir is not None
+        else (Path.home() / ".local" / "state" / "herdr-master" / "core-queries")
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    if target_dir.is_symlink():
+        raise CoreAiHeadError(f"refusing to write Core query file into symlink dir: {target_dir}")
+    safe_prefix = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in prefix)
+    filename = f"{safe_prefix}-{uuid.uuid4().hex}.md"
+    query_path = target_dir / filename
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(query_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(prompt)
+    except Exception:
+        try:
+            query_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return query_path
+
+
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
-    executable="hc", timeout=5.0,
+    executable="hc", timeout=5.0, query_dir=None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
-    ``argv_unconfirmed`` means the prompt was passed to Pi, not that it was
-    delivered or processed. Reuse never sends an additional message.
+    ``argv_unconfirmed`` / ``query_file_unconfirmed`` means the prompt was
+    passed to the harness, not that it was delivered or processed. Reuse never
+    sends an additional message. Ordinary Core launches always omit
+    permission-bypass flags.
     """
+    del dangerously_skip_permissions  # Ordinary Core launches never emit bypass flags.
     if backend != "core":
         raise CoreAiHeadError("Core lifecycle requires backend='core'")
     project = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -47,10 +97,12 @@ async def ensure_core_aihead(
     binding = head.binding
     kind = getattr(kind, "value", kind) or binding.kind.value
     model = model if model is not None else binding.model
-    effort = effort if effort is not None else binding.effort
-    effort = getattr(effort, "value", effort)
-    skip = (head.dangerously_skip_permissions if dangerously_skip_permissions is None
-            else dangerously_skip_permissions)
+    if effort is not None:
+        effort = getattr(effort, "value", effort)
+    elif kind == binding.kind.value and model == binding.model:
+        effort = getattr(binding.effort, "value", binding.effort)
+    else:
+        effort = None
     digest = sha256(str(project).encode("utf-8")).hexdigest()
     name = f"aihead-{digest[:24]}"
     labels = {"aihead.role": "head", "aihead.project": digest}
@@ -84,22 +136,78 @@ async def ensure_core_aihead(
         state = "spawn_pending" if matches[0].get("reason") == "spawn_pending" else "live"
         return CoreAiHeadResult(address, False, state, "not_sent")
 
-    # Only Pi's Core prompt and effort delivery have been verified.
-    if kind != "pi" or kind not in supported_harnesses(mode="core"):
+    try:
+        spec = get_harness(kind)
+    except CatalogError as exc:
+        raise CoreAiHeadError(f"unsupported Core harness: {kind}: {exc}") from exc
+    if (
+        not spec.supports_core
+        or spec.core is None
+        or not spec.core.head_supported
+        or spec.kind not in supported_harnesses(mode="core")
+    ):
         raise CoreAiHeadError(
-            f"unsupported Core harness: {kind}; only pi is verified for Core launch"
+            f"unsupported Core head harness: {spec.kind}"
         )
-    exe = which(kind)
+    if config.models.harnesses.get(spec.kind) is False:
+        raise CoreAiHeadError(f"harness '{spec.kind}' is disabled in project config")
+    # Same Core allowlist policy as worker delegation: an explicit empty list denies all.
+    # The allowlist is checked against the model the argv builder will actually launch:
+    # effort can turn a base slug into a different variant.
+    allowed = core_allowlist_for_harness(config.models.available, spec.kind)
+    effective_model = None
+    if model is not None:
+        try:
+            effective_model = effective_launch_model(spec.kind, model, effort)
+        except CatalogError as exc:
+            raise CoreAiHeadError(f"invalid Core AiHead model '{model}': {exc}") from exc
+    if allowed is not None:
+        if effective_model is None:
+            raise CoreAiHeadError(
+                f"cannot resolve a model to check against the Core allowlist for "
+                f"harness '{spec.kind}'"
+            )
+        if effective_model not in allowed:
+            raise CoreAiHeadError(
+                f"model '{effective_model}' is not permitted by the Core allowlist for "
+                f"harness '{spec.kind}'"
+            )
+    exe = which(spec.kind)
     if not exe:
-        raise CoreAiHeadError(f"{kind} executable not found")
-    argv = [str(Path(exe).resolve()), *build_agent_args(kind, model, effort, skip_permissions=skip)]
+        raise CoreAiHeadError(f"{spec.kind} executable not found")
     prompt = build_core_aihead_prompt(
         head_config=head, initial_task=task, origin_cwd=str(project),
         automode=head.automode if automode is None else automode,
         available=config.models.available,
     )
-    # Keep the prompt from being parsed as an option.
-    argv.extend(["--", prompt])
+    resolved_exe = str(Path(exe).resolve())
+    try:
+        if spec.core.prompt_delivery == "query_file":
+            query_path = write_private_core_query_file(
+                prompt, prefix=f"aihead-{spec.kind}", query_dir=query_dir
+            )
+            argv = build_core_argv(
+                spec.kind,
+                effective_model if effective_model is not None else model,
+                effort,
+                executable=resolved_exe,
+                query_path=str(query_path),
+                skip_permissions=False,
+            )
+            prompt_status = "query_file_unconfirmed"
+        else:
+            argv = build_core_argv(
+                spec.kind,
+                effective_model if effective_model is not None else model,
+                effort,
+                executable=resolved_exe,
+                prompt_text=prompt,
+                skip_permissions=False,
+            )
+            prompt_status = "argv_unconfirmed"
+    except CatalogError as exc:
+        raise CoreAiHeadError(f"invalid Core AiHead launch arguments: {exc}") from exc
+
     try:
         result = await core_client.request(
             "terminal.run", {"argv": argv, "cwd": str(project), "name": name,
@@ -119,4 +227,4 @@ async def ensure_core_aihead(
     state = result.get("state")
     if state not in ("live", "finished"):
         raise CoreAiHeadError(f"Core start state unknown for {address}; inspect before retrying")
-    return CoreAiHeadResult(address, True, state, "argv_unconfirmed")
+    return CoreAiHeadResult(address, True, state, prompt_status)

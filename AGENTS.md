@@ -9,6 +9,7 @@ Paths below are relative to the repository root. Read the always-read instructio
 ## Topic instructions
 
 - [Skill authoring and per-harness composition](.ai/instructions/skill-authoring.md) — how to structure `skills/<name>/SKILL.md` and merge-friendly `harnesses/<harness>.md` overlays.
+- [Proposal output contract](.ai/proposal-contract.md) — the `aihead catalog proposal --json` payload: fields, `source` vocabulary, deviation reasons, and the advisory (not enforced) rule.
 
 ## Todos
 

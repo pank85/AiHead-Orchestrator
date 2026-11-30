@@ -88,6 +88,36 @@ def load_skill_body(name: str) -> str:
     return strip_yaml_front_matter(get_skill_source(name).read_text(encoding="utf-8"))
 
 
+def load_core_backend_overlay(skill_name: str) -> str:
+    """Load the Core-specific backend overlay for a canonical skill."""
+    skill = _validate_skill_name(skill_name)
+    skills_root = _skills_root()
+    path = skills_root / skill / "backends" / "core.md"
+    if not path.is_file():
+        raise SkillResourceError(
+            f"Core backend instructions for '{skill}' are missing at {path}."
+        )
+    return path.read_text(encoding="utf-8")
+
+
+def load_ergo_core_overlay() -> str:
+    """Load the Core-specific Ergo instructions from source or wheel resources."""
+    return load_core_backend_overlay("ergo")
+
+
+def get_herdr_ask_script() -> Path:
+    """Return the packaged inspection helper, preferring the source checkout."""
+    package_dir = package_root()
+    if package_dir.parent.name == "src":
+        source_script = package_dir.parent.parent / "scripts" / "herdr-ask.sh"
+        if source_script.is_file():
+            return source_script.resolve()
+    bundled_script = package_dir / "_scripts" / "herdr-ask.sh"
+    if bundled_script.is_file():
+        return bundled_script.resolve()
+    raise SkillResourceError(f"Packaged inspection helper is missing at {bundled_script}.")
+
+
 def get_harness_overlay(name: str, harness: str) -> Path | None:
     """Return the optional per-harness overlay markdown for a canonical skill."""
     skill = _validate_skill_name(name)
