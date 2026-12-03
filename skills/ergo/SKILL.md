@@ -88,6 +88,12 @@ herdr --session default agent read <pane>   # prompt echoed + model footer, no s
 - A long run can consume millions of tokens before its first landing. Report stage progress to the origin as it
   happens rather than waiting for the final verdict.
 
+### Launch failures and retry reconciliation
+
+- **A pinned Tier 3 role under `frugal` fails before any pane starts**: `Pinned architect model '<m>' is Tier 3, which conflicts with frugal mode.` Override that role with a Tier 1/2 binding (`--architect`, `--scout`, `--reviewer`) and re-validate the whole composition with `aihead catalog squad --mode herdr ... --json` before launching. Never edit the shared `routing_profile` or silently downgrade the pin.
+- **A coordinator blocked at startup is a dialog, not a crash**: `Agent in <pane> is blocked during startup; no dialog was answered` usually means a harness TUI prompt (e.g. Claude Code folder-trust). Do not auto-confirm trust or widen permissions; have the operator accept it once, or relaunch with `--coordinator` on a harness that starts unattended after smoke-testing that exact route.
+- **A retry after a failed launch can hit `agent_name_taken: ergo-orchestrator`**: reconcile the leftover pane/workspace first (`herdr workspace list`, `herdr agent list`) and confirm the blocked agent is gone before relaunching; never run a second coordinator beside it.
+
 ---
 
 ## 0. Configuration Hierarchy & Squad Resolution via `aihead catalog`
