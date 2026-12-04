@@ -389,6 +389,130 @@ def test_preflight_reports_binding_and_launch_separately_without_writes(monkeypa
     assert sorted(p.name for p in tmp_path.iterdir()) == ["herdr-ask.sh", "squad.toml"]
 
 
+def _invoke_preflight(monkeypatch, tmp_path, squad_doc):
+    import json
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.core import skill_resources
+    from herdr_master.herdr import core_client
+    from herdr_master.pipeline import squad as squad_module
+    from herdr_master.pipeline import worker_dispatch
+
+    script = tmp_path / "herdr-ask.sh"
+    script.write_text("#!/bin/sh\n")
+    conn = _Conn({
+        "hello": HELLO,
+        "terminal.get": _terminal("parent", 1, None),
+    })
+
+    async def connect(path, *, timeout):
+        return conn
+
+    class Resolved:
+        def to_dict(self):
+            return squad_doc
+
+    monkeypatch.setattr(core_client, "open_pinned_core", connect)
+    monkeypatch.setattr(core_client, "resolve_session_socket", lambda: tmp_path / "core.sock")
+    monkeypatch.setattr(squad_module, "resolve_squad", lambda *a, **k: Resolved())
+    monkeypatch.setattr(worker_dispatch, "resolve_core_executable", lambda kind: "/bin/bash")
+    monkeypatch.setattr(skill_resources, "get_herdr_ask_script", lambda: script)
+    monkeypatch.setattr(ergo_core.shutil, "which", lambda name: "/bin/hc")
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    squad_file = tmp_path / "squad.toml"
+    squad_file.write_text("")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+    report = json.loads(result.stdout) if result.exit_code == 0 else None
+    return result, report
+
+
+def _product_default_snapshot():
+    from herdr_master.core.catalog import SCHEMA_VERSION, default_squad_data
+    from herdr_master.pipeline.squad import resolve_frozen_squad
+
+    data = default_squad_data()
+    return resolve_frozen_squad({
+        "schema_version": SCHEMA_VERSION,
+        "mode": "herdr",
+        "native_harness": None,
+        "squad": {
+            "scout": data["scout"],
+            "architect": data["architect"],
+            "reviewer": data["reviewer"],
+            "worker_pool": data["worker_pool"],
+        },
+    }).to_dict()
+
+
+def test_preflight_defers_product_default_flash_worker_without_guessing(monkeypatch, tmp_path):
+    import re
+
+    from herdr_master.pipeline.worker_dispatch import core_launch_fingerprint
+
+    result, report = _invoke_preflight(monkeypatch, tmp_path, _product_default_snapshot())
+    assert result.exit_code == 0, result.output
+    flash = report["workers"]["worker-1"]
+    pi = report["workers"]["worker-2"]
+    assert flash["model"] == "gemini-3.8-flash"
+    assert flash["effort"] is None
+    assert flash["fingerprint"] is None
+    assert flash["fingerprint_status"] == "deferred_until_task_effort"
+    assert not re.fullmatch(r"[0-9a-f]{64}", str(flash["fingerprint"]))
+    assert flash["model"] not in {
+        "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
+    }
+    expected = core_launch_fingerprint("pi", "xai/grok-4.7", None, "/bin/bash")
+    assert pi == {
+        "executable": "/bin/bash",
+        "model": "xai/grok-4.7",
+        "effort": None,
+        "fingerprint": expected,
+    }
+    assert re.fullmatch(r"[0-9a-f]{64}", pi["fingerprint"])
+    assert report["launch"]["scout"]["fingerprint"] == core_launch_fingerprint(
+        "agy", "gemini-3.8-flash-medium", "medium", "/bin/bash"
+    )
+
+
+def test_preflight_still_fails_conflicting_or_unknown_worker_binding(monkeypatch, tmp_path):
+    conflicting = _product_default_snapshot()
+    conflicting["squad"]["worker_pool"] = [{
+        "kind": "agy",
+        "model": "gemini-3.8-flash-medium",
+        "effort": "low",
+        "enabled": True,
+        "order": 0,
+    }]
+    result, _report = _invoke_preflight(monkeypatch, tmp_path, conflicting)
+    assert result.exit_code != 0
+    assert "conflicting effort" in result.output
+
+    unknown = _product_default_snapshot()
+    unknown["squad"]["worker_pool"] = [{
+        "kind": "not-a-harness",
+        "model": "missing",
+        "effort": None,
+        "enabled": True,
+        "order": 0,
+    }]
+    result, _report = _invoke_preflight(monkeypatch, tmp_path, unknown)
+    assert result.exit_code != 0
+    assert "no Core Ergo descriptor" in result.output
+
+
+def test_core_launch_fingerprint_still_refuses_null_flash_effort():
+    import pytest
+
+    from herdr_master.core.catalog import CatalogError
+    from herdr_master.pipeline.worker_dispatch import core_launch_fingerprint
+
+    with pytest.raises(CatalogError, match="Refusing to guess a variant"):
+        core_launch_fingerprint("agy", "gemini-3.8-flash", None, "/bin/bash")
+
+
 def test_init_persists_frozen_binding_and_refuses_non_git_worktree(monkeypatch, tmp_path):
     import json
 
