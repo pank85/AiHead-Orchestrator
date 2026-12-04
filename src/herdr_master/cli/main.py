@@ -258,6 +258,22 @@ def core_capabilities(
         )
 
 
+@core_app.command("ask")
+def core_ask(
+    file: Path = typer.Option(..., "--file", help="Absolute markdown file to display."),
+    kind: str = typer.Option("Q", "--type", help="Plan, Update, Info, or Q."),
+) -> None:
+    """Show one file in a non-LLM Core terminal. Does not place a pane or approve a plan."""
+    from herdr_master.herdr.core_client import CoreClientError
+    from herdr_master.pipeline.core_inspect import start_core_inspection
+
+    try:
+        receipt = asyncio.run(start_core_inspection(file, kind))
+    except (CoreClientError, OSError, ValueError) as exc:
+        _abort(f"Core ask failed: {exc}")
+    typer.echo(json.dumps(receipt, sort_keys=True))
+
+
 @core_app.command("work")
 def core_work(
     objective: str = typer.Argument(..., help="User objective to delegate to a Core worker."),

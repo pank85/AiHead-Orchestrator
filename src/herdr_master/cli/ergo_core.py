@@ -409,35 +409,24 @@ def inspect(
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
         target = _inside(file, Path(run_dir))
+        from herdr_master.pipeline.core_inspect import inspection_argv, inspection_labels, inspection_name
+
         digest = hashlib.sha256(_private_file(target, MAX_INSPECT_BYTES)).hexdigest()
         request_id = secrets.token_hex(8)
         script = skill_resources.get_herdr_ask_script()
-        # ponytail: the helper is display-only; no agent and no --answer approval source.
-        argv = [
-            str(script),
-            "--file",
-            str(target),
-            "--to",
-            binding.parent,
-            "--tag",
+        # Display-only. The shared builder never adds --answer, so this is not an approval source.
+        argv = inspection_argv(
+            script, target, binding.parent, kind, request_id,
             f"ergo {kind} {request_id} {digest}",
-            "--tab-id",
-            request_id,
-            "--type",
-            kind,
-            "--backend",
-            "core",
-        ]
-        labels = {
+        )
+        labels = inspection_labels(kind, request_id, {
             "herdr.run": binding.run_id,
-            "herdr.role": "inspector",
-            "herdr.task": request_id,
             "herdr.attempt": "1",
             "ergo.run": binding.run_id,
             "ergo.role": "inspector",
             "ergo.attempt": "1",
             "ergo.request": request_id,
-        }
+        })
         conn = await core_client.open_pinned_endpoint(_endpoint(binding), timeout=10.0)
         try:
             assert_same_core(_rpc(binding), await conn.call("hello", {"framed": False}))
@@ -456,7 +445,7 @@ def inspect(
                         "labels": labels,
                         "wait": False,
                         "no_parent": False,
-                        "name": f"ergo-{kind.lower()}-{request_id}",
+                        "name": inspection_name(kind, request_id),
                     },
                 )
             )
