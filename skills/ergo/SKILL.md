@@ -9,7 +9,7 @@ metadata:
 
 # /ergo — Scout → Architect → Parallel Specialist Coders → Reviewer Loop
 
-**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, follow [`backends/core.md`](backends/core.md). Core uses its own capability-gated workflow; never fall back to legacy Herdr operations or native subagents. Native Ergo outside Core remains supported as described below.
+**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, use only the Core workflow documented by the installed AiHead CLI and its current capabilities. Do not assume the TUI/legacy `herdr` commands or flags apply to Core, and do not fall back to legacy operations or native subagents when Core launch fails. Verify `aihead --help`, `aihead ergo --help`, and `aihead core --help` separately; validate Core routing with `aihead catalog squad --mode core --json` before launch. If the installed CLI lacks a documented Core route for the requested workflow, stop and report that precise capability gap rather than guessing command placement or retrying incompatible forms.
 
 Launch with `aihead ergo "<intent>"` (or `aihead --ergo "<intent>"`); `herdm` is deprecated.
 
@@ -26,7 +26,7 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 - **Default Mode (Herdr Cross-Harness)**: Plain `/ergo` defaults to Herdr mode. The mixed agy/Pi product default squad cannot run through a single host's native subagent tool, so every pipeline role runs as an interactive Herdr agent tab inside one Herdr workspace. `--herdr` is an explicit alias for this default.
 - **Explicit `--native` Mode**: When `--native` is explicitly passed (e.g. `/ergo --native ...`), the pipeline runs using the parent harness's native subagent tool (`invoke_subagent` in `agy`, `subagent` in `pi`/`opencode`, `Agent` in `claude`). There is no alternate native default squad; `--native` requires explicit compatible role/worker overrides or a compatible run snapshot, and any inherited product binding incompatible with the native host is rejected by the resolver.
-- **Herdr Core (`--backend core`)**: Supports all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `gemini`, `kilo`) via capability-gated Core commands (`preflight`, `init`, `spawn`, `status`, `reconcile`, `cleanup`, `aihead worker dispatch`) in [`backends/core.md`](backends/core.md). Keep capability claims honest (`route_verified=False` until live-verified) and never invoke legacy Herdr or native execution as a fallback.
+- **Herdr Core (`--backend core`)**: Use only workflow commands and harness routes that the installed CLI explicitly exposes. `aihead catalog squad --mode core --json` is a routing preflight, not proof that the Ergo launch path is usable; verify the exact Ergo invocation against `aihead --help` and `aihead ergo --help` before launching. Keep capability claims honest (`route_verified=False` until live-verified) and never invoke legacy Herdr or native execution as a fallback.
 - **`--models` Inline Role & Worker Overrides**: Overrides any role (`scout`, `architect`, `reviewer`) or worker pool (`workers` / `coders`). Works in both default Herdr mode and `--native` mode.
 - **`--ai-head` / `--no-ai-head` AiHead Consultation**: Configures autonomous technical decision consultation via AiHead (see §3).
 
@@ -90,9 +90,10 @@ herdr --session default agent read <pane>   # prompt echoed + model footer, no s
 
 ### Launch failures and retry reconciliation
 
-- **A pinned Tier 3 role under `frugal` fails before any pane starts**: `Pinned architect model '<m>' is Tier 3, which conflicts with frugal mode.` Override that role with a Tier 1/2 binding (`--architect`, `--scout`, `--reviewer`) and re-validate the whole composition with `aihead catalog squad --mode herdr ... --json` before launching. Never edit the shared `routing_profile` or silently downgrade the pin.
-- **A coordinator blocked at startup is a dialog, not a crash**: `Agent in <pane> is blocked during startup; no dialog was answered` usually means a harness TUI prompt (e.g. Claude Code folder-trust). Do not auto-confirm trust or widen permissions; have the operator accept it once, or relaunch with `--coordinator` on a harness that starts unattended after smoke-testing that exact route.
-- **A retry after a failed launch can hit `agent_name_taken: ergo-orchestrator`**: reconcile the leftover pane/workspace first (`herdr workspace list`, `herdr agent list`) and confirm the blocked agent is gone before relaunching; never run a second coordinator beside it.
+- **A pinned Tier 3 role under `frugal` fails before any pane starts**: `Pinned architect model '<m>' is Tier 3, which conflicts with frugal mode.` Override that role with a compatible binding and re-validate the whole composition using the same backend mode as the intended launch (`aihead catalog squad --mode <herdr|core> ... --json`). Never edit shared routing configuration or silently downgrade a pin. Put role overrides at the command level shown by `aihead ergo --help`; root-level options and subcommand options are not interchangeable.
+- **A coordinator blocked at startup is a dialog, not a crash**: `Agent in <pane> is blocked during startup; no dialog was answered` usually means a harness TUI prompt (e.g. Claude Code folder-trust). Do not auto-confirm trust or widen permissions; have the operator accept it once, or relaunch with a supported coordinator after smoke-testing that exact route.
+- **Core/legacy launcher mismatch**: before retrying, inspect the installed binary and exact options at both `aihead --help` and `aihead ergo --help`, then test the resolved Core squad. A valid Core catalog squad does not prove that `aihead ergo` can launch on Core; stop if the launcher invokes an unavailable legacy executable or lacks a documented Core entrypoint. Do not switch to a different backend or start manual panes as an unreviewed substitute.
+- **A retry after a failed launch can hit `agent_name_taken: ergo-orchestrator`**: reconcile the leftover pane/workspace first using the matching backend's documented listing command and confirm the blocked agent is gone before relaunching; never run a second coordinator beside it.
 
 ---
 
@@ -570,11 +571,9 @@ Write `RUN_DIR/context.md` with these sections:
      - **Files** (exact paths owned by this task — strictly disjoint from all other parallel tasks)
      - **Dependency**: `INDEPENDENT` or `DEPENDS ON: <task#>`
      - **Expert Persona** (MANDATORY: a specific domain/stack specialist persona tailored to this task, e.g. `"Senior .NET async/await & EF Core specialist"`, `"React/Tailwind UI accessibility & state specialist"`)
-     - **Coder Model / Effort** (MANDATORY: choose **only** an exact ID from the `ALLOWED CODER MODELS` block pasted in your prompt, cite that model's `worker_tier`, and give a brief 1-sentence justification)
-     - Pick each task's worker tier using the mode and role guidance (P2, P5), and combine tier with effort per P3. For Herdr controlled dispatch, write `RUN_DIR/worker_manifest.json` according to Step 5.
+     - **Coder Model / Effort** (MANDATORY: choose **only** an exact ID from the pasted `ALLOWED CODER MODELS` block, cite that model's `worker_tier`, and give a 1-sentence justification). Follow that block's `WORKER EFFORT` rules. Do not restate or invent them. For Herdr controlled dispatch, write the same harness/model/effort into `RUN_DIR/worker_manifest.json` (Step 5).
      - **Interfaces** (exact signatures/contracts consumed by other tasks)
      - **Verification** (exact build/test command or behavior check)
-     - Select each task's worker tier from the mode guidance (P2 and P5) and combine tier with effort per P3. For Herdr controlled dispatch, write `RUN_DIR/worker_manifest.json` as specified in Step 5.
    - **Out of scope** — what was deliberately excluded.
 4. Honor `unitTestsMode` (`none` = plan no test work). Do not implement, review, commit, or spawn.
 5. **Notify Direct Parent Orchestrator (Level 3 -> Level 2 ONLY, NEVER AiHead)**: Immediately upon writing `RUN_DIR/plan.md`, notify ONLY your direct parent Ergo Orchestrator:

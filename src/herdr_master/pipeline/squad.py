@@ -557,7 +557,12 @@ def format_allowed_coder_models(
     lines: List[str] = [
         f"WORKER SELECTION MODE: {eff_mode} ({guidance})",
         "ALLOWED CODER MODELS: (assign each task in plan.md one worker model from this list, "
-        "and select reasoning effort low/medium/high/max based on task complexity):",
+        "and select reasoning effort from that model's effort line):",
+        "WORKER EFFORT: effort is for execution, not redesign. The plan already fixes goal, files, interfaces, and verification.",
+        "- low: mechanical — one file, known pattern, small change, obvious verification.",
+        "- Raise only to apply an existing pattern without blind copy, hold an invariant across points, diagnose a failed test, or handle concurrency, data loss, or an ambiguous contract.",
+        f"- Mode caps, it does not lock a level ({eff_mode}): fast stays low; frugal is not automatically low; balanced rises only for a hard task; quality prefers higher effort within the model's supported levels.",
+        "- An effort outside that model's effort line is invalid.",
     ]
     ordered = sorted(enumerate(squad.worker_pool), key=lambda pair: (pair[1].order, pair[0]))
     for _, worker in ordered:
