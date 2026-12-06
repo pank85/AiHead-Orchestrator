@@ -26,9 +26,12 @@ let agentData = [];
 let terminalData = [];
 let spaceData = [];
 let paneData = [];
+let machineData = [{ name: null, layout: "unavailable" }];
+let focusData = { pane: null };
 const context = { View: class {}, div: ui, v_flex: ui, h_flex: ui,
   agents: () => agentData, terminals: () => terminalData, theme: () => ({}),
   spaces: () => spaceData, panes: () => paneData,
+  machines: () => machineData, focused: () => focusData,
   run: (command, args) => calls.push([command, args]) };
 vm.runInNewContext(source, context);
 const cockpit = new context.Cockpit();
@@ -97,4 +100,25 @@ assert.equal(JSON.stringify(calls), JSON.stringify([
   ["pane.focus", { pane: "remote/p1" }],
   ["terminal.peek", { terminal: "h2" }],
 ]));
+calls.length = 0;
+machineData = [{ name: null, layout: "ready" }];
+focusData = { pane: "p-model" };
+terminalData = [
+  { address: "t1y", state: "live", labels: { "aihead.role": "head" } },
+  { address: "q1", state: "live", parent: "t1y", labels: { "herdr.role": "inspector", "aihead.view": "question" } },
+];
+paneData = [{ pane: "p-model", terminal: "other", tab: "tab-other" }];
+cockpit.render();
+assert.equal(calls.filter((call) => call[0] === "terminal.keep" || call[1]?.place === "right").length, 0);
+assert.equal(calls.length, 0);
+cockpit.render();
+assert.equal(calls.length, 0);
+calls.length = 0;
+focusData = { pane: null };
+terminalData = [
+  { address: "t1y", state: "live", labels: { "aihead.role": "head" } },
+  { address: "q2", state: "live", parent: "t1y", labels: { "herdr.role": "inspector" } },
+];
+cockpit.render();
+assert.equal(calls.length, 0);
 console.log("Cockpit mock behavior passed");

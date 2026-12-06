@@ -9,7 +9,7 @@ import pytest
 
 from herdr_master.core.available_models import AvailableModels
 from herdr_master.core.catalog import CatalogError, get_harness, supported_harnesses
-from herdr_master.core.config import HerdrMasterConfig, save_project_config
+from herdr_master.core.config import ErgoConfig, HerdrMasterConfig, save_project_config
 from herdr_master.core.model_ratings import ModelRating, effective_worker_tier
 from herdr_master.core.models import EffortLevel, HarnessBinding, HarnessKind, Squad
 from herdr_master.pipeline.squad import (
@@ -453,6 +453,43 @@ def test_core_select_dynamic_roles_preserves_frugal_capability_gate() -> None:
     assert squad.architect.model == "openai/gpt-6-value"
     assert squad.architect.effort is not None and squad.architect.effort.value != "low"
     assert effective_worker_tier(mixed_ratings["pi"][squad.architect.model]) == 2
+
+
+def test_resolve_core_frugal_preserves_explicit_tier_three_architect_pin(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "core-frugal"
+    project.mkdir()
+    cfg = HerdrMasterConfig()
+    cfg.ergo = ErgoConfig(worker_mode="frugal")
+    cfg.models.available = AvailableModels(
+        core={"claude": ["claude-opus"], "pi": ["openai/gpt-6.1-terra"]}
+    )
+    cfg.models.ratings = {
+        "claude": {
+            "claude-opus": _rating(
+                intelligence=96, coding=96, agentic=95, family="anthropic", worker_tier=3
+            )
+        },
+        "pi": {
+            "openai/gpt-6.1-terra": _rating(
+                intelligence=88, coding=88, agentic=86, family="openai", worker_tier=2
+            )
+        },
+    }
+    cfg_path = save_project_config(cfg, project / ".herdr-master.toml")
+
+    resolved = resolve_squad(
+        cfg_path,
+        mode="core",
+        worker_mode="balanced",
+        overrides={"architect": "claude:claude-opus"},
+    )
+
+    assert resolved.worker_mode == "balanced"
+    assert resolved.sources["architect"] == "override"
+    assert resolved.squad.architect.kind == HarnessKind.CLAUDE
+    assert resolved.squad.architect.model == "claude-opus"
 
 
 def test_resolve_squad_core_validates_all_roles_and_describes_core_agents(

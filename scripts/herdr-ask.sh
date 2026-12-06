@@ -5,6 +5,8 @@ FILE=""
 TO=""
 TAG=""
 INFO=0
+DISPLAY_ONLY=0
+CONSUME_SNAPSHOT=0
 ANSWER=""
 SESSION="${SESSION:-default}"
 BACKEND="${HC_TERMINAL_ID:+core}"
@@ -12,7 +14,7 @@ BACKEND="${BACKEND:-herdr}"
 TAB_ID=""
 TYPE=""
 usage() {
-  printf '%s\n' "Usage: $0 --file <path.md> --to <pane> --tag <tag> [--info] [--answer <text>] [--backend core|herdr] [--session <session>] [--tab-id <id> --type Plan|Update|Info|Q]"
+  printf '%s\n' "Usage: $0 --file <path.md> --to <pane> --tag <tag> [--info] [--answer <text>] [--display-only] [--backend core|herdr] [--session <session>] [--tab-id <id> --type Plan|Update|Info|Q]"
 }
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +33,8 @@ while [[ $# -gt 0 ]]; do
       esac
       shift 2 ;;
     --info|-i) INFO=1; shift ;;
+    --display-only) DISPLAY_ONLY=1; shift ;;
+    --consume-snapshot) CONSUME_SNAPSHOT=1; shift ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -45,12 +49,38 @@ if [[ -n "$TYPE" ]]; then
 elif [[ -z "$TAG" || -n "$TAB_ID" ]]; then
   echo "Provide --tag, or --type with --tab-id" >&2; exit 2
 fi
+consume_private_snapshot() {
+  local base dir
+  [[ "$FILE" == /* && ! -L "$FILE" && ! -L "$(dirname -- "$FILE")" ]] || return 1
+  base="$(basename -- "$FILE")"
+  dir="$(dirname -- "$FILE")"
+  [[ "$base" == snapshot.md && "$(basename -- "$dir")" == aihead-inspect-* ]] || return 1
+  rm -f -- "$FILE"
+  rmdir -- "$dir" 2>/dev/null || true
+}
+if [[ "$CONSUME_SNAPSHOT" -eq 1 ]]; then
+  if [[ "$DISPLAY_ONLY" -ne 1 || "$BACKEND" != core ]]; then
+    echo "--consume-snapshot requires --display-only and --backend core" >&2
+    exit 2
+  fi
+  trap consume_private_snapshot EXIT
+fi
 if [[ "$BACKEND" == core ]]; then
   python3 -I -c 'import sys, unicodedata; s = open(sys.argv[1], encoding="utf-8", errors="replace").read(); sys.stdout.write("".join(c for c in s if c in "\n\t" or unicodedata.category(c) != "Cc"))' "$FILE"
 else
   cat "$FILE"
 fi
 echo ""
+if [[ "$DISPLAY_ONLY" -eq 1 ]]; then
+  if [[ "$BACKEND" != core ]]; then
+    echo "--display-only is only valid with --backend core" >&2
+    exit 2
+  fi
+  if [[ "$CONSUME_SNAPSHOT" -eq 1 ]]; then
+    consume_private_snapshot || exit 1
+  fi
+  exit 0
+fi
 ORIG_STTY=""
 restore_stty() {
   if [[ -n "$ORIG_STTY" ]]; then

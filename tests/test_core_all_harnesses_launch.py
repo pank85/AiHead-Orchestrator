@@ -954,19 +954,17 @@ def test_cli_core_rejects_overrides_it_cannot_honor(
 ) -> None:
     """Review F4: Core workflow branches must abort instead of discarding overrides."""
     runner = CliRunner()
-    launched: list[str] = []
+    launched: list[tuple[str, dict[str, Any]]] = []
 
     async def fake_launch_workflow(
         skill: str, intent: str, *, harness: str | None = None, **kwargs: Any
     ) -> core_delegation.CoreDelegationResult:
-        launched.append(skill)
+        launched.append((skill, kwargs))
         return core_delegation.CoreDelegationResult(address=f"core:{skill}-99", state="live")
 
     monkeypatch.setattr(core_delegation, "launch_core_workflow", fake_launch_workflow)
 
     for args, rejected in (
-        (["ergo", "Ship API", "--models", "architect=agy:x"], "--models"),
-        (["ergo", "Ship API", "--scout", "agy:x"], "--scout"),
         (["orchestration", "Refactor", "--workers", "agy:x"], "--workers"),
         (["orchestration", "Refactor", "--coder", "agy:x"], "--coder"),
         (["council", "Design DB", "--roster", "member-1,member-2"], "--roster"),
@@ -978,7 +976,19 @@ def test_cli_core_rejects_overrides_it_cannot_honor(
 
     assert launched == []
 
-    # Supported Core options keep working.
+    for args, expected_override, expected_mode in (
+        (["ergo", "Ship API", "--models", "architect:claude:opus"], {"architect": "claude:opus"}, None),
+        (["ergo", "Ship API", "--architect", "claude:opus"], {"architect": "claude:opus"}, None),
+        (["ergo", "Ship API", "--scout", "agy:x"], {"scout": "agy:x"}, None),
+        (["ergo", "Ship API", "--architect", "claude:opus", "--worker-mode", "balanced"], {"architect": "claude:opus"}, "balanced"),
+    ):
+        res = runner.invoke(aihead_app, ["--backend", "core", *args, "--no-attach"])
+        assert res.exit_code == 0, res.output
+        _, kwargs = launched[-1]
+        assert kwargs["overrides"] == expected_override
+        assert kwargs["worker_mode"] == expected_mode
+
+    # Root-level launch options are separate; coordinator selector is accepted only here.
     res = runner.invoke(
         aihead_app,
         [
@@ -987,7 +997,9 @@ def test_cli_core_rejects_overrides_it_cannot_honor(
         ],
     )
     assert res.exit_code == 0, res.output
-    assert launched == ["ergo"]
+    assert launched[-1][0] == "ergo"
+    assert launched[-1][1]["overrides"] == {}
+    assert launched[-1][1]["worker_mode"] is None
 
 
 def test_cli_core_backend_inherited_by_triage_and_validate_route(

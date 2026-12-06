@@ -38,6 +38,34 @@ def _fail(prefix: str, exc: BaseException) -> "typer.Exit":
     return typer.Exit(1)
 
 
+def _worker_preflight_launch(row: dict, executable: str, label: str) -> dict:
+    """Report a worker launch without guessing omitted Flash effort.
+
+    Pinned roles stay on the exact fingerprint path. Only the dynamic
+    ``agy:gemini-3.8-flash`` row, whose effort is chosen per task, is deferred.
+    The deferred record is not a digest and cannot satisfy a task fingerprint.
+    """
+    from herdr_master.core.catalog import ensure_herdr_routable
+    from herdr_master.pipeline.worker_dispatch import core_launch_fingerprint
+
+    record = {
+        "executable": executable,
+        "model": row["model"],
+        "effort": row["effort"],
+    }
+    if row["kind"] == "agy" and row["model"] == "gemini-3.8-flash" and row["effort"] is None:
+        ensure_herdr_routable(
+            row["kind"], row["model"], None, role=label, require_effort=False
+        )
+        record["fingerprint"] = None
+        record["fingerprint_status"] = "deferred_until_task_effort"
+        return record
+    record["fingerprint"] = core_launch_fingerprint(
+        row["kind"], row["model"], row["effort"], executable
+    )
+    return record
+
+
 def _endpoint(binding):
     from herdr_master.herdr.core_client import CoreEndpoint
 
@@ -165,15 +193,9 @@ async def _preflight(project: Path, squad: Path) -> dict:
     for index, row in enumerate(snapshot["squad"]["worker_pool"]):
         if not row["enabled"]:
             continue
+        label = f"worker-{index + 1}"
         executable = resolve_core_executable(row["kind"])
-        workers[f"worker-{index + 1}"] = {
-            "executable": executable,
-            "model": row["model"],
-            "effort": row["effort"],
-            "fingerprint": core_launch_fingerprint(
-                row["kind"], row["model"], row["effort"], executable
-            ),
-        }
+        workers[label] = _worker_preflight_launch(row, executable, label)
     return {
         "status": "ok",
         "endpoint": {
@@ -387,35 +409,24 @@ def inspect(
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
         target = _inside(file, Path(run_dir))
+        from herdr_master.pipeline.core_inspect import inspection_argv, inspection_labels, inspection_name
+
         digest = hashlib.sha256(_private_file(target, MAX_INSPECT_BYTES)).hexdigest()
         request_id = secrets.token_hex(8)
         script = skill_resources.get_herdr_ask_script()
-        # ponytail: the helper is display-only; no agent and no --answer approval source.
-        argv = [
-            str(script),
-            "--file",
-            str(target),
-            "--to",
-            binding.parent,
-            "--tag",
+        # Display-only. The shared builder never adds --answer, so this is not an approval source.
+        argv = inspection_argv(
+            script, target, binding.parent, kind, request_id,
             f"ergo {kind} {request_id} {digest}",
-            "--tab-id",
-            request_id,
-            "--type",
-            kind,
-            "--backend",
-            "core",
-        ]
-        labels = {
+        )
+        labels = inspection_labels(kind, request_id, {
             "herdr.run": binding.run_id,
-            "herdr.role": "inspector",
-            "herdr.task": request_id,
             "herdr.attempt": "1",
             "ergo.run": binding.run_id,
             "ergo.role": "inspector",
             "ergo.attempt": "1",
             "ergo.request": request_id,
-        }
+        })
         conn = await core_client.open_pinned_endpoint(_endpoint(binding), timeout=10.0)
         try:
             assert_same_core(_rpc(binding), await conn.call("hello", {"framed": False}))
@@ -434,7 +445,7 @@ def inspect(
                         "labels": labels,
                         "wait": False,
                         "no_parent": False,
-                        "name": f"ergo-{kind.lower()}-{request_id}",
+                        "name": inspection_name(kind, request_id),
                     },
                 )
             )
