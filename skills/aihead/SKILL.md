@@ -442,6 +442,19 @@ To eliminate orphaned finished jobs, eliminate delays, and shield the human user
 
 ---
 
+## 5b. Master protocol for standing worker panes (hc send)
+
+When the user hands you a long-lived agent pane as your worker ("you are its master"), the first message establishes the contract; later messages are jobs.
+
+- **Pin the model it already runs.** Never switch its model, provider or effort, and tell it to keep it: a job that seems to need another model is reported back to you, not silently re-routed (hard user rule).
+- **Require a capability check before the first job**: which native subagent/task tool it has and how many parallel agents it can run. Without a native subagent tool it must say so and stop - it never fakes workers or implements the job itself.
+- **Mirror the Ergo shape inside its session**: it is the coordinator (Scout read-only discovery -> Architect plan -> plan gate -> parallel workers with disjoint file ownership -> Reviewer -> fix loop) and never writes code itself.
+- **Require a fixed per-stage report block**, e.g. `MASTER-REPORT stage=<scout|plan|workers|review|done|blocked> status=<ok|needs-decision|blocked> detail=<1-3 lines> artifacts=<paths>`, the full plan text at the gate, and no worker start before your explicit `APPROVED`.
+- **Landing stays with you**: it must not commit, push, merge or touch branches outside the given work.
+- **A CLI-origin master usually has no Herdr terminal address.** Do not invent one for the child to report to: it reports in its own pane (plus STATUS/artifact files) and you read it with `hc read <address>`; `hc send` is your only write channel.
+
+---
+
 ## 6. Mandatory Squash-Merge on Completion
 
 Once jobs and tasks finish:
