@@ -36,17 +36,24 @@ Resolve the subagent tool once at the start and use the same tool for every role
 
 **Model policy — never invent a model ID.**
 - If the user passed `--models`, parse `<role>=<model>` pairs (roles: `scout`, `architect`, `coder`, `reviewer`; `coder` may list several bindings separated by `|`) and use exactly those.
-- Otherwise, if this host sends model calls to LiteLLM, do **not** inherit the parent model. Pin the dedicated groups below. This does not apply to agy, muse, Codex, or a session whose active provider is not LiteLLM.
+- Otherwise, if this host sends model calls to LiteLLM and it is not Claude Code, do **not** inherit the parent model. Pin the dedicated groups below. This does not apply to Claude Code, agy, muse, Codex, or a session whose active provider is not LiteLLM.
 - Otherwise omit the model parameter entirely so each subagent inherits the host's default. Do not copy model slugs from other projects or from memory.
 
-**LiteLLM role groups.** Use these only when the active provider is LiteLLM: Pi `defaultProvider=litellm`, OpenCode/Kilo `litellm/` models, or Claude Code whose `ANTHROPIC_BASE_URL` is the LiteLLM proxy. A user `--models` pin still wins.
+**Saved role models live in `.herdr-master.toml`.** Before saying orchestration settings are not in the toml, read `[orchestration]` and `[orchestration.harnesses.*]`. `aihead orchestration` loads those fields. CLI json/settings only make a name selectable inside that CLI; they do not replace the toml. When adding a harness, write `[orchestration.harnesses.<kind>]` and do not change the active `[orchestration]` harness unless asked. Values are harness-native model ids, not `kind:model` slugs. After the edit, load the file with `load_project_config` and print the new fields before claiming it is set.
+
+- Pi and Kilo that see LiteLLM: scout `litellm/coding-scout`, architect `litellm/coding-architect`, reviewer `litellm/coding-reviewer`, workers `litellm/coding-flash` and `litellm/coding-pro`.
+- Claude Code: scout `haiku`, workers `sonnet`, architect `opus`, reviewer `opus`. Do not pin Claude to `coding-*` unless the user explicitly asks.
+- Do not write `pi:litellm/*` into `[models.default_squad]`. The catalog refuses that slug when building Pi launch args. The harness section may still store `litellm/coding-*` as the model id.
+- Kilo has no native adapter. Storing `[orchestration.harnesses.kilo]` does not make `aihead orchestration --harness kilo` launch.
+
+**LiteLLM role groups for a live native run.** Use these only when this host's active provider is LiteLLM (Pi `defaultProvider=litellm`, OpenCode/Kilo `litellm/` models). Not Claude Code. A user `--models` pin still wins.
 
 - scout: `coding-scout`
 - architect: `coding-architect`
 - reviewer: `coding-reviewer`
 - workers: only `coding-flash` and `coding-pro`. The Architect picks one per task. Do not add other LiteLLM models to this pool.
 
-Pass `litellm/<group>` on Pi, OpenCode, and Kilo. On OpenCode and Kilo, spawn the configured subagent with that name (`scout`, `architect`, `reviewer`, `coding-flash`, `coding-pro`) instead of `general`. On Claude Code, pass the bare group name (`coding-scout`), because the proxy is the Anthropic base URL. Hermes cannot do this split: `delegate_task` has no per-role model parameter — fail closed and say so, do not inherit one model and call it a squad. Do not write `pi:litellm/*` into the AiHead product or project squad: the catalog refuses that route. Native Pi pins live in `~/.pi/agent/settings.json` under `subagents.agentOverridesByProvider.litellm`, not in `.herdr-master.toml`.
+Pass `litellm/<group>` on Pi, OpenCode, and Kilo. On OpenCode and Kilo, spawn the configured subagent with that name (`scout`, `architect`, `reviewer`, `coding-flash`, `coding-pro`) instead of `general`. Hermes cannot do this split: `delegate_task` has no per-role model parameter — fail closed and say so, do not inherit one model and call it a squad.
 - When an allowlist is saved, native role ids must be chosen from it, still never invented, and still one harness. For per-task Coders, unless the user explicitly pinned `--models coder=...`, the Architect picks workers dynamically from rated `[models.available]` belonging to **this active harness only** (using `[models.available.herdr].agy` when `agy_mode = "swarm"`, or `[models.available.native].<harness>` otherwise), guided by `orchestration.worker_mode` (`inherit` | `balanced` | `quality` | `fast` | `frugal`). An explicit user `--models` override is still used exactly as passed; the allowlist does not reject it. An absent allowlist adds no restriction.
 - Mode & intra-tier guidance (baseline outline — AiHead/Architect make the final call; native mode has no controlled dispatch adapter (`native_unsupported`), so tiers are guidance only; `cost_efficiency` / price matters even on subscription limits): Tier 1 = Cheap/Fast, Tier 2 = Everyday/All-rounder, Tier 3 = Frontier. `frugal` = cheapest in minimum viable tier (Scout T1, Architect T2, Reviewer T1–T2); `balanced` = best value in target tier (Scout T1 cheapest, Reviewer T2 best-value, Architect mid/value T3 or T2 if simple); `quality` = best capability in target tier (Scout T2, Architect top T3, Reviewer top T3); `fast` = fastest in T1/T2.
 - Disabled harnesses (`[models.harnesses]` in `aihead --setup` → `[7] Harnesses`) are excluded from dynamic worker pools and rejected by `aihead catalog validate-route`.
@@ -229,7 +236,7 @@ If parent identity is unavailable or ambiguous, STOP and report the blocker in t
 - **Never code in the orchestrator** — Coders only.
 - **Only the orchestrator spawns subagents** — workers never spawn their own.
 - **Every Coder prompt starts with its Expert Persona.**
-- **Never invent a model ID** — use what the user pinned, the LiteLLM role groups when this host sends to LiteLLM, or otherwise the host default.
+- **Never invent a model ID** — use what the user pinned, the saved `[orchestration.harnesses.*]` ids, the LiteLLM role groups when this host sends to LiteLLM and is not Claude Code, or otherwise the host default.
 - **Disjoint file ownership** — overlapping tasks are serialized with `DEPENDS ON` or repartitioned.
 - **Read-only roles stay read-only** — Scout, Architect, and Reviewer never modify repository source.
 - **Never `git reset --hard`** — sync the target branch inside the run branch and resolve conflicts through a Coder plus Reviewer check; if unresolvable, STOP and preserve everything.
