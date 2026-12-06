@@ -535,6 +535,8 @@ async def launch_core_workflow(
     harness: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    overrides: dict[str, str] | None = None,
+    worker_mode: str | None = None,
     parent: str | None = None,
     allow_standalone: bool = False,
     executable: str = "hc",
@@ -630,7 +632,12 @@ async def launch_core_workflow(
             f"permitted by allowlist for Core harness {spec.kind!r}"
         )
     try:
-        workflow_squad = resolve_squad(effective_cfg_path or project, mode="core")
+        workflow_squad = resolve_squad(
+            effective_cfg_path or project,
+            mode="core",
+            overrides=overrides,
+            worker_mode=worker_mode,
+        )
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
     disabled_match = [

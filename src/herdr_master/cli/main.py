@@ -391,6 +391,8 @@ def _launch_core_workflow_cli(
     effort: Optional[str] = None,
     session: Optional[str] = None,
     attach: bool = True,
+    overrides: Optional[dict[str, str]] = None,
+    worker_mode: Optional[str] = None,
 ) -> None:
     from herdr_master.herdr.core_delegation import CoreDelegationError, launch_core_workflow
 
@@ -415,6 +417,8 @@ def _launch_core_workflow_cli(
                 harness=harness,
                 model=model,
                 effort=effort,
+                overrides=overrides,
+                worker_mode=worker_mode,
                 allow_standalone=allow_standalone,
             )
         )
@@ -638,6 +642,11 @@ def run_ergo(
         ),
     ),
     run_squad: Optional[str] = typer.Option(None, "--run-squad", help="Run squad.toml."),
+    worker_mode: Optional[str] = typer.Option(
+        None,
+        "--worker-mode",
+        help="Worker selection mode override (inherit, balanced, quality, fast, frugal).",
+    ),
     ai_head: Optional[bool] = typer.Option(
         None,
         "--ai-head/--no-ai-head",
@@ -649,12 +658,6 @@ def run_ergo(
         _reject_core_options(
             "ergo",
             label=label,
-            models=models,
-            scout=scout,
-            architect=architect,
-            workers=workers,
-            coder=coder,
-            reviewer=reviewer,
             run_squad=run_squad,
             ai_head=ai_head,
         )
@@ -669,6 +672,23 @@ def run_ergo(
                 coord_model = parts[1]
             if len(parts) >= 3 and parts[2]:
                 coord_effort = parts[2]
+        overrides = {
+            key: value
+            for key, value in {
+                "scout": scout,
+                "architect": architect,
+                "workers": workers or coder,
+                "reviewer": reviewer,
+            }.items()
+            if value is not None
+        }
+        if workers is not None and coder is not None and workers != coder:
+            _abort("--workers and --coder disagree. Pass only one worker override.")
+        if models is not None:
+            try:
+                overrides = {**parse_squad_overrides(models=models), **overrides}
+            except SquadValidationError as err:
+                _abort(str(err))
         _launch_core_workflow_cli(
             skill="ergo",
             intent=intent,
@@ -677,6 +697,8 @@ def run_ergo(
             effort=coord_effort,
             session=session,
             attach=attach,
+            overrides=overrides,
+            worker_mode=worker_mode,
         )
         return
     try:
