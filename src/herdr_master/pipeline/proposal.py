@@ -27,7 +27,12 @@ from herdr_master.core.model_ratings import (
 )
 from herdr_master.core.models import HarnessBinding, Squad
 from herdr_master.core.slug import InvalidBindingSlugError, parse_binding
-from herdr_master.pipeline.squad import ResolvedSquad, SquadValidationError, resolve_squad
+from herdr_master.pipeline.squad import (
+    ResolvedSquad,
+    SquadValidationError,
+    inherited_routing_profile,
+    resolve_squad,
+)
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 PROPOSAL_SCHEMA_VERSION = 1
@@ -83,7 +88,9 @@ def build_proposal(
             f"'{plan.target_mode}'; set target_mode='{mode}'."
         )
 
-    # 1-2. Real gates first: the plan's own bindings are validated by triage's route check.
+    # The inherited project/product profile is the ceiling. A generated
+    # plan.worker_mode is a deviation, never an authority to raise it.
+    inherited_profile = inherited_routing_profile(project_path, mode=mode)
     route = validate_route(
         plan,
         available=available,
@@ -91,6 +98,7 @@ def build_proposal(
         agy_mode=agy_mode,
         backend=backend,
         disabled_harnesses=disabled_harnesses,
+        effective_profile=inherited_profile,
     )
     errors.extend(route.errors)
     advisories.extend(route.advisories)
@@ -162,35 +170,30 @@ def build_proposal(
                         errors=errors,
                     )
                 )
-            worker_mode = resolved.worker_mode
-            # The configured (or product-default) mode, before any plan override.
-            default_worker_mode = base.worker_mode
             mode_key = resolved.mode
             native_harness = resolved.native_harness
         else:
             roles = _plan_roles(plan, mode)
-            workers = _empty_workers(plan)
-            worker_mode = plan.worker_mode
-            default_worker_mode = PRODUCT_DEFAULT_WORKER_MODE
+            workers = _empty_workers(plan, inherited_profile)
             mode_key = mode
             native_harness = plan.target_harness if mode == "native" else None
     else:
         # council / direct / herdr-master are not squads: report the plan's own bindings.
         roles = _plan_roles(plan, mode)
-        workers = _empty_workers(plan)
-        worker_mode = plan.worker_mode
-        default_worker_mode = PRODUCT_DEFAULT_WORKER_MODE
+        workers = _empty_workers(plan, inherited_profile)
         mode_key = mode
         native_harness = plan.target_harness if mode == "native" else None
         if plan.workflow == "direct":
-            _check_direct_floor(plan, ratings, errors, mode=mode)
+            _check_direct_floor(
+                plan, ratings, errors, mode=mode, effective_profile=inherited_profile
+            )
 
-    if worker_mode != default_worker_mode and plan.workflow in _WORKER_WORKFLOWS:
+    if plan.worker_mode != inherited_profile and plan.workflow in _WORKER_WORKFLOWS:
         deviations.append(
             _deviation(
                 "worker_mode",
-                default=default_worker_mode,
-                chosen=worker_mode,
+                default=inherited_profile,
+                chosen=plan.worker_mode,
                 source="override",
                 reasons=request.reasons,
                 errors=errors,
@@ -268,15 +271,9 @@ def _resolve(
             if _same_binding(getattr(product_default, role), planned):
                 continue  # echoes the product default; the resolver's adaptation is not a deviation
             overrides[role] = planned.to_slug()
-        # Same treatment for worker_mode: a plan that leaves it at the product default
-        # must not override a configured [ergo] worker_mode.
-        planned_mode = plan.worker_mode
-        override_mode = (
-            planned_mode
-            if planned_mode not in (base.worker_mode, PRODUCT_DEFAULT_WORKER_MODE)
-            else None
-        )
-        if not overrides and override_mode is None:
+        # A generated worker_mode never becomes the resolver ceiling. The
+        # deviation is reported by the caller against the inherited profile.
+        if not overrides:
             return base, base
         final = resolve_squad(
             project_path,
@@ -284,7 +281,7 @@ def _resolve(
             native_harness=native_harness,
             run_squad_path=run_squad_path,
             overrides=overrides or None,
-            worker_mode=override_mode,
+            override_authority="stage2_output",
         )
         return final, base
     except (CatalogError, SquadValidationError) as err:
@@ -357,9 +354,10 @@ def _plan_roles(plan: RoutingPlan, mode: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _empty_workers(plan: RoutingPlan) -> Dict[str, Any]:
+def _empty_workers(plan: RoutingPlan, effective_profile: str) -> Dict[str, Any]:
+    del plan
     return {
-        "mode": plan.worker_mode,
+        "mode": effective_profile,
         "source": "product_default",
         "allowed_coder_models": "",
         "shortlist": [],
@@ -372,9 +370,10 @@ def _check_direct_floor(
     errors: List[str],
     *,
     mode: str,
+    effective_profile: str,
 ) -> None:
-    """The no-Architect route still owes the frugal/quality Tier 2 floor."""
-    if plan.worker_mode not in ("frugal", "quality") or not plan.direct_binding:
+    """The no-Architect route still owes the approved frugal/quality Tier 2 floor."""
+    if effective_profile not in ("frugal", "quality") or not plan.direct_binding:
         return
     try:
         qualified = qualify_binding_slug(
@@ -389,12 +388,12 @@ def _check_direct_floor(
     if rating is None:
         errors.append(
             f"direct_binding: '{binding.to_slug()}' has no rating; worker_mode "
-            f"'{plan.worker_mode}' requires a rated Tier 2+ binding."
+            f"'{effective_profile}' requires a rated Tier 2+ binding."
         )
     elif effective_worker_tier(rating) < 2:
         errors.append(
             f"direct_binding: '{binding.to_slug()}' is Tier 1 (Cheap/Fast); worker_mode "
-            f"'{plan.worker_mode}' requires Tier 2 or Tier 3."
+            f"'{effective_profile}' requires Tier 2 or Tier 3."
         )
 
 

@@ -67,9 +67,7 @@ def _build_squad(state: RoleState) -> Squad:
 
     workers = state["workers"]  # type: ignore[assignment]
     pool = [
-        HarnessBinding.from_slug(
-            f"{WORKER_HARNESS}:{model}", label=f"worker-{idx + 1}", order=idx
-        )
+        HarnessBinding.from_slug(f"{WORKER_HARNESS}:{model}", label=f"worker-{idx + 1}", order=idx)
         for idx, model in enumerate(workers)
     ]
     return Squad(

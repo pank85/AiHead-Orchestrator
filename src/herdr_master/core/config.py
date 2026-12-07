@@ -155,9 +155,7 @@ class ProjectsConfig(BaseModel):
 
     @field_validator("favorites")
     @classmethod
-    def _validate_unique_favorites(
-        cls, favorites: List[FavoriteProject]
-    ) -> List[FavoriteProject]:
+    def _validate_unique_favorites(cls, favorites: List[FavoriteProject]) -> List[FavoriteProject]:
         seen: set[str] = set()
         for fav in favorites:
             key = fav.name.strip().lower()
@@ -264,9 +262,7 @@ class HarnessOrchestrationSettings(BaseModel):
     architect_effort: Optional[str] = None
     reviewer_effort: Optional[str] = None
 
-    @field_validator(
-        "scout_effort", "architect_effort", "reviewer_effort", mode="before"
-    )
+    @field_validator("scout_effort", "architect_effort", "reviewer_effort", mode="before")
     @classmethod
     def _validate_role_effort(cls, v: Any) -> Optional[str]:
         if v is None:
@@ -344,9 +340,7 @@ class HarnessOrchestrationSettings(BaseModel):
     @classmethod
     def _validate_worker_models(cls, v: Any) -> List[str]:
         if not isinstance(v, list):
-            raise ValueError(
-                "Worker models must be a list of model identifier strings."
-            )
+            raise ValueError("Worker models must be a list of model identifier strings.")
         validated: List[str] = []
         for item in v:
             s = str(item).strip()
@@ -429,9 +423,7 @@ class OrchestrationConfig(BaseModel):
             )
         return text
 
-    @field_validator(
-        "scout_effort", "architect_effort", "reviewer_effort", mode="before"
-    )
+    @field_validator("scout_effort", "architect_effort", "reviewer_effort", mode="before")
     @classmethod
     def _validate_role_effort(cls, v: Any) -> Optional[str]:
         if v is None:
@@ -537,9 +529,7 @@ class OrchestrationConfig(BaseModel):
     @classmethod
     def _validate_worker_models(cls, v: Any) -> List[str]:
         if not isinstance(v, list):
-            raise ValueError(
-                "Worker models must be a list of model identifier strings."
-            )
+            raise ValueError("Worker models must be a list of model identifier strings.")
         validated: List[str] = []
         for item in v:
             s = str(item).strip()
@@ -605,19 +595,19 @@ class OrchestrationConfig(BaseModel):
         """Sync top-level flat fields into the per-harness entry for the active harness."""
         active_key = self.harness.value
         previous = self.harnesses.get(active_key) or HarnessOrchestrationSettings()
-        self.harnesses[active_key] = previous.model_copy(update=dict(
-            scout_model=self.scout_model,
-            architect_model=self.architect_model,
-            worker_models=list(self.worker_models),
-            reviewer_model=self.reviewer_model,
-            scout_effort=self.scout_effort,
-            architect_effort=self.architect_effort,
-            reviewer_effort=self.reviewer_effort,
-        ))
+        self.harnesses[active_key] = previous.model_copy(
+            update=dict(
+                scout_model=self.scout_model,
+                architect_model=self.architect_model,
+                worker_models=list(self.worker_models),
+                reviewer_model=self.reviewer_model,
+                scout_effort=self.scout_effort,
+                architect_effort=self.architect_effort,
+                reviewer_effort=self.reviewer_effort,
+            )
+        )
 
-    def sync_harness_to_active(
-        self, harness: Optional[Union[HarnessKind, str]] = None
-    ) -> None:
+    def sync_harness_to_active(self, harness: Optional[Union[HarnessKind, str]] = None) -> None:
         """Sync per-harness settings for harness (or current active) into top-level flat fields."""
         if harness is not None:
             self.harness = HarnessKind(harness) if isinstance(harness, str) else harness
@@ -632,15 +622,9 @@ class OrchestrationConfig(BaseModel):
             self.architect_effort = settings.architect_effort
             self.reviewer_effort = settings.reviewer_effort
 
-    def for_harness(
-        self, harness: Union[HarnessKind, str]
-    ) -> HarnessOrchestrationSettings:
+    def for_harness(self, harness: Union[HarnessKind, str]) -> HarnessOrchestrationSettings:
         """Get the configuration settings for a specific harness, returning defaults if not set."""
-        h_str = (
-            harness.value
-            if isinstance(harness, HarnessKind)
-            else str(harness).strip().lower()
-        )
+        h_str = harness.value if isinstance(harness, HarnessKind) else str(harness).strip().lower()
         if h_str == self.harness.value:
             self.sync_active_to_harnesses()
         if h_str in self.harnesses:
@@ -660,11 +644,7 @@ class OrchestrationConfig(BaseModel):
         settings: Union[HarnessOrchestrationSettings, Dict[str, Any]],
     ) -> None:
         """Store configuration settings for a specific harness."""
-        h_str = (
-            harness.value
-            if isinstance(harness, HarnessKind)
-            else str(harness).strip().lower()
-        )
+        h_str = harness.value if isinstance(harness, HarnessKind) else str(harness).strip().lower()
         if isinstance(settings, dict):
             settings = HarnessOrchestrationSettings.model_validate(settings)
         self.harnesses[h_str] = settings
@@ -678,9 +658,7 @@ class OrchestrationConfig(BaseModel):
         set_as_default: bool = False,
     ) -> None:
         """Switch active harness, preserving current settings and restoring the target."""
-        h_kind = (
-            HarnessKind(new_harness) if isinstance(new_harness, str) else new_harness
-        )
+        h_kind = HarnessKind(new_harness) if isinstance(new_harness, str) else new_harness
         self.sync_active_to_harnesses()
         self.harness = h_kind
         if set_as_default:
@@ -703,9 +681,7 @@ class OrchestrationConfig(BaseModel):
             self.harnesses[h_str] = new_settings
             self.sync_harness_to_active(h_str)
 
-    def effective_scout_model(
-        self, harness: Optional[Union[HarnessKind, str]] = None
-    ) -> str:
+    def effective_scout_model(self, harness: Optional[Union[HarnessKind, str]] = None) -> str:
         h = (
             harness.value
             if isinstance(harness, HarnessKind)
@@ -717,9 +693,7 @@ class OrchestrationConfig(BaseModel):
             return self.harnesses[h].scout_model
         return DEFAULT_ORCHESTRATION_MODELS.get(h, {}).get("scout", "general")
 
-    def effective_architect_model(
-        self, harness: Optional[Union[HarnessKind, str]] = None
-    ) -> str:
+    def effective_architect_model(self, harness: Optional[Union[HarnessKind, str]] = None) -> str:
         h = (
             harness.value
             if isinstance(harness, HarnessKind)
@@ -731,9 +705,7 @@ class OrchestrationConfig(BaseModel):
             return self.harnesses[h].architect_model
         return DEFAULT_ORCHESTRATION_MODELS.get(h, {}).get("architect", "general")
 
-    def effective_reviewer_model(
-        self, harness: Optional[Union[HarnessKind, str]] = None
-    ) -> str:
+    def effective_reviewer_model(self, harness: Optional[Union[HarnessKind, str]] = None) -> str:
         h = (
             harness.value
             if isinstance(harness, HarnessKind)
@@ -762,19 +734,13 @@ class OrchestrationConfig(BaseModel):
 
 
 def _validate_council_binding(binding: HarnessBinding, role: str) -> None:
-    kind_str = (
-        binding.kind.value
-        if isinstance(binding.kind, HarnessKind)
-        else str(binding.kind)
-    )
+    kind_str = binding.kind.value if isinstance(binding.kind, HarnessKind) else str(binding.kind)
     effort_str = (
         binding.effort.value
         if isinstance(binding.effort, EffortLevel)
         else (str(binding.effort) if binding.effort else None)
     )
-    ensure_herdr_routable(
-        kind_str, binding.model, effort_str, role=role, require_effort=False
-    )
+    ensure_herdr_routable(kind_str, binding.model, effort_str, role=role, require_effort=False)
 
 
 class CouncilMember(HarnessBinding):
@@ -870,17 +836,13 @@ class CouncilConfig(BaseModel):
                 d["coordinator"], label="coordinator"
             ).model_dump()
         if isinstance(d.get("scout"), str):
-            d["scout"] = HarnessBinding.from_slug(
-                d["scout"], label="scout"
-            ).model_dump()
+            d["scout"] = HarnessBinding.from_slug(d["scout"], label="scout").model_dump()
         if "members" in d and isinstance(d["members"], list):
             coerced_members = []
             for idx, item in enumerate(d["members"]):
                 if isinstance(item, str):
                     coerced_members.append(
-                        CouncilMember.from_slug(
-                            item, label=f"council-{idx + 1}", order=idx
-                        )
+                        CouncilMember.from_slug(item, label=f"council-{idx + 1}", order=idx)
                     )
                 elif isinstance(item, CouncilMember):
                     coerced_members.append(item)
@@ -888,12 +850,8 @@ class CouncilConfig(BaseModel):
                     coerced_members.append(CouncilMember(**item.model_dump()))
                 elif isinstance(item, dict):
                     item_copy = dict(item)
-                    if "label" not in item_copy and (
-                        "name" in item_copy or "id" in item_copy
-                    ):
-                        item_copy["label"] = item_copy.get("name") or item_copy.get(
-                            "id"
-                        )
+                    if "label" not in item_copy and ("name" in item_copy or "id" in item_copy):
+                        item_copy["label"] = item_copy.get("name") or item_copy.get("id")
                     if "order" not in item_copy:
                         item_copy["order"] = idx
                     coerced_members.append(CouncilMember(**item_copy))
@@ -911,9 +869,7 @@ class CouncilConfig(BaseModel):
         for m in self.members:
             ident = (m.label or "").strip()
             if not ident:
-                raise ValueError(
-                    "Council members must have a non-blank identity (label)."
-                )
+                raise ValueError("Council members must have a non-blank identity (label).")
             ident_key = ident.lower()
             if ident_key in seen_identities:
                 raise ValueError(
@@ -1072,9 +1028,7 @@ class AiHeadConfig(BaseModel):
             return data
         d = dict(data)
         if isinstance(d.get("binding"), str):
-            d["binding"] = HarnessBinding.from_slug(
-                d["binding"], label="ai-head"
-            ).model_dump()
+            d["binding"] = HarnessBinding.from_slug(d["binding"], label="ai-head").model_dump()
         elif "binding" not in d and (
             "harness" in d or "model" in d or "kind" in d or "effort" in d
         ):
@@ -1091,9 +1045,7 @@ class AiHeadConfig(BaseModel):
                 "kind": kind_val or base.kind.value,
                 "model": model_val or base.model,
                 "effort": (
-                    effort_val
-                    if has_effort
-                    else (base.effort.value if base.effort else None)
+                    effort_val if has_effort else (base.effort.value if base.effort else None)
                 ),
                 "label": "ai-head",
                 "description": base.description,
@@ -1149,18 +1101,14 @@ class AiHeadConfig(BaseModel):
             return None
         s = v.strip().lower()
         if s not in ("herdr", "cli"):
-            raise ValueError(
-                f"Unsupported execution mode '{v}'. Expected 'herdr' or 'cli'."
-            )
+            raise ValueError(f"Unsupported execution mode '{v}'. Expected 'herdr' or 'cli'.")
         return s
 
     @field_validator("lesson_paths", mode="before")
     @classmethod
     def _validate_lesson_paths(cls, v: Any) -> List[str]:
         if not isinstance(v, list):
-            raise ValueError(
-                f"lesson_paths must be a list of path strings, got {type(v).__name__}"
-            )
+            raise ValueError(f"lesson_paths must be a list of path strings, got {type(v).__name__}")
         validated: List[str] = []
         for i, item in enumerate(v):
             if not isinstance(item, str):
@@ -1169,9 +1117,7 @@ class AiHeadConfig(BaseModel):
                 )
             stripped = item.strip()
             if not stripped:
-                raise ValueError(
-                    f"lesson_paths entry at index {i} cannot be blank or empty"
-                )
+                raise ValueError(f"lesson_paths entry at index {i} cannot be blank or empty")
             validated.append(stripped)
         return validated
 
@@ -1179,14 +1125,10 @@ class AiHeadConfig(BaseModel):
     @classmethod
     def _validate_autonomy(cls, v: Any) -> str:
         if not isinstance(v, str):
-            raise ValueError(
-                f"Unsupported autonomy '{v}'. Expected 'routine' or 'ask'."
-            )
+            raise ValueError(f"Unsupported autonomy '{v}'. Expected 'routine' or 'ask'.")
         s = v.strip().lower()
         if s not in ("routine", "ask"):
-            raise ValueError(
-                f"Unsupported autonomy '{v}'. Expected 'routine' or 'ask'."
-            )
+            raise ValueError(f"Unsupported autonomy '{v}'. Expected 'routine' or 'ask'.")
         return s
 
     @model_validator(mode="after")
@@ -1252,9 +1194,7 @@ def find_ancestor_config_paths(config_path: Union[str, Path]) -> List[Path]:
     """
     resolved = Path(config_path).resolve()
     base_dir = (
-        resolved.parent
-        if resolved.is_file() or resolved.name == ".herdr-master.toml"
-        else resolved
+        resolved.parent if resolved.is_file() or resolved.name == ".herdr-master.toml" else resolved
     )
     ancestors: List[Path] = []
     for parent in base_dir.parents:
@@ -1559,6 +1499,69 @@ def project_model_overrides(config: HerdrMasterConfig) -> Dict[str, Any]:
     return {"roles": roles, "worker_pool": workers}
 
 
+def configured_pin_inputs(
+    config: HerdrMasterConfig,
+    harness: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Raw saved role and worker pins.
+
+    Does not call ``effective_*``, ``for_harness``, or
+    ``DEFAULT_ORCHESTRATION_MODELS``. An absent harness key is ``None``, not a
+    default-filled settings object. Empty ``worker_models`` is no model pin.
+    ``worker_pool`` follows :func:`project_model_overrides`: ``None`` means the
+    project did not set one. CLI and authorized-run pins are not in this file.
+    """
+    orch = config.orchestration
+    active = orch.harness.value
+    requested = (harness or active).strip().lower()
+    stored = orch.harnesses.get(requested)
+    overrides = project_model_overrides(config)
+
+    def _role(model: Optional[str], effort: Optional[str], source: str) -> Dict[str, Any]:
+        present = bool(model) or bool(effort)
+        return {
+            "model": model or None,
+            "effort": effort or None,
+            "source": source if present else "absent",
+        }
+
+    def _from_settings(settings: HarnessOrchestrationSettings, source: str) -> Dict[str, Any]:
+        workers = list(settings.worker_models or [])
+        return {
+            "scout": _role(settings.scout_model, settings.scout_effort, source),
+            "architect": _role(settings.architect_model, settings.architect_effort, source),
+            "reviewer": _role(settings.reviewer_model, settings.reviewer_effort, source),
+            "coder": {
+                "model": workers[0] if workers else None,
+                "models": workers,
+                "effort": None,
+                "source": source if workers else "absent",
+            },
+        }
+
+    project_harness = _from_settings(stored, "project_harness") if stored is not None else None
+    global_workers = list(orch.worker_models or [])
+    project_global = {
+        "scout": _role(orch.scout_model, orch.scout_effort, "project_global"),
+        "architect": _role(orch.architect_model, orch.architect_effort, "project_global"),
+        "reviewer": _role(orch.reviewer_model, orch.reviewer_effort, "project_global"),
+        "coder": {
+            "model": global_workers[0] if global_workers else None,
+            "models": global_workers,
+            "effort": None,
+            "source": "project_global" if global_workers else "absent",
+        },
+    }
+    return {
+        "harness": requested,
+        "active_harness": active,
+        "project_harness": project_harness,
+        "project_global": project_global,
+        "worker_pool": overrides["worker_pool"],
+        "squad_roles": overrides["roles"],
+    }
+
+
 def squad_from_project_config(config: HerdrMasterConfig) -> Squad:
     """Build a Squad from explicit project fields, inheriting the catalog otherwise."""
     product = Squad()
@@ -1569,18 +1572,10 @@ def squad_from_project_config(config: HerdrMasterConfig) -> Squad:
     if "scout" in explicit["roles"]:
         scout = HarnessBinding.from_slug(explicit["roles"]["scout"], label="scout")
     if "architect" in explicit["roles"]:
-        architect = HarnessBinding.from_slug(
-            explicit["roles"]["architect"], label="architect"
-        )
+        architect = HarnessBinding.from_slug(explicit["roles"]["architect"], label="architect")
     if "reviewer" in explicit["roles"]:
-        reviewer = HarnessBinding.from_slug(
-            explicit["roles"]["reviewer"], label="reviewer"
-        )
-    pool = (
-        product.worker_pool
-        if explicit["worker_pool"] is None
-        else explicit["worker_pool"]
-    )
+        reviewer = HarnessBinding.from_slug(explicit["roles"]["reviewer"], label="reviewer")
+    pool = product.worker_pool if explicit["worker_pool"] is None else explicit["worker_pool"]
     return Squad(
         scout=scout,
         architect=architect,

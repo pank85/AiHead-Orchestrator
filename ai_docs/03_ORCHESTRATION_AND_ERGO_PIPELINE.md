@@ -47,33 +47,37 @@ When invoked, the pipeline provisions every role as an independent interactive t
 
 ### Role-to-Harness Squad Configuration
 
-Each stage can be assigned a tailored LLM harness and reasoning profile optimized for that phase:
+Each stage can be assigned a tailored LLM harness and reasoning profile optimized for that phase. **Do not copy a default binding table from documentation**: resolve the effective squad per run with `aihead catalog squad --mode herdr --json` (or `--mode native --harness <host>`) and read each role's binding plus the worker shortlist. The values below describe each role's job only; any model slug shown elsewhere in this file is an illustrative placeholder.
 
-| Pipeline Role | Default Harness & Model | Alternative Recommendations | Responsibility |
-| :--- | :--- | :--- | :--- |
-| **Scout** | `agy:gemini-3.8-flash-high` | `pi:openai-codex/gpt-6-luna`, `opencode:deepseek-v4.1` | Fast, low-cost codebase reconnaissance; maps architecture, dependency trees, entrypoints, and existing tests. |
-| **Architect** | `pi:openai-codex/gpt-6.1-sol:high` | `claude:claude-opus-5-5-high`, `agy:gemini-4-argon:max` | Deep reasoning; breaks intent into independent atomic tasks, assigns specialized Expert Personas and harnesses to each task. |
-| **Specialist Coders** | Dynamic Pool: `pi:xai/grok-4.7`, `pi:openai-codex/gpt-6.1-terra`, `agy:gemini-4-argon` | `agy:gemini-3.8-flash`, `opencode:grok-build` | Parallel implementation. Each worker is pinned to its designated harness, model, and expert persona. |
-| **Reviewer** | `agy:gemini-4-argon-high` | `claude:opus`, `pi:openai-codex/gpt-6.1-sol` | Strict blind review of cumulative diffs against `develop`. Must be from a different model family than the Architect to avoid blindspots. |
+| Pipeline Role | Binding | Responsibility |
+| :--- | :--- | :--- |
+| **Scout** | Resolved from the catalog (read-only) | Fast, low-cost codebase reconnaissance; maps architecture, dependency trees, entrypoints, and existing tests. |
+| **Architect** | Resolved from the catalog, Tier 2+ with a registry capability floor | Deep reasoning; breaks intent into independent atomic tasks, assigns specialized Expert Personas and harnesses to each task, and picks each Coder's effort inside the task's hard ceiling. |
+| **Specialist Coders** | `ALLOWED CODER MODELS` shortlist intersected with `[models.available.coders]` | Parallel implementation. Each worker is pinned to its designated harness, model, and expert persona. |
+| **Reviewer** | Resolved from the catalog, preferably cross-family from the Architect | Strict blind review of cumulative diffs against `develop`. Must be from a different model family than the Architect to avoid blindspots. |
+
+A model-only pin never authorizes an above-ceiling effort, and a pin that conflicts with the mode (or with its own effort support) is reported by role and reason instead of being silently swapped.
 
 ---
 
 ## 3. Worker Model Pool Allocation (`--models` Syntax)
 
-In Herdr-Master, the user or caller can dynamically customize which harness and model runs each role using intuitive CLI overrides:
+The user or caller can customize which harness and model runs each role with explicit CLI pins. `--models` is a transport for those pins, not a source of defaults, and a `--models` value embedded in a generated plan or handoff is not a trusted pin:
 
 ```bash
-# Example 1: Full multi-harness pipeline run
+# Example 1: full multi-harness pipeline run (illustrative placeholders; validate first)
 aihead pipeline run ergo \
-  --scout agy:gemini-3.8-flash \
-  --architect claude:claude-opus-5-5 \
-  --workers pi:xai/grok-4.7,pi:openai-codex/gpt-6.1-terra,agy:gemini-4-argon \
-  --reviewer agy:gemini-4-argon \
+  --scout <harness>:<model> \
+  --architect <harness>:<model> \
+  --workers <harness>:<model>,<harness>:<model> \
+  --reviewer <harness>:<model> \
   --intent "Add distributed idempotency keys to payments API"
 
-# Example 2: Compact syntax forwarded directly to /ergo
-/ergo --herdr --models scout:agy:gemini-3.8-flash,architect:pi:gpt-6.1-sol,workers:pi:grok-4.7,reviewer:claude:opus <intent>
+# Example 2: compact syntax forwarded to /ergo (illustrative)
+/ergo --herdr --models scout:<harness>:<model>,architect:<harness>:<model>,workers:<harness>:<model>,reviewer:<harness>:<model> <intent>
 ```
+
+Validate any spec with `aihead catalog squad --mode herdr --models "<spec>" --json` and confirm every overridden role reports `sources: override` and `advisories: []` before launching. Do not copy `role=...` syntax into a `role:...` spec.
 
 ### How the Architect Allocates Models to Coders
 When the Architect runs, Herdr-Master passes the user-approved worker pool in the prompt as `ALLOWED CODER MODELS`. The Architect writes `plan.md` declaring:
@@ -105,17 +109,17 @@ When the Architect runs, Herdr-Master passes the user-approved worker pool in th
   ```
 
 ### Step 2: Scout Reconnaissance
-- Spawn Scout in tab `scout`:
+- Spawn Scout in tab `scout` (illustrative placeholders; resolve the real kind/model/effort from `aihead catalog squad --json` first and never copy a slug from documentation):
   ```bash
-  herdr agent start scout --kind agy --pane <pane-id> -- --model gemini-3.8-flash-high
+  herdr agent start scout --kind <kind> --pane <pane-id> -- --model <exact-model-id>
   herdr agent prompt scout "Perform reconnaissance on <intent>..." --wait --timeout 180000
   ```
 - Output produced: `.orchestration/<run-id>/context.md`.
 
 ### Step 3: Architecture & Planning
-- Spawn Architect in tab `architect`:
+- Spawn Architect in tab `architect` (illustrative; use the catalog-resolved binding and applied effort):
   ```bash
-  herdr agent start architect --kind pi --pane <pane-id> -- --provider openai-codex --model gpt-6.1-sol
+  herdr agent start architect --kind <kind> --pane <pane-id> -- <adapter flags for the resolved binding>
   herdr agent prompt architect "Formulate implementation plan..." --wait --timeout 300000
   ```
 - Output produced: `.orchestration/<run-id>/plan.md`.
