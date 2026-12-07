@@ -68,11 +68,12 @@ graph TD
 
 ### IV. Heterogeneous Cross-Harness Capabilities
 - No vendor lock-in to a single LLM provider or harness.
-- A single orchestration pipeline can mix:
-  - Fast, cheap models for reconnaissance (e.g. Gemini 3.8 Flash in `agy`).
-  - Deep-reasoning models for architecture (e.g. GPT-6.1 Sol in `pi`, or Claude 3.7/Opus in `claude`).
-  - High-throughput coding specialists (e.g. Grok 4.7, Codex Terra in `pi` or `opencode`).
-  - Strict reviewers from alternative model families (cross-family blind reviews).
+- A single orchestration pipeline can mix roles, but bindings are resolved per run from the catalog and allowlists, never copied from documentation:
+  - Fast, cheap models for reconnaissance (Scout).
+  - Deep-reasoning models for architecture (Architect, Tier 2+ with a registry capability floor).
+  - Workers from the run's rated shortlist intersected with `[models.available.coders]`.
+  - Strict reviewers, preferably from an alternative model family (cross-family blind reviews).
+- Effort is computed by one shared selection policy within the profile's hard ceilings; `supported_efforts` is a hint, not proof of a model's default, fixed effort, or launch support. A model-only pin never authorizes an above-ceiling effort, and any explicit pin that is not launch-legal is reported, never silently substituted.
 
 ---
 

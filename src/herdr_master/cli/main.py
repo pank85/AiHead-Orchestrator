@@ -33,7 +33,6 @@ from herdr_master.cli.skills import skills_app
 from herdr_master.cli.worker import worker_app
 from herdr_master.core.catalog import CatalogError, supported_harnesses
 from herdr_master.core.config import (
-    DEFAULT_ORCHESTRATION_MODELS,
     CouncilConfig,
     find_project_config_path,
     load_effective_project_config,
@@ -53,16 +52,14 @@ from herdr_master.pipeline.launcher import (
     launch_ergo,
     launch_master,
     launch_orchestration,
+    live_operator_boundary,
     resolve_coordinator_binding,
     resolve_ergo_coordinator,
     resolve_launch_context,
     resolve_master_binding,
+    resolve_mixed_authority_squad,
 )
-from herdr_master.pipeline.squad import (
-    SquadValidationError,
-    parse_squad_overrides,
-    resolve_squad,
-)
+from herdr_master.pipeline.squad import SquadValidationError
 
 
 class DeprecatedGroup(typer.core.TyperGroup):
@@ -274,18 +271,20 @@ def core_ask(
     typer.echo(json.dumps(receipt, sort_keys=True))
 
 
+_FROZEN_REF_HELP = (
+    "Enrolled frozen-run identifier JSON. Carried only. "
+    "Not pin evidence, not an enrollment, and not operator authority."
+)
+
+
 @core_app.command("work")
 def core_work(
     objective: str = typer.Argument(..., help="User objective to delegate to a Core worker."),
-    cwd: Path = typer.Option(
-        Path("."), "--cwd", help="Working directory for the Core worker."
-    ),
+    cwd: Path = typer.Option(Path("."), "--cwd", help="Working directory for the Core worker."),
     harness: str = typer.Option(
         "pi",
         "--harness",
-        help=(
-            "Worker harness (" + ", ".join(supported_harnesses(mode="core")) + ")."
-        ),
+        help=("Worker harness (" + ", ".join(supported_harnesses(mode="core")) + ")."),
     ),
     model: Optional[str] = typer.Option(None, "--model", help="Override worker model."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Override worker effort."),
@@ -295,6 +294,9 @@ def core_work(
     ),
     timeout: float = typer.Option(
         10.0, "--timeout", help="Spawn RPC timeout in seconds (defaults to 10s)."
+    ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
     ),
 ) -> None:
     """Spawn an owned Core worker non-blocking with direct-parent report instructions."""
@@ -311,6 +313,7 @@ def core_work(
                 name=name,
                 parent=parent,
                 timeout=timeout,
+                frozen_run=_carried_frozen_run(frozen_run_reference),
             )
         )
     except CoreDelegationError as err:
@@ -331,13 +334,9 @@ PLUGIN_ID = "pank85.aihead-cockpit"
 _HARNESS_HELP = (
     "Coordinator harness ("
     + ", ".join(supported_harnesses(mode="herdr"))
-    + "). Omit to use the catalog Scout "
-    "(agy gemini-3.8-flash-medium, effort medium). Any other harness requires --model."
+    + "). An explicit --model is required. There is no catalog Scout default."
 )
-_MODEL_HELP = (
-    "Model slug. Omit with the catalog Scout harness to use gemini-3.8-flash-medium. "
-    "Required for any other harness."
-)
+_MODEL_HELP = "Model slug. Required. There is no product-default model."
 _EFFORT_HELP = "Reasoning effort: low, medium, high, or max (xhigh aliases to max)."
 _SESSION_HELP = (
     "Herdr session name. Omit to adopt the inherited session and socket, "
@@ -357,6 +356,24 @@ _RESOLVE_ERRORS = (
 def _abort(message: str) -> None:
     typer.echo(str(message), err=True)
     raise typer.Exit(1)
+
+
+def _carried_frozen_run(raw: Optional[str]):
+    """Parse a carried identifier. A match or a JSON claim grants nothing."""
+    if raw is None or not str(raw).strip():
+        return None
+    from herdr_master.pipeline.bootstrap import parse_frozen_run_reference
+
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError) as err:
+        _abort(f"Invalid frozen run reference: {err}")
+        return None
+    try:
+        return parse_frozen_run_reference(parsed)
+    except (TypeError, ValueError) as err:
+        _abort(f"Invalid frozen run reference: {err}")
+        return None
 
 
 def _ctx_backend(ctx: Optional[typer.Context]) -> str:
@@ -391,8 +408,7 @@ def _launch_core_workflow_cli(
     effort: Optional[str] = None,
     session: Optional[str] = None,
     attach: bool = True,
-    overrides: Optional[dict[str, str]] = None,
-    worker_mode: Optional[str] = None,
+    frozen_run: Any = None,
 ) -> None:
     from herdr_master.herdr.core_delegation import CoreDelegationError, launch_core_workflow
 
@@ -417,8 +433,7 @@ def _launch_core_workflow_cli(
                 harness=harness,
                 model=model,
                 effort=effort,
-                overrides=overrides,
-                worker_mode=worker_mode,
+                frozen_run=frozen_run,
                 allow_standalone=allow_standalone,
             )
         )
@@ -531,8 +546,12 @@ def master_start(
     attach: bool = typer.Option(
         True, "--attach/--no-attach", help="Attach to Herdr if outside Herdr"
     ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ):
     """Launch a new Herdr Master orchestrator for multiple jobs."""
+    carried = _carried_frozen_run(frozen_run_reference)
     if _ctx_backend(ctx) == "core":
         _launch_core_workflow_cli(
             skill="herdr-master",
@@ -542,6 +561,7 @@ def master_start(
             effort=effort,
             session=session,
             attach=attach,
+            frozen_run=carried,
         )
         return
     try:
@@ -559,6 +579,7 @@ def master_start(
             model=model_slug,
             initial_task=task,
             session=session,
+            frozen_run=carried,
             effort=effort_level,
             fresh_workspace=True,
         )
@@ -582,8 +603,18 @@ def master_start(
         os.execvp("herdr", ["herdr", "--session", target_session])
 
 
-def _resolve_ergo_once(
+def _bound_operator_resolution(resolved: Any) -> Any:
+    """Reject a serialized pin claim before launch. Do not rebuild a boundary."""
+    try:
+        live_operator_boundary(resolved)
+    except _RESOLVE_ERRORS as err:
+        _abort(str(err))
+    return resolved
+
+
+def _resolve_launch_squad(
     *,
+    mode: str,
     models: Optional[str],
     scout: Optional[str],
     architect: Optional[str],
@@ -592,21 +623,23 @@ def _resolve_ergo_once(
     reviewer: Optional[str],
     run_squad: Optional[Path],
     project_path: Optional[Path] = None,
+    native_harness: Optional[str] = None,
+    worker_mode: Optional[str] = None,
 ):
+    """Resolve a launch squad. ``--models`` is not pin authority."""
     if coder is not None and workers is not None and workers != coder:
         _abort("--workers and --coder disagree. Pass only one worker override.")
-    overrides = parse_squad_overrides(
+    return resolve_mixed_authority_squad(
+        project_path,
+        mode=mode,
+        native_harness=native_harness,
+        run_squad_path=run_squad,
         models=models,
         scout=scout,
         architect=architect,
         workers=workers or coder,
         reviewer=reviewer,
-    )
-    return resolve_squad(
-        project_path,
-        mode="herdr",
-        run_squad_path=run_squad,
-        overrides=overrides or None,
+        worker_mode=worker_mode,
     )
 
 
@@ -652,8 +685,12 @@ def run_ergo(
         "--ai-head/--no-ai-head",
         help="Enable or disable AiHead autonomous decisions.",
     ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ):
     """Launch an Ergo orchestrator for a single major job."""
+    carried = _carried_frozen_run(frozen_run_reference)
     if _ctx_backend(ctx) == "core":
         _reject_core_options(
             "ergo",
@@ -661,6 +698,14 @@ def run_ergo(
             run_squad=run_squad,
             ai_head=ai_head,
         )
+        if any(
+            value is not None
+            for value in (models, scout, architect, workers, coder, reviewer, worker_mode)
+        ):
+            _abort(
+                "Core ergo does not accept squad overrides. This command is not the operator "
+                "and will not resolve a Core squad."
+            )
         coord_harness = None
         coord_model = None
         coord_effort = None
@@ -672,23 +717,13 @@ def run_ergo(
                 coord_model = parts[1]
             if len(parts) >= 3 and parts[2]:
                 coord_effort = parts[2]
-        overrides = {
-            key: value
-            for key, value in {
-                "scout": scout,
-                "architect": architect,
-                "workers": workers or coder,
-                "reviewer": reviewer,
-            }.items()
-            if value is not None
-        }
-        if workers is not None and coder is not None and workers != coder:
-            _abort("--workers and --coder disagree. Pass only one worker override.")
-        if models is not None:
-            try:
-                overrides = {**parse_squad_overrides(models=models), **overrides}
-            except SquadValidationError as err:
-                _abort(str(err))
+        if coordinator and (not coord_harness or not coord_model):
+            _abort("Core ergo coordinator requires harness:model. Refusing to invent a model.")
+        if not coordinator and carried is None:
+            _abort(
+                "Core ergo does not resolve a squad. Pass --coordinator harness:model "
+                "or --frozen-run-reference from operator enrollment."
+            )
         _launch_core_workflow_cli(
             skill="ergo",
             intent=intent,
@@ -697,19 +732,22 @@ def run_ergo(
             effort=coord_effort,
             session=session,
             attach=attach,
-            overrides=overrides,
-            worker_mode=worker_mode,
+            frozen_run=carried,
         )
         return
     try:
-        resolved = _resolve_ergo_once(
-            models=models,
-            scout=scout,
-            architect=architect,
-            workers=workers,
-            coder=coder,
-            reviewer=reviewer,
-            run_squad=Path(run_squad) if run_squad else None,
+        resolved = _bound_operator_resolution(
+            _resolve_launch_squad(
+                mode="herdr",
+                models=models,
+                scout=scout,
+                architect=architect,
+                workers=workers,
+                coder=coder,
+                reviewer=reviewer,
+                run_squad=Path(run_squad) if run_squad else None,
+                worker_mode=worker_mode,
+            )
         )
         launch_ctx = resolve_launch_context(session)
         coordinator_binding = resolve_ergo_coordinator(coordinator)
@@ -724,10 +762,12 @@ def run_ergo(
             intent=intent,
             workspace_label=ws_label,
             squad=resolved.squad,
+            resolved=resolved,
             session=session,
             ai_head=ai_head,
             coordinator=coordinator_binding,
             fresh_workspace=True,
+            frozen_run=carried,
         )
 
     console.print(f"[bold magenta]⚡ Launching Ergo orchestrator[/bold magenta] ('{intent}')...")
@@ -763,7 +803,7 @@ def run_orchestration(
     models: Optional[str] = typer.Option(
         None,
         "--models",
-        help="Compact role models, e.g. scout=...,architect=...,coder=...,reviewer=...",
+        help="Compact role:binding list. Not pin authority. Individual flags win.",
     ),
     scout: Optional[str] = typer.Option(None, "--scout", help="Scout model override."),
     architect: Optional[str] = typer.Option(None, "--architect", help="Architect model override."),
@@ -782,64 +822,62 @@ def run_orchestration(
         "--ai-head/--no-ai-head",
         help="Enable or disable AiHead autonomous decisions.",
     ),
+    model: Optional[str] = typer.Option(
+        None,
+        "--model",
+        help="Explicit Core host model. Not a squad pin and not operator authority.",
+    ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ):
     """Launch a self-contained native orchestration pipeline in a single harness."""
+    carried = _carried_frozen_run(frozen_run_reference)
     if _ctx_backend(ctx) == "core":
         _reject_core_options(
             "orchestration",
             label=label,
-            models=models,
-            scout=scout,
-            architect=architect,
-            workers=workers,
-            coder=coder,
-            reviewer=reviewer,
             ai_head=ai_head,
         )
+        if any(value is not None for value in (models, scout, architect, workers, coder, reviewer)):
+            _abort(
+                "Core orchestration does not accept squad overrides. This command is not "
+                "the operator and will not resolve a Core squad."
+            )
+        if carried is None and (not harness or not model):
+            _abort(
+                "Core orchestration does not resolve a squad. Pass --harness and --model, "
+                "or --frozen-run-reference from operator enrollment."
+            )
         _launch_core_workflow_cli(
             skill="orchestration",
             intent=intent,
             harness=harness,
+            model=model,
             session=session,
             attach=attach,
+            frozen_run=carried,
         )
         return
-    if coder is not None and workers is not None and workers != coder:
-        _abort("--workers and --coder disagree. Pass only one worker override.")
+    if not harness:
+        _abort(
+            "Native orchestration requires an explicit --harness. There is no native default squad."
+        )
     try:
         launch_ctx = resolve_launch_context(session)
-        project_cfg = load_project_config()
-        orch_cfg = project_cfg.orchestration
-
-        eff_harness = harness or orch_cfg.harness.value
-
-        parsed_models: dict[str, str] = {}
-        if models:
-            for pair in models.split(","):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    parsed_models[k.strip().lower()] = v.strip()
-
-        default_scout = orch_cfg.scout_model or "gemini-3.8-flash"
-        default_arch = orch_cfg.architect_model or "gemini-3.8-flash"
-        default_coder = (
-            " | ".join(orch_cfg.worker_models) if orch_cfg.worker_models else "gemini-3.8-flash"
+        resolved = _bound_operator_resolution(
+            _resolve_launch_squad(
+                mode="native",
+                native_harness=harness,
+                models=models,
+                scout=scout,
+                architect=architect,
+                workers=workers,
+                coder=coder,
+                reviewer=reviewer,
+                run_squad=None,
+            )
         )
-        default_rev = orch_cfg.reviewer_model or "gemini-3.8-flash"
-
-        eff_scout = scout or parsed_models.get("scout") or default_scout
-        eff_architect = architect or parsed_models.get("architect") or default_arch
-        eff_coder = (
-            workers
-            or coder
-            or parsed_models.get("coder")
-            or parsed_models.get("workers")
-            or default_coder
-        )
-        eff_reviewer = reviewer or parsed_models.get("reviewer") or default_rev
-
-        if not eff_scout or not eff_architect or not eff_coder or not eff_reviewer:
-            _abort("Scout, architect, coder, and reviewer models must all be non-empty.")
     except _RESOLVE_ERRORS as err:
         _abort(str(err))
 
@@ -851,18 +889,12 @@ def run_orchestration(
             client=client,
             intent=intent,
             workspace_label=ws_label,
-            harness=eff_harness,
-            scout_model=eff_scout,
-            architect_model=eff_architect,
-            coder_model=eff_coder,
-            reviewer_model=eff_reviewer,
-            scout_effort=orch_cfg.scout_effort,
-            architect_effort=orch_cfg.architect_effort,
-            reviewer_effort=orch_cfg.reviewer_effort,
+            resolved=resolved,
             session=session,
             ai_head=ai_head,
             dangerously_skip_permissions=dangerously_skip_permissions,
             fresh_workspace=True,
+            frozen_run=carried,
         )
 
     console.print(f"[bold cyan]🚀 Launching native orchestration[/bold cyan] ('{intent}')...")
@@ -902,8 +934,12 @@ def run_council(
         "--roster",
         help="Comma-separated member roster override (e.g. member-1,member-2).",
     ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ):
     """Launch an AI Council deliberation session hosted by the coordinator."""
+    carried = _carried_frozen_run(frozen_run_reference)
     if _ctx_backend(ctx) == "core":
         _reject_core_options("council", label=label, roster=roster, ai_head=ai_head)
         _launch_core_workflow_cli(
@@ -911,6 +947,7 @@ def run_council(
             intent=intent,
             session=session,
             attach=attach,
+            frozen_run=carried,
         )
         return
     try:
@@ -940,6 +977,7 @@ def run_council(
             session=session,
             ai_head=ai_head,
             fresh_workspace=True,
+            frozen_run=carried,
         )
 
     console.print(f"[bold cyan]🏛️ Launching AI Council[/bold cyan] ('{intent}')...")
@@ -1035,8 +1073,12 @@ def run_aihead(
         "--config",
         help="Optional path to .herdr-master.toml configuration file.",
     ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ):
     """Launch an interactive AiHead terminal session."""
+    carried = _carried_frozen_run(frozen_run_reference)
     try:
         ctx = resolve_launch_context(session)
         project_cfg = load_effective_project_config(config)
@@ -1096,6 +1138,7 @@ def run_aihead(
             cwd=str(cwd.resolve()) if cwd else None,
             config_path=config,
             automode=automode,
+            frozen_run=carried,
         )
 
     shown = f"{kind.value} {model_slug}"
@@ -1845,6 +1888,7 @@ async def _dispatch_standalone_aihead(
     config_path: Optional[Path],
     automode: Optional[bool] = None,
     default_launch: bool = False,
+    frozen_run: Any = None,
 ) -> Any:
     """Adopt or create one workspace, then launch interactive AiHead there.
 
@@ -1911,6 +1955,7 @@ async def _dispatch_standalone_aihead(
             cwd=str(effective_cwd),
             config_path=config_path,
             automode=automode,
+            frozen_run=frozen_run,
         )
 
 
@@ -1924,7 +1969,7 @@ def _print_child_watch_dir(result: Any) -> None:
             "done. "
             "Replace the message placeholder with the exact full received payload, including the "
             "HERDR TERMINAL REPORT header, preserving all characters and newlines:\n"
-            f'{quote(sys.executable)} -m herdr_master.pipeline.parent_contract verify '
+            f"{quote(sys.executable)} -m herdr_master.pipeline.parent_contract verify "
             f'--run-dir {quote(str(run_dir))} --report-id "<id from incoming report>" '
             "--message '<exact full received HERDR TERMINAL REPORT payload>'"
         )
@@ -1981,6 +2026,7 @@ def _launch_skill(
     harness: Optional[str],
     model: Optional[str],
     effort: Optional[str],
+    frozen_run: Any = None,
 ) -> None:
     """Start a skill in a new Herdr workspace and switch to it or attach."""
     try:
@@ -1995,22 +2041,27 @@ def _launch_skill(
             session=session,
             fresh_workspace=True,
             focus=True,
+            frozen_run=frozen_run,
         )
         if skill == "ergo":
-            resolved = _resolve_ergo_once(
-                models=None,
-                scout=None,
-                architect=None,
-                workers=None,
-                coder=None,
-                reviewer=None,
-                run_squad=None,
-                project_path=config or cwd,
+            resolved = _bound_operator_resolution(
+                _resolve_launch_squad(
+                    mode="herdr",
+                    models=None,
+                    scout=None,
+                    architect=None,
+                    workers=None,
+                    coder=None,
+                    reviewer=None,
+                    run_squad=None,
+                    project_path=config or cwd,
+                )
             )
             operation = launch_ergo(
                 intent=intent or "",
                 workspace_label=label,
                 squad=resolved.squad,
+                resolved=resolved,
                 coordinator=resolve_ergo_coordinator(None, config_path=config or cwd),
                 **common,
             )
@@ -2022,23 +2073,34 @@ def _launch_skill(
                 **common,
             )
         elif skill == "orchestration":
-            orch = load_effective_project_config(config or cwd).orchestration
-            selected_harness = harness or orch.effective_default_harness.value
-            if selected_harness != orch.harness.value:
-                orch.harnesses.setdefault(selected_harness, orch.for_harness(selected_harness))
-                orch.sync_harness_to_active(selected_harness)
-            defaults = DEFAULT_ORCHESTRATION_MODELS.get(selected_harness, {})
+            if not harness:
+                _abort(
+                    "Native orchestration requires an explicit --harness. "
+                    "There is no native default squad."
+                )
+            if model is not None or effort is not None:
+                _abort(
+                    "Orchestration skill launch does not accept a bare --model or --effort. "
+                    "Pass role bindings on aihead orchestration."
+                )
+            resolved = _bound_operator_resolution(
+                _resolve_launch_squad(
+                    mode="native",
+                    native_harness=harness,
+                    models=None,
+                    scout=None,
+                    architect=None,
+                    workers=None,
+                    coder=None,
+                    reviewer=None,
+                    run_squad=None,
+                    project_path=config or cwd,
+                )
+            )
             operation = launch_orchestration(
                 intent=intent or "",
                 workspace_label=label,
-                harness=selected_harness,
-                scout_model=orch.scout_model or defaults.get("scout", ""),
-                architect_model=orch.architect_model or defaults.get("architect", ""),
-                coder_model=" | ".join(orch.worker_models) or defaults.get("coder", ""),
-                reviewer_model=orch.reviewer_model or defaults.get("reviewer", ""),
-                scout_effort=orch.scout_effort,
-                architect_effort=orch.architect_effort,
-                reviewer_effort=orch.reviewer_effort,
+                resolved=resolved,
                 **common,
             )
         else:
@@ -2159,17 +2221,33 @@ def launch_standalone_aihead(
         "--config",
         help="Optional path to .herdr-master.toml configuration file.",
     ),
+    frozen_run_reference: Optional[str] = typer.Option(
+        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
+    ),
 ) -> None:
     """Launch an interactive AiHead session in a Herdr workspace."""
     if backend not in ("legacy", "core"):
         _abort("--backend must be legacy or core.")
     ctx.ensure_object(dict)["backend"] = backend
     legacy_launch_commands = {
-        "head", "ergo", "council", "orchestration", "master", "pipeline", "tui",
-        "workspace", "aihead-cli",
+        "head",
+        "ergo",
+        "council",
+        "orchestration",
+        "master",
+        "pipeline",
+        "tui",
+        "workspace",
+        "aihead-cli",
     }
     core_unsupported_commands = {
-        "head", "pipeline", "tui", "workspace", "aihead-cli", "setup", "aihead-setup",
+        "head",
+        "pipeline",
+        "tui",
+        "workspace",
+        "aihead-cli",
+        "setup",
+        "aihead-setup",
     }
     # HC_TERMINAL_SOCKET is set for Core terminals that predate HC_TERMINAL_ID.
     if (
@@ -2206,8 +2284,10 @@ def launch_standalone_aihead(
     if backend == "core" and (setup or menu):
         _abort("Core backend does not support --setup or --menu.")
     if backend == "core" and (session is not None or workspace is not None or split or secondary):
-        _abort("Core backend does not support --session, --workspace, --split, or --secondary; "
-               "select the Core session using HC_SESSION or HC_SOCKET.")
+        _abort(
+            "Core backend does not support --session, --workspace, --split, or --secondary; "
+            "select the Core session using HC_SESSION or HC_SOCKET."
+        )
     if len(skills) + int(tui_flag) + int(setup) + int(menu) > 1 or (
         task is not None and (skills or setup or menu)
     ):
@@ -2247,6 +2327,7 @@ def launch_standalone_aihead(
                 effort=effort,
                 session=session,
                 attach=attach,
+                frozen_run=_carried_frozen_run(frozen_run_reference),
             )
             return
         if not attach:
@@ -2268,6 +2349,7 @@ def launch_standalone_aihead(
             harness,
             model,
             effort,
+            _carried_frozen_run(frozen_run_reference),
         )
         return
     default_launch = all(
@@ -2332,17 +2414,19 @@ def launch_standalone_aihead(
         from herdr_master.herdr.core_aihead import ensure_core_aihead
 
         try:
-            result = asyncio.run(ensure_core_aihead(
-                backend="core",
-                config_path=config_path,
-                cwd=str(effective_cwd),
-                kind=kind,
-                model=model_slug,
-                effort=effort_level,
-                dangerously_skip_permissions=eff_skip,
-                task=task,
-                automode=automode,
-            ))
+            result = asyncio.run(
+                ensure_core_aihead(
+                    backend="core",
+                    config_path=config_path,
+                    cwd=str(effective_cwd),
+                    kind=kind,
+                    model=model_slug,
+                    effort=effort_level,
+                    dangerously_skip_permissions=eff_skip,
+                    task=task,
+                    automode=automode,
+                )
+            )
         except Exception as err:
             _abort(f"Core AiHead launch failed: {err}")
         if result.state != "live":
@@ -2353,8 +2437,9 @@ def launch_standalone_aihead(
         verb = "Started" if result.created else "Found"
         typer.echo(f"{verb} Core AiHead terminal: {result.address}")
         if result.created:
-            typer.echo("The initial prompt was passed to the harness; "
-                       "delivery is not yet verified.")
+            typer.echo(
+                "The initial prompt was passed to the harness; delivery is not yet verified."
+            )
         if attach:
             try:
                 os.execvp("hc", ["hc", "attach", result.address])
@@ -2382,6 +2467,7 @@ def launch_standalone_aihead(
                 config_path=config_path,
                 automode=automode,
                 default_launch=default_launch,
+                frozen_run=_carried_frozen_run(frozen_run_reference),
             )
         )
     except typer.Exit:

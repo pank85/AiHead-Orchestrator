@@ -115,11 +115,11 @@ Instead of having AiHead scan files in its main conversation or guess a workflow
 3. **Stage-2 Strong Routing Decider (Read-Only)**:
    - Combines your request, `TriageScoutReport`, the compact rated-models table, and `ai_head.routing_profile` into a `RoutingPlan` JSON selecting:
      - **Workflow**: `direct` | `orchestration` | `ergo` | `council` | `herdr-master`
-     - **Role bindings & efforts**: strictly from `[models.available]`
+     - **Role bindings & efforts**: strictly from `[models.available]`, resolved by the shared selection policy within the profile's hard effort ceilings (a desired effort that is not legal falls to the nearest legal lower effort that meets the floor, else the least higher within the ceiling; no fallback relaxes a hard bound)
      - **Worker selection mode**: `balanced` | `quality` | `fast` | `frugal`
 4. **Deterministic Validation Gate (`aihead catalog validate-route`)**:
    - Verifies every binding against `[models.available]` (zero hallucinated IDs), `core/catalog.py` legality, single-harness `/orchestration`, Herdr Core boundaries, and cross-family Architect/Reviewer diversity.
-   - If validation fails, feeds the exact error back to Stage-2 for at most **1 bounded self-repair retry**, failing closed otherwise.
+   - If validation fails, feeds the exact error back to Stage-2 for at most **1 bounded self-repair retry**, failing closed otherwise. A green route is not permission to skip the per-assignment worker preflight.
 
 ---
 
@@ -128,7 +128,7 @@ Instead of having AiHead scan files in its main conversation or guess a workflow
 You no longer need to maintain redundant static worker lists (`[models.worker_pool]` or `[orchestration] worker_models`) in `aihead --setup`:
 
 - **Ergo (`/ergo`)**: `aihead catalog squad` builds a rated `ALLOWED CODER MODELS` block from **all enabled Herdr harnesses** in `[models.available.herdr]` + `[models.ratings]`. The Architect reads the ratings and assigns the optimal harness, model, and effort per task in `plan.md`.
-- **Orchestration (`/orchestration`)**: Builds `ALLOWED CODER MODELS` strictly from **the active native harness only** (using `available.herdr.agy` in `swarm` mode or `available.native.agy` in `subagents` mode).
+- **Orchestration (`/orchestration`)**: Builds `ALLOWED CODER MODELS` strictly from **the active native harness only** (`[models.available.native].<harness>`, or the agy swarm table in `swarm` mode). Both are intersected with `[models.available.coders]` for the mode/harness: a missing field/mode/harness or `{}` inherits ordinary eligibility, `[]` means intentionally no automatic coder, and an explicit coder entry never enables a disabled or unavailable model.
 - **Shared Optimization Modes**: AiHead (`ai_head.routing_profile`), Ergo (`ergo.worker_mode`), and Orchestration (`orchestration.worker_mode`) share the exact same four presets:
 
 | Mode | Behavior |
@@ -139,7 +139,7 @@ You no longer need to maintain redundant static worker lists (`[models.worker_po
 | **`fast`** | **Fastest** model in T1/T2 with low effort. |
 | **`inherit`** *(Ergo & Orchestration default)* | Follows `ai_head.routing_profile` when dispatched by AiHead, or `balanced` standalone. |
 
-Tier 1 = **Cheap/Fast**, Tier 2 = **Everyday/All-rounder**, Tier 3 = **Frontier**. Set each model's tier in `aihead --setup` → `[6] Available` (`T`); built-in provider presets seed the initial tiers (Claude haiku/sonnet/opus, GPT luna/terra/sol, Gemini hydrogen/neon/carbon+argon). `cost_efficiency` counts even on subscription models because expensive models burn quota faster. **The Architect is never Tier 1 in any mode** (`validate-route` rejects it). These modes are a baseline: AiHead and the Architect make the final decision per task. Thinking effort is guidance, not a one-to-one lock. Option 1: tiers are enforced only on the controlled dispatch path (aihead worker dispatch); a direct agent launch is not intercepted or blocked.
+Tier 1 = **Cheap/Fast**, Tier 2 = **Everyday/All-rounder**, Tier 3 = **Frontier**. Set each model's tier in `aihead --setup` → `[6] Available` (`T`); built-in provider presets seed the initial tiers (Claude haiku/sonnet/opus, GPT luna/terra/sol, Gemini hydrogen/neon/carbon+argon). `cost_efficiency` counts even on subscription models because expensive models burn quota faster. **The Architect is never Tier 1 in any mode** (`validate-route` rejects it). These modes are a baseline: AiHead and the Architect make the final decision per task. Thinking effort is guidance, not a one-to-one lock. **Enforced vs advisory:** the proposal, this mode outline, and the tier labels are advisory. The enforced checks are `aihead catalog validate-route` (route/plan legality, tiers, floors, ceilings, pins), the launcher (it resolves and freezes the squad before allocation), and `aihead catalog validate-worker` per worker assignment (the approved frozen run context: managed native requires absolute manifest/approval paths and a task id, plus exact task model/effort, worker mode, four strict difficulty facts, an existing absolute worktree, and native host; launch only the returned descriptor's `binding.model` and `binding.applied_effort`). A validator is a preflight, not an approval (`approved` and `launched` are always false), and it does not intercept arbitrary native tool calls or grant permissions. A public squad file, `trusted_snapshot` field, pin label, caller pool, or self-reported digest is not approval. A direct agent launch is not intercepted, so every non-controlled spawn must still resolve from the catalog and validate route and worker legality before launching.
 
 In `frugal`, the deterministic picks use the rating registry as a coarse capability signal, ahead of price: the default Architect must be a Tier 2 model that the registry's own role derivation calls Architect-capable (`intelligence` ≥ 85 and `coding` ≥ 80) — otherwise squad resolution fails with an actionable error instead of seating a cheap but unsuitable model. Tier is still chosen first, so cost only decides *among* capable candidates. The bounded worker pool keeps candidates whose stored `recommended_roles` explicitly include `coder` ahead of cheaper unproven ones inside the same tier; a model with no stored roles counts as unknown (kept, never labelled unsuitable). Both are registry proxies, not proof of task-specific adequacy — pin `architect = "..."` explicitly to override, and let the Architect make the per-task call from the rated pool.
 
@@ -286,6 +286,7 @@ aihead catalog available [--project PATH] [--json]
 # Two-stage triage & deterministic route validation
 aihead catalog triage-models  [--harness HOST] [--project PATH] [--profile MODE] [--json]
 aihead catalog validate-route --from-json <PATH|-> [--project PATH] [--backend herdr|core] [--json]
+aihead catalog validate-worker --from-json <PATH|-> [--project PATH] [--json]   # worker preflight; launch only its descriptor
 
 # Squad & agent launch resolution (with dynamic rated worker pool)
 aihead catalog squad [--mode herdr|native|core] [--harness HOST] [--worker-mode inherit|balanced|quality|fast|frugal] [--project PATH] [--models "..."] [--write-snapshot /abs/squad.toml] [--json]

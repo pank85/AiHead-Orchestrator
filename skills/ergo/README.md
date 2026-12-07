@@ -75,15 +75,7 @@ Ergo resolves squad roles and allowed worker models strictly through `aihead cat
 ```
 
 ### Authoritative Product Default Squad
-Resolved via `aihead catalog squad --mode herdr --json`:
-- **Scout**: `agy:gemini-3.8-flash-medium` (`--effort medium`; keep normal tool confirmations enabled)
-- **Architect**: `pi:openai-codex/gpt-6.1-sol:max` (`--provider openai-codex --model gpt-6.1-sol --thinking max`)
-- **Reviewer**: `pi:xai/grok-4.7:high` (`--provider xai --model grok-4.7 --thinking high`)
-- **Worker Pool** (dynamically allocated per task by the Architect):
-  - `agy:gemini-3.8-flash`: Simple, mechanical, well-scoped work (per task effort: `low`, `medium`, or `high`).
-  - `pi:xai/grok-4.7`: Complex, architectural, or subtle logic (`--thinking <level>`).
-
-The Architect receives the verbatim `ALLOWED CODER MODELS` block and must assign models strictly from this list.
+Resolve it at run time via `aihead catalog squad --mode herdr --json` (or `--mode native --harness <host>`) and read the role rows, `worker_pool`, and `allowed_coder_models` from that payload. **Do not restate the default bindings as a table here or in a plan**: catalog values drift, and any slug in documentation is illustrative only, never pin authority. The Architect receives the verbatim `ALLOWED CODER MODELS` block and must assign models strictly from that list, with an effort inside the task's hard ceiling. The worker shortlist is intersected with `[models.available.coders]` (`[]` = intentionally none for that mode/harness; an all-empty scope blocks implementation unless an explicitly pinned eligible worker exists).
 
 ---
 

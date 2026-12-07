@@ -1,0 +1,35 @@
+# Reviewed template. Installing, enabling, or starting this unit is a separate approval.
+# This file does not create accounts, grant sudo, or launch workers.
+[Unit]
+Description=AiHead local pin authority (does not launch workers)
+Documentation=file:/usr/libexec/aihead-pin-authority/README.md
+ConditionPathExists=/usr/libexec/aihead-pin-authority/aihead-pin-authority
+
+[Service]
+Type=simple
+User=aihead-pin-authority
+Group=aihead-pin-authority
+SupplementaryGroups=aihead-pin-operator aihead-pin-runtime
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+StateDirectory=aihead-pin-authority
+RuntimeDirectory=aihead-pin-authority
+RuntimeDirectoryMode=0711
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/aihead-pin-authority /run/aihead-pin-authority
+Environment=AIHEAD_PIN_AUTHORITY_STATE=/var/lib/aihead-pin-authority
+ExecStart=/usr/libexec/aihead-pin-authority/aihead-pin-authority
+
+[Install]
+WantedBy=
