@@ -97,8 +97,17 @@ exits 1 when `gating.valid` is false.
 ## Advisory — not enforced
 
 The proposal **reports** gating; it does not gate. The launchers and
-`aihead catalog validate-route` remain the enforcer. A valid payload is not permission to skip
+`aihead catalog validate-route` remain the enforcer; worker assignments also pass
+`aihead catalog validate-worker` against the approved frozen run context, and a public squad
+file, pin label, or `trusted_snapshot` field is not approval. A valid payload is not permission to skip
 route preflight, and an invalid one does not by itself block a run the launcher accepts. Treat
 `gating.valid` as AiHead's announcement to the user, not as an authorization token.
+
+The proposal's role `source` and any `pinned` field are reporting labels, **not pin authority**:
+the proposal resolves squad with `override_authority="stage2_output"`, so a Stage-2 plan cannot
+turn its own output into a trusted pin. Only a CLI flag, an authorized run input, or project
+configuration is a trusted pin source. Worker rows are the coder-scope-intersected shortlist; an
+empty shortlist is reported as-is and blocks implementation unless an explicitly pinned eligible
+worker exists.
 
 The proposal never mutates configuration and never writes a run snapshot.

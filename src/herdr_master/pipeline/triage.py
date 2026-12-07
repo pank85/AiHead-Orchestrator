@@ -22,7 +22,12 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from herdr_master.cli.setup_catalog import ModelCatalog, discover_model_catalog
-from herdr_master.core.available_models import AvailableModels, enabled_model_ids
+from herdr_master.core.available_models import (
+    AvailableModels,
+    enabled_model_ids,
+    resolve_effective_coder_scope,
+    selected_base_allowlist,
+)
 from herdr_master.core.catalog import (
     CatalogError,
     ensure_herdr_routable,
@@ -42,10 +47,15 @@ from herdr_master.core.model_ratings import (
     detect_model_family,
     effective_worker_tier,
     format_rated_models_table,
-    infer_supported_efforts,
     lookup_rating,
 )
 from herdr_master.core.models import EffortLevel, HarnessBinding
+from herdr_master.core.selection_policy import (
+    SelectionCandidate,
+    binding_view,
+    rank_candidates,
+    resolve_effort,
+)
 from herdr_master.core.slug import InvalidBindingSlugError, parse_binding
 from herdr_master.pipeline.ai_head import SUPPORTED_CLI_HARNESSES, build_headless_cli_argv
 from herdr_master.pipeline.model_evaluator import _extract_text_from_cli_output
@@ -178,19 +188,63 @@ def _router_score(rating: Optional[ModelRating], routing_profile: str) -> float:
     return 0.55 * rating.intelligence + 0.30 * rating.coding + 0.15 * rating.agentic
 
 
-def _pick_effort(
-    harness: str,
-    model_id: str,
-    desired: str,
-    *,
+def _selection_row(
+    kind: str,
+    model: str,
     mode: str,
-) -> Optional[str]:
-    allowed = infer_supported_efforts(harness, model_id, mode=mode)
-    if not allowed:
-        return None
-    if desired in allowed:
-        return desired
-    return allowed[0]
+    ratings: Optional[ModelRatingsMap],
+) -> SelectionCandidate:
+    rating = lookup_rating(ratings, kind, model)
+    return SelectionCandidate(
+        kind=kind,
+        model=model,
+        mode="native" if mode == "native" else "herdr",
+        rating=rating,
+        tier=effective_worker_tier(rating) if rating is not None else None,
+        family=rating.family if rating is not None else None,
+        speed=rating.speed if rating is not None else None,
+    )
+
+
+def _ranked_stage(
+    pairs: Sequence[Tuple[str, str]],
+    *,
+    profile: str,
+    role: str,
+    mode: str,
+    ratings: Optional[ModelRatingsMap],
+    read_only_scout: bool = False,
+    routing_only: bool = False,
+) -> Tuple[str, str, Optional[str]]:
+    """Pick one legal stage model. No first-effort fallback and no silent rewrite."""
+    pool = [_selection_row(kind, model, mode, ratings) for kind, model in pairs]
+    ranked = rank_candidates(
+        pool,
+        profile=profile,
+        role=role,
+        read_only_scout=read_only_scout,
+        routing_only=routing_only,
+    )
+    for assessment in ranked.selected:
+        decision = assessment.effort
+        if decision is None or not decision.legal:
+            continue
+        view = binding_view(decision)
+        kind = get_harness(assessment.candidate.kind).kind
+        return kind, assessment.candidate.model, view.get("applied_effort")
+    rejected = []
+    for assessment in ranked.rejected:
+        decision = assessment.effort
+        if decision is None:
+            continue
+        alternatives = ", ".join(decision.alternatives) or "none"
+        rejected.append(
+            f"{decision.kind}:{decision.model} ({decision.reason}; alternatives: {alternatives})"
+        )
+    detail = "; ".join(rejected) if rejected else "no eligible model"
+    raise CatalogError(
+        f"No launch-legal {role} model for triage profile '{profile}'. {detail}. Not rewritten."
+    )
 
 
 def _candidates_for_harness(
@@ -244,37 +298,35 @@ def select_triage_models(
                 f"No available models found on host harness '{host}' (mode={pool_mode}) "
                 "for two-stage triage. Enable at least one model in [models.available]."
             )
-        scout_mid = max(
-            models,
-            key=lambda m: (
-                _scout_score(lookup_rating(ratings, host, m), profile),
-                lookup_rating(ratings, host, m).coding if lookup_rating(ratings, host, m) else 0,
-            ),
+        pairs = [(host, mid) for mid in models]
+        policy_mode = "native" if pool_mode == "native" else "herdr"
+        scout_h, scout_mid, scout_eff = _ranked_stage(
+            pairs,
+            profile=profile,
+            role="scout",
+            mode=policy_mode,
+            ratings=ratings,
+            read_only_scout=True,
         )
-        router_mid = max(
-            models,
-            key=lambda m: (
-                _router_score(lookup_rating(ratings, host, m), profile),
-                (
-                    lookup_rating(ratings, host, m).cost_efficiency
-                    if lookup_rating(ratings, host, m)
-                    else 0
-                ),
-            ),
+        router_h, router_mid, router_eff = _ranked_stage(
+            pairs,
+            profile=profile,
+            role="architect",
+            mode=policy_mode,
+            ratings=ratings,
+            routing_only=True,
         )
-        scout_eff = _pick_effort(host, scout_mid, "low", mode=pool_mode)
-        router_desired = "high" if (profile == "quality" or scout_mid == router_mid) else "medium"
-        router_eff = _pick_effort(host, router_mid, router_desired, mode=pool_mode)
         if len(models) == 1:
             notes.append(
-                f"Single enabled model on {host}; reusing {scout_mid} with low vs high effort."
+                f"Single enabled model on {host}; reusing {scout_mid} "
+                "within the profile ceiling. Same-model triage does not request high."
             )
         return TriageModelsSelection(
             host_harness=host,
             adapter=adapter,
-            scout_binding=f"{host}:{scout_mid}",
+            scout_binding=f"{scout_h}:{scout_mid}",
             scout_effort=scout_eff,
-            router_binding=f"{host}:{router_mid}",
+            router_binding=f"{router_h}:{router_mid}",
             router_effort=router_eff,
             agy_mode=agy_mode if host == "agy" else None,
             notes=notes,
@@ -304,27 +356,22 @@ def select_triage_models(
             f"({', '.join(sorted(SUPPORTED_CLI_HARNESSES))})."
         )
 
-    scout_h, scout_m = max(
+    scout_h, scout_m, scout_eff = _ranked_stage(
         pool_pairs,
-        key=lambda p: (
-            _scout_score(lookup_rating(ratings, p[0], p[1]), profile),
-            lookup_rating(ratings, p[0], p[1]).coding if lookup_rating(ratings, p[0], p[1]) else 0,
-        ),
+        profile=profile,
+        role="scout",
+        mode="herdr",
+        ratings=ratings,
+        read_only_scout=True,
     )
-    router_h, router_m = max(
+    router_h, router_m, router_eff = _ranked_stage(
         pool_pairs,
-        key=lambda p: (
-            _router_score(lookup_rating(ratings, p[0], p[1]), profile),
-            (
-                lookup_rating(ratings, p[0], p[1]).cost_efficiency
-                if lookup_rating(ratings, p[0], p[1])
-                else 0
-            ),
-        ),
+        profile=profile,
+        role="architect",
+        mode="herdr",
+        ratings=ratings,
+        routing_only=True,
     )
-    scout_eff = _pick_effort(scout_h, scout_m, "low", mode="herdr")
-    router_desired = "high" if profile == "quality" else "medium"
-    router_eff = _pick_effort(router_h, router_m, router_desired, mode="herdr")
     return TriageModelsSelection(
         host_harness=host,
         adapter=adapter,
@@ -437,6 +484,169 @@ def _check_allowlist_and_route(
     return binding
 
 
+def _plan_effort_rows(
+    plan: RoutingPlan,
+    route_mode: str,
+) -> List[Tuple[str, Optional[str], str, str, bool]]:
+    """(field, slug, policy role, policy mode, routing_only) for every workflow."""
+    policy_mode = "herdr"
+    rows: List[Tuple[str, Optional[str], str, str, bool]] = []
+    if plan.workflow == "direct":
+        rows.append(("direct_binding", plan.direct_binding, "direct", policy_mode, False))
+        rows.append(("direct_reviewer", plan.direct_reviewer, "reviewer", policy_mode, False))
+    elif plan.workflow == "orchestration":
+        host = plan.target_harness
+        for role in ("scout", "architect", "reviewer"):
+            raw = getattr(plan, role)
+            slug = raw
+            if raw and host and ":" not in str(raw):
+                slug = f"{host}:{raw}"
+            rows.append((role, slug, role, "native", role == "architect"))
+    elif plan.workflow == "ergo":
+        for role in ("scout", "architect", "reviewer"):
+            rows.append((role, getattr(plan, role), role, policy_mode, False))
+        rows.append(("coordinator", plan.coordinator, "coordinator", policy_mode, False))
+    elif plan.workflow == "council":
+        rows.append(("coordinator", plan.coordinator, "coordinator", policy_mode, False))
+        rows.append(("scout", plan.scout, "scout", policy_mode, False))
+        for idx, slug in enumerate(plan.council_members):
+            rows.append((f"council_member_{idx + 1}", slug, "council", policy_mode, False))
+    elif plan.workflow == "herdr-master" and plan.coordinator:
+        rows.append(("coordinator", plan.coordinator, "coordinator", policy_mode, False))
+    if route_mode == "core" and plan.workflow != "orchestration":
+        rows = [
+            (field, raw, role, "herdr", routing_only) for field, raw, role, _, routing_only in rows
+        ]
+    return rows
+
+
+def _enforce_plan_efforts(
+    plan: RoutingPlan,
+    *,
+    route_mode: str,
+    ratings: Optional[ModelRatingsMap],
+    errors: List[str],
+    profile: str,
+) -> None:
+    """Reject illegal Stage-2 efforts. Do not rewrite the plan or treat it as a pin.
+
+    ``profile`` is the approved or inherited boundary. ``plan.worker_mode`` is not
+    a ceiling and is not read here.
+    """
+    profile = validate_routing_profile(profile)
+    for field, raw, role, policy_mode, routing_only in _plan_effort_rows(plan, route_mode):
+        if not raw or any(str(err).startswith(f"{field}:") for err in errors):
+            continue
+        try:
+            binding = parse_binding(str(raw), label=field)
+        except InvalidBindingSlugError:
+            continue
+        stated = binding.effort.value if binding.effort else None
+        decision = resolve_effort(
+            binding.kind.value,
+            binding.model,
+            profile=profile,
+            role=role,
+            mode=policy_mode,
+            rating=lookup_rating(ratings, binding.kind.value, binding.model),
+            routing_only=routing_only,
+            read_only_scout=False,
+            pin_source="stage2_output",
+            approved_effort=stated,
+        )
+        if decision.legal and decision.applied_effort and not stated:
+            errors.append(
+                f"{field}: effort for '{binding.to_slug(include_effort=False)}' was omitted, "
+                "but certification requires an applied effort flag. Not rewritten."
+            )
+            continue
+        if decision.legal:
+            continue
+        alternatives = ", ".join(decision.alternatives) or "none"
+        errors.append(
+            f"{field}: effort for '{binding.to_slug(include_effort=False)}' is not launch-legal "
+            f"({decision.reason}). Alternatives: {alternatives}. Not rewritten."
+        )
+
+
+def _direct_scope_mode(plan: RoutingPlan, route_mode: str) -> str:
+    """Use the selected backend, not an aggregate Herdr table, for a direct implementer."""
+    target = str(getattr(plan, "target_mode", "") or "").strip().lower()
+    if target == "native":
+        return "native"
+    if route_mode == "core" or target == "core":
+        return "core"
+    return "herdr"
+
+
+def _enforce_direct_coder_scope(
+    slug: str,
+    *,
+    plan: RoutingPlan,
+    route_mode: str,
+    available: Optional[AvailableModels],
+    agy_mode: str,
+    disabled_harnesses: frozenset[str],
+    errors: List[str],
+) -> None:
+    """Reject an automatic direct implementer outside the effective coder scope."""
+    if any(str(err).startswith("direct_binding:") for err in errors):
+        return
+    try:
+        binding = parse_binding(str(slug), label="direct_binding")
+    except InvalidBindingSlugError:
+        return
+    mode = _direct_scope_mode(plan, route_mode)
+    native = plan.target_harness if mode == "native" else None
+    scope = resolve_effective_coder_scope(
+        available,
+        mode=mode,
+        harness=binding.kind.value,
+        agy_mode=agy_mode,
+        native_harness=native,
+        disabled_harnesses=disabled_harnesses,
+    )
+    if scope.ids is not None and binding.model not in scope.ids:
+        errors.append(
+            "direct_binding: model is outside the effective coder scope. "
+            "An empty coder scope rejects an automatic direct implementer. Not rewritten."
+        )
+    _base_mode, allow = selected_base_allowlist(
+        available,
+        mode=mode,
+        harness=binding.kind.value,
+        agy_mode=agy_mode,
+        native_harness=native,
+    )
+    if allow is not None and binding.model not in allow:
+        errors.append(
+            f"direct_binding: model is not in the selected {_base_mode} base allowlist. "
+            "Not rewritten."
+        )
+
+
+def _route_boundary_profile(
+    plan: RoutingPlan,
+    *,
+    backend: str,
+    project_path: Optional[Path],
+    effective_profile: Optional[str],
+) -> str:
+    """Ceiling for a public route. A generated worker mode is not a ceiling."""
+    if effective_profile:
+        return validate_routing_profile(effective_profile)
+    from herdr_master.pipeline.squad import inherited_routing_profile
+
+    target = str(getattr(plan, "target_mode", "") or "").strip().lower()
+    if plan.workflow == "orchestration" or target == "native":
+        mode = "native"
+    elif backend == "core" or target == "core":
+        mode = "core"
+    else:
+        mode = "herdr"
+    return inherited_routing_profile(project_path, mode=mode)
+
+
 def validate_route(
     plan: RoutingPlan,
     *,
@@ -445,13 +655,27 @@ def validate_route(
     agy_mode: str = "subagents",
     backend: str = "herdr",
     disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
+    effective_profile: Optional[str] = None,
+    project_path: Optional[Path] = None,
 ) -> RouteValidationResult:
-    """Deterministically validate a Stage-2 :class:`RoutingPlan` against all invariants."""
+    """Deterministically validate a Stage-2 :class:`RoutingPlan` against all invariants.
+
+    ``effective_profile`` is the approved or inherited routing profile. A generated
+    ``plan.worker_mode`` never sets the effort ceiling. Omission resolves the
+    inherited project or product profile for the selected workflow. It does not
+    mean balanced, and it does not read the plan's proposed mode.
+    """
     errors: List[str] = []
     advisories: List[str] = []
     backend_key = backend.strip().lower()
     route_mode: Literal["herdr", "core"] = "core" if backend_key == "core" else "herdr"
     disabled_set = frozenset(str(h).strip().lower() for h in (disabled_harnesses or ()))
+    profile = _route_boundary_profile(
+        plan,
+        backend=backend_key,
+        project_path=project_path,
+        effective_profile=effective_profile,
+    )
 
     if plan.needs_user:
         if not (plan.question and plan.question.strip()):
@@ -479,6 +703,15 @@ def validate_route(
                 available=available,
                 errors=errors,
                 disabled_harnesses=disabled_set,
+            )
+            _enforce_direct_coder_scope(
+                plan.direct_binding,
+                plan=plan,
+                route_mode=route_mode,
+                available=available,
+                agy_mode=agy_mode,
+                disabled_harnesses=disabled_set,
+                errors=errors,
             )
         if plan.direct_reviewer:
             _check_allowlist_and_route(
@@ -622,6 +855,14 @@ def validate_route(
                 "the Architect must be Tier 2 or Tier 3."
             )
 
+    _enforce_plan_efforts(
+        plan,
+        route_mode=route_mode,
+        ratings=ratings,
+        errors=errors,
+        profile=profile,
+    )
+
     # Cross-family Architect vs Reviewer advisory
     if arch_binding is not None and rev_binding is not None:
         arch_fam = detect_model_family(arch_binding.kind.value, arch_binding.model)
@@ -686,10 +927,7 @@ def build_router_prompt(
     repair_block = ""
     if previous_errors:
         joined = "\n".join(f"- {err}" for err in previous_errors)
-        repair_block = (
-            "\nPREVIOUS ROUTE VALIDATION FAILED — FIX EVERY ERROR BELOW:\n"
-            f"{joined}\n"
-        )
+        repair_block = f"\nPREVIOUS ROUTE VALIDATION FAILED — FIX EVERY ERROR BELOW:\n{joined}\n"
     backend_constraints = (
         f"- backend: {backend} (Herdr Core: direct, orchestration [native-capable host only], "
         "ergo, council, and herdr-master are supported; use target_mode='core' for Core "
@@ -905,9 +1143,7 @@ def run_triage(
         )
 
     # Stage 2: Strong Routing Decider + Deterministic Validation Gate (max 1 bounded retry)
-    models_map = _rated_models_map(
-        effective.available, effective.ratings, catalog, backend=backend
-    )
+    models_map = _rated_models_map(effective.available, effective.ratings, catalog, backend=backend)
     rated_table = format_rated_models_table(models_map, effective.ratings)
 
     prev_errors: Optional[List[str]] = None
@@ -926,11 +1162,6 @@ def run_triage(
             previous_errors=prev_errors,
         )
         router_effort = exec_selection.router_effort
-        if scout_report.ambiguity == "high" and router_effort == "medium":
-            r_bind = parse_binding(exec_selection.router_binding)
-            router_effort = _pick_effort(
-                r_bind.kind.value, r_bind.model, "high", mode="herdr"
-            ) or router_effort
         try:
             raw_router = runner(
                 exec_selection.router_binding,
@@ -959,6 +1190,7 @@ def run_triage(
             agy_mode=agy_mode,
             backend=backend,
             disabled_harnesses=effective.disabled_harnesses,
+            effective_profile=active_profile,
         )
         if last_validation.valid:
             break

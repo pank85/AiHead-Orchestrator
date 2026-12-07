@@ -412,10 +412,7 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="codex",
             label="Codex",
-            summary=(
-                "Herdr explicit-model passthrough. "
-                "No native adapter or default."
-            ),
+            summary=("Herdr explicit-model passthrough. No native adapter or default."),
             supports_herdr=True,
             supports_native=False,
             supports_core=True,
@@ -443,8 +440,7 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="gemini",
             label="Gemini",
             summary=(
-                "Herdr explicit-model passthrough. "
-                "No native adapter, install target, or default."
+                "Herdr explicit-model passthrough. No native adapter, install target, or default."
             ),
             supports_herdr=True,
             supports_native=False,
@@ -821,6 +817,555 @@ def _passthrough_args(kind: str, model: str, effort: str | None) -> list[str]:
     return ["--model", exact]
 
 
+# Native Pi encodes effort as a single trailing ``:effort`` token. Hyphen suffixes
+# are not an adapter mapping and must not be guessed from.
+_PI_NATIVE_EFFORT_SUFFIXES = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "max": "max",
+    "xhigh": "max",
+}
+# Exact (kind, mode, model) -> effort launched when the flag is omitted.
+# Leave empty unless an adapter recipe proves the default. "*" is not consulted.
+PROVEN_EFFORT_DEFAULTS: dict[tuple[str, str, str], str] = {}
+
+
+def split_pi_native_encoded_effort(model: str) -> tuple[str, str | None]:
+    """Return ``(exact_id, effort)`` for a catalog-recognized native Pi suffix.
+
+    The id is not rewritten. A hyphen suffix, a non-effort colon token, or a bare
+    effort word is not encoded effort.
+    """
+    text = model.strip()
+    if ":" not in text:
+        return text, None
+    base, suffix = text.rsplit(":", 1)
+    effort = _PI_NATIVE_EFFORT_SUFFIXES.get(suffix.strip().lower())
+    if not base or base.endswith(("/", ":")) or effort is None:
+        return text, None
+    return text, effort
+
+
+def is_proxy_alias(model: str) -> bool:
+    """True for LiteLLM proxy ids whose effort control is not catalog-proven."""
+    text = model.strip().lower()
+    if not text:
+        return False
+    provider = text.split("/", 1)[0] if "/" in text else ""
+    if provider in {"litellm", "litellm-proxy"}:
+        return True
+    return text.startswith("litellm/") or "/litellm/" in f"/{text}"
+
+
+def proven_effort_default(kind: str, model: str, *, mode: str) -> str | None:
+    """Return a catalog-proven omitted-flag default, or None.
+
+    Callers cannot inject a default. Only :data:`PROVEN_EFFORT_DEFAULTS` counts.
+    """
+    kind_key = get_harness(kind).kind
+    mode_key = validate_mode(mode)
+    raw = PROVEN_EFFORT_DEFAULTS.get((kind_key, mode_key, model.strip()))
+    if raw is None:
+        return None
+    return normalize_effort(raw)
+
+
+@dataclass(frozen=True)
+class EffortEvidence:
+    """Adapter-proven effort behavior for one launch request.
+
+    ``model`` is the requested id and is never rewritten. ``emitted_model`` is
+    the adapter payload when Flash expansion or a native Pi suffix differs.
+    Ratings and ``supported_efforts`` are not consulted.
+    """
+
+    kind: str
+    mode: str
+    model: str
+    requested_effort: str | None
+    classification: str
+    control: str
+    effective_effort: str | None
+    applied_effort: str | None
+    launch_legal: bool
+    certifies_bound: bool
+    recognized_efforts: tuple[str, ...]
+    emitted_model: str | None
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _evidence(
+    *,
+    kind: str,
+    mode: str,
+    model: str,
+    requested_effort: str | None,
+    classification: str,
+    control: str,
+    reason: str,
+    effective_effort: str | None = None,
+    applied_effort: str | None = None,
+    launch_legal: bool = False,
+    certifies_bound: bool = False,
+    recognized_efforts: tuple[str, ...] = (),
+    emitted_model: str | None = None,
+) -> EffortEvidence:
+    return EffortEvidence(
+        kind=kind,
+        mode=mode,
+        model=model,
+        requested_effort=requested_effort,
+        classification=classification,
+        control=control,
+        effective_effort=effective_effort,
+        applied_effort=applied_effort,
+        launch_legal=launch_legal,
+        certifies_bound=certifies_bound,
+        recognized_efforts=recognized_efforts,
+        emitted_model=emitted_model,
+        reason=reason,
+    )
+
+
+def _mode_control(kind: str, mode: str) -> str:
+    """Return flag, encoded_model, prompt_only, none, or unverifiable."""
+    spec = get_harness(kind)
+    if mode == "native":
+        if spec.native is None:
+            return "unverifiable"
+        if spec.native.effort_encoding == "model_suffix":
+            return "encoded_model"
+        if spec.native.effort_encoding == "prompt_prefix":
+            return "prompt_only"
+        return "unverifiable"
+    policy = spec.core if mode == "core" else spec.herdr
+    if policy is None:
+        return "unverifiable"
+    if policy.effort_flag:
+        return "flag"
+    if policy.prompt_effort:
+        return "prompt_only"
+    return "none"
+
+
+def _native_emitted_model(desc: dict[str, Any]) -> str | None:
+    kwargs = desc.get("kwargs") or {}
+    if isinstance(kwargs, dict):
+        if kwargs.get("model"):
+            return str(kwargs["model"])
+        if kwargs.get("Model"):
+            return str(kwargs["Model"])
+    model = desc.get("model")
+    return str(model) if model else None
+
+
+def _probe_launch(
+    kind: str,
+    model: str,
+    effort: str | None,
+    mode: str,
+) -> tuple[bool, str | None, str | None]:
+    """Return launch legality, error text, and the adapter's emitted model."""
+    try:
+        if mode == "native":
+            desc = describe_native_agent(kind, model, effort, "coder", kind)
+            return True, None, _native_emitted_model(desc)
+        if mode == "core":
+            build_core_argv(
+                kind,
+                model,
+                effort,
+                executable="probe",
+                skip_permissions=False,
+            )
+        else:
+            build_agent_args(kind, model, effort, skip_permissions=False)
+        return True, None, effective_launch_model(kind, model, effort)
+    except CatalogError as err:
+        return False, str(err), None
+
+
+def adapter_effort_evidence(
+    kind: str,
+    model: str,
+    effort: str | None = None,
+    *,
+    mode: str = "herdr",
+) -> EffortEvidence:
+    """Classify effort by what the adapter launches, not by slug spelling.
+
+    Hyphen suffixes are not encoded effort. Native Pi ``:effort`` and the agy
+    Flash family map are the only catalog-recognized encodings. Proxy aliases
+    and prompt-only phrases never certify an automatic bound.
+    """
+    requested = str(model).strip()
+    try:
+        kind_key = get_harness(kind).kind
+        mode_key = validate_mode(mode)
+        effort_key = normalize_effort(effort)
+    except CatalogError as err:
+        return _evidence(
+            kind=str(kind),
+            mode=str(mode),
+            model=requested,
+            requested_effort=None,
+            classification="opaque",
+            control="unverifiable",
+            reason=str(err),
+        )
+
+    if is_proxy_alias(requested):
+        legal, err, emitted = _probe_launch(kind_key, requested, effort_key, mode_key)
+        reason = "Proxy alias effort control is not catalog-proven."
+        if err:
+            reason = f"{reason} {err}"
+        return _evidence(
+            kind=kind_key,
+            mode=mode_key,
+            model=requested,
+            requested_effort=effort_key,
+            classification="opaque",
+            control="unverifiable",
+            launch_legal=legal,
+            emitted_model=emitted,
+            reason=reason,
+        )
+
+    if mode_key == "native":
+        return _native_effort_evidence(kind_key, requested, effort_key)
+    return _controlled_effort_evidence(kind_key, requested, effort_key, mode_key)
+
+
+def _native_effort_evidence(
+    kind: str,
+    model: str,
+    effort: str | None,
+) -> EffortEvidence:
+    control = _mode_control(kind, "native")
+    if control == "unverifiable":
+        return _evidence(
+            kind=kind,
+            mode="native",
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="unverifiable",
+            reason=f"Harness {kind} has no native effort adapter.",
+        )
+    if kind == "agy" and not _is_agy_tier(model):
+        _legal, err, _emitted = _probe_launch(kind, model, effort, "native")
+        return _evidence(
+            kind=kind,
+            mode="native",
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="none",
+            reason=err or "Native agy accepts tier IDs only. CLI slugs are not rewritten.",
+        )
+    if kind == "pi":
+        _exact, encoded = split_pi_native_encoded_effort(model)
+        if encoded is not None:
+            conflict = effort is not None and effort != encoded
+            legal, err, emitted = _probe_launch(kind, model, effort, "native")
+            reason = (
+                f"Native Pi id already encodes effort {encoded}. "
+                "The id is preserved and a second suffix is not appended."
+            )
+            if conflict:
+                reason = err or (
+                    f"Native Pi model '{model}' already encodes effort {encoded}. "
+                    f"Refusing conflicting effort '{effort}'."
+                )
+            return _evidence(
+                kind=kind,
+                mode="native",
+                model=model,
+                requested_effort=effort,
+                classification="encoded_fixed",
+                control="encoded_model",
+                effective_effort=encoded,
+                applied_effort=None,
+                launch_legal=legal and not conflict,
+                certifies_bound=legal and not conflict,
+                recognized_efforts=(encoded,),
+                emitted_model=emitted or model,
+                reason=reason,
+            )
+        recognized = _VALID_EFFORTS
+        if effort is None:
+            return _omitted_configurable(
+                kind,
+                model,
+                "native",
+                "encoded_model",
+                recognized,
+                "Omitted native Pi effort has no proven default.",
+            )
+        legal, err, emitted = _probe_launch(kind, model, effort, "native")
+        return _evidence(
+            kind=kind,
+            mode="native",
+            model=model,
+            requested_effort=effort,
+            classification="configurable",
+            control="encoded_model",
+            effective_effort=effort if legal else None,
+            applied_effort=effort if legal else None,
+            launch_legal=legal,
+            certifies_bound=legal,
+            recognized_efforts=recognized,
+            emitted_model=emitted,
+            reason=err or "Native Pi encodes the requested effort as one :effort suffix.",
+        )
+    legal, err, emitted = _probe_launch(kind, model, effort, "native")
+    return _evidence(
+        kind=kind,
+        mode="native",
+        model=model,
+        requested_effort=effort,
+        classification="opaque",
+        control="prompt_only",
+        applied_effort=effort if legal else None,
+        launch_legal=legal,
+        emitted_model=emitted,
+        reason=(
+            "Native effort is a prompt prefix and does not certify a bounded "
+            "automatic run. The model id is preserved."
+        ),
+    )
+
+
+def _controlled_effort_evidence(
+    kind: str,
+    model: str,
+    effort: str | None,
+    mode: str,
+) -> EffortEvidence:
+    spec = get_harness(kind)
+    if mode == "core" and not spec.supports_core:
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="unverifiable",
+            reason=f"Harness {kind} cannot launch in core mode.",
+        )
+    if mode == "herdr" and not spec.supports_herdr:
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="unverifiable",
+            reason=f"Harness {kind} cannot launch in herdr mode.",
+        )
+    if kind == "agy" and _is_agy_tier(model):
+        _legal, err, _emitted = _probe_launch(kind, model, effort, mode)
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="none",
+            reason=err or "Herdr agy requires a CLI slug. Tier IDs are not rewritten.",
+        )
+    if kind == "agy" and model in _EFFORT_BY_FLASH:
+        fixed = _EFFORT_BY_FLASH[model]
+        conflict = effort is not None and effort != fixed
+        legal, err, emitted = _probe_launch(kind, model, effort, mode)
+        reason = (
+            f"agy Flash slug encodes effort {fixed}. Launch emits the matching "
+            "--effort and does not rewrite the slug."
+        )
+        if conflict:
+            reason = err or (
+                f"agy model '{model}' already encodes effort {fixed}. "
+                f"Refusing conflicting effort '{effort}'."
+            )
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="encoded_fixed",
+            control="encoded_model",
+            effective_effort=fixed,
+            applied_effort=fixed,
+            launch_legal=legal and not conflict,
+            certifies_bound=legal and not conflict,
+            recognized_efforts=(fixed,),
+            emitted_model=emitted or model,
+            reason=reason,
+        )
+    if kind == "agy" and model == _FLASH_BASE:
+        recognized = ("low", "medium", "high")
+        if effort is None:
+            return _evidence(
+                kind=kind,
+                mode=mode,
+                model=model,
+                requested_effort=None,
+                classification="configurable",
+                control="flag",
+                recognized_efforts=recognized,
+                reason=(
+                    "agy Flash family gemini-3.8-flash needs an explicit effort "
+                    "low, medium, or high. Refusing to guess a variant."
+                ),
+            )
+        if effort not in recognized:
+            return _evidence(
+                kind=kind,
+                mode=mode,
+                model=model,
+                requested_effort=effort,
+                classification="configurable",
+                control="flag",
+                recognized_efforts=recognized,
+                reason=(
+                    "agy Flash family supports only low, medium, and high. "
+                    f"Refusing effort '{effort}'."
+                ),
+            )
+        legal, err, emitted = _probe_launch(kind, model, effort, mode)
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="configurable",
+            control="flag",
+            effective_effort=effort if legal else None,
+            applied_effort=effort if legal else None,
+            launch_legal=legal,
+            certifies_bound=legal,
+            recognized_efforts=recognized,
+            emitted_model=emitted,
+            reason=err or "agy Flash base expands to the exact variant and --effort.",
+        )
+
+    control = _mode_control(kind, mode)
+    if control == "prompt_only":
+        legal, _err, emitted = _probe_launch(kind, model, effort, mode)
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="prompt_only",
+            applied_effort=effort if legal else None,
+            launch_legal=legal,
+            emitted_model=emitted,
+            reason=(
+                "Prompt-only effort does not certify a bounded automatic run. "
+                "The model id is preserved."
+            ),
+        )
+    if control == "none":
+        legal, err, emitted = _probe_launch(kind, model, effort, mode)
+        reason = (
+            "Harness has no effort flag. An omitted effort is uncontrolled, and "
+            "an explicit effort is not launch-legal."
+        )
+        if effort is not None and err:
+            reason = err
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="none",
+            launch_legal=legal and effort is None,
+            emitted_model=emitted,
+            reason=reason,
+        )
+    if control != "flag":
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=effort,
+            classification="opaque",
+            control="unverifiable",
+            reason=f"Harness {kind} has no catalog-proven effort control in {mode} mode.",
+        )
+    if effort is None:
+        return _omitted_configurable(
+            kind,
+            model,
+            mode,
+            "flag",
+            _VALID_EFFORTS,
+            "Omitted effort has no proven default. Choose an explicit legal effort.",
+        )
+    legal, err, emitted = _probe_launch(kind, model, effort, mode)
+    return _evidence(
+        kind=kind,
+        mode=mode,
+        model=model,
+        requested_effort=effort,
+        classification="configurable",
+        control="flag",
+        effective_effort=effort if legal else None,
+        applied_effort=effort if legal else None,
+        launch_legal=legal,
+        certifies_bound=legal,
+        recognized_efforts=_VALID_EFFORTS,
+        emitted_model=emitted,
+        reason=err or "Effort flag is catalog-honored. The model id is preserved.",
+    )
+
+
+def _omitted_configurable(
+    kind: str,
+    model: str,
+    mode: str,
+    control: str,
+    recognized: tuple[str, ...],
+    unknown_reason: str,
+) -> EffortEvidence:
+    proven = proven_effort_default(kind, model, mode=mode)
+    legal, err, emitted = _probe_launch(kind, model, None, mode)
+    if proven is not None and legal:
+        return _evidence(
+            kind=kind,
+            mode=mode,
+            model=model,
+            requested_effort=None,
+            classification="verified_default",
+            control=control,
+            effective_effort=proven,
+            launch_legal=True,
+            certifies_bound=True,
+            recognized_efforts=recognized,
+            emitted_model=emitted,
+            reason=f"Catalog-proven omitted-flag default is {proven}.",
+        )
+    return _evidence(
+        kind=kind,
+        mode=mode,
+        model=model,
+        requested_effort=None,
+        classification="configurable",
+        control=control,
+        launch_legal=legal,
+        recognized_efforts=recognized,
+        emitted_model=emitted,
+        reason=err or unknown_reason,
+    )
+
+
 def build_agent_args(
     harness: str,
     model: str,
@@ -1194,8 +1739,21 @@ def describe_native_agent(
                 "not a litellm model id."
             )
         agent = _role_agent(adapter, role_key) or role_key
-        encoded = f"{model}:{effort_key}" if effort_key else model
-        kwargs: dict[str, Any] = {"agent": agent, "model": encoded}
+        _exact, encoded_effort = split_pi_native_encoded_effort(model)
+        if encoded_effort is not None and effort_key is not None and effort_key != encoded_effort:
+            raise CatalogError(
+                f"Native pi model '{model}' already encodes effort {encoded_effort}. "
+                f"Refusing conflicting effort '{effort_key}'. Pass the unsuffixed model "
+                "with one effort, or omit the conflicting effort."
+            )
+        if encoded_effort is not None:
+            # Already encoded. Do not append another suffix.
+            emitted = model
+        elif effort_key:
+            emitted = f"{model}:{effort_key}"
+        else:
+            emitted = model
+        kwargs: dict[str, Any] = {"agent": agent, "model": emitted}
         setup = list(adapter.setup)
         tool = adapter.tool
         if role_key == "watcher":
@@ -1213,7 +1771,7 @@ def describe_native_agent(
             "setup": setup,
             "prompt_param": adapter.prompt_param,
             "kwargs": kwargs,
-            "model": encoded,
+            "model": emitted,
             "effort": effort_key,
             "read_only": read_only,
             **_phrase_fields(None),

@@ -57,9 +57,7 @@ async def delegate_core_child(
         raise CoreDelegationError("timeout must be positive")
 
     resolved_parent = (
-        parent.strip()
-        if isinstance(parent, str)
-        else os.environ.get("HC_TERMINAL_ID", "").strip()
+        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
     )
     if allow_standalone:
         if isinstance(parent, str) and parent.strip():
@@ -153,9 +151,7 @@ async def run_core_one_child_workflow(
     if wait_timeout <= 0:
         raise CoreDelegationError("wait_timeout must be positive")
     resolved_parent = (
-        parent.strip()
-        if isinstance(parent, str)
-        else os.environ.get("HC_TERMINAL_ID", "").strip()
+        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
     )
     if not resolved_parent:
         raise CoreDelegationError(
@@ -282,9 +278,7 @@ def _build_core_launch_argv(
         raise CoreDelegationError(f"Harness {kind!r} is not supported in Core mode")
     try:
         if spec.core.prompt_delivery == "query_file":
-            query_path = write_private_core_query_file(
-                prompt, prefix=prefix, query_dir=query_dir
-            )
+            query_path = write_private_core_query_file(prompt, prefix=prefix, query_dir=query_dir)
             return build_core_argv(
                 spec.kind,
                 model,
@@ -305,6 +299,33 @@ def _build_core_launch_argv(
         raise CoreDelegationError(f"Invalid Core binding for {spec.kind}: {exc}") from exc
 
 
+class _EnrolledWorker:
+    """Authority comparison row. Not a locally resolved squad member."""
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        self.model = str(row["model"])
+        self.enabled = bool(row.get("enabled", True))
+        self.effort = None
+
+
+def _queried_workers(frozen_run: dict[str, Any] | None, kind: str) -> list[_EnrolledWorker]:
+    """Use the enrolled comparison. Never call resolve_squad from Core."""
+    if frozen_run is None:
+        return []
+    from herdr_master.pipeline.launcher import enrolled_worker_rows, query_enrolled_contract
+
+    queried = query_enrolled_contract(frozen_run)
+    return [_EnrolledWorker(row) for row in enrolled_worker_rows(queried["comparison"], kind)]
+
+
+def _reference_dict(frozen_run: dict[str, Any] | None) -> dict[str, Any] | None:
+    if frozen_run is None:
+        return None
+    from herdr_master.pipeline.bootstrap import parse_frozen_run_reference
+
+    return parse_frozen_run_reference(frozen_run).to_dict()
+
+
 async def delegate_core_task(
     objective: str,
     *,
@@ -318,8 +339,9 @@ async def delegate_core_task(
     timeout: float = 10.0,
     executable: str = "hc",
     query_dir: str | Path | None = None,
+    frozen_run: dict[str, Any] | None = None,
 ) -> CoreDelegationResult:
-    """Spawn an owned Core worker non-blocking with catalog-resolved binding."""
+    """Spawn an owned Core worker. Does not resolve a squad."""
     from herdr_master.core.catalog import (
         CatalogError,
         get_harness,
@@ -331,7 +353,6 @@ async def delegate_core_task(
         find_project_config_path,
         load_project_config,
     )
-    from herdr_master.pipeline.squad import resolve_squad
 
     if not isinstance(objective, str) or not objective.strip():
         raise CoreDelegationError("objective must be a non-empty string")
@@ -348,9 +369,7 @@ async def delegate_core_task(
         raise CoreDelegationError(f"Harness {spec.kind!r} does not support Core worker delegation")
 
     resolved_parent = (
-        parent.strip()
-        if isinstance(parent, str)
-        else os.environ.get("HC_TERMINAL_ID", "").strip()
+        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
     )
     if not resolved_parent:
         raise CoreDelegationError(
@@ -364,10 +383,7 @@ async def delegate_core_task(
             if effective_cfg_path is not None
             else HerdrMasterConfig()
         )
-        resolved_squad = resolve_squad(
-            effective_cfg_path or Path(cwd),
-            mode="core",
-        )
+        all_kind_workers = _queried_workers(frozen_run, spec.kind)
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core worker configuration: {exc}") from exc
 
@@ -375,9 +391,6 @@ async def delegate_core_task(
         raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
 
     allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
-    all_kind_workers = [
-        w for w in resolved_squad.squad.worker_pool if w.kind.value == spec.kind and w.model
-    ]
     enabled_workers = [w for w in all_kind_workers if w.enabled]
     permitted_workers = (
         [w for w in enabled_workers if w.model in allowed]
@@ -390,6 +403,8 @@ async def delegate_core_task(
     if model is not None:
         requested_model = _normalize_model_for_harness(model, spec.kind)
         matched = [w for w in permitted_workers if w.model == requested_model]
+        if frozen_run is not None and not matched:
+            raise CoreDelegationError("Worker model is not an enabled enrolled binding.")
         worker_model = requested_model
         if worker_effort is None and matched and matched[0].effort is not None:
             worker_effort = matched[0].effort.value
@@ -398,12 +413,10 @@ async def delegate_core_task(
         worker_model = worker.model
         if worker_effort is None and worker.effort is not None:
             worker_effort = worker.effort.value
-    elif allowed and not all_kind_workers:
-        # No squad binding at all for this harness: the allowlist is the only source.
-        worker_model = allowed[0]
     else:
         raise CoreDelegationError(
-            f"No permitted enabled {spec.kind} worker binding in resolved Core squad"
+            f"No explicit model or enrolled {spec.kind} worker binding. "
+            "Refusing to resolve a Core squad or invent a model from the allowlist."
         )
 
     # Resolve the exact model the launcher will run before authorizing anything:
@@ -420,8 +433,8 @@ async def delegate_core_task(
             "" if requested_label == effective_model else f" (requested as {requested_label!r})"
         )
         raise CoreDelegationError(
-            f"Model {effective_model!r}{requested_note} is disabled in resolved Core squad "
-            f"for harness {spec.kind!r}"
+            f"Model {effective_model!r}{requested_note} is disabled in the enrolled Core "
+            f"comparison for harness {spec.kind!r}"
         )
     if allowed is not None and effective_model not in allowed:
         raise CoreDelegationError(
@@ -434,8 +447,8 @@ async def delegate_core_task(
         model_authorizes_binding(spec.kind, w.model, effective_model) for w in permitted_workers
     ):
         raise CoreDelegationError(
-            f"Model {effective_model!r} is not authorized by any enabled binding in resolved "
-            f"Core squad for harness {spec.kind!r}"
+            f"Model {effective_model!r} is not authorized by any enabled enrolled binding "
+            f"for Core harness {spec.kind!r}. Refusing to re-resolve."
         )
 
     worker_exe = shutil.which(spec.kind)
@@ -483,16 +496,29 @@ def _build_core_workflow_prompt(
     project: Path,
     harness: str,
     parent: str | None,
+    frozen_run: dict[str, Any] | None = None,
 ) -> str:
-    """Build Core-specific bootstrap instructions for a launched workflow coordinator."""
+    """Build Core-specific bootstrap instructions for a launched workflow coordinator.
+
+    The embedded reference is an identifier. It is not pin evidence and must
+    not be passed to ``establish_verified_authority_evidence``.
+    """
+    from herdr_master.pipeline.bootstrap import downstream_handoff_contract
+
     lines = [
         f"You are launching the /{skill} workflow coordinator on Herdr Core (harness: {harness}).",
         f"Working Directory: {project}",
         "CORE SAFETY CONTRACT:",
         "- Do NOT run legacy `herdr` workspace, tab, or pane commands.",
-        "- Inspect terminal state before retrying; never blindly retry ambiguous spawn or send outcomes.",
+        "- Do NOT call resolve_squad or treat this prompt as an operator enrollment.",
+        "- Do NOT pass the frozen run reference to establish_verified_authority_evidence.",
+        "- Inspect terminal state before retrying; never blindly retry ambiguous outcomes.",
         "- Clean up only terminals you own (`hc kill <address>`).",
-        "- Never pass permission-bypass flags (`--yolo`, `--dangerously-skip-permissions`, `--auto`).",
+        "- Never pass permission-bypass flags (`--yolo`, `--dangerously-skip-permissions`).",
+        "DOWNSTREAM HANDOFF:",
+        "- core_resolves_independently: false",
+        "- ordinary_cli_is_operator: false",
+        "- pin_exception_granted: false",
     ]
     if skill == "ergo":
         lines.append(
@@ -523,6 +549,18 @@ def _build_core_workflow_prompt(
         )
     if intent.strip():
         lines.append(f"OBJECTIVE:\n{intent.strip()}")
+    import json
+
+    contract = {
+        "downstream_handoff": downstream_handoff_contract(),
+        "frozen_run_reference": frozen_run,
+        "core_resolves_independently": False,
+        "ordinary_cli_is_operator": False,
+        "pin_exception_granted": False,
+        "wire_payload_is_live_evidence": False,
+    }
+    encoded = json.dumps(contract, indent=2, sort_keys=True, ensure_ascii=False)
+    lines.append("FROZEN_RUN_REFERENCE\n```json\n" + encoded + "\n```")
     return "\n\n".join(lines)
 
 
@@ -542,8 +580,9 @@ async def launch_core_workflow(
     executable: str = "hc",
     timeout: float = 10.0,
     query_dir: str | Path | None = None,
+    frozen_run: dict[str, Any] | None = None,
 ) -> CoreDelegationResult:
-    """Launch a Core workflow coordinator (ergo, council, herdr-master, or orchestration)."""
+    """Launch a Core workflow coordinator. Does not resolve a second squad."""
     from hashlib import sha256
 
     from herdr_master.core.catalog import CatalogError, get_harness, supported_harnesses
@@ -552,8 +591,12 @@ async def launch_core_workflow(
         find_project_config_path,
         load_project_config,
     )
-    from herdr_master.pipeline.squad import resolve_squad
 
+    if overrides is not None or worker_mode is not None:
+        raise CoreDelegationError(
+            "Core workflow launch does not accept squad overrides. "
+            "An ordinary CLI call is not an operator enrollment."
+        )
     skill_key = str(skill).strip().lower()
     if skill_key not in _CORE_WORKFLOW_SKILLS:
         raise CoreDelegationError(
@@ -577,12 +620,23 @@ async def launch_core_workflow(
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
 
+    enrolled_host = None
+    if frozen_run is not None and skill_key in {"ergo", "orchestration"}:
+        from herdr_master.pipeline.launcher import enrolled_role_binding, query_enrolled_contract
+
+        queried = query_enrolled_contract(frozen_run)
+        enrolled_host = enrolled_role_binding(queried["comparison"], "scout")
+
     resolved_kind = harness
+    if resolved_kind is None and enrolled_host is not None:
+        resolved_kind = str(enrolled_host["kind"])
     if resolved_kind is None:
         if skill_key == "orchestration":
-            resolved_kind = cfg.orchestration.effective_default_harness.value
-        else:
-            resolved_kind = cfg.ai_head.binding.kind.value
+            raise CoreDelegationError(
+                "Core orchestration requires an explicit harness or an enrolled scout "
+                "reference. Refusing to invent a host."
+            )
+        resolved_kind = cfg.ai_head.binding.kind.value
     try:
         spec = get_harness(resolved_kind)
     except CatalogError as exc:
@@ -604,19 +658,31 @@ async def launch_core_workflow(
 
     allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
     head_binding = cfg.ai_head.binding
-    if model is not None:
+    resolved_effort = effort
+    if enrolled_host is not None:
+        if enrolled_host["kind"] != spec.kind:
+            raise CoreDelegationError(
+                "Enrolled scout harness does not match the Core host. Refusing to re-resolve."
+            )
+        resolved_model = str(enrolled_host["model"])
+        enrolled_effort = enrolled_host.get("applied_effort")
+        if model is not None and _normalize_model_for_harness(model, spec.kind) != resolved_model:
+            raise CoreDelegationError("Core host model differs from enrolled scout binding.")
+        if effort is not None and effort != enrolled_effort:
+            raise CoreDelegationError("Core host effort differs from enrolled scout binding.")
+        resolved_effort = enrolled_effort
+    elif model is not None:
         resolved_model = _normalize_model_for_harness(model, spec.kind)
     elif head_binding.kind.value == spec.kind and head_binding.model:
         resolved_model = head_binding.model
-    elif allowed:
-        resolved_model = allowed[0]
     else:
         raise CoreDelegationError(
-            f"Harness {spec.kind!r} requires an explicit --model for Core {skill_key} launch"
+            f"Harness {spec.kind!r} requires an explicit model or enrolled reference "
+            f"for Core {skill_key} launch. Refusing to resolve a squad or use the allowlist."
         )
-    resolved_effort = effort
     if (
-        resolved_effort is None
+        enrolled_host is None
+        and resolved_effort is None
         and head_binding.kind.value == spec.kind
         and head_binding.model == resolved_model
         and head_binding.effort is not None
@@ -631,31 +697,20 @@ async def launch_core_workflow(
             f"Model {effective_model!r} (effective for requested {resolved_model!r}) is not "
             f"permitted by allowlist for Core harness {spec.kind!r}"
         )
-    try:
-        workflow_squad = resolve_squad(
-            effective_cfg_path or project,
-            mode="core",
-            overrides=overrides,
-            worker_mode=worker_mode,
-        )
-    except Exception as exc:
-        raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
+    enrolled_workers = _queried_workers(frozen_run, spec.kind) if frozen_run is not None else []
     disabled_match = [
         w
-        for w in workflow_squad.squad.worker_pool
-        if w.kind.value == spec.kind
-        and not w.enabled
-        and w.model in {resolved_model, effective_model}
+        for w in enrolled_workers
+        if not w.enabled and w.model in {resolved_model, effective_model}
     ]
     if disabled_match:
         raise CoreDelegationError(
-            f"Model {effective_model!r} is disabled in resolved Core squad for harness {spec.kind!r}"
+            f"Model {effective_model!r} is disabled in the enrolled Core comparison "
+            f"for harness {spec.kind!r}"
         )
 
     resolved_parent = (
-        parent.strip()
-        if isinstance(parent, str)
-        else os.environ.get("HC_TERMINAL_ID", "").strip()
+        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
     )
     if allow_standalone:
         if isinstance(parent, str) and parent.strip():
@@ -677,6 +732,7 @@ async def launch_core_workflow(
         project=project,
         harness=spec.kind,
         parent=resolved_parent or None,
+        frozen_run=_reference_dict(frozen_run),
     )
     argv = _build_core_launch_argv(
         kind=spec.kind,

@@ -66,6 +66,7 @@ dev = [
 herdr-master = "herdr_master.cli.main:app"
 herdm = "herdr_master.cli.main:app"
 aihead = "herdr_master.cli.main:aihead_app"
+aihead-pin-authority = "herdr_master.pin_authority.service:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/herdr_master"]

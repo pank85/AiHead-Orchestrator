@@ -20,6 +20,7 @@ Options:
 
 Commands:
   init                Initialize .herdr-master workspace configuration
+  catalog             Inspect the model catalog, resolve squads, and validate routes/workers
   master              Manage master orchestrator sessions
   worker              Spawn and coordinate worker agent sessions (Planned / Unimplemented)
   pipeline            Run and monitor multi-role agent pipelines
@@ -85,14 +86,39 @@ aihead worker diff <worker-name> [--stat]
 Executes an end-to-end multi-role pipeline (such as Ergo) across heterogeneous harnesses.
 
 ```bash
+# Placeholders only: resolve real bindings from `aihead catalog squad --json` first.
 aihead pipeline run ergo \
   --intent "Migrate auth service to JWT tokens" \
-  --scout agy:gemini-3.8-flash \
-  --architect pi:openai-codex/gpt-6.1-sol \
-  --workers pi:xai/grok-4.7,pi:openai-codex/gpt-6.1-terra \
-  --reviewer agy:gemini-4-argon \
+  --scout <harness>:<model> \
+  --architect <harness>:<model> \
+  --workers <harness>:<model>,<harness>:<model> \
+  --reviewer <harness>:<model> \
   --auto-approve=false
 ```
+
+Do not copy model slugs from documentation into a launch: a documentation slug is illustrative and never pin authority.
+
+#### `aihead catalog validate-route`
+Validates a proposed route/plan (role bindings, efforts, tiers, floors, ceilings, pins) without launching anything. A valid route is not an approval and does not skip route preflight.
+
+```bash
+aihead catalog validate-route --from-json <PATH|-> [--project PATH] [--backend herdr|core] [--json]
+```
+
+#### `aihead catalog validate-worker`
+Per-assignment worker preflight for native/skill launches against the approved frozen run policy. Input JSON requires `mode` (`herdr`|`native`|`core`), `kind`, `model`, `worker_mode`, the four strict difficulty facts, and an existing absolute `worktree`. Managed native preflight (`mode: native`) additionally requires absolute `manifest_path`, `approval_path`, and `task_id`: the approval must digest-bind the manifest and snapshot, the run policy must match the manifest and point at a complete frozen squad, and the live snapshot digest must still match the approval. `native_host` is required. Optional: `effort`, `pool`, `snapshot`, `approved_profile`, `policy_digest`, and `provenance_digest`. Public pin claims (`pin_source`, `workers_pinned`, `workers_override`, `pinned`) are rejected, and a public squad file or `trusted_snapshot` label is not approval.
+
+The producer sequence is `aihead worker manifest validate --manifest <path>` (inspection, not approval) → external approval of the exact manifest and snapshot digests → `aihead worker approval create … --confirm-approved` (records the attestation; it does not authenticate the approver) → this preflight → launch. The approval binds the manifest, which binds the run-policy digest and the canonical frozen-content digest (pool rows with enabled state, policy evidence, separate model and effort provenance, and the selected agy mode); a matching digest is consistency, not proof of operator identity. Native preflight replays only that digest-bound content (`herdr_master.pipeline.squad.replay_trusted_frozen`); it never re-picks from live configuration. For agy the returned `descriptor` is the `invoke_subagent` subagent payload; a frozen `swarm` mode fails closed with `adapter_unverifiable` because the registered adapter cannot express `swarm(action='add')`.
+
+On success it prints schema version 1 with `ok: true`, `approved: false`, `launched: false`, `interception: false`, a `binding`, a `descriptor`, `evidence_digest`, `decision`, `evidence`, and `remediation`; launch only the descriptor using `binding.model` and `binding.applied_effort`. `evidence_digest` is not an approval substitute. On failure it exits 1 with `code: message` on stderr. Codes include `approval_required` (missing artifact), `approval_mismatch`, `unverified_context` (incomplete or legacy squad), `pin_untrusted`, `policy_drift`, `not_in_worker_pool`, `not_allowed`, `effort_rejected`, `adapter_unverifiable`, `permission_bypass_refused`, `invalid_input`, and `invalid_path`; a mismatch means regenerate and reapprove, never substitute a model or relax a hard bound.
+
+```bash
+aihead catalog validate-worker --from-json - --json <<'JSON'
+{"mode": "native", "native_host": "pi", "kind": "pi", "model": "<exact-id>", "effort": "<exact-effort>", "worker_mode": "balanced", "difficulty": {"long_horizon": false, "cross_module": false, "very_hard": false, "high_risk": false}, "worktree": "/absolute/existing/worktree", "manifest_path": "/absolute/manifest.json", "approval_path": "/absolute/approval.json", "task_id": "<approved-task-id>"}
+JSON
+```
+
+A caller-supplied `pool` is accepted only when it equals the approved policy pool; omitting it does not authorize a caller pool. A model-list pin comes from a digest-bound `workers_override` on the CLI, or from `model_pins` only after approval. An effort pin is preserved only when the digest-bound override slug for that exact `kind:model` contains the effort and the task effort equals it; frozen worker bindings do not contain effort. Native scope uses the frozen native host and `agy_mode` with the native base allowlist and coder scope; a missing frozen `agy_mode` for agy fails closed. Provenance is the canonical payload of the verified label (never remapped to `authorized_run`), and a caller digest that does not match it is `policy_drift`. Herdr/Core preflight may accept a caller pool when no squad path exists, but that grants no pin.
 
 #### `aihead status`
 Outputs a clean visual or JSON snapshot of all active masters, workers, panes, worktrees, and watcher states.

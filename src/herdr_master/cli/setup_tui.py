@@ -27,11 +27,17 @@ from herdr_master.cli.setup_catalog import (
     discover_model_catalog,
 )
 from herdr_master.core.available_models import (
+    coder_model_ids,
+    copy_available,
     enabled_model_ids,
     filter_model_ids,
     is_all_enabled,
+    materialize_coder_toggle,
+    materialize_coder_toggle_all,
     materialize_toggle,
     materialize_toggle_all,
+    reset_coder_key,
+    resolve_effective_coder_scope,
 )
 from herdr_master.core.catalog import (
     _FLASH_BASE,
@@ -142,9 +148,7 @@ class PickerState:
         if not query:
             return self.options
         return [
-            opt
-            for opt in self.options
-            if query in opt.label.lower() or query in opt.detail.lower()
+            opt for opt in self.options if query in opt.label.lower() or query in opt.detail.lower()
         ]
 
 
@@ -201,12 +205,8 @@ class SetupTuiApp:
         evaluate_fn: Optional[Callable[..., EvaluationResult]] = None,
     ) -> None:
         self.config_path = config_path
-        self._save_project_fn = (
-            save_project_config if save_project_fn is None else save_project_fn
-        )
-        self._save_squad_fn = (
-            save_squad_as_default if save_squad_fn is None else save_squad_fn
-        )
+        self._save_project_fn = save_project_config if save_project_fn is None else save_project_fn
+        self._save_squad_fn = save_squad_as_default if save_squad_fn is None else save_squad_fn
         self._evaluate_fn = evaluate_available_models if evaluate_fn is None else evaluate_fn
         self._load_initial_state(cfg=cfg, squad=squad)
         if catalog is not None:
@@ -225,9 +225,10 @@ class SetupTuiApp:
         self.picker: Optional[PickerState] = None
         self.text_prompt: Optional[TextPromptState] = None
         self.rating_inspector: Optional[RatingInspectState] = None
-        # View-only Available filters. Mode and harness are not written to TOML.
+        # View-only Available filters. Mode, harness, and scope are not written to TOML.
         self.available_view_mode: str = "herdr"
         self.available_view_harness: Optional[str] = None
+        self.available_view_scope: str = "roles"
         # Parallel to available.toggle.<index> so model ids never enter dotted keys.
         self._available_toggle_ids: List[str] = []
         self._available_toggle_groups: List[List[str]] = []
@@ -251,12 +252,8 @@ class SetupTuiApp:
         cfg: Optional[HerdrMasterConfig] = None,
         squad: Optional[Squad] = None,
     ) -> None:
-        from herdr_master.pipeline.launcher import resolve_coordinator_binding
-
         loaded_cfg = (
-            cfg.model_copy(deep=True)
-            if cfg is not None
-            else load_project_config(self.config_path)
+            cfg.model_copy(deep=True) if cfg is not None else load_project_config(self.config_path)
         )
         loaded_squad = (
             squad.model_copy(deep=True)
@@ -296,12 +293,17 @@ class SetupTuiApp:
             self.master_custom_coordinator = True
             self.master_coordinator = loaded_cfg.master_coordinator.model_copy(deep=True)
         else:
-            self.master_custom_coordinator = False
-            kind, model, effort = resolve_coordinator_binding()
-            self.master_coordinator = HarnessBinding(
-                kind=kind, model=model, effort=effort, label="master-coordinator"
-            )
+            self._use_inherited_master()
         self._clear_redundant_herdr_efforts()
+
+    def _inherited_master_preview(self) -> HarnessBinding:
+        """Scout copy for an unset master coordinator. Not a launch binding."""
+        return self.squad.scout.model_copy(update={"label": "master-coordinator"})
+
+    def _use_inherited_master(self) -> None:
+        """Represent unset/reset without the explicit-binding resolver."""
+        self.master_custom_coordinator = False
+        self.master_coordinator = self._inherited_master_preview()
 
     def _clear_redundant_herdr_efforts(self) -> None:
         """Drop effort that an agy Herdr slug already encodes.
@@ -478,9 +480,89 @@ class SetupTuiApp:
             for ids in mode_map.values():
                 restricted += 1
                 total += len(ids)
-        if restricted == 0:
+        coder_keys = 0
+        if available.coders is not None:
+            for mode in ("herdr", "native", "core"):
+                mapping = getattr(available.coders, mode, None) or {}
+                coder_keys += len(mapping)
+        if restricted == 0 and coder_keys == 0:
             return "unrestricted"
+        if coder_keys:
+            return f"{total} enabled, {coder_keys} coder keys"
         return f"{total} enabled"
+
+    def _available_modes(self) -> Tuple[str, ...]:
+        if self.available_view_scope == "coders":
+            return ("herdr", "native", "core")
+        return ("herdr", "native")
+
+    def _catalog_mode(self, mode: str) -> str:
+        """Core bindings use Herdr slugs. Catalog discovery has no core pool."""
+        return "herdr" if mode == "core" else mode
+
+    def _preview_available(self):
+        if self.cfg.models.available is not None:
+            return self.cfg.models.available
+        return self._effective_ratings_state().available
+
+    def _effective_ratings_state(self):
+        return load_effective_models_state(
+            self.config_path,
+            project_cfg=self.cfg,
+            inherit_ancestors=self.config_path is not None,
+        )
+
+    def _available_source_label(self) -> str:
+        if self.cfg.models.available is not None:
+            return "project file"
+        effective = self._effective_ratings_state()
+        if effective.available is None:
+            return "none"
+        for path in reversed(effective.inherited_paths):
+            try:
+                ancestor = load_project_config(path)
+            except Exception:
+                continue
+            if ancestor.models.available is not None:
+                return f"inherited from {path}"
+        return "inherited"
+
+    def _localize_available_for_coder_edit(self):
+        """Copy the whole effective table before the first local coder edit."""
+        if self.cfg.models.available is not None:
+            return copy_available(self.cfg.models.available)
+        inherited = self._effective_ratings_state().available
+        if inherited is not None:
+            return copy_available(inherited)
+        return copy_available(None)
+
+    def _coder_scope_text(self, ids) -> str:
+        if ids is None:
+            return "inherit"
+        if not ids:
+            return "empty"
+        return ", ".join(ids)
+
+    def _coder_view_active(self) -> bool:
+        return self.available_view_scope == "coders"
+
+    def _mutate_coder_scope(self, mutator) -> None:
+        """Localize the whole table, then change only the selected coder key."""
+        self.cfg.models.available = mutator(self._localize_available_for_coder_edit())
+
+    def _reset_coder_key(self) -> None:
+        """Delete the viewed coder key. An already absent key does not localize."""
+        harness = self._available_toggle_harness
+        mode = self._available_toggle_mode
+        if not harness:
+            self._set_status("No harness selected for coder reset.", error=True)
+            return
+        if coder_model_ids(self._preview_available(), mode, harness) is None:
+            self._set_status(f"Coder key {mode}.{harness} already inherits.")
+            return
+        self._mutate_coder_scope(lambda current: reset_coder_key(current, mode, harness))
+        self.dirty = True
+        self._set_status(f"Reset coder key {mode}.{harness}. Role allowlists were not changed.")
 
     def _effective_ratings_and_eval(
         self,
@@ -494,11 +576,19 @@ class SetupTuiApp:
 
     def _available_rows(self) -> List[FieldRow]:
         """Rebuild Available rows. Bool keys are indexes, never model ids."""
+        scope = (
+            self.available_view_scope
+            if self.available_view_scope in ("roles", "coders")
+            else "roles"
+        )
+        self.available_view_scope = scope
+        coder_view = scope == "coders"
         mode = self.available_view_mode
-        if mode not in ("herdr", "native"):
+        if mode not in self._available_modes():
             mode = "herdr"
         self.available_view_mode = mode
-        harnesses = self.catalog.harnesses(mode=mode)
+        catalog_mode = self._catalog_mode(mode)
+        harnesses = self.catalog.harnesses(mode=catalog_mode)
         harness_values = [str(opt.value) for opt in harnesses]
         harness = self.available_view_harness or ""
         if harness not in harness_values:
@@ -508,20 +598,36 @@ class SetupTuiApp:
         self.available_view_harness = harness or None
         if harness:
             self._ensure_harness_discovered(harness)
-        models = self.catalog.models(harness, mode=mode, current=None) if harness else []
+        models = self.catalog.models(harness, mode=catalog_mode, current=None) if harness else []
         raw_ids = [str(opt.value) for opt in models]
+        preview = self._preview_available()
+        saved_coder = coder_model_ids(preview, mode, harness) if coder_view and harness else None
+        if coder_view and saved_coder:
+            for model_id in saved_coder:
+                if model_id not in raw_ids:
+                    raw_ids.append(model_id)
+                    models.append(
+                        ChoiceOption(value=model_id, label=model_id, detail="coder scope")
+                    )
         self._available_all_ids = raw_ids
         self._available_toggle_mode = mode
         self._available_toggle_harness = harness
-        enabled = (
-            enabled_model_ids(self.cfg.models.available, mode, harness) if harness else None
-        )
-        enabled_set = None if enabled is None else set(enabled)
-        all_enabled = (
-            is_all_enabled(self.cfg.models.available, mode, harness, raw_ids)
-            if harness
-            else True
-        )
+        if coder_view:
+            enabled = saved_coder
+            enabled_set = None if enabled is None else set(enabled)
+            all_enabled = (
+                bool(raw_ids) and enabled is not None and set(raw_ids).issubset(set(enabled))
+            )
+        else:
+            enabled = (
+                enabled_model_ids(self.cfg.models.available, mode, harness) if harness else None
+            )
+            enabled_set = None if enabled is None else set(enabled)
+            all_enabled = (
+                is_all_enabled(self.cfg.models.available, mode, harness, raw_ids)
+                if harness
+                else True
+            )
         effective_ratings, effective_eval = self._effective_ratings_and_eval()
         billing_tier = effective_eval.billing_for(harness) if harness else "api"
 
@@ -540,19 +646,35 @@ class SetupTuiApp:
         self._available_toggle_ids = [group[0] for _, group in grouped_entries]
         self._available_toggle_groups = [group for _, group in grouped_entries]
 
+        mode_options = [
+            ChoiceOption("herdr", "herdr", "Herdr agent bindings"),
+            ChoiceOption("native", "native", "native orchestration ids"),
+        ]
+        if coder_view:
+            mode_options.append(ChoiceOption("core", "core", "Core harness bindings"))
         rows = [
+            FieldRow(
+                key="available.view.scope",
+                group="Allowlist View",
+                label="Scope",
+                kind="choice",
+                value_text=scope,
+                options=[
+                    ChoiceOption("roles", "roles", "role allowlists"),
+                    ChoiceOption("coders", "coders", "automatic coder keys"),
+                ],
+                current_value=scope,
+                hint="Switch role allowlists or coder keys (not saved)",
+            ),
             FieldRow(
                 key="available.view.mode",
                 group="Allowlist View",
                 label="Mode",
                 kind="choice",
                 value_text=mode,
-                options=[
-                    ChoiceOption("herdr", "herdr", "Herdr agent bindings"),
-                    ChoiceOption("native", "native", "native orchestration ids"),
-                ],
+                options=mode_options,
                 current_value=mode,
-                hint="View herdr or native models (not saved)",
+                hint="View mode (not saved)",
             ),
             FieldRow(
                 key="available.view.harness",
@@ -562,8 +684,71 @@ class SetupTuiApp:
                 value_text=harness or "(none)",
                 options=harnesses,
                 current_value=harness,
-                hint="View one harness allowlist (not saved)",
+                hint="View one harness (not saved)",
             ),
+        ]
+        if coder_view and harness:
+            effective_state = self._effective_ratings_state()
+            resolved = resolve_effective_coder_scope(
+                preview,
+                mode=mode,
+                harness=harness,
+                agy_mode=self.cfg.orchestration.agy_mode,
+                disabled_harnesses=effective_state.disabled_harnesses,
+            )
+            aggregate = resolve_effective_coder_scope(
+                preview,
+                mode=mode,
+                agy_mode=self.cfg.orchestration.agy_mode,
+                native_harness=harness,
+                disabled_harnesses=effective_state.disabled_harnesses,
+            )
+            advisory = "; ".join(resolved.advisories) or "none"
+            rows.extend(
+                [
+                    FieldRow(
+                        key="available.coder.source",
+                        group="Coder scope",
+                        label="Source",
+                        kind="info",
+                        value_text=self._available_source_label(),
+                        hint="Nearest whole-table ancestor, or the project file",
+                    ),
+                    FieldRow(
+                        key="available.coder.key",
+                        group="Coder scope",
+                        label="Saved key",
+                        kind="info",
+                        value_text=self._coder_scope_text(saved_coder),
+                        hint="Missing key inherits. [] is intentional zero.",
+                    ),
+                    FieldRow(
+                        key="available.coder.effective",
+                        group="Coder scope",
+                        label="Effective",
+                        kind="info",
+                        value_text=self._coder_scope_text(resolved.ids),
+                        hint=(
+                            f"base {resolved.base_mode}, coder table {resolved.source_mode}; "
+                            f"aggregate blocks implementation: {aggregate.blocks_implementation}"
+                        ),
+                    ),
+                    FieldRow(
+                        key="available.coder.advisory",
+                        group="Coder scope",
+                        label="Advisory",
+                        kind="info",
+                        value_text=advisory,
+                        hint="Planning can continue. Implementation cannot.",
+                    ),
+                ]
+            )
+        all_hint = (
+            "All on writes the discovered set. All off writes []. Reset deletes the key."
+            if coder_view
+            else "Enable or disable all models for this harness"
+        )
+        rows.append(
             FieldRow(
                 key="available.all",
                 group="Models",
@@ -572,12 +757,18 @@ class SetupTuiApp:
                 value_text="true" if all_enabled else "false",
                 options=[ChoiceOption(True, "true"), ChoiceOption(False, "false")],
                 current_value=all_enabled,
-                hint="Enable or disable all models for this harness",
-            ),
-        ]
+                hint=all_hint,
+            )
+        )
         unrated_count = 0
         for index, (display_label, group_ids) in enumerate(grouped_entries):
-            checked = enabled_set is None or any(mid in enabled_set for mid in group_ids)
+            checked = (
+                any(mid in enabled_set for mid in group_ids)
+                if coder_view
+                else enabled_set is None or any(mid in enabled_set for mid in group_ids)
+            )
+            if coder_view and enabled_set is None:
+                checked = False
             rating = None
             rep_id = group_ids[0]
             for mid in group_ids:
@@ -656,9 +847,24 @@ class SetupTuiApp:
                 label="+ Add Custom Model",
                 kind="action",
                 value_text="Enter / A",
-                hint="Add a custom model ID to the allowlist for this harness",
+                hint=(
+                    "Add a custom model ID to this coder key"
+                    if coder_view
+                    else "Add a custom model ID to the allowlist for this harness"
+                ),
             )
         )
+        if coder_view:
+            rows.append(
+                FieldRow(
+                    key="available.coder.reset",
+                    group="Coder scope",
+                    label="Reset coder key",
+                    kind="action",
+                    value_text="Enter",
+                    hint="Delete this coder key so it inherits. Does not change role allowlists.",
+                )
+            )
         return rows
 
     def _apply_available_field(self, parts: List[str], value: Any) -> bool:
@@ -684,33 +890,51 @@ class SetupTuiApp:
             if not harness:
                 self._set_status("No harness selected for Available.", error=True)
                 return False
-            self.cfg.models.available = materialize_toggle_all(
-                self.cfg.models.available,
-                self._available_toggle_mode,
-                harness,
-                bool(value),
-                list(self._available_all_ids or self._available_toggle_ids),
-            )
+            discovered = list(self._available_all_ids or self._available_toggle_ids)
+            mode = self._available_toggle_mode
+            if self._coder_view_active():
+                self._mutate_coder_scope(
+                    lambda current: materialize_coder_toggle_all(
+                        current, mode, harness, bool(value), discovered
+                    )
+                )
+            else:
+                self.cfg.models.available = materialize_toggle_all(
+                    self.cfg.models.available,
+                    mode,
+                    harness,
+                    bool(value),
+                    discovered,
+                )
             return True
         if len(parts) < 3:
             self._set_status(f"Unknown available field {'.'.join(parts)}", error=True)
             return False
         if parts[1] == "view":
-            if parts[2] == "mode":
+            if parts[2] == "scope":
+                chosen = str(value)
+                self.available_view_scope = chosen if chosen in ("roles", "coders") else "roles"
+                if self.available_view_mode not in self._available_modes():
+                    self.available_view_mode = "herdr"
+            elif parts[2] == "mode":
                 self.available_view_mode = str(value)
-                harnesses = self.catalog.harnesses(mode=self.available_view_mode)
+                if self.available_view_mode not in self._available_modes():
+                    self.available_view_mode = "herdr"
+                harnesses = self.catalog.harnesses(
+                    mode=self._catalog_mode(self.available_view_mode)
+                )
                 valid = {str(opt.value) for opt in harnesses}
                 if self.available_view_harness not in valid:
-                    self.available_view_harness = (
-                        str(harnesses[0].value) if harnesses else None
-                    )
+                    self.available_view_harness = str(harnesses[0].value) if harnesses else None
             elif parts[2] == "harness":
                 self.available_view_harness = str(value)
             else:
                 self._set_status(f"Unknown available view {parts[2]}", error=True)
                 return False
             shown = self.available_view_harness or "-"
-            self._set_status(f"Viewing {self.available_view_mode} {shown}")
+            self._set_status(
+                f"Viewing {self.available_view_scope} {self.available_view_mode} {shown}"
+            )
             return False
         if parts[1] == "tier":
             try:
@@ -756,10 +980,24 @@ class SetupTuiApp:
             else [self._available_toggle_ids[index]]
         )
         all_ids = list(self._available_all_ids or self._available_toggle_ids)
+        mode = self._available_toggle_mode
+        if self._coder_view_active():
+            current = self._localize_available_for_coder_edit()
+            for model_id in group_ids:
+                current = materialize_coder_toggle(
+                    current,
+                    mode,
+                    harness,
+                    model_id,
+                    bool(value),
+                    all_ids,
+                )
+            self.cfg.models.available = current
+            return True
         for model_id in group_ids:
             self.cfg.models.available = materialize_toggle(
                 self.cfg.models.available,
-                self._available_toggle_mode,
+                mode,
                 harness,
                 model_id,
                 bool(value),
@@ -780,9 +1018,7 @@ class SetupTuiApp:
     ) -> List[FieldRow]:
         kind = binding.kind.value
         harnesses = self.catalog.harnesses(mode="herdr")
-        models, empty_hint = self._filtered_model_options(
-            kind, mode="herdr", current=binding.model
-        )
+        models, empty_hint = self._filtered_model_options(kind, mode="herdr", current=binding.model)
         eff_options = self.catalog.efforts(
             kind, binding.model, mode="herdr", allow_none=allow_none_effort
         )
@@ -1103,9 +1339,7 @@ class SetupTuiApp:
                 model_opts, empty_hint = self._filtered_model_options(
                     host, mode=model_mode, current=cur_model
                 )
-                eff_opts = self.catalog.efforts(
-                    host, cur_model, mode=model_mode, allow_none=True
-                )
+                eff_opts = self.catalog.efforts(host, cur_model, mode=model_mode, allow_none=True)
                 rows.append(
                     FieldRow(
                         key=f"orch.{role}_model",
@@ -1223,6 +1457,8 @@ class SetupTuiApp:
             return rows
 
         if section == "herdr-master":
+            if not self.master_custom_coordinator:
+                self.master_coordinator = self._inherited_master_preview()
             rows = [
                 FieldRow(
                     key="master.mode",
@@ -1230,27 +1466,21 @@ class SetupTuiApp:
                     label="Override Mode",
                     kind="choice",
                     value_text=(
-                        "Custom"
-                        if self.master_custom_coordinator
-                        else "Default (inherit Scout)"
+                        "Custom" if self.master_custom_coordinator else "Default (inherit Scout)"
                     ),
                     options=[
                         ChoiceOption(
-                            False, "Default (inherit Scout)", "use catalog Scout coordinator"
+                            False,
+                            "Default (inherit Scout)",
+                            "leave unset; launch inherits Scout",
                         ),
-                        ChoiceOption(
-                            True, "Custom", "persist explicit [master_coordinator]"
-                        ),
+                        ChoiceOption(True, "Custom", "persist explicit [master_coordinator]"),
                     ],
                     current_value=self.master_custom_coordinator,
                     hint="Choose Default (unset) or Custom master coordinator",
                 )
             ]
-            rows.extend(
-                self._binding_rows(
-                    "master", "Master Coordinator", self.master_coordinator
-                )
-            )
+            rows.extend(self._binding_rows("master", "Master Coordinator", self.master_coordinator))
             return rows
 
         if section == "models":
@@ -1416,12 +1646,7 @@ class SetupTuiApp:
             if parts[1] == "mode":
                 self.master_custom_coordinator = bool(value)
                 if not self.master_custom_coordinator:
-                    from herdr_master.pipeline.launcher import resolve_coordinator_binding
-
-                    kind, model, effort = resolve_coordinator_binding()
-                    self.master_coordinator = HarnessBinding(
-                        kind=kind, model=model, effort=effort, label="master-coordinator"
-                    )
+                    self._use_inherited_master()
             else:
                 self.master_custom_coordinator = True
                 self._apply_binding_change(self.master_coordinator, parts[1], value)
@@ -1547,6 +1772,10 @@ class SetupTuiApp:
             self._open_custom_model_prompt("available.add_custom")
             return
 
+        if action_key == "available.coder.reset":
+            self._reset_coder_key()
+            return
+
         if action_key == "available.evaluate":
             self._evaluate_unrated_models()
             return
@@ -1579,9 +1808,7 @@ class SetupTuiApp:
                 error=True,
             )
         else:
-            self._set_status(
-                f"All target models already rated ({res.skipped_count} skipped)."
-            )
+            self._set_status(f"All target models already rated ({res.skipped_count} skipped).")
 
     def _open_tier_picker_for_current_available(self) -> None:
         row = self._current_row()
@@ -1676,9 +1903,7 @@ class SetupTuiApp:
         if self.cfg.models.ratings is None:
             self.cfg.models.ratings = {}
         self.cfg.models.ratings.setdefault(harness, {})[model_id] = updated
-        self._set_status(
-            f"Worker tier for {harness}:{model_id} set to {WORKER_TIER_LABELS[value]}"
-        )
+        self._set_status(f"Worker tier for {harness}:{model_id} set to {WORKER_TIER_LABELS[value]}")
         return True
 
     def _inspect_current_available_rating(self) -> None:
@@ -1790,16 +2015,13 @@ class SetupTuiApp:
                     pass
             return self.squad.worker_pool[0].kind.value, "herdr"
         if root == "available":
-            mode = (
-                self.available_view_mode
-                if self.available_view_mode in ("herdr", "native")
-                else "herdr"
-            )
+            allowed = self._available_modes()
+            mode = self.available_view_mode if self.available_view_mode in allowed else "herdr"
             harness = self.available_view_harness or self._available_toggle_harness
             if not harness:
-                harnesses = self.catalog.harnesses(mode=mode)
+                harnesses = self.catalog.harnesses(mode=self._catalog_mode(mode))
                 harness = str(harnesses[0].value) if harnesses else "agy"
-            return harness, mode
+            return harness, self._catalog_mode(mode)
         return "agy", "herdr"
 
     def _open_custom_model_prompt(self, field_key: str) -> None:
@@ -1899,9 +2121,7 @@ class SetupTuiApp:
                 self.ergo_coordinator.model,
                 self.ergo_coordinator.effort,
             )
-            describe_herdr_agent(
-                kind.value, model, effort.value if effort else None, "master"
-            )
+            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
             cfg.ergo = ErgoConfig(
                 coordinator=HarnessBinding(
                     kind=kind, model=model, effort=effort, label="ergo-coordinator"
@@ -1959,12 +2179,8 @@ class SetupTuiApp:
                 self.master_coordinator.model,
                 self.master_coordinator.effort,
             )
-            describe_herdr_agent(
-                kind.value, model, effort.value if effort else None, "master"
-            )
-            cfg.master_coordinator = HarnessBinding(
-                kind=kind, model=model, effort=effort
-            )
+            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
+            cfg.master_coordinator = HarnessBinding(kind=kind, model=model, effort=effort)
         else:
             cfg.master_coordinator = None
 
@@ -2070,18 +2286,38 @@ class SetupTuiApp:
                     self._set_status(f"Invalid model ID: {err}", error=True)
                     return
                 if field_key == "available.add_custom":
+                    write_mode = self.available_view_mode if self._coder_view_active() else mode
                     catalog_models = self.catalog.models(harness, mode=mode, current=None)
                     discovered = [str(opt.value) for opt in catalog_models]
-                    self.cfg.models.available = materialize_toggle(
-                        self.cfg.models.available,
-                        mode,
-                        harness,
-                        clean,
-                        True,
-                        discovered,
-                    )
+                    if clean not in discovered:
+                        discovered.append(clean)
+                    if self._coder_view_active():
+                        self._mutate_coder_scope(
+                            lambda current: materialize_coder_toggle(
+                                current,
+                                write_mode,
+                                harness,
+                                clean,
+                                True,
+                                discovered,
+                            )
+                        )
+                        self._set_status(
+                            f"Added custom model {clean} to {harness} coder key ({write_mode})"
+                        )
+                    else:
+                        self.cfg.models.available = materialize_toggle(
+                            self.cfg.models.available,
+                            write_mode,
+                            harness,
+                            clean,
+                            True,
+                            discovered,
+                        )
+                        self._set_status(
+                            f"Added custom model {clean} to {harness} ({write_mode}) allowlist"
+                        )
                     self.dirty = True
-                    self._set_status(f"Added custom model {clean} to {harness} ({mode}) allowlist")
                 else:
                     if enabled_model_ids(self.cfg.models.available, mode, harness) is not None:
                         catalog_models = self.catalog.models(harness, mode=mode, current=None)
@@ -2254,8 +2490,10 @@ class SetupTuiApp:
             selected = idx == self.section_index
             marker = ">" if selected else " "
             line = Text(no_wrap=True, overflow="ellipsis")
-            style = "bold cyan reverse" if (selected and self.focus_pane == "sections") else (
-                "bold cyan" if selected else "white"
+            style = (
+                "bold cyan reverse"
+                if (selected and self.focus_pane == "sections")
+                else ("bold cyan" if selected else "white")
             )
             line.append(f"{marker} [{idx + 1}] {sec_label:<13}", style=style)
             lines.append(line)
@@ -2410,8 +2648,10 @@ class SetupTuiApp:
             )
             lines.append(Text(""))
             tier_source = (
-                "manual" if r.worker_tier_override
-                else "derived" if r.worker_tier is None
+                "manual"
+                if r.worker_tier_override
+                else "derived"
+                if r.worker_tier is None
                 else "auto"
             )
             lines.append(
@@ -2487,9 +2727,7 @@ class SetupTuiApp:
                 line.append(f"[ {row.value_text} ]", style=val_style)
                 if row.badge:
                     badge_style = (
-                        "yellow"
-                        if row.badge in ("[unrated]", "[not installed]")
-                        else "dim green"
+                        "yellow" if row.badge in ("[unrated]", "[not installed]") else "dim green"
                     )
                     line.append(f"  {row.badge}", style=badge_style)
             visual_lines.append((idx, line))

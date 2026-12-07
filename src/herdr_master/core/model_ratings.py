@@ -36,9 +36,17 @@ __all__ = [
     "clamp_score",
     "PROVIDER_DEFAULT_WORKER_TIERS",
     "default_worker_tier_for_model",
+    "ARCHITECT_CODING_MIN",
+    "ARCHITECT_INTELLIGENCE_MIN",
+    "CODER_EVIDENCE_AGENTIC_MIN",
+    "CODER_EVIDENCE_CODING_MIN",
     "derive_recommended_roles",
     "derive_worker_tier",
     "effective_worker_tier",
+    "effort_support_hint",
+    "known_no_reasoning",
+    "registry_architect_capable",
+    "registry_coder_evidence",
     "detect_model_family",
     "find_unrated_models",
     "format_context_window",
@@ -114,9 +122,7 @@ EFFORT_DELTAS: Dict[str, Dict[str, int]] = {
     },
 }
 
-_FREE_ROUTE_PATTERNS = (
-    re.compile(r"(?:^|[:/_-])free(?:$|[:/_-])", re.IGNORECASE),
-)
+_FREE_ROUTE_PATTERNS = (re.compile(r"(?:^|[:/_-])free(?:$|[:/_-])", re.IGNORECASE),)
 
 _PROVIDER_PREFIX_ALIASES: Dict[str, str] = {
     "openai-codex": "openai",
@@ -179,6 +185,10 @@ class ModelRating(BaseModel):
     output_price_per_1m: Optional[float] = None
     output_tokens_per_sec: Optional[float] = None
     supports_reasoning: bool = False
+    # False is not evidence. Policy treats no-reasoning as known only when this
+    # is True and supports_reasoning is False. Evaluators must not set it for a
+    # missing fact.
+    reasoning_known: bool = False
     supported_efforts: List[str] = Field(default_factory=list)
     recommended_roles: List[str] = Field(default_factory=list)
     notes: str = ""
@@ -292,8 +302,7 @@ class ModelRating(BaseModel):
         """Short inline summary suitable for TUI rows and compact listings."""
         mark = "*" if self.manual_override else ""
         return (
-            f"I:{self.intelligence} C:{self.coding} "
-            f"S:{self.speed} $:{self.cost_efficiency}{mark}"
+            f"I:{self.intelligence} C:{self.coding} S:{self.speed} $:{self.cost_efficiency}{mark}"
         )
 
     def is_stale(
@@ -504,7 +513,7 @@ def normalize_model_slug(
         add(f"{prov_norm}/{rest}")
         add(rest)
         if rest.endswith("-latest"):
-            add(f"{prov_norm}/{rest[:-len('-latest')]}")
+            add(f"{prov_norm}/{rest[: -len('-latest')]}")
             add(rest[: -len("-latest")])
     else:
         if family != "unknown":
@@ -674,6 +683,44 @@ def score_context_handling(
     else:
         win_score = 40
     return clamp_score(0.8 * win_score + 0.2 * intelligence)
+
+
+ARCHITECT_INTELLIGENCE_MIN = 85
+ARCHITECT_CODING_MIN = 80
+CODER_EVIDENCE_CODING_MIN = 72
+CODER_EVIDENCE_AGENTIC_MIN = 65
+
+
+def registry_architect_capable(rating: ModelRating) -> bool:
+    """Existing frugal Architect registry threshold. Not an effort proof."""
+    return (
+        rating.intelligence >= ARCHITECT_INTELLIGENCE_MIN and rating.coding >= ARCHITECT_CODING_MIN
+    )
+
+
+def registry_coder_evidence(rating: ModelRating) -> bool:
+    """Coder evidence used inside a tier. Ignores the no-role fallback."""
+    return (
+        rating.coding >= CODER_EVIDENCE_CODING_MIN and rating.agentic >= CODER_EVIDENCE_AGENTIC_MIN
+    )
+
+
+def known_no_reasoning(rating: Optional[ModelRating]) -> bool:
+    """True only for an explicit known-negative reasoning fact.
+
+    The default ``supports_reasoning=False`` is not proof. A missing fact must
+    stay unknown so automatic selection fails closed instead of calling it low.
+    """
+    if rating is None or rating.supports_reasoning:
+        return False
+    return rating.reasoning_known is True
+
+
+def effort_support_hint(rating: Optional[ModelRating]) -> Tuple[str, ...]:
+    """Return ``supported_efforts`` as a hint, never as launch or default proof."""
+    if rating is None:
+        return ()
+    return tuple(rating.supported_efforts)
 
 
 def derive_recommended_roles(rating: ModelRating) -> List[str]:
@@ -863,9 +910,7 @@ def default_worker_tier_for_model(model_id: str) -> Optional[int]:
     for tier_map in PROVIDER_DEFAULT_WORKER_TIERS.values():
         for tier in (1, 2, 3):
             for pattern in tier_map.get(tier, ()):
-                if pattern in tokens or (
-                    ("-" in pattern or "_" in pattern) and pattern in slug
-                ):
+                if pattern in tokens or (("-" in pattern or "_" in pattern) and pattern in slug):
                     return tier
     return None
 

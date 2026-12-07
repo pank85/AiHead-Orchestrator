@@ -8,8 +8,9 @@ not claim that later pipeline phases have already run. Absent ``worktree`` and
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from herdr_master.core.skill_resources import load_skill_body
 
@@ -44,6 +45,38 @@ _OPTIONAL = (
     "agy_mode",
     "selected_harness",
     "default_harness",
+    # Frozen launch contract. Optional so older handoffs still load.
+    # policy_digest is intentionally absent: it is task evidence, and
+    # omitting it must not be read as permission to launch.
+    "run_squad_path",
+    "pin_provenance",
+    "effort_pins",
+    "policy",
+    "effective_profile",
+    "frozen_content",
+    "frozen_content_digest",
+    "pool_representation",
+    "pool_digest",
+    "provenance_payload",
+    "provenance_digest",
+    "operator_boundary_digest",
+    "pin_authority",
+    "claims_are_pin_authority",
+    "boundary_claims",
+    "assignment_contract",
+    "worker_fixed_evidence",
+    "role_launch",
+    "trusted_snapshot",
+    "external_approval",
+    # One enrolled run reference. A digest or CLI flag is not this object.
+    "frozen_run_reference",
+    "enrolled_run_id",
+    "enrolled_revision",
+    "contract_digest",
+    "downstream_handoff",
+    "ordinary_cli_is_operator",
+    "core_resolves_independently",
+    "pin_exception_granted",
 )
 
 
@@ -155,7 +188,133 @@ def _format_ai_head_data(
     return _normalize_ai_head(ai_head, parent_pane_id=parent_pane_id)
 
 
+@dataclass(frozen=True)
+class FrozenRunReference:
+    """Identifier of one authority enrollment. Not live pin evidence.
+
+    Matching ``contract_digest`` or ``frozen_content_digest`` grants nothing.
+    An ordinary or generated CLI call cannot construct an operator pin by
+    filling these fields.
+    """
+
+    run_id: str
+    revision: int
+    contract_digest: str
+    frozen_content_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "revision": self.revision,
+            "contract_digest": self.contract_digest,
+            "frozen_content_digest": self.frozen_content_digest,
+            "reference_is_live_evidence": False,
+            "grants_pin_exception": False,
+            "ordinary_cli_is_operator": False,
+            "wire_payload_is_live_evidence": False,
+            "bearer_receipt": None,
+        }
+
+
+def downstream_handoff_contract() -> dict[str, Any]:
+    """Contract E consumes. Publishing it does not enroll, approve, or launch."""
+    return {
+        "schema": 1,
+        "frozen_run_reference_fields": [
+            "run_id",
+            "revision",
+            "contract_digest",
+            "frozen_content_digest",
+        ],
+        "reference_is_live_evidence": False,
+        "wire_payload_is_live_evidence": False,
+        "bearer_receipt": None,
+        "digest_is_pin_authority": False,
+        "claims_are_pin_authority": False,
+        "ordinary_cli_is_operator": False,
+        "generated_cli_is_operator": False,
+        "core_resolves_independently": False,
+        "core_calls_resolve_squad": False,
+        "enrollment_caller": "operator_control",
+        "enrollment_op": "enroll",
+        "enrollment_endpoint": "control",
+        "runtime_may_enroll": False,
+        "runtime_query_op": "query_contract",
+        "runtime_query_endpoint": "runtime",
+        "frozen_eligibility_source": "authenticated authority query or approved task decision",
+        "frozen_eligibility_fields": [
+            "schema",
+            "mode",
+            "native_harness",
+            "agy_mode",
+            "profile",
+            "available",
+            "ratings",
+            "harnesses",
+        ],
+        "eligibility_digest_algorithm": "sha256 canonical sorted compact utf8 json",
+        "approval_binds": ["eligibility_digest", "frozen_content_digest", "snapshot_digest"],
+        "snapshot_digest_is_frozen_content_digest": False,
+        "eligibility_is_pin_authority": False,
+        "missing_eligibility": "fail_closed_never_repick",
+        "consume_binding": "authority query comparison, not proposed CLI fields",
+        "must_not_pass_socket_json_to_establish": True,
+        "must_not_call_establish_from_launcher": True,
+        "lookup_evidence": "herdr_master.pin_authority.PinAuthority.lookup_evidence",
+        "lookup_evidence_runs_in": "authority_process_only",
+        "replay_is_not_authority_consume": True,
+        "reservation_is_launch": False,
+        "authority_launches": False,
+    }
+
+
+def _hex64(value: Any, label: str) -> str:
+    ok = isinstance(value, str) and len(value) == 64
+    ok = ok and all(ch in "0123456789abcdef" for ch in value)
+    if not ok:
+        raise ValueError(f"{label} must be a lowercase SHA-256 hex digest. A match grants nothing.")
+    return value
+
+
+def parse_frozen_run_reference(raw: Mapping[str, Any] | FrozenRunReference) -> FrozenRunReference:
+    """Accept only an identifier. Reject a dict that claims to be evidence."""
+    if isinstance(raw, FrozenRunReference):
+        raw = raw.to_dict()
+    if not isinstance(raw, Mapping):
+        raise ValueError("A frozen run reference must be the enrolled identifier, not a claim.")
+    live_claim = raw.get("reference_is_live_evidence") is True
+    wire_claim = raw.get("wire_payload_is_live_evidence") is True
+    if live_claim or wire_claim:
+        raise ValueError("Socket JSON and serialized claims are not a frozen run reference.")
+    if raw.get("grants_pin_exception") is True or raw.get("ordinary_cli_is_operator") is True:
+        raise ValueError("A carried reference does not grant a pin and is not an operator call.")
+    if raw.get("bearer_receipt") not in (None,):
+        raise ValueError("There is no bearer receipt with pin-granting power.")
+    run_id = raw.get("run_id")
+    hex_ok = isinstance(run_id, str) and len(run_id) == 64
+    hex_ok = hex_ok and all(ch in "0123456789abcdef" for ch in run_id)
+    if not hex_ok:
+        raise ValueError(
+            "run_id must be the authority-generated 32-byte hex token. Callers cannot choose it."
+        )
+    revision = raw.get("revision")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        raise ValueError("revision must be the enrolled positive integer.")
+    return FrozenRunReference(
+        run_id=run_id,
+        revision=revision,
+        contract_digest=_hex64(raw.get("contract_digest"), "contract_digest"),
+        frozen_content_digest=_hex64(raw.get("frozen_content_digest"), "frozen_content_digest"),
+    )
+
+
 def _bootstrap_document(context: dict[str, Any]) -> dict[str, Any]:
+    if context.get("ordinary_cli_is_operator") is True:
+        raise ValueError("An ordinary or generated CLI call is not the operator.")
+    if context.get("core_resolves_independently") is True:
+        raise ValueError("Core must not independently resolve selection.")
+    if context.get("pin_exception_granted") is True:
+        raise ValueError("Bootstrap cannot grant a pin exception.")
     missing = [key for key in _REQUIRED if key not in context]
     if missing:
         names = ", ".join(missing)
@@ -200,8 +359,16 @@ def _bootstrap_document(context: dict[str, Any]) -> dict[str, Any]:
             if "config_path" in context and context["config_path"] is not None:
                 document["config_path"] = str(context["config_path"])
         else:
-            if key in context and context[key] is not None:
-                document[key] = context[key]
+            if key not in context:
+                continue
+            if context[key] is None and key not in {
+                "frozen_run_reference",
+                "enrolled_run_id",
+                "enrolled_revision",
+                "contract_digest",
+            }:
+                continue
+            document[key] = context[key]
     return document
 
 

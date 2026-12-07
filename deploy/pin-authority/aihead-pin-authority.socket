@@ -1,0 +1,2 @@
+# Obsolete template: socket activation is forbidden. Do not install or enable.
+# The service creates both protected endpoints under its own UID.

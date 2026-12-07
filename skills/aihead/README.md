@@ -61,9 +61,9 @@ Upon receiving an objective, problem statement, or feature request, AiHead immed
 AiHead features an **Automode** engine (`ai_head.automode = true` in `.herdr-master.toml` or runtime CLI flag `--automode / --no-automode`):
 
 ### Automode Behavior
-- **When `automode = false`**: AiHead dispatches `/ergo` and `/orchestration` with the saved static squad from `.herdr-master.toml` unless the user explicitly requests different models.
-- **When `automode = true`**: AiHead analyzes task requirements (complexity, language, domain, reasoning depth) and dynamically composes Scout, Architect, Coders, and Reviewer on-the-fly.
-- **Allowlist Constraint**: In Automode, AiHead **must strictly select models from the user's configured `[models.available]` pool** in `.herdr-master.toml` (managed via `aihead --setup`). AiHead **never invents model IDs**.
+- **When `automode = false`**: AiHead dispatches `/ergo` and `/orchestration` with the resolved squad from `.herdr-master.toml` when a role is pinned there, otherwise the catalog product defaults (`aihead catalog squad --json`) unless the user explicitly requests different models. There is no separate static default table in documentation.
+- **When `automode = true`**: AiHead analyzes task requirements (complexity, language, domain, reasoning depth) and composes Scout, Architect, Coders, and Reviewer within the resolved profile (`ai_head.routing_profile`, `inherit` = `balanced`), the profile's hard effort ceilings, model eligibility, and coder scope. It never raises an inherited ceiling silently and never re-picks a frozen approved composition.
+- **Allowlist Constraint**: In Automode, AiHead **must strictly select models from the user's configured `[models.available]` pool** in `.herdr-master.toml` (managed via `aihead --setup`), further intersected with `[models.available.coders]` for worker assignments. AiHead **never invents model IDs**.
 
 ### Available Models Architecture (`[models.available]`)
 The allowlist distinguishes between `herdr` cross-harness mode and `native` subagent mode:
@@ -79,23 +79,31 @@ kilo = ["opencode/gpt-6.1-terra"]
 [models.available.native]
 agy = ["flash", "pro"]
 pi = ["anthropic/claude-3-7-sonnet", "xai/grok-4.7"]
+
+# Optional worker scope per mode -> harness. Missing field/mode/harness = inherit;
+# [] = intentionally no automatic coder for that mode/harness.
+[models.available.coders]
+herdr = { agy = ["gemini-3.8-flash-medium"], pi = ["xai/grok-4.7"] }
 ```
 
 - If `[models.available]` is absent, model selection is unrestricted.
 - If a harness table is present, only explicitly listed models are available.
+- `[models.available.coders]` only narrows worker eligibility; it never enables a disabled or unavailable model. An all-empty effective coder scope still allows planning-only routes but blocks implementation unless an explicitly pinned eligible worker exists.
 - Illustrative `codex` and `kilo` entries under `[models.available.herdr]` are conditional on active catalog support in the runtime environment; they are not supported in `[models.available.native]` as they lack host-native subagent adapters.
 - Inspect current allowlists via `aihead catalog available [--project <path>] [--json]`.
 
 ### Squad Composition Transports
-When dispatching child pipelines:
-- **For `/ergo`**: Passes whitespace-separated `role:binding` overrides:
+When dispatching child pipelines, `--models` is an operator pin input, not a source of defaults. Role flags (`--scout`, `--architect`, `--workers`/`--coder`, `--reviewer`) win over it, and a generated handoff must never synthesize it:
+- **For `/ergo`**: Passes whitespace-separated `role:binding` overrides (illustrative placeholder values — resolve real ones from the catalog first):
   ```bash
-  aihead ergo "<intent>" --models "scout:agy:gemini-3.8-flash-medium architect:pi:openai-codex/gpt-6.1-sol workers:agy:gemini-3.8-flash,pi:xai/grok-4.7 reviewer:pi:xai/grok-4.7"
+  aihead ergo "<intent>" --models "scout:<harness>:<model> architect:<harness>:<model> workers:<harness>:<model>,<harness>:<model> reviewer:<harness>:<model>"
   ```
-- **For `/orchestration`**: Passes single native harness plus comma-separated role models:
+  Validate the spec with `aihead catalog squad --mode herdr --models "<spec>" --json` and confirm every overridden role reports `sources: override` and `advisories: []`.
+- **For `/orchestration`**: Passes the single native harness plus role models (the harness must be explicit; there is no catalog Scout default):
   ```bash
-  aihead orchestration "<intent>" --models "scout=flash,architect=pro,coder=flash,reviewer=pro"
+  aihead orchestration "<intent>" --harness <host> --models "scout=<model>,architect=<model>,coder=<model>,reviewer=<model>"
   ```
+  A `--models` value embedded in a generated handoff or Stage-2 plan is not a trusted pin and must not be treated as one.
 
 ---
 

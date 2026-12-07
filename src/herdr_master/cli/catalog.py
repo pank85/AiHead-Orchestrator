@@ -75,9 +75,7 @@ def _emit(payload: dict) -> None:
 
 
 # C0 controls, DEL and C1 controls, escaped to visible ``\xNN`` text.
-_CONTROL_ESCAPES = {
-    code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F, *range(0x80, 0xA0))
-}
+_CONTROL_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F, *range(0x80, 0xA0))}
 
 
 def _safe(value: object) -> str:
@@ -852,6 +850,20 @@ def validate_route_cmd(
             else load_effective_project_config()
         )
         effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        from herdr_master.pipeline.squad import inherited_routing_profile
+
+        target = str(getattr(plan, "target_mode", "") or "").strip().lower()
+        if plan.workflow == "orchestration" or target == "native":
+            route_mode = "native"
+        elif effective_backend == "core" or target == "core":
+            route_mode = "core"
+        else:
+            route_mode = "herdr"
+        profile_path = (
+            resolved_path if resolved_path is not None and resolved_path.exists() else None
+        )
+        # Configured ceiling. plan.worker_mode is a proposal, not this profile.
+        profile = inherited_routing_profile(profile_path, mode=route_mode)
         res = validate_route(
             plan,
             available=effective.available,
@@ -859,12 +871,20 @@ def validate_route_cmd(
             agy_mode=cfg.orchestration.agy_mode,
             backend=effective_backend,
             disabled_harnesses=effective.disabled_harnesses,
+            effective_profile=profile,
+            project_path=profile_path,
         )
         if json_output:
-            _emit(res.model_dump())
+            payload = res.model_dump()
+            payload["effective_profile"] = profile
+            payload["profile_source"] = "configured"
+            _emit(payload)
         else:
             status = "valid" if res.valid else "invalid"
-            lines = [f"status={status} workflow={_safe(plan.workflow)}"]
+            lines = [
+                f"status={status} workflow={_safe(plan.workflow)} "
+                f"profile={_safe(profile)} profile_source=configured"
+            ]
             for err in res.errors:
                 lines.append(f"error: {_safe(err)}")
             for adv in res.advisories:
@@ -872,6 +892,436 @@ def validate_route_cmd(
             sys.stdout.write("\n".join(lines) + "\n")
         if not res.valid:
             raise typer.Exit(1)
+
+    _guard(run)
+
+
+def _absolute_file(raw: object, *, label: str) -> Path:
+    from herdr_master.pipeline.worker_dispatch import WorkerDispatchError
+
+    path = Path(str(raw))
+    if not path.is_absolute() or not path.is_file():
+        raise WorkerDispatchError(
+            "approval_required",
+            f"{label} must be an existing absolute file. Caller data is not approval.",
+        )
+    return path
+
+
+def _same_difficulty(left: object, right: object) -> bool:
+    from herdr_master.pipeline.worker_dispatch import Difficulty
+
+    return (
+        Difficulty.model_validate(left).model_dump()
+        == Difficulty.model_validate(right).model_dump()
+    )
+
+
+def _native_preflight_binding(document: dict, load_managed_native_context) -> dict:
+    """Bind native preflight to a digest-checked approval. JSON is not authority."""
+    from herdr_master.pipeline.worker_dispatch import WorkerDispatchError, WorkerRoute
+
+    missing = [
+        key for key in ("manifest_path", "approval_path", "task_id") if not document.get(key)
+    ]
+    if missing:
+        raise WorkerDispatchError(
+            "approval_required",
+            "Managed native preflight requires "
+            + ", ".join(missing)
+            + ". A public squad file, caller pool, or self-reported digest is not approval.",
+        )
+    context = load_managed_native_context(
+        manifest_path=_absolute_file(document["manifest_path"], label="manifest_path"),
+        approval_path=_absolute_file(document["approval_path"], label="approval_path"),
+    )
+    manifest = context["manifest"]
+    policy = context["policy"]
+    if str(document["worktree"]) != manifest.worktree:
+        raise WorkerDispatchError(
+            "policy_drift", "worktree differs from the approved manifest. Not re-picked."
+        )
+    if str(document["worker_mode"]) != manifest.worker_mode:
+        raise WorkerDispatchError(
+            "policy_drift",
+            "worker_mode differs from the approved manifest. Caller profile is not approval.",
+        )
+    supplied_host = document.get("native_host")
+    if supplied_host is not None and str(supplied_host) != manifest.native_host:
+        raise WorkerDispatchError(
+            "policy_drift", "native_host differs from the approved manifest. Not re-picked."
+        )
+    tasks = [task for task in manifest.tasks if task.id == str(document["task_id"])]
+    if len(tasks) != 1:
+        raise WorkerDispatchError(
+            "unknown_task", "task_id must uniquely identify an approved task."
+        )
+    task = tasks[0]
+    if str(document["kind"]) != task.kind or str(document["model"]) != task.model:
+        raise WorkerDispatchError(
+            "policy_drift", "kind or model differs from the approved task. Not re-picked."
+        )
+    if "effort" in document and document.get("effort") != task.effort:
+        raise WorkerDispatchError(
+            "policy_drift", "effort differs from the approved task. Not re-picked."
+        )
+    if not _same_difficulty(document["difficulty"], task.difficulty):
+        raise WorkerDispatchError(
+            "policy_drift", "difficulty differs from the approved task. Not re-picked."
+        )
+    canonical_pool = list(context["canonical_pool"])
+    pool = [
+        WorkerRoute(kind=str(row["kind"]), model=str(row["model"]), enabled=bool(row["enabled"]))
+        for row in canonical_pool
+    ]
+    # Digest the canonical frozen list, not a {kind, model, enabled} route dump.
+    pool_payload = canonical_pool
+    submitted = document.get("pool")
+    if submitted is not None and submitted != pool_payload:
+        raise WorkerDispatchError(
+            "policy_drift",
+            "Submitted pool differs from canonical_frozen_worker_pool. "
+            "A route dump is not that list. Not re-picked.",
+        )
+    from herdr_master.pin_authority import task_binding
+    from herdr_master.pipeline.bootstrap import parse_frozen_run_reference
+    from herdr_master.pipeline.launcher import authority_request, query_enrolled_contract
+    from herdr_master.pipeline.squad import canonical_contract_digest, validated_frozen_eligibility
+    from herdr_master.pipeline.worker_dispatch import canonical_digest, policy_snapshot
+
+    try:
+        reference = parse_frozen_run_reference(document.get("frozen_run_reference"))
+        enrolled = query_enrolled_contract(reference)
+        comparison = enrolled["comparison"]
+        content = context["frozen_content"]
+        if (
+            reference.run_id != manifest.run_id
+            or canonical_digest(content) != reference.frozen_content_digest
+        ):
+            raise WorkerDispatchError(
+                "authority_mismatch", "Frozen reference does not match the manifest and content."
+            )
+        expected = {
+            "worktree": manifest.worktree,
+            "backend": "native",
+            "host": manifest.native_host,
+            "profile": manifest.worker_mode,
+            "agy_mode": context["agy_mode"],
+        }
+        if any(comparison.get(key) != value for key, value in expected.items()):
+            raise WorkerDispatchError(
+                "authority_mismatch", "Enrolled context differs from the manifest."
+            )
+        frozen = validated_frozen_eligibility(content)
+        if (
+            frozen != enrolled["frozen_eligibility"]
+            or content.get("eligibility_digest") != enrolled["eligibility_digest"]
+        ):
+            raise WorkerDispatchError(
+                "authority_mismatch", "Original eligibility differs from enrollment."
+            )
+        enrolled_pool = comparison.get("worker_bindings")
+        projected = [
+            {
+                "kind": row["kind"],
+                "model": row["model"],
+                "enabled": row["enabled"],
+                "order": row.get("order", index),
+            }
+            for index, row in enumerate(canonical_pool)
+        ]
+        if enrolled_pool != projected:
+            raise WorkerDispatchError(
+                "authority_mismatch", "Frozen pool differs from enrolled bindings."
+            )
+        item = {
+            "task_id": task.id,
+            "role": "worker",
+            "kind": task.kind,
+            "model": task.model,
+            "applied_effort": task.effort,
+        }
+        request = {
+            **item,
+            "task_digest": canonical_contract_digest(task_binding(item)),
+            "run_id": reference.run_id,
+            "revision": reference.revision,
+            "repository": comparison["repository"],
+            "worktree": manifest.worktree,
+            "backend": "native",
+            "host": manifest.native_host,
+            "profile": manifest.worker_mode,
+            "agy_mode": context["agy_mode"],
+            "manifest_digest": canonical_digest(manifest.model_dump(mode="json")),
+            "snapshot_digest": manifest.snapshot_digest,
+            "run_policy_digest": manifest.run_policy_digest,
+        }
+        decision = authority_request("runtime", "verify_approved_task", request)
+        if (
+            decision.get("code") != "approved_task_verified"
+            or decision.get("attempt_mutated") is not False
+            or decision.get("binding") != {"kind": task.kind, "model": task.model}
+            or decision.get("applied_effort") != task.effort
+            or decision.get("frozen_eligibility") != frozen
+            or decision.get("eligibility_digest") != enrolled["eligibility_digest"]
+        ):
+            raise WorkerDispatchError(
+                "authority_mismatch", "Approved task decision differs from the exact assignment."
+            )
+        list_decision = decision.get("worker_list_eligibility")
+        effort_decision = decision.get("pin_exceptions")
+        if (
+            not isinstance(list_decision, dict)
+            or type(list_decision.get("pinned")) is not bool
+            or list_decision.get("affects_effort") is not False
+            or not isinstance(effort_decision, dict)
+            or effort_decision.get("worker_list_pin_affects_effort") is not False
+            or type(effort_decision.get("encoded_fixed")) is not bool
+        ):
+            raise WorkerDispatchError("authority_mismatch", "Invalid authority exception decision.")
+        pin_source = list_decision.get("source") if list_decision["pinned"] else None
+        if list_decision["pinned"] and not isinstance(pin_source, str):
+            raise WorkerDispatchError("authority_mismatch", "Missing authority list pin source.")
+        fixed_effort = effort_decision.get("explicit_effort")
+        enrolled_effort = effort_decision.get("enrolled_effort")
+        if any(
+            value is not None and value != task.effort for value in (fixed_effort, enrolled_effort)
+        ):
+            raise WorkerDispatchError(
+                "authority_mismatch", "Authority effort exceptions conflict with assignment."
+            )
+        explicit = fixed_effort if fixed_effort is not None else enrolled_effort
+        if explicit is not None and explicit != task.effort:
+            raise WorkerDispatchError(
+                "authority_mismatch", "Enrolled effort differs from assignment."
+            )
+        current = policy_snapshot(Path(manifest.worktree))
+        if (
+            isinstance(current.get("harnesses"), dict)
+            and current["harnesses"].get(task.kind) is False
+        ):
+            raise WorkerDispatchError("harness_disabled", "Current harness is disabled.")
+    except (CatalogError, ValueError, KeyError, TypeError) as exc:
+        raise WorkerDispatchError(
+            "authority_unavailable", f"Authority verification failed: {exc}"
+        ) from exc
+    del policy
+    supplied_profile = document.get("approved_profile")
+    if supplied_profile is not None and str(supplied_profile) != manifest.worker_mode:
+        raise WorkerDispatchError(
+            "policy_drift", "approved_profile differs from the frozen manifest profile."
+        )
+    needs_agy = task.kind == "agy" or manifest.native_host == "agy"
+    if needs_agy and context["agy_mode"] not in {"subagents", "swarm"}:
+        raise WorkerDispatchError(
+            "unverified_context",
+            "Frozen native agy mode is missing. Refusing to read live configuration.",
+        )
+    return {
+        "kind": task.kind,
+        "model": task.model,
+        "effort": task.effort,
+        "worker_mode": manifest.worker_mode,
+        "difficulty": task.difficulty,
+        "snapshot": {
+            "available": frozen["available"],
+            "ratings": frozen["ratings"],
+            "harnesses": frozen["harnesses"],
+        },
+        "pool": pool,
+        "pool_payload": pool_payload,
+        "native_host": manifest.native_host,
+        "pin_source": pin_source,
+        "approved_profile": manifest.worker_mode,
+        "effort_pin_source": "authorized_run" if explicit is not None else None,
+        "pinned_effort": explicit,
+        "encoded_fixed": effort_decision["encoded_fixed"],
+        "encoded_pin_source": "authorized_run" if effort_decision["encoded_fixed"] else None,
+        "workers_override": None,
+        "agy_mode": context["agy_mode"] if manifest.native_host == "agy" else None,
+        "canonical_pool": canonical_pool,
+        "pin_provenance": context["frozen_content"].get("pin_provenance"),
+        "pin_evidence_available": True,
+    }
+
+
+def _unmanaged_preflight_binding(
+    document: dict,
+    policy_snapshot,
+    canonical_digest,
+    worker_route,
+    run_layer,
+) -> dict:
+    """Herdr or Core JSON check. A public file label is not pin authority."""
+    from herdr_master.pipeline.worker_dispatch import WorkerDispatchError
+
+    worktree = Path(str(document["worktree"]))
+    if not worktree.is_absolute() or not worktree.is_dir():
+        raise WorkerDispatchError(
+            "invalid_path", "worktree must be an existing absolute directory."
+        )
+    snapshot = policy_snapshot(worktree)
+    submitted_snapshot = document.get("snapshot")
+    if submitted_snapshot is not None and canonical_digest(submitted_snapshot) != canonical_digest(
+        snapshot
+    ):
+        raise WorkerDispatchError(
+            "policy_drift",
+            "Submitted snapshot differs from the worktree policy. Regenerate and reapprove.",
+        )
+    squad_path = document.get("run_squad_path")
+    if squad_path:
+        bindings = run_layer(Path(str(squad_path))).get("worker_pool") or []
+        pool = [
+            worker_route(kind=row.kind.value, model=row.model, enabled=row.enabled)
+            for row in bindings
+        ]
+        pool_payload = [row.model_dump(mode="json") for row in pool]
+        submitted = document.get("pool")
+        if submitted is not None and submitted != pool_payload:
+            raise WorkerDispatchError(
+                "policy_drift",
+                "Submitted pool differs from the frozen run squad. Not re-picked.",
+            )
+    else:
+        pool = [worker_route.model_validate(row) for row in document.get("pool") or []]
+        pool_payload = [row.model_dump(mode="json") for row in pool]
+    return {
+        "kind": document["kind"],
+        "model": document["model"],
+        "effort": document.get("effort"),
+        "worker_mode": str(document["worker_mode"]),
+        "difficulty": document["difficulty"],
+        "snapshot": snapshot,
+        "pool": pool,
+        "pool_payload": pool_payload,
+        "native_host": document.get("native_host"),
+        "pin_source": None,
+        "approved_profile": document.get("approved_profile"),
+        "effort_pin_source": None,
+        "workers_override": None,
+        "agy_mode": None,
+    }
+
+
+@catalog_app.command("validate-worker")
+def validate_worker_cmd(
+    from_json: Annotated[
+        str,
+        typer.Option("--from-json", help="Worker preflight JSON path, or - for stdin."),
+    ],
+    project: Annotated[
+        Optional[Path],
+        typer.Option("--project", help="Project TOML or directory."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine JSON.")] = False,
+) -> None:
+    """Validate one exact worker task against frozen policy. Does not launch or intercept."""
+
+    def run() -> None:
+        from herdr_master.pipeline.squad import _run_layer, canonical_provenance_payload
+        from herdr_master.pipeline.worker_dispatch import (
+            WorkerDispatchError,
+            WorkerRoute,
+            canonical_digest,
+            load_managed_native_context,
+            policy_snapshot,
+            preflight_worker_assignment,
+        )
+
+        try:
+            raw_text = sys.stdin.read() if from_json == "-" else Path(from_json).read_text("utf-8")
+            document = json.loads(raw_text)
+            if not isinstance(document, dict):
+                raise WorkerDispatchError(
+                    "invalid_input", "Worker preflight JSON must be an object."
+                )
+            claimed = [
+                key
+                for key in ("pin_source", "workers_pinned", "workers_override", "pinned")
+                if key in document
+            ]
+            if claimed:
+                raise WorkerDispatchError(
+                    "pin_untrusted",
+                    "Public JSON cannot grant pin authority: " + ", ".join(claimed) + ". "
+                    "Missing provenance is not permission.",
+                )
+            required = ("mode", "kind", "model", "worker_mode", "difficulty", "worktree")
+            missing = [key for key in required if key not in document]
+            if missing:
+                raise WorkerDispatchError(
+                    "invalid_input", "Missing required fields: " + ", ".join(missing) + "."
+                )
+            mode = str(document["mode"])
+            if mode == "native":
+                prepared = _native_preflight_binding(document, load_managed_native_context)
+            else:
+                prepared = _unmanaged_preflight_binding(
+                    document, policy_snapshot, canonical_digest, WorkerRoute, _run_layer
+                )
+            pin_source = prepared["pin_source"]
+            raw_pins = (
+                ({"workers": pin_source} if pin_source else {})
+                if mode == "native"
+                else ({"workers": pin_source} if pin_source else {})
+            )
+            provenance = canonical_provenance_payload(
+                raw_pins if isinstance(raw_pins, dict) else {}
+            )
+            provenance_digest = canonical_digest(provenance)
+            submitted_provenance = document.get("provenance_digest")
+            if submitted_provenance is not None and submitted_provenance != provenance_digest:
+                raise WorkerDispatchError(
+                    "policy_drift",
+                    "Submitted provenance digest differs from canonical_provenance_payload. "
+                    "Labels are not remapped. A self-reported digest is not approval.",
+                )
+            pool_digest = canonical_digest(prepared["pool_payload"])
+            submitted_pool_digest = document.get("pool_digest")
+            if submitted_pool_digest is not None and submitted_pool_digest != pool_digest:
+                raise WorkerDispatchError(
+                    "policy_drift",
+                    "Submitted pool digest differs from the bound pool. Not re-picked.",
+                )
+            result = preflight_worker_assignment(
+                mode=mode,
+                kind=str(prepared["kind"]),
+                model=str(prepared["model"]),
+                effort=prepared["effort"],
+                worker_mode=str(prepared["worker_mode"]),
+                difficulty=prepared["difficulty"],
+                snapshot=prepared["snapshot"],
+                pool=prepared["pool"],
+                native_host=prepared["native_host"],
+                pin_source=pin_source,
+                workers_pinned=pin_source is not None,
+                approved_profile=prepared["approved_profile"],
+                policy_digest=document.get("policy_digest"),
+                pool_digest=pool_digest if mode == "native" else document.get("pool_digest"),
+                provenance_digest=provenance_digest
+                if mode == "native"
+                else document.get("provenance_digest"),
+                effort_pin_source=prepared["effort_pin_source"],
+                pinned_effort=prepared.get("pinned_effort"),
+                encoded_fixed=bool(prepared.get("encoded_fixed")),
+                encoded_pin_source=prepared.get("encoded_pin_source"),
+                agy_mode=prepared["agy_mode"],
+                require_artifact=mode == "native",
+                canonical_pool=prepared.get("canonical_pool"),
+            )
+        except WorkerDispatchError as exc:
+            _fail(f"{exc.code}: {exc}")
+        if json_output:
+            _emit(result)
+        else:
+            binding = result.get("binding") or {}
+            sys.stdout.write(
+                f"status=valid mode={_safe(document.get('mode'))} "
+                f"{_safe(binding.get('kind'))}:{_safe(binding.get('model'))} "
+                f"effort={_safe(binding.get('applied_effort'))}\n"
+            )
+            sys.stdout.write("launched=false interception=false\n")
 
     _guard(run)
 

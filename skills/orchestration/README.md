@@ -45,12 +45,13 @@ The pipeline resolves its native subagent tool once at initialization and adhere
 ## 3. Strict Model Selection & Hermes Fail-Closed Policy
 
 ### Model Policy
-- **Never invent model IDs**: Models are either explicitly specified by the user via `--models` or inherited directly from the host session's default.
-- **User Overrides (`--models`)**: Parse `<role>=<model>` pairs (roles: `scout`, `architect`, `coder`, `reviewer`; `coder` can specify multiple fallback bindings with `|`):
+- **Never invent model IDs**: resolve each role from `aihead catalog squad --mode native --harness <host> --json` (project `[orchestration]` / `[orchestration.harnesses.*]` pins are honored first), or use an explicit user `--models` pin. Do not keep a per-host default model table in this README; catalog values are illustrative only and never pin authority.
+- **User Overrides (`--models`)**: Parse `<role>=<model>` pairs (roles: `scout`, `architect`, `coder`, `reviewer`; `coder` can specify multiple fallback bindings with `|`). These are explicit pins: preserve them verbatim, even above an automatic ceiling, and never rewrite them from a generated plan or handoff. Role flags (`--scout`, `--architect`, `--workers`/`--coder`, `--reviewer`) win over `--models` when both are given. A generated handoff or plan must never synthesize a `--models` string; a resolved squad is not CLI pin authority:
   ```bash
-  aihead --orchestration "<intent>" --models "scout=flash,architect=pro,coder=flash,reviewer=pro"
+  aihead --orchestration "<intent>" --harness <host> --models "scout=<model>,architect=<model>,coder=<model>,reviewer=<model>"
   ```
-- **Allowlist Filtering**: If an allowlist is saved in `.herdr-master.toml` under `[models.available.native]`, dynamically chosen models must come from this list. Explicit user CLI overrides are always honored.
+- **Allowlist Filtering**: If an allowlist is saved in `.herdr-master.toml` under `[models.available.native]`, dynamically chosen models must come from this list. Explicit user CLI overrides are always honored. Worker choices are further intersected with `[models.available.coders]` (missing field/mode/harness or `{}` inherits; `[]` means none).
+- **No catalog Scout default**: `aihead orchestration` requires an explicit harness and model (or a project/harness pin) and fails closed otherwise.
 
 ### Hermes Fail-Closed Enforcement
 The Hermes native subagent tool `delegate_task` does **not** support per-task model parameters (all delegated subagents strictly inherit the host session's active model).
@@ -60,12 +61,13 @@ The Hermes native subagent tool `delegate_task` does **not** support per-task mo
   - **STOP immediately** rather than silently proceeding with the inherited model.
 
 ### Worker tier and mode guidance
-Tier 1 = Cheap/Fast, Tier 2 = Everyday/All-rounder, Tier 3 = Frontier. `frugal` picks the cheapest model in the minimum viable tier (Scout T1, Architect T2, Reviewer T1–T2). `balanced` picks the best value in the task's tier (Scout T1 cheapest, Reviewer T2 best value, Architect a mid/value T3 or T2 if simple; T3 only when truly necessary). `quality` picks the best capability in the tier (Scout T2, Architect top T3, Reviewer top T3). `fast` picks the fastest T1/T2 model. `cost_efficiency` counts even on subscription models because expensive models burn quota faster. The Architect is never Tier 1. Thinking effort is guidance, not a one-to-one lock: AiHead or the Architect combines worker tier and effort. Native mode has no controlled dispatch adapter, so tiers are guidance only.
+Tier 1 = Cheap/Fast, Tier 2 = Everyday/All-rounder, Tier 3 = Frontier. `frugal` picks the cheapest model in the minimum viable tier (Scout T1, Architect T2 with the registry capability floor, Reviewer T1–T2). `balanced` picks the best value in the task's tier (Scout T1 cheapest, Reviewer T2 best value, Architect a mid/value T3 or T2 if simple; T3 only when truly necessary). `quality` picks the best capability in the tier (Scout T2, Architect top T3, Reviewer top T3). `fast` picks the fastest T1/T2 model. `cost_efficiency` counts even on subscription models because expensive models burn quota faster. The Architect is never Tier 1. Thinking effort is guidance, not a one-to-one lock: AiHead or the Architect combines worker tier and effort. **Enforced vs advisory:** the modes and tiers are advisory; `aihead catalog validate-route`, the launcher's frozen squad, and the per-assignment `aihead catalog validate-worker` preflight are enforced. Native mode has no Herdr controlled-dispatch adapter, so each native Coder launch must pass `validate-worker` with the approved frozen context: `mode: native`, `native_host`, `kind`, `model`, `worker_mode`, the exact task effort when assigned, the four strict difficulty facts, an existing absolute `worktree`, and absolute `manifest_path`, `approval_path`, and `task_id`. The approval must digest-bind the manifest and snapshot; a public squad file, a `trusted_snapshot` field, a pin label, a caller pool, or a self-reported digest is not approval. Launch only the returned descriptor's `binding.model` and `binding.applied_effort`. `approval_required`, `unverified_context`, or any validator failure means regenerate and reapprove, never hand-pick a model. The validator is a preflight, not an approval, and does not intercept arbitrary native tool calls.
 
 ### Reasoning Effort Overrides
-- Users may configure effort levels via `--efforts scout=<level>,architect=<level>,reviewer=<level>` (values: `low`, `medium`, `high`, `max`).
-- Passed as the host's native effort parameter or as a line-1 prompt directive (`think`, `think hard`, `think harder`, `ultrathink`).
-- **Worker effort is never set by the user**: The Architect assigns reasoning effort dynamically per Coder task in `plan.md`.
+- Users may configure effort levels via `--efforts scout=<level>,architect=<level>,reviewer=<level>` (and `coder=<level>` only as a deliberate pin; values: `low`, `medium`, `high`, `max`).
+- Applied through the host adapter's documented effort mechanism. For `agy` there is no effort flag: effort is only a prompt phrase prefix, which does not certify an automatic bound (only a catalog-recognized encoded variant does); the worker preflight rejects a prompt-only automatic effort unless it preserves an explicit trusted pin. An adapter with no effort control cannot certify an effort: fail closed instead of using a bare prompt phrase.
+- A trusted effort pin is preserved even above an automatic ceiling and constrains the model to one that supports that exact effort; an incompatible pin is reported, never silently substituted.
+- **Worker effort is otherwise planned by the Architect** per Coder task in `plan.md`, within the task's hard ceiling.
 
 ---
 

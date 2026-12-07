@@ -120,6 +120,10 @@ def _inspect_manifest(manifest):
         "manifest": manifest.model_dump(mode="json"),
         "run_policy": run_policy.model_dump(mode="json"),
         "tasks": tasks,
+        "approved": False,
+        "identity_authenticated": False,
+        "interception": False,
+        "replayed": False,
     }
 
 
@@ -237,6 +241,16 @@ def run_policy_create_cmd(
         str | None,
         typer.Option("--workers", help="Exact explicit workers override used by the run."),
     ] = None,
+    frozen_content: Annotated[
+        Path | None,
+        typer.Option(
+            "--frozen-content",
+            help=(
+                "Absolute canonical frozen-content JSON. Embedded for later approval. "
+                "Required for all modes. Not replayed and not authenticated."
+            ),
+        ),
+    ] = None,
     run_dir: Annotated[Path | None, typer.Option("--run-dir", help="Core run directory.")] = None,
     branch: Annotated[str | None, typer.Option("--branch", help="Core worktree branch.")] = None,
     parent_terminal: Annotated[
@@ -281,6 +295,23 @@ def run_policy_create_cmd(
             )
         if run_squad is not None and not run_squad.is_absolute():
             raise ValueError("--run-squad must be absolute.")
+        if frozen_content is not None and (
+            not frozen_content.is_absolute() or not frozen_content.is_file()
+        ):
+            raise ValueError(
+                "--frozen-content must be an absolute JSON file. "
+                "A --run-squad path is not approval."
+            )
+        if frozen_content is None:
+            raise ValueError(
+                "Run policy requires --frozen-content. "
+                "A public --run-squad path is not approval and is not replayed."
+            )
+        embedded = (
+            json.loads(frozen_content.read_text(encoding="utf-8"))
+            if frozen_content is not None
+            else None
+        )
         core_flags = (
             run_dir,
             branch,
@@ -330,20 +361,23 @@ def run_policy_create_cmd(
             endpoint_dev=endpoint_dev,
             endpoint_ino=endpoint_ino,
             endpoint_generation=endpoint_generation,
+            frozen_content=embedded,
         )
         document = policy.model_dump(mode="json")
         _write_new_json(output, document)
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "ok": True,
-                    "run_policy_path": str(output),
-                    "run_policy_digest": canonical_digest(document),
-                    "provenance_authenticated": False,
-                }
-            )
-            + "\n"
-        )
+        payload = {
+            "ok": True,
+            "run_policy_path": str(output),
+            "run_policy_digest": canonical_digest(document),
+            "provenance_authenticated": False,
+            "identity_authenticated": False,
+            "replayed": False,
+            "approved": False,
+        }
+        if isinstance(document.get("frozen_content"), dict):
+            payload["frozen_content_digest"] = canonical_digest(document["frozen_content"])
+            payload["pool_representation"] = "canonical_frozen_worker_pool"
+        sys.stdout.write(json.dumps(payload) + "\n")
     except (OSError, ValueError, WorkerDispatchError) as exc:
         _failure(exc)
 
@@ -421,6 +455,10 @@ def approval_create_cmd(
             help="Attest the named approver already approved both exact digests.",
         ),
     ] = False,
+    frozen_reference: Annotated[
+        Path | None,
+        typer.Option("--frozen-reference", help="Verify bound Core authority approval."),
+    ] = None,
 ) -> None:
     """Record an existing external approval; this command does not authenticate it."""
     from herdr_master.pipeline.worker_dispatch import WorkerApproval, WorkerDispatchError
@@ -433,7 +471,29 @@ def approval_create_cmd(
         if not approver.strip():
             raise ValueError("Approver must not be blank.")
         document = _load_manifest(manifest)
-        inspected = _inspect_manifest(document)
+        if frozen_reference is not None:
+            from herdr_master.pipeline.worker_dispatch import (
+                assert_new_approval_path,
+                canonical_digest,
+                verify_core_attestation_tasks,
+            )
+
+            if document.schema_version != 2 or approver_type != "human":
+                raise WorkerDispatchError(
+                    "invalid_approver", "Managed Core attestation requires a human approver."
+                )
+            assert_new_approval_path(output, document.run_dir)
+            if (
+                manifest_digest != canonical_digest(document.model_dump(mode="json"))
+                or snapshot_digest != document.snapshot_digest
+            ):
+                raise WorkerDispatchError(
+                    "approval_mismatch", "Externally approved digests do not match the manifest."
+                )
+            verify_core_attestation_tasks(document, frozen_reference)
+            inspected = {"manifest_digest": manifest_digest, "snapshot_digest": snapshot_digest}
+        else:
+            inspected = _inspect_manifest(document)
         if (
             manifest_digest != inspected["manifest_digest"]
             or snapshot_digest != inspected["snapshot_digest"]
@@ -481,17 +541,210 @@ def approval_create_cmd(
         _failure(exc)
 
 
+@approval_app.command("bind-authority")
+def approval_bind_authority_cmd(
+    manifest: Annotated[Path, typer.Option("--manifest")],
+    frozen_reference: Annotated[Path, typer.Option("--frozen-reference")],
+) -> None:
+    """Bind an exact worker approval as a human operator; never dispatch."""
+    from herdr_master.pin_authority import task_binding
+    from herdr_master.pin_authority.errors import AuthorityError
+    from herdr_master.pipeline.bootstrap import parse_frozen_run_reference
+    from herdr_master.pipeline.launcher import assert_operator_control_process, authority_request
+    from herdr_master.pipeline.squad import canonical_contract_digest, validated_frozen_eligibility
+    from herdr_master.pipeline.worker_dispatch import (
+        WorkerDispatchError,
+        canonical_digest,
+        load_core_run_policy,
+        load_run_policy,
+    )
+
+    try:
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise ValueError("Authority approval requires an interactive controlling terminal.")
+        assert_operator_control_process()
+        with (
+            open("/dev/tty", encoding="utf-8") as terminal_input,
+            open("/dev/tty", "w", encoding="utf-8", buffering=1) as terminal,
+        ):
+            document = _load_manifest(manifest)
+            reference = parse_frozen_run_reference(
+                json.loads(frozen_reference.read_text(encoding="utf-8"))
+            )
+            core = document.schema_version == 2
+            backend = "core" if core else document.mode
+            policy = load_core_run_policy(document) if core else load_run_policy(document)
+            content = policy.frozen_content
+            if not isinstance(content, dict):
+                raise ValueError("Original frozen content is required.")
+            eligibility = validated_frozen_eligibility(content)
+            run = {"run_id": reference.run_id, "revision": reference.revision}
+            digests = {
+                "manifest_digest": canonical_digest(document.model_dump(mode="json")),
+                "snapshot_digest": document.snapshot_digest,
+                "run_policy_digest": canonical_digest(policy.model_dump(mode="json")),
+            }
+            query = authority_request("control", "query", run)
+            comparison = query.get("comparison")
+            context = {
+                "run_id": reference.run_id,
+                "backend": backend,
+                "worktree": document.worktree,
+                "profile": document.worker_mode,
+                "agy_mode": eligibility["agy_mode"],
+            }
+            if backend == "native":
+                context["host"] = document.native_host
+            if (
+                query.get("code") != "contract"
+                or query.get("runtime_query") is not False
+                or not isinstance(comparison, dict)
+                or any(comparison.get(key) != value for key, value in context.items())
+                or canonical_contract_digest(comparison) != reference.contract_digest
+                or canonical_contract_digest(content) != reference.frozen_content_digest
+                or query.get("frozen_content_digest") != reference.frozen_content_digest
+                or query.get("frozen_eligibility") != eligibility
+                or query.get("eligibility_digest") != content["eligibility_digest"]
+                or digests["run_policy_digest"] != document.run_policy_digest
+                or (not core and document.run_id != reference.run_id)
+            ):
+                raise ValueError("Manifest and policy do not match the enrolled contract.")
+
+            tasks = []
+            expected = []
+            for task in document.tasks:
+                task_data = task_binding(
+                    {
+                        "task_id": task.id,
+                        "role": "worker",
+                        "kind": task.kind,
+                        "model": task.model,
+                        "applied_effort": task.effort,
+                    }
+                )
+                task_digest = canonical_contract_digest(task_data)
+                tasks.append({**task_data, "task_digest": task_digest})
+                expected.append(
+                    {
+                        "task_id": task.id,
+                        "task_digest": task_digest,
+                        "role": "worker",
+                        "binding": {"kind": task.kind, "model": task.model},
+                        "applied_effort": task.effort,
+                    }
+                )
+            if len({task["task_id"] for task in tasks}) != len(tasks):
+                raise ValueError("Manifest task IDs must be unique.")
+            preview = authority_request(
+                "control", "approval_preview", {**run, **digests, "tasks": tasks}
+            )
+            display = preview.get("display")
+            display_digest = preview.get("display_digest")
+            preview_id = preview.get("preview_id")
+            display_context = {
+                **context,
+                **digests,
+                "repository": comparison["repository"],
+                "host": comparison["host"],
+                "frozen_content_digest": reference.frozen_content_digest,
+                "eligibility_digest": content["eligibility_digest"],
+            }
+            if (
+                preview.get("code") != "decision_displayed"
+                or preview.get("recorded") is not False
+                or not isinstance(preview_id, str)
+                or not preview_id
+                or not isinstance(display, dict)
+                or display.get("revision_binding") != "exact"
+                or any(display.get(key) != value for key, value in display_context.items())
+                or display_digest != canonical_contract_digest(display)
+            ):
+                raise ValueError(
+                    "Authority preview does not match the exact enrollment and artifacts."
+                )
+            displayed_tasks = display.get("tasks")
+            if (
+                not isinstance(displayed_tasks, list)
+                or len(displayed_tasks) != len(expected)
+                or any(
+                    not isinstance(shown, dict)
+                    or any(key not in shown or shown[key] != value for key, value in wanted.items())
+                    for shown, wanted in zip(displayed_tasks, expected, strict=True)
+                )
+            ):
+                raise ValueError("Authority preview does not match the exact manifest tasks.")
+            terminal.write(
+                json.dumps(
+                    {
+                        "authority_revision": reference.revision,
+                        "local_run_id": document.run_id,
+                        "manifest": document.model_dump(mode="json"),
+                        "authority_preview": display,
+                        "display_digest": display_digest,
+                    },
+                    ensure_ascii=True,
+                    indent=2,
+                )
+                + "\n"
+            )
+            terminal.write("To bind this exact approval, type the full display digest: ")
+            terminal.flush()
+            if terminal_input.readline(66) != f"{display_digest}\n":
+                raise ValueError("Authority approval not confirmed; no commit requested.")
+            try:
+                result = authority_request(
+                    "control",
+                    "approval_commit",
+                    {
+                        "preview_id": preview_id,
+                        "display_digest": display_digest,
+                    },
+                )
+            except Exception as exc:
+                raise ValueError(
+                    "Authority commit outcome is unverified; reconcile without retrying."
+                ) from exc
+            if (
+                result.get("code") != "approval_bound"
+                or result.get("run_id") != reference.run_id
+                or result.get("revision") != reference.revision
+                or not isinstance(result.get("approval_id"), str)
+                or not result["approval_id"]
+            ):
+                raise ValueError("Unverified authority commit reply; reconcile without retrying.")
+            typer.echo(
+                json.dumps(
+                    {
+                        **run,
+                        "approval_id": result["approval_id"],
+                        "local_attestation_created": False,
+                        "launched": False,
+                    }
+                )
+            )
+    except (OSError, ValueError, KeyError, TypeError, AuthorityError, WorkerDispatchError) as exc:
+        _failure(exc)
+
+
 @worker_app.command("dispatch")
 def dispatch_cmd(
     manifest: Annotated[Path, typer.Option("--manifest", help="Approved manifest path.")],
     task_id: Annotated[str, typer.Option("--task-id", help="Exact manifest task ID.")],
     approval: Annotated[Path, typer.Option("--approval", help="Approval record path.")],
+    frozen_reference: Annotated[
+        Path | None, typer.Option("--frozen-reference", help="Enrolled frozen-run reference JSON.")
+    ] = None,
 ) -> None:
-    """Validate current policy and start the exact approved worker."""
+    """Validate the approved assignment; Core is currently read-only."""
     from herdr_master.pipeline.worker_dispatch import WorkerDispatchError, dispatch_worker
 
     try:
-        result = dispatch_worker(manifest_path=manifest, task_id=task_id, approval_path=approval)
+        result = dispatch_worker(
+            manifest_path=manifest,
+            task_id=task_id,
+            approval_path=approval,
+            frozen_reference_path=frozen_reference,
+        )
     except WorkerDispatchError as exc:
         sys.stdout.write(json.dumps({"ok": False, "code": exc.code, "error": str(exc)}) + "\n")
         raise typer.Exit(1) from exc
