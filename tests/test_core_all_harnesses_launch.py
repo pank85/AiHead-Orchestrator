@@ -16,6 +16,10 @@ from herdr_master.core.available_models import AvailableModels
 from herdr_master.core.catalog import HarnessKind, supported_harnesses
 from herdr_master.core.config import HerdrMasterConfig, save_project_config
 from herdr_master.herdr import core_aihead, core_client, core_delegation
+from herdr_master.pipeline.ai_head import (
+    build_ai_head_system_prompt,
+    build_interactive_ai_head_prompt,
+)
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
 
 ALL_HARNESSES = [
@@ -884,6 +888,18 @@ def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:
         "own",
     ):
         assert required.lower() in prompt.lower()
+
+
+def test_aihead_prompts_delegate_every_task_including_read_only_work() -> None:
+    prompts = {
+        "core": build_core_aihead_prompt(origin_cwd="/tmp/repo"),
+        "system": build_ai_head_system_prompt(),
+        "interactive": build_interactive_ai_head_prompt(origin_cwd="/tmp/repo"),
+    }
+    for name, prompt in prompts.items():
+        lowered = prompt.lower()
+        assert "delegate every user task" in lowered, name
+        assert "read-only" in lowered, name
 
 
 def test_cli_core_capabilities_and_workflow_routes(
