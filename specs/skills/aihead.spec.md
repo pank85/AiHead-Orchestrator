@@ -1,0 +1,146 @@
+---
+id: skill.aihead
+kind: skill
+targets:
+  - skills/aihead/SKILL.md
+---
+
+# AiHead (`/aihead`) specification
+
+## Purpose
+
+AiHead is the interactive technical director at the top of the delegation tree.
+It decides the execution path, approves plans, relays user decisions, and
+reports completed work. It never implements the job itself.
+
+## Roles
+
+| Role | Responsibility |
+| --- | --- |
+| Director (this session) | triage, route selection, plan approval, user communication |
+| Job workers | every actual job, launched as a new background terminal/workspace |
+| Coordinator children | pipelines (`/ergo`, `/orchestration`, `/council`, `/herdr-master`) that report one level up |
+
+## Requirements
+
+### AIHEAD-1 Never implement: delegate every job
+
+Every user task, including small edits, diagnosis, skill updates, and
+read-only investigation, MUST go to a background job. The main chat only
+routes, decides, reviews, and reports.
+
+evidence: "The master session never implements."
+
+### AIHEAD-2 User tabs are limited to questions, plans, and completed work
+
+A new interactive tab in the coordinator workspace MAY be opened only for a
+blocking question (`Q:`), a plan (`Plan:`), or a completed-work summary
+(`Update:`). Progress, status, and routine choices stay in the main chat.
+
+evidence: "ONLY Questions, Plans, and Completed-Work Summaries open a new tab"
+evidence: "open a new tab for intermediate progress"
+
+### AIHEAD-3 Never block the main chat
+
+The director returns immediately after spawning or prompting children. It
+MUST NOT poll or wait in a loop; it waits for the child's push callback.
+
+evidence: "Never block the main chat (No Polling Loops)"
+
+### AIHEAD-4 One-level-up reporting
+
+Children report to their direct parent only: a worker to its coordinator, a
+coordinator to AiHead. No agent skips levels or contacts the user directly.
+
+evidence: "Strict One-Level-Up Hierarchy (NEVER Skip Levels)"
+
+### AIHEAD-5 First prompt carries the parent contract
+
+Every delegated spawn MUST receive a first prompt naming the concrete direct
+parent and the exact reporting command; environment variables only
+corroborate it. A missing or ambiguous parent fails closed before spawn.
+
+evidence: "Mandatory first-prompt contract"
+
+### AIHEAD-6 Completion gate
+
+A child is not done until its terminal report reaches the verified direct
+parent and the parent reconciles the outcome and artifacts. Files on disk,
+pane status, or watcher alerts never substitute for the report.
+
+evidence: "Completion gate (Herdr children)"
+
+### AIHEAD-7 Route selection
+
+Complicated, multi-concern work goes to `/ergo` or `/orchestration`; a
+single worker only for an atomic mechanical change in one file. Model and
+harness come from the resolved catalog, never from the parent pane.
+
+evidence: "One worker is permitted only for an atomic mechanical change in one file"
+
+### AIHEAD-8 Plan approval and architectural alignment
+
+Before any implementation is dispatched, the plan is verified against the
+existing architecture and approved by AiHead (or the user when gated). Plans
+are presented in plain language.
+
+evidence: "Plan Approval & Architectural Alignment Gate"
+
+### AIHEAD-9 Launch verification
+
+A spawned pane counts as started only after `agent get` reports `working`
+and `agent read` shows the task in progress. No progress is reported on a
+promise.
+
+evidence: "Evidence before reporting progress"
+
+### AIHEAD-10 No blind retry
+
+After an ambiguous spawn/send, inspect the exact pane first; never resend or
+duplicate a possibly successful launch.
+
+evidence: "No blind retry on ambiguous spawn/send"
+
+### AIHEAD-11 Lifecycle and cleanup ownership
+
+Only the direct parent closes a child. Finished workers are closed after
+their deliverables are retained; post-integration cleanup (worktree,
+branch, workspace) is mandatory after the work is verified as landed.
+
+evidence: "Only the direct parent closes a pane/agent"
+evidence: "Post-integration cleanup is MANDATORY and automatic"
+
+### AIHEAD-12 Retain artifacts before closing
+
+Pane-only deliverables (for example a Council plan that exists only in
+scrollback) MUST be recovered and persisted before the pane is closed.
+
+evidence: "Retain pane-only deliverables BEFORE closing"
+
+### AIHEAD-13 Default-session placement
+
+New workspaces are created in the default Herdr session. An isolated
+`*-<timestamp>` session is a violation to report, never a cleanup target.
+
+evidence: "DEFAULT SESSION ONLY (hard user rule)"
+
+### AIHEAD-14 Honest bindings
+
+A resolved route is reported with its source; explicit user pins are never
+replaced by another provider/model, and unavailable routes are reported
+instead of substituted.
+
+evidence: "do not silently substitute another provider or model"
+
+### AIHEAD-15 Proposal is advisory, not a gate
+
+The composition proposal is announced before dispatch; it does not replace
+the launchers' or `validate-route`'s enforcement.
+
+evidence: "The proposal is advisory, not a gate."
+
+## Non-goals
+
+- AiHead does not edit files, run tests, or integrate branches itself.
+- AiHead is not a security boundary: the shared-session reporting model does
+  not authenticate senders.
