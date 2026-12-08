@@ -285,7 +285,7 @@ Route details:
 
 ## 3. Always Delegate to Background Agents (Main Chat Stays Always Available)
 
-The master session never implements. Every job, including small edits, skill updates, diagnosis, and file changes, goes to one new background Herdr job workspace. The main chat only chooses the path, launches that workspace, records the child, and answers decisions. Same-session subagents may only evaluate which skill to use. They must not edit files or do the job.
+The master session never implements. Every job, including small edits, skill updates, diagnosis, read-only investigations/audits, and file changes, goes to one new background Herdr job workspace. The main chat only chooses the path, launches that workspace, records the child, and answers decisions. Same-session subagents may only evaluate which skill to use. They must not edit files or do the job.
 
 **Default-session scope for every dispatch**: apply the [§8 default-session rule](#default-session-only) first. The unqualified workspace/launcher examples below are only for an already verified usable default-session context; otherwise create the workspace manually with `herdr --session default workspace create ... --no-focus` and start/prompt/verify its coordinator there. Never let an outside launch provision a new isolated session. A background process or pty does not relax this rule.
 
