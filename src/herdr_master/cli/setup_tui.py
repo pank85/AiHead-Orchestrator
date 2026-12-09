@@ -25,13 +25,12 @@ from herdr_master.cli.setup_catalog import (
     ModelCatalog,
     discover_harness_models,
     discover_model_catalog,
+    is_compatible_harness_model,
 )
 from herdr_master.core.available_models import (
     coder_model_ids,
     copy_available,
     enabled_model_ids,
-    filter_model_ids,
-    is_all_enabled,
     materialize_coder_toggle,
     materialize_coder_toggle_all,
     materialize_toggle,
@@ -426,6 +425,19 @@ class SetupTuiApp:
                 w if w in valid_values else fallback_coder for w in orch.worker_models
             ]
 
+    def _effective_allowlist(self, mode: str, harness: str) -> Optional[List[str]]:
+        """Return the effective role allowlist for ``(mode, harness)``.
+
+        Reads local ``cfg.models.available`` or inherited ancestor state. For
+        non-agy harnesses in ``native`` mode, falls back to ``herdr`` when no
+        explicit ``native`` allowlist is saved (matching runtime resolution).
+        """
+        available = self._preview_available()
+        allow = enabled_model_ids(available, mode, harness)
+        if allow is None and mode == "native" and harness != "agy":
+            allow = enabled_model_ids(available, "herdr", harness)
+        return allow
+
     def _filtered_model_options(
         self,
         kind: str,
@@ -433,38 +445,49 @@ class SetupTuiApp:
         mode: str,
         current: Optional[str] = None,
     ) -> Tuple[List[ChoiceOption], str]:
-        """Intersect a catalog model picker with the allowlist.
+        """Intersect a catalog model picker with the effective allowlist.
 
         Unrestricted scopes return the catalog list unchanged. A restricted
-        scope keeps discovered order, then appends ``current`` when missing.
-        An empty intersection sets the Available hint even if ``current`` remains.
+        scope keeps discovered order, preserves any compatible allowlisted
+        models missing from the local catalog pool, then appends ``current``
+        when missing. An empty allowlist sets the Available hint even if
+        ``current`` remains.
         """
-        allowlist = enabled_model_ids(self.cfg.models.available, mode, kind)
+        allowlist = self._effective_allowlist(mode, kind)
         if allowlist is None:
             self._ensure_harness_discovered(kind)
         options = self.catalog.models(kind, mode=mode, current=current)
-        discovered = [str(opt.value) for opt in options]
-        filtered = filter_model_ids(
-            self.cfg.models.available,
-            mode,
-            kind,
-            discovered,
-            current=current,
-        )
-        if filtered is discovered:
+        if allowlist is None:
             return list(options) + [ADD_CUSTOM_OPTION], ""
+        allowed_set = set(allowlist)
         by_value = {str(opt.value): opt for opt in options}
-        rebuilt = [
-            by_value[model_id]
-            if model_id in by_value
-            else ChoiceOption(value=model_id, label=model_id, detail="current")
-            for model_id in filtered
-        ]
+        rebuilt: List[ChoiceOption] = []
+        seen: set[str] = set()
+        for opt in options:
+            mid = str(opt.value)
+            if mid in allowed_set and mid not in seen:
+                rebuilt.append(opt)
+                seen.add(mid)
+        for mid in allowlist:
+            if mid in seen:
+                continue
+            if not is_compatible_harness_model(kind, mid, mode=mode):
+                continue
+            rebuilt.append(
+                by_value.get(mid)
+                or ChoiceOption(value=mid, label=mid, detail="configured allowlist")
+            )
+            seen.add(mid)
+        has_allowed = bool(rebuilt)
+        if current and current.strip():
+            curr = current.strip()
+            if curr not in seen and current not in seen:
+                rebuilt.append(
+                    by_value.get(curr)
+                    or ChoiceOption(value=curr, label=curr, detail="current")
+                )
         rebuilt.append(ADD_CUSTOM_OPTION)
-        intersection_empty = allowlist is not None and not any(
-            model_id in set(allowlist) for model_id in discovered
-        )
-        if intersection_empty:
+        if not has_allowed:
             return rebuilt, "no models enabled in Available"
         return rebuilt, ""
 
@@ -604,10 +627,26 @@ class SetupTuiApp:
         saved_coder = coder_model_ids(preview, mode, harness) if coder_view and harness else None
         if coder_view and saved_coder:
             for model_id in saved_coder:
-                if model_id not in raw_ids:
+                if model_id not in raw_ids and is_compatible_harness_model(
+                    harness, model_id, mode=catalog_mode
+                ):
                     raw_ids.append(model_id)
                     models.append(
                         ChoiceOption(value=model_id, label=model_id, detail="coder scope")
+                    )
+        effective_role_allow = (
+            self._effective_allowlist(mode, harness) if not coder_view and harness else None
+        )
+        if not coder_view and effective_role_allow:
+            for model_id in effective_role_allow:
+                if model_id not in raw_ids and is_compatible_harness_model(
+                    harness, model_id, mode=catalog_mode
+                ):
+                    raw_ids.append(model_id)
+                    models.append(
+                        ChoiceOption(
+                            value=model_id, label=model_id, detail="configured allowlist"
+                        )
                     )
         self._available_all_ids = raw_ids
         self._available_toggle_mode = mode
@@ -619,15 +658,14 @@ class SetupTuiApp:
                 bool(raw_ids) and enabled is not None and set(raw_ids).issubset(set(enabled))
             )
         else:
-            enabled = (
-                enabled_model_ids(self.cfg.models.available, mode, harness) if harness else None
-            )
+            enabled = effective_role_allow
             enabled_set = None if enabled is None else set(enabled)
-            all_enabled = (
-                is_all_enabled(self.cfg.models.available, mode, harness, raw_ids)
-                if harness
-                else True
-            )
+            if enabled is None:
+                all_enabled = True
+            elif not enabled:
+                all_enabled = False
+            else:
+                all_enabled = set(raw_ids).issubset(enabled_set)
         effective_ratings, effective_eval = self._effective_ratings_and_eval()
         billing_tier = effective_eval.billing_for(harness) if harness else "api"
 
@@ -897,8 +935,9 @@ class SetupTuiApp:
                     )
                 )
             else:
+                current = self._localize_available_for_coder_edit()
                 self.cfg.models.available = materialize_toggle_all(
-                    self.cfg.models.available,
+                    current,
                     mode,
                     harness,
                     bool(value),
@@ -992,15 +1031,22 @@ class SetupTuiApp:
                 )
             self.cfg.models.available = current
             return True
+        current = self._localize_available_for_coder_edit()
+        seed_ids = all_ids
+        if enabled_model_ids(current, mode, harness) is None:
+            inherited_allow = self._effective_allowlist(mode, harness)
+            if inherited_allow is not None:
+                seed_ids = list(inherited_allow)
         for model_id in group_ids:
-            self.cfg.models.available = materialize_toggle(
-                self.cfg.models.available,
+            current = materialize_toggle(
+                current,
                 mode,
                 harness,
                 model_id,
                 bool(value),
-                all_ids,
+                seed_ids,
             )
+        self.cfg.models.available = current
         return True
 
     def _binding_rows(
@@ -1341,12 +1387,21 @@ class SetupTuiApp:
             profile = orch.harnesses.get(host)
             for role in ("scout", "architect", "reviewer"):
                 cur_model = (
-                    getattr(profile, f"{role}_model", None)
-                    if profile is not None
-                    else None
-                ) or defaults.get(role, "")
+                    getattr(orch, f"{role}_model", None)
+                    or (
+                        getattr(profile, f"{role}_model", None)
+                        if profile is not None
+                        else None
+                    )
+                    or defaults.get(role, "")
+                )
                 cur_eff = (
-                    getattr(profile, f"{role}_effort", None) if profile is not None else None
+                    getattr(orch, f"{role}_effort", None)
+                    or (
+                        getattr(profile, f"{role}_effort", None)
+                        if profile is not None
+                        else None
+                    )
                 )
                 rows.append(
                     FieldRow(
@@ -2309,29 +2364,41 @@ class SetupTuiApp:
                             f"Added custom model {clean} to {harness} coder key ({write_mode})"
                         )
                     else:
+                        current = self._localize_available_for_coder_edit()
+                        seed_ids = discovered
+                        if enabled_model_ids(current, write_mode, harness) is None:
+                            inherited_allow = self._effective_allowlist(write_mode, harness)
+                            if inherited_allow is not None:
+                                seed_ids = list(inherited_allow)
                         self.cfg.models.available = materialize_toggle(
-                            self.cfg.models.available,
+                            current,
                             write_mode,
                             harness,
                             clean,
                             True,
-                            discovered,
+                            seed_ids,
                         )
                         self._set_status(
                             f"Added custom model {clean} to {harness} ({write_mode}) allowlist"
                         )
                     self.dirty = True
                 else:
-                    if enabled_model_ids(self.cfg.models.available, mode, harness) is not None:
+                    if self._effective_allowlist(mode, harness) is not None:
+                        current = self._localize_available_for_coder_edit()
                         catalog_models = self.catalog.models(harness, mode=mode, current=None)
                         discovered = [str(opt.value) for opt in catalog_models]
+                        seed_ids = discovered
+                        if enabled_model_ids(current, mode, harness) is None:
+                            inherited_allow = self._effective_allowlist(mode, harness)
+                            if inherited_allow is not None:
+                                seed_ids = list(inherited_allow)
                         self.cfg.models.available = materialize_toggle(
-                            self.cfg.models.available,
+                            current,
                             mode,
                             harness,
                             clean,
                             True,
-                            discovered,
+                            seed_ids,
                         )
                     self._apply_field_value(field_key, clean)
                     self._set_status(f"Set {field_key} to custom model {clean}")

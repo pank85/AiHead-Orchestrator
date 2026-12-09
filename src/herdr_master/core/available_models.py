@@ -291,8 +291,10 @@ def materialize_coder_toggle(
 ) -> AvailableModels:
     """Copy-on-first-touch toggle for one coder key.
 
-    Does not change role allowlists or sibling coder keys. The first touch of a
-    missing key copies ``discovered``, then applies the toggle.
+    Does not change role allowlists or sibling coder keys. When a coder key is
+    absent (inheriting), toggling a model ON starts an explicit list containing
+    only that model; toggling a model OFF copies ``discovered`` minus that
+    model.
     """
     if not isinstance(enabled, bool):
         raise TypeError("enabled must be a bool")
@@ -305,11 +307,14 @@ def materialize_coder_toggle(
     if target is None:
         target = {}
     if harness_key not in target:
-        ids: List[str] = []
-        for item in discovered:
-            cid = _clean_model_id(item)
-            if cid not in ids:
-                ids.append(cid)
+        if enabled:
+            ids: List[str] = []
+        else:
+            ids = []
+            for item in discovered:
+                cid = _clean_model_id(item)
+                if cid not in ids:
+                    ids.append(cid)
     else:
         ids = list(target[harness_key])
     if enabled:
