@@ -388,8 +388,8 @@ class SetupTuiApp:
             return "herdr"
         return "native"
 
-    def _reconcile_orchestration(self) -> None:
-        orch = self.cfg.orchestration
+    def _reconcile_orchestration(self, cfg: Optional[HerdrMasterConfig] = None) -> None:
+        orch = (cfg or self.cfg).orchestration
         host = orch.harness.value
         model_mode = self._orch_model_mode(host)
         model_opts, _ = self._filtered_model_options(host, mode=model_mode, current=None)
@@ -763,12 +763,10 @@ class SetupTuiApp:
         unrated_count = 0
         for index, (display_label, group_ids) in enumerate(grouped_entries):
             checked = (
-                any(mid in enabled_set for mid in group_ids)
-                if coder_view
+                False
+                if coder_view and enabled_set is None
                 else enabled_set is None or any(mid in enabled_set for mid in group_ids)
             )
-            if coder_view and enabled_set is None:
-                checked = False
             rating = None
             rep_id = group_ids[0]
             for mid in group_ids:
@@ -1215,6 +1213,14 @@ class SetupTuiApp:
                     ),
                 ]
             )
+            rows.extend(
+                self._binding_rows(
+                    "delegation",
+                    "Delegation Default (simple jobs)",
+                    self.cfg.delegation,
+                    label_prefix="Default",
+                )
+            )
             return rows
 
         if section == "ergo":
@@ -1295,7 +1301,6 @@ class SetupTuiApp:
             orch = self.cfg.orchestration
             host = orch.harness.value
             native_harnesses = self.catalog.harnesses(mode="native")
-            model_mode = self._orch_model_mode(host)
             defaults = DEFAULT_ORCHESTRATION_MODELS.get(host, {})
             rows = [
                 FieldRow(
@@ -1333,35 +1338,25 @@ class SetupTuiApp:
                         hint="Choose subagents (tier IDs) or swarm (exact agy models)",
                     )
                 )
+            profile = orch.harnesses.get(host)
             for role in ("scout", "architect", "reviewer"):
-                cur_model = getattr(orch, f"{role}_model") or defaults.get(role, "")
-                cur_eff = getattr(orch, f"{role}_effort")
-                model_opts, empty_hint = self._filtered_model_options(
-                    host, mode=model_mode, current=cur_model
+                cur_model = (
+                    getattr(profile, f"{role}_model", None)
+                    if profile is not None
+                    else None
+                ) or defaults.get(role, "")
+                cur_eff = (
+                    getattr(profile, f"{role}_effort", None) if profile is not None else None
                 )
-                eff_opts = self.catalog.efforts(host, cur_model, mode=model_mode, allow_none=True)
                 rows.append(
                     FieldRow(
-                        key=f"orch.{role}_model",
+                        key=f"orch.{role}_info",
                         group=role.capitalize(),
                         label="Model",
-                        kind="choice",
-                        value_text=cur_model or "(unset)",
-                        options=model_opts,
-                        current_value=cur_model,
-                        hint=empty_hint or f"Select {host} {model_mode} model for {role}",
-                    )
-                )
-                rows.append(
-                    FieldRow(
-                        key=f"orch.{role}_effort",
-                        group=role.capitalize(),
-                        label="Effort",
-                        kind="choice",
-                        value_text=cur_eff or "none",
-                        options=eff_opts,
-                        current_value=cur_eff,
-                        hint=f"Select reasoning effort for {role}",
+                        kind="info",
+                        value_text=(cur_model or "(harness default)")
+                        + (f" \u00b7 effort {cur_eff}" if cur_eff else ""),
+                        hint=f"From [orchestration.harnesses.{host}]; edit the config to change",
                     )
                 )
 
@@ -1582,6 +1577,9 @@ class SetupTuiApp:
                 self._apply_binding_change(self.cfg.ai_head.binding, attr, value)
             else:
                 setattr(self.cfg.ai_head, attr, value)
+
+        elif root == "delegation":
+            self._apply_binding_change(self.cfg.delegation, parts[1], value)
 
         elif root == "ergo":
             if parts[1] == "coord_mode":
@@ -2135,6 +2133,10 @@ class SetupTuiApp:
 
         # 3. Orchestration
         orch = cfg.orchestration
+        # The Harness row is the only orchestration binding on this screen: the
+        # per-harness profile in [orchestration.harnesses.<host>] is authoritative.
+        orch.sync_harness_to_active()
+        self._reconcile_orchestration(cfg)
         host = orch.harness.value
         if host not in supported_harnesses(mode="native"):
             raise ValueError(f"Orchestration harness '{host}' does not support native mode.")
@@ -2146,7 +2148,8 @@ class SetupTuiApp:
                 model_val.startswith(f"{k}:") for k in supported_harnesses(mode="herdr")
             ):
                 raise ValueError(
-                    f"Orchestration {role} model must be a native model ID for {host}."
+                    f"Orchestration {role} model {model_val!r} "
+                    f"must be a native model ID for {host}."
                 )
             if is_agy_swarm:
                 describe_herdr_agent(host, model_val, getattr(orch, f"{role}_effort"), "master")

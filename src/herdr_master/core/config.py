@@ -1168,6 +1168,9 @@ class HerdrMasterConfig(BaseModel):
     ai_head: AiHeadConfig = Field(default_factory=AiHeadConfig)
     master_coordinator: Optional[HarnessBinding] = None
     ergo: Optional[ErgoConfig] = None
+    delegation: HarnessBinding = Field(
+        default_factory=lambda: HarnessBinding(kind=HarnessKind.PI, model="")
+    )
 
 
 def find_project_config_path(

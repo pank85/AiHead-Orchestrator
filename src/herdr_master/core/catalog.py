@@ -776,11 +776,6 @@ def _pi_model_args(model: str, effort: str | None) -> list[str]:
             raise CatalogError(f"Pi model '{exact}' must be provider/model.")
         _validate_identifier("pi", "provider", provider)
         _validate_identifier("pi", "model", rest)
-        if provider.lower() == "litellm":
-            raise CatalogError(
-                f"Refusing LiteLLM route for '{exact}'. Use the native provider "
-                "(for example --provider xai --model grok-4.7), not --provider litellm."
-            )
         args.extend(["--provider", provider, "--model", rest])
     else:
         args.extend(["--model", exact])
@@ -1733,11 +1728,6 @@ def describe_native_agent(
             **_phrase_fields(phrase),
         }
     if host.kind == "pi":
-        if "/" in model and model.split("/", 1)[0].lower() == "litellm":
-            raise CatalogError(
-                f"Refusing LiteLLM route for '{model}'. Use the native provider, "
-                "not a litellm model id."
-            )
         agent = _role_agent(adapter, role_key) or role_key
         _exact, encoded_effort = split_pi_native_encoded_effort(model)
         if encoded_effort is not None and effort_key is not None and effort_key != encoded_effort:

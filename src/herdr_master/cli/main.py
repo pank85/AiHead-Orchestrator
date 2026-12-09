@@ -281,10 +281,14 @@ _FROZEN_REF_HELP = (
 def core_work(
     objective: str = typer.Argument(..., help="User objective to delegate to a Core worker."),
     cwd: Path = typer.Option(Path("."), "--cwd", help="Working directory for the Core worker."),
-    harness: str = typer.Option(
-        "pi",
+    harness: Optional[str] = typer.Option(
+        None,
         "--harness",
-        help=("Worker harness (" + ", ".join(supported_harnesses(mode="core")) + ")."),
+        help=(
+            "Worker harness ("
+            + ", ".join(supported_harnesses(mode="core"))
+            + "). Defaults to [delegation] in .herdr-master.toml, else pi."
+        ),
     ),
     model: Optional[str] = typer.Option(None, "--model", help="Override worker model."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Override worker effort."),
@@ -301,6 +305,11 @@ def core_work(
 ) -> None:
     """Spawn an owned Core worker non-blocking with direct-parent report instructions."""
     from herdr_master.herdr.core_delegation import CoreDelegationError, delegate_core_task
+
+    delegation = load_project_config(find_project_config_path(cwd)).delegation
+    harness = harness or delegation.kind.value
+    model = model or (delegation.model or None)
+    effort = effort or (delegation.effort.value if delegation.effort else None)
 
     try:
         result = asyncio.run(
