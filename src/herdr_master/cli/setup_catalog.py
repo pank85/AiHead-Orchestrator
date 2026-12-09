@@ -106,9 +106,6 @@ def _parse_pi_models(stdout: str) -> List[ChoiceOption]:
         if len(parts) < 6 or parts[4].lower() not in ("yes", "no"):
             continue
         provider, model = parts[0], parts[1]
-        # Catalog explicitly refuses litellm routes in favor of native providers.
-        if provider.lower() == "litellm":
-            continue
         slug = f"{provider}/{model}"
         meta: List[str] = ["pi live"]
         if len(parts) >= 3:

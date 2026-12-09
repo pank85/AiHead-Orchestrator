@@ -142,3 +142,27 @@ def test_available_models_filtering_and_toggle() -> None:
 
     toggled_on = materialize_toggle(toggled_off, "herdr", "pi", "m2", True, discovered)
     assert enabled_model_ids(toggled_on, "herdr", "pi") == ["m3", "m2"]
+
+
+def test_native_pi_accepts_litellm_custom_model() -> None:
+    """A LiteLLM route is a pi provider choice, not a hard refusal."""
+    from herdr_master.core.catalog import describe_native_agent
+
+    plan = describe_native_agent("pi", "litellm/subq-savant-latest", None, "scout", "pi")
+
+    assert plan["kwargs"]["model"].startswith("litellm/subq-savant-latest")
+
+
+def test_delegation_binding_defaults_and_roundtrip(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """[delegation] defaults to pi and survives a config round-trip."""
+    cfg = HerdrMasterConfig()
+    assert cfg.delegation.kind == HarnessKind.PI
+    assert cfg.delegation.model == ""
+
+    cfg.delegation.model = "litellm/subq-savant-latest"
+    path = tmp_path / ".herdr-master.toml"
+    save_project_config(cfg, path)
+
+    assert load_project_config(path).delegation.model == "litellm/subq-savant-latest"
