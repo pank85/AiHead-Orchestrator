@@ -22,7 +22,11 @@ from herdr_master.core.config import (
 
 def _app(tmp_path: Path) -> SetupTuiApp:
     cfg_path = tmp_path / ".herdr-master.toml"
-    save_project_config(HerdrMasterConfig(), cfg_path)
+    cfg = HerdrMasterConfig()
+    # Declare the allowlist explicitly: when TMPDIR sits under $HOME, the ancestor
+    # search would otherwise inherit the developer's ~/.herdr-master.toml.
+    cfg.models.available = AvailableModels()
+    save_project_config(cfg, cfg_path)
     catalog = ModelCatalog(
         herdr_harnesses=[ChoiceOption("pi", "pi")],
         native_harnesses=[ChoiceOption("pi", "pi")],
@@ -74,7 +78,11 @@ def test_aihead_section_exposes_the_delegation_default(tmp_path: Path) -> None:
 def test_coder_toggle_on_from_unset_key_enables_only_one_model(tmp_path: Path) -> None:
     """Toggling one model ON in coders scope when no coder key exists must not enable all models."""
     cfg_path = tmp_path / ".herdr-master.toml"
-    save_project_config(HerdrMasterConfig(), cfg_path)
+    cfg = HerdrMasterConfig()
+    # Explicit allowlist so a developer's ~/.herdr-master.toml is never inherited
+    # when TMPDIR is under $HOME.
+    cfg.models.available = AvailableModels()
+    save_project_config(cfg, cfg_path)
     catalog = ModelCatalog(
         herdr_harnesses=[ChoiceOption("pi", "pi")],
         native_harnesses=[ChoiceOption("pi", "pi")],
