@@ -123,6 +123,16 @@ In automode, resolve routine, reversible in-scope decisions without asking the u
   - **Level 2 -> Level 1**: Level 2 (Ergo Orchestrator, Council Coordinator, Orchestration, or Herdr-Master job worker) sends decisions and untagged completion to the concrete direct-parent pane named in its own first prompt; use the transport-specific terminal route for tagged completion. `HERDR_PARENT_PANE_ID` is bootstrap/corroborating context only and must never replace that pane as the notification target.
   - **When Herdr-Master itself is delegated under AiHead (`HERDR_PARENT_PANE_ID` is set)**: Herdr-Master notifies only its verified direct parent: use the ordinary channel for an escalated decision, and the job terminal transport split above for the final aggregate outcome (include each job’s outcome, verification, artifacts and any actual integration SHA).
   - Receiving this prompt awakens the direct parent coordinator immediately so it can inspect artifacts, brief the user in plain language, and proceed without latency.
+- **Mandatory status & completion reporting directive (embed in EVERY prompt sent to a harness).** No prompt is complete without it: include it in the first task prompt and restate it in every follow-up, at the top of the prompt (before the task body), with the concrete parent pane substituted. Use `herdr agent prompt <PARENT_PANE_ID> "..."` or the host's equivalent (`hc send <PANE> "..."`):
+  ```
+  Reporting Requirement (mandatory for this whole session):
+  - Your direct parent is pane <PARENT_PANE_ID>. Report only to it, never to another pane or the user.
+  - When the parent asks about progress ("status?", "how is it going?", "ti ginetai?"), answer immediately and briefly: what is done, what is running, blockers, ETA. Never ignore a status question and never keep the answer only in your own pane.
+  - Progress: herdr agent prompt <PARENT_PANE_ID> "Job <name> progress: <done> | <running> | <blocked> | ETA <...>"
+  - Completion: herdr agent prompt <PARENT_PANE_ID> "Job <name> completed: commit <SHA> on <branch>, verification <status>, summary <path>"
+  - Blocker: herdr agent prompt <PARENT_PANE_ID> "Job <name> blocked: <reason and available artifact paths>"
+  ```
+  Interactive harnesses (`agy`, `hermes`, `claude`, `opencode`) may silently ignore a directive buried in a long prompt: keep this block at the top, restate it in follow-ups, and confirm it was understood with one status question before relying on it. A missing reply does not prove non-delivery; inspect the pane output (`herdr agent read` / `hc read`) before retrying or escalating.
 - **Forwarding `/ergo` to Child Sessions**:
   Whenever the user includes `/ergo` (or `/ergo --herdr` / `/ergo --models ...`) in a job request, always forward `/ergo` to the child session opened for that job (and instruct the child to use `/ergo` when a complex task warrants its multi-stage planning/review workflow). Resolve the canonical `/ergo` skill path from the catalog via `aihead catalog show --json` (or `get_skill_source('ergo')`), rather than looking in obsolete paths or static locations. Explicitly constrain it to the assigned worktree, branch, and adopted workspace:
   - Planning/approval, specialist `Expert Persona` assignment, and review gates remain in force.
