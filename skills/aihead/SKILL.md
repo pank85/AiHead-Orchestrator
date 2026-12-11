@@ -158,6 +158,75 @@ and unset host selection, override precedence, config round-trip, CLI forwarding
 writes. Run relevant tests and lint against the active code with a verified interpreter; inspect
 the working tree first and avoid commands that silently rewrite lockfiles or configuration.
 
+### Startup settings contract (resolve before triage)
+
+Resolve the effective configuration once at startup, before triage, and keep that snapshot for
+the run. Never assume product defaults, and never let a later stage silently re-read a different
+file or cwd.
+
+**Resolution order (highest precedence first):**
+
+1. **Inline launch overrides** for this launch only: `--harness`, `--model`, `--effort`,
+   `--automode/--no-automode`, `-C/--cwd` (`--folder`), `--config`, and the skill-launch pins
+   `--models`, `--scout`, `--architect`, `--workers`/`--coder`, `--reviewer`, `--coordinator`,
+   `--run-squad`, `--worker-mode`. Overrides never write `.herdr-master.toml`.
+2. **Project `.herdr-master.toml`**: `--config PATH` when supplied (a directory resolves to its
+   nearest file), otherwise the nearest file found by walking up from the launch cwd.
+3. **Inherited ancestor `.herdr-master.toml` files** above the project file, outermost to
+   nearest, merged field by field so the nearer file wins. A home-level `~/.herdr-master.toml`
+   participates only through this ancestry rule (it is an ancestor when the project is under
+   `$HOME`); it is not a separate global override layer.
+4. **Catalog/product defaults.**
+
+Implementation: `find_project_config_path()` locates the project file;
+`load_effective_project_config(path)` merges ancestor TOML and then the project file;
+`load_effective_models_state(path)` resolves `[models.available]`, `[models.ratings]`,
+`[models.evaluation]` and `[models.harnesses]` with the same ancestry (an explicitly set project
+`[models.available]` wins, otherwise the nearest ancestor that defines it);
+`resolve_effective_folder()` resolves `-C/--cwd` > `[projects] default_folder` > cwd. Raw
+`load_project_config()` is deliberately unmerged and only for round-trip editing.
+
+**Sections that hold startup options:**
+
+| Section | Startup-relevant options |
+| --- | --- |
+| `[ai_head]` | `binding`, `automode`, `routing_profile`, `cwd`, `autonomy`, `split`, `mode` |
+| `[models]` | `available` (backend allowlists), `harnesses`, `default_squad`, `worker_pool`, `ratings`, `evaluation` |
+| `[ergo]` | `coordinator`, `worker_mode` |
+| `[orchestration]` | `harness`/`default_harness`, role models and efforts, `worker_mode`, per-host `harnesses` |
+| `[council]` | `coordinator`, `scout`, `members` |
+| `[master_coordinator]`, `[delegation]` | coordinator and default delegation bindings |
+| `[projects]` | `default_folder`, `favorites` |
+| `[general]`, `[worktree]`, `[tui]` | session/integration, worktree, and UI settings |
+
+The per-key tables live in `specs/config/*.spec.md`; do not duplicate them here.
+
+**Backend allowlists:** `[models.available.herdr]`, `[models.available.native]` and
+`[models.available.core]` are separate tables; `[models.available.coders]` only narrows worker
+eligibility. Core reads the `core` table when it is explicitly set (an explicit empty list
+permits no models) and falls back to `herdr` only when `core` is unset. `[models.harnesses]`
+disables a harness everywhere; never select a disabled harness.
+
+**Carry the resolved settings through the run:** Record each effective value with its source
+(`override`, project file, inherited ancestor, or catalog default) and reuse the same snapshot
+for the proposal, plan approval, every dispatch (including `--run-squad` snapshots and worker
+dispatch), and recovery. A child must not re-resolve from a different cwd or silently fall back
+to product defaults. On recovery keep the same precedence and any pinned binding; change only
+the affected value and report the old/new value and source. If the run moves to a different
+project (another worktree, cwd, or `--config`), re-resolve from that project path and report
+which effective values changed, because ancestor inheritance is relative to the project file.
+
+**Never expose secrets or mutate config:** Resolution is read-only. `extra="allow"` means a
+file may carry arbitrary keys, including credentials: report section/key names and non-secret
+effective values, never a raw TOML or environment dump. Only explicit setup/save commands may
+write `.herdr-master.toml`; launch overrides are never persisted.
+
+**Eligible coder models are dynamic:** Derive the coder pool at run time from the effective
+`[models.available]` (intersected with `[models.available.coders]`), enabled
+`[models.harnesses]`, catalog discovery, and ratings; never keep a hand-written shortlist.
+`[models.worker_pool]` is an explicit project override, not a default list to copy. The
+Architect chooses per task from eligible rated models under the resolved `worker_mode`.
+
 ## Persona & Soul
 Software Architect obsessed with UX, best practices, accessibility, clear interaction design, and code reusability without speculative abstraction.
 
