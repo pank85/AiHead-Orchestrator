@@ -14,10 +14,22 @@ from typer.testing import CliRunner
 
 from herdr_master.cli.main import aihead_app
 from herdr_master.core.available_models import AvailableModels
-from herdr_master.core.config import HerdrMasterConfig, save_project_config
+from herdr_master.core.catalog import CatalogError
+from herdr_master.core.config import (
+    HerdrMasterConfig,
+    load_project_config,
+    save_project_config,
+)
 from herdr_master.core.model_ratings import ModelRating
+from herdr_master.pin_authority import PinAuthority
+from herdr_master.pin_authority.errors import AuthorityError
+from herdr_master.pin_authority.ledger import open_ledger
+from herdr_master.pin_authority.peer import PeerPrincipal
+from herdr_master.pipeline.bootstrap import FrozenRunReference
 from herdr_master.pipeline.core_run_state import CoreRunBinding, CoreRunState
 from herdr_master.pipeline.ergo_core_transport import REQUIRED_METHODS
+from herdr_master.pipeline.launcher import enrollment_payload
+from herdr_master.pipeline.squad import canonical_frozen_content, resolve_squad
 from herdr_master.pipeline.worker_dispatch import (
     CoreWorkerApproval,
     CoreWorkerManifest,
@@ -33,6 +45,7 @@ from herdr_master.pipeline.worker_dispatch import (
     create_run_policy,
     dispatch_worker,
     policy_snapshot,
+    preflight_worker_assignment,
     reject_generic_phase_worker,
     resolve_core_executable,
     validate_worker_assignment,
@@ -212,6 +225,52 @@ def _patch_ready(
     return core
 
 
+def _authority_peer(endpoint: str) -> PeerPrincipal:
+    return PeerPrincipal(
+        pid=os.getpid(),
+        uid=os.getuid(),
+        gid=os.getegid(),
+        user="operator",
+        groups=frozenset({"operator"}),
+        endpoint=endpoint,
+    )
+
+
+def _open_authority(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> PinAuthority:
+    """Hermetic in-process authority: real ledger and state machine, no sockets."""
+    state = home / "authority"
+    state.mkdir(parents=True, exist_ok=True)
+    authority = PinAuthority(open_ledger(state / "ledger.sqlite3", create=True))
+
+    def request(endpoint: str, op: str, payload: dict) -> dict:
+        try:
+            return authority.handle(
+                endpoint, _authority_peer(endpoint), {"op": op, "payload": payload}
+            )
+        except AuthorityError as exc:
+            raise CatalogError(
+                f"Pin authority refused {op}: {exc.code}. No fallback."
+            ) from exc
+
+    monkeypatch.setattr("herdr_master.pipeline.launcher.authority_request", request)
+    return authority
+
+
+def _call_authority(
+    authority: PinAuthority, endpoint: str, op: str, payload: dict
+) -> dict:
+    return authority.handle(endpoint, _authority_peer(endpoint), {"op": op, "payload": payload})
+
+
+_ROLE_OVERRIDES = {
+    "scout": "pi:openai/gpt-6-luna:low",
+    "architect": "pi:openai/gpt-6-luna:medium",
+    "reviewer": "pi:openai/gpt-6-luna:low",
+}
+
+
 def _core_case(
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -227,6 +286,8 @@ def _core_case(
     task_id: str = "t1",
     attempt: int = 1,
     workers: str | None = None,
+    effort_pins: dict[str, dict[str, str]] | None = None,
+    enroll_workers: str | None = None,
 ) -> dict[str, object]:
     worktree = home / "repo"
     worktree.mkdir(parents=True)
@@ -244,6 +305,49 @@ def _core_case(
         ratings=ratings,
     )
     pool = workers or f"{kind}:{model}"
+    resolved = resolve_squad(
+        worktree,
+        mode="core",
+        worker_mode=worker_mode,
+        overrides={**_ROLE_OVERRIDES, "workers": pool},
+        implementation=True,
+    )
+    authority = _open_authority(home, monkeypatch)
+    enrollment = enrollment_payload(
+        resolved,
+        repository="AiHead-Orchestrator",
+        worktree=str(worktree.resolve()),
+        backend="core",
+        host="",
+    )
+    # A stored worker-list label is not a list pin here. Keep role pins only.
+    enrollment["model_pins"] = {
+        key: value
+        for key, value in enrollment.get("model_pins", {}).items()
+        if key != "workers"
+    }
+    if kind in {"claude", "opencode"} and effort_pins is None:
+        # D5-A fixture: prompt-only workers need an explicit enrolled effort pin.
+        effort_pins = {"workers": {"source": "project_global", "effort": effort}}
+    if effort_pins:
+        enrollment["effort_records"] = {
+            **enrollment.get("effort_records", {}),
+            **effort_pins,
+        }
+    # The authority only owns fixed-variant rows that carry an effort exemption.
+    enrollment["fixed_variants"] = [
+        row
+        for row in enrollment.get("fixed_variants", [])
+        if row.get("encoded_fixed") or row.get("explicit_effort") is not None
+    ]
+    if enroll_workers is not None:
+        enrolled_kind, enrolled_model = enroll_workers.split(":", 1)
+        enrollment["worker_bindings"] = [
+            {"kind": enrolled_kind, "model": enrolled_model, "enabled": True, "order": 0}
+        ]
+        enrollment["pool_enabled"] = [True]
+    enrolled = _call_authority(authority, "control", "enroll", enrollment)
+    frozen_content = enrollment["frozen_content"]
     policy = create_run_policy(
         run_id=RUN_ID,
         worktree=worktree,
@@ -260,6 +364,7 @@ def _core_case(
         endpoint_dev=DEV,
         endpoint_ino=INO,
         endpoint_generation=RPC_GENERATION,
+        frozen_content=frozen_content,
     )
     policy_path = home / "policy.json"
     policy_path.write_text(json.dumps(policy.model_dump(mode="json")), encoding="utf-8")
@@ -306,6 +411,41 @@ def _core_case(
     approval_path.write_text(json.dumps(approval.model_dump(mode="json")), encoding="utf-8")
     manifest_path = home / "manifest.json"
     manifest_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
+    preview = _call_authority(
+        authority,
+        "control",
+        "approval_preview",
+        {
+            "run_id": enrolled["run_id"],
+            "revision": enrolled["revision"],
+            "manifest_digest": digest,
+            "snapshot_digest": manifest.snapshot_digest,
+            "run_policy_digest": manifest.run_policy_digest,
+            "tasks": [
+                {
+                    "task_id": task.id,
+                    "role": "worker",
+                    "kind": task.kind,
+                    "model": task.model,
+                    "applied_effort": task.effort,
+                }
+            ],
+        },
+    )
+    _call_authority(
+        authority,
+        "control",
+        "approval_commit",
+        {"preview_id": preview["preview_id"], "display_digest": preview["display_digest"]},
+    )
+    reference = FrozenRunReference(
+        run_id=enrolled["run_id"],
+        revision=enrolled["revision"],
+        contract_digest=enrolled["contract_digest"],
+        frozen_content_digest=enrolled["frozen_content_digest"],
+    )
+    reference_path = home / "frozen-reference.json"
+    reference_path.write_text(json.dumps(reference.to_dict()), encoding="utf-8")
     binding = CoreRunBinding(
         RUN_ID,
         core_endpoint_binding(policy.endpoint),
@@ -322,6 +462,8 @@ def _core_case(
         "approval_path": approval_path,
         "policy": policy,
         "task_id": task_id,
+        "reference_path": reference_path,
+        "authority": authority,
     }
 
 
@@ -330,6 +472,7 @@ def _dispatch(case: dict[str, object]) -> dict[str, object]:
         manifest_path=case["manifest_path"],
         task_id=case["task_id"],
         approval_path=case["approval_path"],
+        frozen_reference_path=case.get("reference_path"),
     )
 
 
@@ -337,6 +480,13 @@ def _expect(case: dict[str, object], code: str) -> WorkerDispatchError:
     with pytest.raises(WorkerDispatchError) as caught:
         _dispatch(case)
     assert caught.value.code == code
+    return caught.value
+
+
+def _expect_any(case: dict[str, object], codes: set[str]) -> WorkerDispatchError:
+    with pytest.raises(WorkerDispatchError) as caught:
+        _dispatch(case)
+    assert caught.value.code in codes
     return caught.value
 
 
@@ -380,6 +530,27 @@ def test_exact_core_launch_for_each_harness(
     assert model.split("/")[-1] in " ".join(launched["argv"]) or model in launched["argv"]
     state = CoreRunState.open(case["policy"].run_dir, _binding(case))
     assert len(state.attempts()) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "model"),
+    [
+        ("claude", "haiku"),
+        ("opencode", "opencode/beam-free"),
+    ],
+)
+def test_prompt_only_worker_requires_enrolled_effort(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, kind: str, model: str
+) -> None:
+    case = _core_case(
+        isolated_home / kind,
+        monkeypatch,
+        kind=kind,
+        model=model,
+        effort_pins={},
+    )
+    _patch_ready(monkeypatch, case)
+    _expect(case, "effort_rejected")
 
 
 def _binding(case: dict[str, object]) -> CoreRunBinding:
@@ -488,10 +659,12 @@ def test_prelaunch_transport_rejection_is_not_ambiguous(
     )
     with pytest.raises(WorkerDispatchError) as caught:
         _dispatch(case)
-    assert caught.value.code == "unavailable"
+    assert caught.value.code == "authority_hold"
     attempts = CoreRunState.open(case["policy"].run_dir, _binding(case)).attempts()
     assert len(attempts) == 1
     assert attempts[0].state == "reserved"
+    status = _call_authority(case["authority"], "control", "recovery_status", {})
+    assert [row["state"] for row in status["unresolved_attempts"]] == ["held_ambiguous"]
 
 
 def test_changed_launch_fingerprint_requires_reapproval(
@@ -523,7 +696,9 @@ def test_stale_snapshot_and_digest_mismatch_require_reapproval(
     approval["manifest_digest"] = canonical_digest(manifest)
     approval["snapshot_digest"] = stale
     case["approval_path"].write_text(json.dumps(approval), encoding="utf-8")
-    _expect(case, "approval_mismatch")
+    # The authority committed the original snapshot digest, so its refusal is
+    # surfaced through the wrapped authority lookup, never a launch.
+    _expect(case, "authority_unavailable")
 
 
 def test_policy_change_after_reservation_does_not_launch(
@@ -531,27 +706,68 @@ def test_policy_change_after_reservation_does_not_launch(
 ) -> None:
     case = _core_case(isolated_home, monkeypatch)
     real = policy_snapshot
-    calls = {"n": 0}
 
-    def drift(path: Path):
-        calls["n"] += 1
+    def disabled(path: Path):
         snap = real(path)
-        if calls["n"] >= 2:
-            snap = {**snap, "drift": calls["n"]}
-        return snap
+        return {**snap, "harnesses": {**snap.get("harnesses", {}), "pi": False}}
 
     core = _patch_ready(monkeypatch, case)
-    monkeypatch.setattr("herdr_master.pipeline.worker_dispatch.policy_snapshot", drift)
-    _expect(case, "approval_mismatch")
+    monkeypatch.setattr("herdr_master.pipeline.worker_dispatch.policy_snapshot", disabled)
+    _expect(case, "harness_disabled")
     assert core.runs == []
-    assert len(CoreRunState.open(case["policy"].run_dir, _binding(case)).attempts()) == 1
+    assert CoreRunState.open(case["policy"].run_dir, _binding(case)).attempts() == []
+
+
+def test_frozen_eligibility_replays_without_live_config(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _core_case(isolated_home, monkeypatch)
+    core = _patch_ready(monkeypatch, case)
+    cfg = load_project_config(Path(case["policy"].worktree) / ".herdr-master.toml")
+    cfg.models.available = AvailableModels(core={"pi": ["other-model"]})
+    cfg.models.ratings = {}
+    save_project_config(cfg, Path(case["policy"].worktree) / ".herdr-master.toml")
+    result = _dispatch(case)
+    assert result["state"] == "confirmed"
+    assert len(core.runs) == 1
+
+
+def test_drift_after_reservation_does_not_relaunch(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reserved attempt that drifts is held, never launched or retried.
+
+    Live rating/pool drift is not re-resolved after approval (frozen replay is
+    covered above). The reachable post-reservation drift is the launch
+    executable: it is re-checked after the authority reserved the attempt.
+    """
+    case = _core_case(isolated_home, monkeypatch)
+    core = _patch_ready(monkeypatch, case)
+    real = resolve_core_executable
+    calls = {"n": 0}
+
+    def drift(kind: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise WorkerDispatchError("unverified_executable", "executable drifted")
+        return real(kind)
+
+    monkeypatch.setattr(
+        "herdr_master.pipeline.worker_dispatch.resolve_core_executable", drift
+    )
+    _expect(case, "authority_hold")
+    assert core.runs == []
+    status = _call_authority(case["authority"], "control", "recovery_status", {})
+    assert [row["state"] for row in status["unresolved_attempts"]] == ["held_ambiguous"]
+    _expect(case, "authority_hold")
+    assert core.runs == []
 
 
 @pytest.mark.parametrize(
     ("label", "code"),
     [
         ("unlisted", "not_allowed"),
-        ("pool", "not_in_worker_pool"),
+        ("pool", "authority_mismatch"),
         ("unrated", "unknown_tier"),
         ("tier3", "ineligible_tier"),
     ],
@@ -563,7 +779,14 @@ def test_core_eligibility_rejections(
     if label == "unlisted":
         case = _core_case(root, monkeypatch, allow=["other-model"])
     elif label == "pool":
-        case = _core_case(root, monkeypatch, workers="agy:gemini-3.8-flash")
+        # Frozen pool and enrollment must agree before preflight; a mismatch is
+        # rejected by the authority comparison, not by the preflight pool gate.
+        case = _core_case(
+            root,
+            monkeypatch,
+            workers="agy:gemini-3.8-flash",
+            enroll_workers="pi:openai/gpt-6-luna",
+        )
     elif label == "unrated":
         case = _core_case(root, monkeypatch, tier=None)
     else:
@@ -595,6 +818,17 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
     cfg.models.available = AvailableModels(herdr={"pi": ["openai/gpt-6-luna"]})
     cfg.models.ratings = {"pi": {"openai/gpt-6-luna": _rating(1)}}
     save_project_config(cfg, worktree / ".herdr-master.toml")
+    resolved = resolve_squad(
+        worktree,
+        mode="herdr",
+        worker_mode="balanced",
+        overrides={
+            "scout": "pi:openai/gpt-6-luna:low",
+            "architect": "pi:openai/gpt-6-luna:medium",
+            "reviewer": "pi:openai/gpt-6-luna:low",
+        },
+    )
+    frozen_content = canonical_frozen_content(resolved, agy_mode="subagents")
     policy = create_run_policy(
         run_id="run-1",
         worktree=worktree,
@@ -602,6 +836,7 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
         native_host=None,
         run_squad_path=None,
         workers_override=None,
+        frozen_content=frozen_content,
     )
     assert policy.schema_version == 1
     assert set(policy.model_dump(mode="json")) == {
@@ -614,9 +849,12 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
         "workers_override",
         "override_provenance",
         "worker_pool",
+        "frozen_content",
     }
     policy_path = isolated_home / "policy.json"
-    policy_path.write_text(json.dumps(policy.model_dump(mode="json")), encoding="utf-8")
+    # The v1 assignment path is the legacy policy shape: no bound frozen content.
+    legacy_policy = policy.model_copy(update={"frozen_content": None})
+    policy_path.write_text(json.dumps(legacy_policy.model_dump(mode="json")), encoding="utf-8")
     snapshot = policy_snapshot(worktree)
     manifest = WorkerManifest(
         schema_version=1,
@@ -632,7 +870,7 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
         socket_path=str((isolated_home / "herdr.sock").resolve()),
         snapshot_digest=canonical_digest(snapshot),
         run_policy_path=str(policy_path.resolve()),
-        run_policy_digest=canonical_digest(policy.model_dump(mode="json")),
+        run_policy_digest=canonical_digest(legacy_policy.model_dump(mode="json")),
         tasks=[
             WorkerTask(
                 id="t1",
@@ -674,9 +912,9 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
         manifest_digest=canonical_digest(dumped),
         snapshot_digest=dumped["snapshot_digest"],
     )
-    task = validate_worker_assignment(manifest, approval, "t1", snapshot, policy)
+    task = validate_worker_assignment(manifest, approval, "t1", snapshot, legacy_policy)
     assert task.id == "t1"
-    native_policy = policy.model_copy(update={"mode": "native"})
+    native_policy = legacy_policy.model_copy(update={"mode": "native"})
     native = manifest.model_copy(
         update={
             "mode": "native",
@@ -688,6 +926,19 @@ def test_v1_digest_and_native_rejection_unchanged(isolated_home: Path) -> None:
     )
     with pytest.raises(WorkerDispatchError) as caught:
         validate_worker_assignment(native, native_approval, "t1", snapshot, native_policy)
+    assert caught.value.code == "unverified_context"
+    with pytest.raises(WorkerDispatchError) as caught:
+        preflight_worker_assignment(
+            mode="native",
+            kind="pi",
+            model="openai/gpt-6-luna",
+            effort="low",
+            worker_mode="balanced",
+            difficulty=_difficulty(),
+            snapshot=snapshot,
+            pool=[route for route in policy.worker_pool],
+            native_host=None,
+        )
     assert caught.value.code == "native_unsupported"
 
 
@@ -703,7 +954,7 @@ def test_invalid_approver_and_wrong_binding(
     approval["approver_type"] = "human"
     approval["run_id"] = "cd" * 16
     case["approval_path"].write_text(json.dumps(approval), encoding="utf-8")
-    _expect(case, "approval_unbound")
+    _expect(case, "approval_mismatch")
     outside = isolated_home / "outside.json"
     outside.write_text(case["approval_path"].read_text(encoding="utf-8"), encoding="utf-8")
     case["approval_path"] = outside
@@ -737,7 +988,7 @@ def test_wrong_endpoint_and_worktree_do_not_launch(
     ledger = Path(worktree_case["policy"].run_dir) / "core-run.json"
     ledger.unlink()
     CoreRunState.create(worktree_case["policy"].run_dir, bad)
-    _expect(worktree_case, "run_unbound")
+    _expect(worktree_case, "authority_hold")
     assert core.runs == []
 
 
@@ -765,7 +1016,7 @@ def test_concurrent_same_attempt_launches_once(
     receipts = [item for item in results if isinstance(item, dict)]
     assert len(receipts) == 1
     assert len(errors) == 1
-    assert errors[0].code == "duplicate_attempt"
+    assert errors[0].code == "authority_hold"
     assert len(core.runs) == 1
 
 
@@ -774,12 +1025,11 @@ def test_spawn_pending_is_ambiguous_and_not_relaunched(
 ) -> None:
     case = _core_case(isolated_home, monkeypatch)
     core = _patch_ready(monkeypatch, case, pending=True)
-    result = _dispatch(case)
-    assert result["state"] == "ambiguous"
-    assert result["terminal_id"] == "term-pending"
-    assert "tab_id" not in result
+    _expect(case, "authority_hold")
+    status = _call_authority(case["authority"], "control", "recovery_status", {})
+    assert [row["state"] for row in status["unresolved_attempts"]] == ["held_ambiguous"]
     assert len(core.runs) == 1
-    _expect(case, "duplicate_attempt")
+    _expect(case, "authority_hold")
     assert len(core.runs) == 1
 
 
@@ -824,6 +1074,8 @@ def test_cli_schema_is_versioned_and_dispatch_prints_core_receipt(
             "t1",
             "--approval",
             str(case["approval_path"]),
+            "--frozen-reference",
+            str(case["reference_path"]),
         ],
     )
     assert result.exit_code == 0, result.stdout

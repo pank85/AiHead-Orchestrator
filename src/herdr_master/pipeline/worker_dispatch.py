@@ -1389,7 +1389,11 @@ def preflight_worker_assignment(
         "requested_effort": effort,
         "applied_effort": applied_effort,
         "effective_effort": view.get("effective_effort"),
-        "pool": [{"kind": row.kind, "model": row.model} for row in pool if row.enabled],
+        "pool": (
+            [dict(row) for row in canonical_pool]
+            if canonical_pool is not None
+            else [{"kind": row.kind, "model": row.model} for row in pool if row.enabled]
+        ),
         "pin_source": pin_source if trusted else None,
         "workers_pinned": bool(workers_pinned and trusted),
     }
