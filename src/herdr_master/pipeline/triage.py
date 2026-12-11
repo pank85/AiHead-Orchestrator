@@ -202,6 +202,7 @@ def _selection_row(
         rating=rating,
         tier=effective_worker_tier(rating) if rating is not None else None,
         family=rating.family if rating is not None else None,
+        cost=-float(rating.cost_efficiency) if rating is not None else None,
         speed=rating.speed if rating is not None else None,
     )
 

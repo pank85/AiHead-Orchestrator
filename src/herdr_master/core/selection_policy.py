@@ -19,6 +19,7 @@ from herdr_master.core.catalog import (
     adapter_effort_evidence,
     normalize_effort,
 )
+from herdr_master.core.config import validate_routing_profile
 from herdr_master.core.model_ratings import (
     ModelRating,
     effective_worker_tier,
@@ -1559,6 +1560,48 @@ def _diag(role: str, candidate: SelectionCandidate, code: str, reason: str) -> P
     return PolicyDiagnostic(role, candidate.kind, candidate.model, code, reason)
 
 
+def worker_mode_rank_score(rating: Optional[ModelRating], worker_mode: str = "balanced") -> float:
+    """Compute an intra-tier sorting score for a candidate model under ``worker_mode``.
+
+    ``cost_efficiency`` always weighs in ``frugal`` and ``balanced`` even on
+    ``subscription`` because expensive models consume subscription limits faster.
+    """
+    if rating is None:
+        return -1.0
+    mode = validate_routing_profile(worker_mode)
+    billing_bonus = (
+        3.0
+        if rating.billing_tier == "free"
+        else (1.5 if rating.billing_tier == "subscription" else 0.0)
+    )
+    if mode == "quality":
+        return (
+            0.42 * rating.coding
+            + 0.36 * rating.intelligence
+            + 0.20 * rating.agentic
+            + 0.02 * rating.cost_efficiency
+        )
+    if mode == "fast":
+        return 0.50 * rating.speed + 0.30 * rating.coding + 0.20 * rating.cost_efficiency
+    if mode == "frugal":
+        return (
+            0.65 * rating.cost_efficiency
+            + 0.15 * rating.speed
+            + 0.15 * rating.coding
+            + 0.05 * rating.agentic
+            + billing_bonus
+        )
+    # balanced: best value within tier (capability balanced with cost/quota efficiency)
+    return (
+        0.30 * rating.coding
+        + 0.25 * rating.intelligence
+        + 0.15 * rating.agentic
+        + 0.20 * rating.cost_efficiency
+        + 0.10 * rating.speed
+        + (billing_bonus * 0.5)
+    )
+
+
 def _rank_key(
     candidate: SelectionCandidate,
     role: str,
@@ -1582,10 +1625,14 @@ def _rank_key(
     if role in {"coder", "direct"} and isinstance(candidate.rating, ModelRating):
         evidence = 0 if registry_coder_evidence(candidate.rating) else 1
     capability = 0
+    value = 0.0
     if isinstance(candidate.rating, ModelRating):
         capability = -(
             candidate.rating.intelligence + candidate.rating.coding + candidate.rating.agentic
         )
+        # Same intra-tier value order the worker pool uses, so balanced and frugal
+        # never fall back to alphabetical model ids on a cost tie.
+        value = -worker_mode_rank_score(candidate.rating, profile_key)
     if profile_key == "fast":
         body: tuple[Any, ...] = (speed, tier_value, cost)
     elif profile_key == "frugal":
@@ -1593,13 +1640,13 @@ def _rank_key(
     elif profile_key == "quality":
         body = (-tier_value, capability, cost)
     elif role == "architect":
-        body = (0 if tier_value == 2 else 1, capability, cost)
+        body = (0 if tier_value == 2 else 1, value, cost)
     elif role == "scout":
         body = (tier_value, speed, cost)
     elif role in {"coder", "direct"}:
-        body = (0 if tier_value == 2 else 1, capability, cost)
+        body = (0 if tier_value == 2 else 1, value, cost)
     else:
-        body = (0 if tier_value == 2 else 1, capability, cost)
+        body = (0 if tier_value == 2 else 1, value, cost)
     # Worker-list pins stay visible but do not outrank eligible automatic choices
     # unless every automatic choice failed. Eligibility already bypassed scope.
     pin_last = 1 if candidate.worker_list_pin else 0

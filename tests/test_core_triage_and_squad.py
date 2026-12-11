@@ -146,41 +146,51 @@ def test_routing_plan_accepts_core_target_mode() -> None:
 
 def test_validate_route_core_allows_all_five_workflows() -> None:
     available, ratings = _standard_available_and_ratings()
+    available.native["pi"] = ["openai/gpt-6-luna", "openai/gpt-6.1-terra"]
 
     direct_plan = RoutingPlan(
         workflow="direct",
         target_mode="core",
-        direct_binding="codex:gpt-6.1-codex",
-        direct_reviewer="claude:claude-sonnet-5-5",
+        direct_binding="pi:openai/gpt-6.1-terra:medium",
+        direct_reviewer="pi:openai/gpt-6.1-sol:medium",
     )
-    assert validate_route(direct_plan, available=available, ratings=ratings, backend="core").valid is True
+    assert (
+        validate_route(direct_plan, available=available, ratings=ratings, backend="core").valid
+        is True
+    )
 
     orch_plan = RoutingPlan(
         workflow="orchestration",
         target_mode="native",
-        target_harness="agy",
-        scout="flash_lite",
-        architect="pro",
-        reviewer="flash",
+        target_harness="pi",
+        scout="pi:openai/gpt-6-luna:low",
+        architect="pi:openai/gpt-6.1-terra:medium",
+        reviewer="pi:openai/gpt-6.1-terra:medium",
     )
-    assert validate_route(orch_plan, available=available, ratings=ratings, backend="core").valid is True
+    assert (
+        validate_route(orch_plan, available=available, ratings=ratings, backend="core").valid
+        is True
+    )
 
     ergo_plan = RoutingPlan(
         workflow="ergo",
         target_mode="core",
-        coordinator="agy:gemini-4-hydrogen-low",
-        scout="agy:gemini-4-hydrogen-low",
-        architect="pi:openai/gpt-6.1-sol",
-        reviewer="agy:claude-opus-5-5-high",
+        coordinator="agy:gemini-4-hydrogen-low:low",
+        scout="agy:gemini-4-hydrogen-low:low",
+        architect="pi:openai/gpt-6.1-sol:medium",
+        reviewer="agy:claude-opus-5-5-high:medium",
     )
-    assert validate_route(ergo_plan, available=available, ratings=ratings, backend="core").valid is True
+    assert (
+        validate_route(ergo_plan, available=available, ratings=ratings, backend="core").valid
+        is True
+    )
 
     council_plan = RoutingPlan(
         workflow="council",
         target_mode="core",
-        coordinator="agy:gemini-4-neon-medium",
-        scout="pi:openai/gpt-6-luna",
-        council_members=["pi:openai/gpt-6.1-sol", "claude:claude-sonnet-5-5"],
+        coordinator="agy:gemini-4-neon-medium:medium",
+        scout="pi:openai/gpt-6-luna:low",
+        council_members=["pi:openai/gpt-6.1-sol:medium", "agy:gemini-4-neon-medium:medium"],
     )
     council_res = validate_route(council_plan, available=available, ratings=ratings, backend="core")
     assert council_res.valid is True
@@ -189,9 +199,39 @@ def test_validate_route_core_allows_all_five_workflows() -> None:
     master_plan = RoutingPlan(
         workflow="herdr-master",
         target_mode="core",
-        coordinator="claude:claude-sonnet-5-5",
+        coordinator="pi:openai/gpt-6.1-terra:medium",
     )
-    assert validate_route(master_plan, available=available, ratings=ratings, backend="core").valid is True
+    assert (
+        validate_route(master_plan, available=available, ratings=ratings, backend="core").valid
+        is True
+    )
+
+    # Strict effort certification: prompt-only, flagless, native agy, and omitted effort
+    # fail closed.
+    uncertified = [
+        RoutingPlan(
+            workflow="direct", target_mode="core", direct_binding="claude:claude-sonnet-5-5"
+        ),
+        RoutingPlan(
+            workflow="direct", target_mode="core", direct_binding="codex:gpt-6.1-codex"
+        ),
+        RoutingPlan(
+            workflow="direct", target_mode="core", direct_binding="pi:openai/gpt-6.1-terra"
+        ),
+        RoutingPlan(
+            workflow="orchestration",
+            target_mode="native",
+            target_harness="agy",
+            scout="flash_lite",
+            architect="pro",
+            reviewer="flash",
+        ),
+    ]
+    for plan in uncertified:
+        assert (
+            validate_route(plan, available=available, ratings=ratings, backend="core").valid
+            is False
+        )
 
 
 def test_validate_route_core_rejects_non_native_orchestration_disabled_tier1_and_non_core() -> None:
@@ -275,7 +315,7 @@ def test_validate_route_core_allowlist_precedence_preserves_explicit_empty() -> 
     herdr_only_plan = RoutingPlan(
         workflow="direct",
         target_mode="core",
-        direct_binding="pi:openai/gpt-6.1-sol",
+        direct_binding="pi:openai/gpt-6.1-sol:medium",
     )
     res_rejected = validate_route(herdr_only_plan, available=avail_core, ratings=ratings, backend="core")
     assert res_rejected.valid is False
@@ -284,7 +324,7 @@ def test_validate_route_core_allowlist_precedence_preserves_explicit_empty() -> 
     core_allowed_plan = RoutingPlan(
         workflow="direct",
         target_mode="core",
-        direct_binding="pi:openai/gpt-6.1-terra",
+        direct_binding="pi:openai/gpt-6.1-terra:medium",
     )
     assert validate_route(core_allowed_plan, available=avail_core, ratings=ratings, backend="core").valid is True
 
@@ -402,25 +442,24 @@ def test_core_select_dynamic_roles_preserves_frugal_capability_gate() -> None:
             worker_mode="frugal",
         )
 
-    # 2. Tier 2 model with only "low" supported effort MUST fail in Core frugal mode
-    evidenced_avail = AvailableModels(core={"pi": ["openai/gpt-6-solid"]})
+    # 2. Tier 2 model with only catalog fixed-low effort MUST fail in Core frugal mode
+    evidenced_avail = AvailableModels(core={"agy": ["gemini-3.8-flash-low"]})
     evidenced_ratings = {
-        "pi": {
-            "openai/gpt-6-solid": _rating(
-                intelligence=88, coding=88, agentic=86, cost_efficiency=70, worker_tier=2
+        "agy": {
+            "gemini-3.8-flash-low": _rating(
+                intelligence=88, coding=88, agentic=86, family="google", worker_tier=2
             )
         }
     }
-    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=["low"]):
-        with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
-            select_dynamic_roles(
-                Squad(),
-                _default_sources(),
-                available=evidenced_avail,
-                ratings=evidenced_ratings,
-                mode="core",
-                worker_mode="frugal",
-            )
+    with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
+        select_dynamic_roles(
+            Squad(),
+            _default_sources(),
+            available=evidenced_avail,
+            ratings=evidenced_ratings,
+            mode="core",
+            worker_mode="frugal",
+        )
 
     # 3. Evidenced Tier 2 model with non-low supported effort succeeds, preferring evidence over cost
     mixed_avail = AvailableModels(
@@ -483,13 +522,23 @@ def test_resolve_core_frugal_preserves_explicit_tier_three_architect_pin(
         cfg_path,
         mode="core",
         worker_mode="balanced",
-        overrides={"architect": "claude:claude-opus"},
+        overrides={"architect": "claude:claude-opus:high"},
     )
 
     assert resolved.worker_mode == "balanced"
     assert resolved.sources["architect"] == "override"
     assert resolved.squad.architect.kind == HarnessKind.CLAUDE
     assert resolved.squad.architect.model == "claude-opus"
+    assert resolved.squad.architect.effort == EffortLevel.HIGH
+
+    # Without an explicit effort pin the prompt-only Claude model fails closed.
+    with pytest.raises(CatalogError, match="claude-opus"):
+        resolve_squad(
+            cfg_path,
+            mode="core",
+            worker_mode="balanced",
+            overrides={"architect": "claude:claude-opus"},
+        )
 
 
 def test_resolve_squad_core_validates_all_roles_and_describes_core_agents(
