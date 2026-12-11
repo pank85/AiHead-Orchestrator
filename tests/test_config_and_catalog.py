@@ -8,8 +8,10 @@ import pytest
 
 from herdr_master.core.available_models import (
     AvailableModels,
+    coder_model_ids,
     enabled_model_ids,
     filter_model_ids,
+    materialize_coder_toggle,
     materialize_toggle,
 )
 from herdr_master.core.catalog import CatalogError, get_harness, normalize_role, validate_mode
@@ -142,6 +144,13 @@ def test_available_models_filtering_and_toggle() -> None:
 
     toggled_on = materialize_toggle(toggled_off, "herdr", "pi", "m2", True, discovered)
     assert enabled_model_ids(toggled_on, "herdr", "pi") == ["m3", "m2"]
+
+    coder_on = materialize_coder_toggle(avail, "native", "pi", "m2", True, discovered)
+    assert coder_model_ids(coder_on, "native", "pi") == ["m2"]
+    assert enabled_model_ids(coder_on, "herdr", "pi") == ["m1", "m3"]
+
+    coder_off = materialize_coder_toggle(avail, "native", "pi", "m2", False, discovered)
+    assert coder_model_ids(coder_off, "native", "pi") == ["m1", "m3"]
 
 
 def test_native_pi_accepts_litellm_custom_model() -> None:

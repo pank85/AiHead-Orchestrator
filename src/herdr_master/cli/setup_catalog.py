@@ -62,6 +62,57 @@ _KILO_FALLBACK_MODELS: tuple[str, ...] = (
     "kilo/~deepseek/deepseek-v4-flash-latest",
 )
 
+_HARNESS_KIND_VALUES: frozenset[str] = frozenset(kind.value for kind in HarnessKind)
+_AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("-low", "-medium", "-high", "-max", "-xhigh")
+_NON_PI_BARE_MODELS: frozenset[str] = frozenset(
+    (
+        *_AGY_TIERS,
+        _FLASH_BASE,
+        *_CLAUDE_FALLBACK_MODELS,
+        *_CODEX_FALLBACK_MODELS,
+        *_GEMINI_FALLBACK_MODELS,
+        "general",
+    )
+)
+
+
+def is_compatible_harness_model(
+    kind: Union[HarnessKind, str],
+    model: str,
+    *,
+    mode: str = "herdr",
+) -> bool:
+    """Return False when ``model`` clearly belongs to a different harness or mode."""
+    kind_key = (kind.value if hasattr(kind, "value") else str(kind)).strip().lower()
+    mode_key = str(mode).strip().lower()
+    cleaned = model.strip() if isinstance(model, str) else ""
+    if not kind_key or not cleaned:
+        return False
+    if ":" in cleaned:
+        prefix = cleaned.split(":", 1)[0].strip().lower()
+        if prefix in _HARNESS_KIND_VALUES:
+            return False
+    if kind_key == "agy":
+        if mode_key == "native":
+            return cleaned in _AGY_TIERS
+        return cleaned not in _AGY_TIERS and "/" not in cleaned
+    if cleaned in _AGY_TIERS:
+        return False
+    if kind_key == "kilo":
+        return "/" in cleaned
+    if kind_key == "opencode":
+        return "/" in cleaned or cleaned == "general"
+    if kind_key == "pi":
+        if "/" in cleaned:
+            return True
+        low = cleaned.lower()
+        if low in _NON_PI_BARE_MODELS or low.endswith(_AGY_EFFORT_SUFFIXES):
+            return False
+        return True
+    if kind_key in ("claude", "codex", "gemini"):
+        return "/" not in cleaned
+    return True
+
 
 @dataclass(frozen=True)
 class ChoiceOption:
@@ -355,10 +406,17 @@ def _configured_models(
     herdr: Dict[str, List[ChoiceOption]] = {}
     native: Dict[str, List[ChoiceOption]] = {}
 
-    def add_herdr(kind: str, model: Optional[str]) -> None:
+    def add_herdr(kind: str, model: Optional[str], detail: str = "configured") -> None:
         if model and model.strip():
             m = model.strip()
-            herdr.setdefault(kind, []).append(ChoiceOption(value=m, label=m, detail="configured"))
+            if is_compatible_harness_model(kind, m, mode="herdr"):
+                herdr.setdefault(kind, []).append(ChoiceOption(value=m, label=m, detail=detail))
+
+    def add_native(kind: str, model: Optional[str], detail: str = "configured") -> None:
+        if model and model.strip():
+            m = model.strip()
+            if is_compatible_harness_model(kind, m, mode="native"):
+                native.setdefault(kind, []).append(ChoiceOption(value=m, label=m, detail=detail))
 
     if squad is not None:
         for binding in (squad.scout, squad.architect, squad.reviewer, *squad.worker_pool):
@@ -366,12 +424,12 @@ def _configured_models(
 
     if cfg is not None:
         if cfg.models.available is not None:
-            for mode, target in (("herdr", herdr), ("native", native)):
-                for kind, models in (getattr(cfg.models.available, mode) or {}).items():
-                    for model in models:
-                        target.setdefault(kind, []).append(
-                            ChoiceOption(value=model, label=model, detail="configured allowlist")
-                        )
+            for kind, models in (cfg.models.available.herdr or {}).items():
+                for model in models:
+                    add_herdr(kind, model, detail="configured allowlist")
+            for kind, models in (cfg.models.available.native or {}).items():
+                for model in models:
+                    add_native(kind, model, detail="configured allowlist")
         add_herdr(cfg.ai_head.binding.kind.value, cfg.ai_head.binding.model)
         if cfg.ergo and cfg.ergo.coordinator:
             add_herdr(cfg.ergo.coordinator.kind.value, cfg.ergo.coordinator.model)
@@ -382,16 +440,14 @@ def _configured_models(
 
         orch = cfg.orchestration
         active_kind = orch.harness.value
-        for model in (
-            orch.scout_model,
-            orch.architect_model,
-            orch.reviewer_model,
-            *orch.worker_models,
-        ):
-            if model and model.strip():
-                native.setdefault(active_kind, []).append(
-                    ChoiceOption(value=model.strip(), label=model.strip(), detail="configured")
-                )
+        if active_kind not in orch.harnesses:
+            for model in (
+                orch.scout_model,
+                orch.architect_model,
+                orch.reviewer_model,
+                *orch.worker_models,
+            ):
+                add_native(active_kind, model)
         for h_kind, settings in orch.harnesses.items():
             for model in (
                 settings.scout_model,
@@ -399,10 +455,7 @@ def _configured_models(
                 settings.reviewer_model,
                 *settings.worker_models,
             ):
-                if model and model.strip():
-                    native.setdefault(h_kind, []).append(
-                        ChoiceOption(value=model.strip(), label=model.strip(), detail="configured")
-                    )
+                add_native(h_kind, model)
 
     return herdr, native
 
