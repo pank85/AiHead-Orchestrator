@@ -58,6 +58,46 @@ def _patch_which(monkeypatch: pytest.MonkeyPatch, bin_dir: Path) -> None:
     monkeypatch.setattr(core_delegation.shutil, "which", fake_which)
 
 
+_ENROLLED_REFERENCE: dict[str, Any] = {
+    "run_id": "a" * 64,
+    "revision": 1,
+    "contract_digest": "b" * 64,
+    "frozen_content_digest": "c" * 64,
+}
+
+
+def _enroll_core_authority(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    workers: list[tuple[str, str, bool]],
+    scout: tuple[str, str, str | None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an enrolled reference plus the authority-shaped comparison it queries.
+
+    The reference is an identifier only. Patching the launcher query makes Core run
+    its real enrolled-row authorization instead of a locally resolved squad.
+    """
+    comparison: dict[str, Any] = {
+        "run_id": _ENROLLED_REFERENCE["run_id"],
+        "revision": _ENROLLED_REFERENCE["revision"],
+        "backend": "core",
+        "worker_bindings": [
+            {"kind": kind, "model": model, "enabled": enabled, "order": order}
+            for order, (kind, model, enabled) in enumerate(workers)
+        ],
+        "role_bindings": [],
+    }
+    if scout is not None:
+        kind, model, effort = scout
+        comparison["role_bindings"] = [{"role": "scout", "kind": kind, "model": model}]
+        comparison["effort_provenance"] = {"scout": {"effort": effort}}
+    monkeypatch.setattr(
+        "herdr_master.pipeline.launcher.query_enrolled_contract",
+        lambda reference: {"comparison": comparison},
+    )
+    return dict(_ENROLLED_REFERENCE), comparison
+
+
 @pytest.mark.parametrize("kind,model,effort,expected_status", ALL_HARNESSES)
 def test_ensure_core_aihead_launches_all_8_harnesses_safely(
     monkeypatch: pytest.MonkeyPatch,
@@ -404,21 +444,42 @@ def test_delegate_core_task_requested_model_must_come_from_a_squad_binding(
         '[models.worker_pool.a]\nbinding = "pi:m1"\nenabled = true\n',
         encoding="utf-8",
     )
-    with pytest.raises(core_delegation.CoreDelegationError, match="not authorized"):
+    frozen_run, _ = _enroll_core_authority(monkeypatch, workers=[("pi", "m1", True)])
+    with pytest.raises(core_delegation.CoreDelegationError, match="enrolled binding"):
         asyncio.run(
             core_delegation.delegate_core_task(
-                "Task", cwd=project, harness="pi", model="m2", config_path=cfg_path
+                "Task",
+                cwd=project,
+                harness="pi",
+                model="m2",
+                config_path=cfg_path,
+                frozen_run=frozen_run,
             )
         )
     assert spawned == []
 
     asyncio.run(
         core_delegation.delegate_core_task(
-            "Task", cwd=project, harness="pi", model="m1", config_path=cfg_path
+            "Task",
+            cwd=project,
+            harness="pi",
+            model="m1",
+            config_path=cfg_path,
+            frozen_run=frozen_run,
         )
     )
     assert len(spawned) == 1
     assert spawned[0][spawned[0].index("--model") + 1] == "m1"
+
+    # frozen_run=None: the agent-writable worker pool is never consulted, so the
+    # allowlist alone governs the explicit model (frozen-only Core semantics).
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "Task", cwd=project, harness="pi", model="m2", config_path=cfg_path
+        )
+    )
+    assert len(spawned) == 2
+    assert spawned[1][spawned[1].index("--model") + 1] == "m2"
 
 
 def test_delegate_core_task_explicit_disable_beats_family_authorization(
@@ -449,7 +510,16 @@ def test_delegate_core_task_explicit_disable_beats_family_authorization(
         '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = false\n',
         encoding="utf-8",
     )
-    with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
+    frozen_run, _ = _enroll_core_authority(
+        monkeypatch,
+        workers=[
+            ("agy", "gemini-3.8-flash", True),
+            ("agy", "gemini-3.8-flash-medium", False),
+        ],
+    )
+    # A directly requested disabled variant misses the enabled enrolled set at the
+    # exact-match gate; the enabled sibling never authorizes it.
+    with pytest.raises(core_delegation.CoreDelegationError, match="enrolled binding"):
         asyncio.run(
             core_delegation.delegate_core_task(
                 "Task",
@@ -457,6 +527,7 @@ def test_delegate_core_task_explicit_disable_beats_family_authorization(
                 harness="agy",
                 model="gemini-3.8-flash-medium",
                 config_path=cfg_path,
+                frozen_run=frozen_run,
             )
         )
     assert spawned == []
@@ -488,6 +559,13 @@ def test_delegate_core_task_authorizes_the_effective_effort_variant(
         '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = false\n',
         encoding="utf-8",
     )
+    frozen_run, _ = _enroll_core_authority(
+        monkeypatch,
+        workers=[
+            ("agy", "gemini-3.8-flash", True),
+            ("agy", "gemini-3.8-flash-medium", False),
+        ],
+    )
     with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
         asyncio.run(
             core_delegation.delegate_core_task(
@@ -497,6 +575,7 @@ def test_delegate_core_task_authorizes_the_effective_effort_variant(
                 model="gemini-3.8-flash",
                 effort="medium",
                 config_path=disabled_cfg,
+                frozen_run=frozen_run,
             )
         )
     assert spawned == []
@@ -507,6 +586,13 @@ def test_delegate_core_task_authorizes_the_effective_effort_variant(
         '[models.worker_pool.b]\nbinding = "agy:gemini-3.8-flash-medium"\nenabled = true\n',
         encoding="utf-8",
     )
+    frozen_run, _ = _enroll_core_authority(
+        monkeypatch,
+        workers=[
+            ("agy", "gemini-3.8-flash", True),
+            ("agy", "gemini-3.8-flash-medium", True),
+        ],
+    )
     asyncio.run(
         core_delegation.delegate_core_task(
             "Task",
@@ -515,6 +601,7 @@ def test_delegate_core_task_authorizes_the_effective_effort_variant(
             model="gemini-3.8-flash-medium",
             effort="medium",
             config_path=enabled_cfg,
+            frozen_run=frozen_run,
         )
     )
     assert len(spawned) == 1
@@ -584,7 +671,12 @@ def test_delegate_core_task_flash_family_alias_is_agy_only(
         '[models.worker_pool.a]\nbinding = "pi:gemini-3.8-flash"\nenabled = true\n',
         encoding="utf-8",
     )
-    with pytest.raises(core_delegation.CoreDelegationError, match="not authorized"):
+    frozen_run, _ = _enroll_core_authority(
+        monkeypatch, workers=[("pi", "gemini-3.8-flash", True)]
+    )
+    # Only agy expands the Flash base into effort variants; the pi binding must not
+    # authorize the variant identity even though it shares the Flash slug.
+    with pytest.raises(core_delegation.CoreDelegationError, match="enrolled binding"):
         asyncio.run(
             core_delegation.delegate_core_task(
                 "Task",
@@ -592,6 +684,7 @@ def test_delegate_core_task_flash_family_alias_is_agy_only(
                 harness="pi",
                 model="gemini-3.8-flash-medium",
                 config_path=cfg_path,
+                frozen_run=frozen_run,
             )
         )
     assert spawned == []
@@ -671,10 +764,31 @@ def test_delegate_core_task_fails_closed_on_unpermitted_or_disabled_bindings(
         '[models.worker_pool.b]\nbinding = "pi:m2"\nenabled = true\n',
         encoding="utf-8",
     )
-    with pytest.raises(core_delegation.CoreDelegationError, match="No permitted enabled pi"):
+    frozen_run, _ = _enroll_core_authority(
+        monkeypatch, workers=[("pi", "m1", False), ("pi", "m2", True)]
+    )
+    with pytest.raises(
+        core_delegation.CoreDelegationError, match="No explicit model or enrolled pi worker binding"
+    ):
         asyncio.run(
             core_delegation.delegate_core_task(
-                "Task", cwd=project, harness="pi", config_path=disabled_cfg
+                "Task",
+                cwd=project,
+                harness="pi",
+                config_path=disabled_cfg,
+                frozen_run=frozen_run,
+            )
+        )
+    # Naming the disabled model does not invent an enabled binding for it.
+    with pytest.raises(core_delegation.CoreDelegationError, match="enrolled binding"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="pi",
+                model="m1",
+                config_path=disabled_cfg,
+                frozen_run=frozen_run,
             )
         )
 
@@ -685,29 +799,50 @@ def test_delegate_core_task_fails_closed_on_unpermitted_or_disabled_bindings(
         '[models.worker_pool.a]\nbinding = "pi:m2"\nenabled = true\n',
         encoding="utf-8",
     )
-    with pytest.raises(core_delegation.CoreDelegationError, match="No permitted enabled pi"):
+    frozen_run, _ = _enroll_core_authority(monkeypatch, workers=[("pi", "m2", True)])
+    with pytest.raises(
+        core_delegation.CoreDelegationError, match="No explicit model or enrolled pi worker binding"
+    ):
         asyncio.run(
             core_delegation.delegate_core_task(
-                "Task", cwd=project, harness="pi", config_path=mismatch_cfg
+                "Task",
+                cwd=project,
+                harness="pi",
+                config_path=mismatch_cfg,
+                frozen_run=frozen_run,
+            )
+        )
+    with pytest.raises(core_delegation.CoreDelegationError, match="enrolled binding"):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task",
+                cwd=project,
+                harness="pi",
+                model="m1",
+                config_path=mismatch_cfg,
+                frozen_run=frozen_run,
             )
         )
 
     assert spawned == []
 
-    # The allowlist fallback still applies when the squad has no binding for the harness.
+    # frozen_run=None: Core never invents a model from the allowlist when no
+    # enrolled binding exists, even if the project squad binds another harness.
     no_binding_cfg = project / "no-binding.toml"
     no_binding_cfg.write_text(
         '[models.available.core]\npi = ["m9"]\n\n'
         '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\n',
         encoding="utf-8",
     )
-    asyncio.run(
-        core_delegation.delegate_core_task(
-            "Task", cwd=project, harness="pi", config_path=no_binding_cfg
+    with pytest.raises(
+        core_delegation.CoreDelegationError, match="No explicit model or enrolled pi worker binding"
+    ):
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="pi", config_path=no_binding_cfg
+            )
         )
-    )
-    assert len(spawned) == 1
-    assert spawned[0][spawned[0].index("--model") + 1] == "m9"
+    assert spawned == []
 
 
 def test_delegate_and_send_never_retry_ambiguous_outcomes(
@@ -730,7 +865,11 @@ def test_delegate_and_send_never_retry_ambiguous_outcomes(
 
     monkeypatch.setattr(core_client, "terminal_run", ambiguous_run)
     with pytest.raises(core_delegation.CoreDelegationError, match="pending"):
-        asyncio.run(core_delegation.delegate_core_task("Task", cwd=project, harness="pi"))
+        asyncio.run(
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="pi", model="openai/gpt-6-luna"
+            )
+        )
     assert run_calls == 1
 
     send_calls = 0
@@ -766,7 +905,7 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
 
     monkeypatch.setattr(core_client, "terminal_run", fake_run)
 
-    def launch(config_path: Path) -> None:
+    def launch(config_path: Path, frozen_run: dict[str, Any]) -> None:
         asyncio.run(
             core_delegation.launch_core_workflow(
                 "ergo",
@@ -776,8 +915,15 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
                 harness="agy",
                 model="gemini-3.8-flash",
                 effort="high",
+                frozen_run=frozen_run,
             )
         )
+
+    frozen_run, comparison = _enroll_core_authority(
+        monkeypatch,
+        workers=[("agy", "gemini-3.8-flash", True)],
+        scout=("agy", "gemini-3.8-flash", "high"),
+    )
 
     # A base-slug allowlist entry does not authorize the variant that effort selects.
     base_cfg = project / "base-allow.toml"
@@ -785,7 +931,7 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
         '[models.available.core]\nagy = ["gemini-3.8-flash"]\n', encoding="utf-8"
     )
     with pytest.raises(core_delegation.CoreDelegationError, match="not permitted"):
-        launch(base_cfg)
+        launch(base_cfg, frozen_run)
     assert spawned == []
 
     # The exact effective slug in the allowlist does authorize the launch.
@@ -793,11 +939,14 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
     exact_cfg.write_text(
         '[models.available.core]\nagy = ["gemini-3.8-flash-high"]\n', encoding="utf-8"
     )
-    launch(exact_cfg)
+    launch(exact_cfg, frozen_run)
     assert len(spawned) == 1
     assert spawned[0][spawned[0].index("--model") + 1] == "gemini-3.8-flash-high"
 
-    # A variant the resolved squad explicitly disables is never launched.
+    # A variant the enrolled comparison explicitly disables is never launched.
+    comparison["worker_bindings"].append(
+        {"kind": "agy", "model": "gemini-3.8-flash-high", "enabled": False, "order": 1}
+    )
     disabled_cfg = project / "squad-disabled.toml"
     disabled_cfg.write_text(
         '[models.worker_pool.a]\nbinding = "agy:gemini-3.8-flash"\nenabled = true\n\n'
@@ -805,7 +954,7 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
         encoding="utf-8",
     )
     with pytest.raises(core_delegation.CoreDelegationError, match="disabled"):
-        launch(disabled_cfg)
+        launch(disabled_cfg, frozen_run)
     assert len(spawned) == 1
 
 
@@ -940,18 +1089,60 @@ def test_cli_core_capabilities_and_workflow_routes(
     monkeypatch.setattr(core_delegation, "launch_core_workflow", fake_launch_workflow)
 
     for args, expected_skill in (
-        (["--backend", "core", "--ergo", "Ship API", "--no-attach", "--cwd", str(tmp_path)], "ergo"),
-        (["--backend", "core", "--council", "Design DB", "--no-attach", "--cwd", str(tmp_path)], "council"),
-        (["--backend", "core", "--orchestration", "Refactor auth", "--no-attach", "--cwd", str(tmp_path)], "orchestration"),
-        (["--backend", "core", "--herdr-master", "--no-attach", "--cwd", str(tmp_path)], "herdr-master"),
-        (["--backend", "core", "ergo", "Ship API", "--no-attach"], "ergo"),
+        (
+            ["--backend", "core", "--ergo", "Ship API", "--no-attach", "--cwd", str(tmp_path)],
+            "ergo",
+        ),
+        (
+            ["--backend", "core", "--council", "Design DB", "--no-attach", "--cwd", str(tmp_path)],
+            "council",
+        ),
+        (
+            [
+                "--backend", "core", "--orchestration", "Refactor auth",
+                "--no-attach", "--cwd", str(tmp_path),
+            ],
+            "orchestration",
+        ),
+        (
+            ["--backend", "core", "--herdr-master", "--no-attach", "--cwd", str(tmp_path)],
+            "herdr-master",
+        ),
+        (
+            [
+                "--backend", "core", "ergo", "Ship API",
+                "--coordinator", "pi:openai/gpt-6-luna", "--no-attach",
+            ],
+            "ergo",
+        ),
         (["--backend", "core", "council", "Design DB", "--no-attach"], "council"),
-        (["--backend", "core", "orchestration", "Refactor auth", "--no-attach"], "orchestration"),
+        (
+            [
+                "--backend", "core", "orchestration", "Refactor auth",
+                "--harness", "pi", "--model", "openai/gpt-6-luna", "--no-attach",
+            ],
+            "orchestration",
+        ),
         (["--backend", "core", "master", "start", "--no-attach"], "herdr-master"),
     ):
         res = runner.invoke(aihead_app, args)
         assert res.exit_code == 0, f"{args} failed: {res.output}"
         assert f"Started Core {expected_skill} terminal: core:{expected_skill}-99" in res.stdout
+
+    # Core ergo and orchestration never resolve a squad for the caller.
+    for args, message in (
+        (
+            ["--backend", "core", "ergo", "Ship API", "--no-attach"],
+            "Core ergo does not resolve a squad",
+        ),
+        (
+            ["--backend", "core", "orchestration", "Refactor auth", "--no-attach"],
+            "Core orchestration does not resolve a squad",
+        ),
+    ):
+        res = runner.invoke(aihead_app, args)
+        assert res.exit_code == 1, f"{args} should fail closed: {res.output}"
+        assert message in res.output
 
     assert [item[0] for item in dispatched] == [
         "ergo",
@@ -975,36 +1166,37 @@ def test_cli_core_rejects_overrides_it_cannot_honor(
     async def fake_launch_workflow(
         skill: str, intent: str, *, harness: str | None = None, **kwargs: Any
     ) -> core_delegation.CoreDelegationResult:
-        launched.append((skill, kwargs))
+        launched.append((skill, {"harness": harness, **kwargs}))
         return core_delegation.CoreDelegationResult(address=f"core:{skill}-99", state="live")
 
     monkeypatch.setattr(core_delegation, "launch_core_workflow", fake_launch_workflow)
 
-    for args, rejected in (
-        (["orchestration", "Refactor", "--workers", "agy:x"], "--workers"),
-        (["orchestration", "Refactor", "--coder", "agy:x"], "--coder"),
-        (["council", "Design DB", "--roster", "member-1,member-2"], "--roster"),
-        (["council", "Design DB", "--label", "custom"], "--label"),
+    for args in (
+        ["orchestration", "Refactor", "--workers", "agy:x"],
+        ["orchestration", "Refactor", "--coder", "agy:x"],
+        ["council", "Design DB", "--roster", "member-1,member-2"],
+        ["council", "Design DB", "--label", "custom"],
     ):
         res = runner.invoke(aihead_app, ["--backend", "core", *args, "--no-attach"])
         assert res.exit_code != 0, f"{args} should abort: {res.output}"
-        assert rejected in res.output
+        assert "does not accept squad overrides" in res.output or "does not support" in res.output
 
     assert launched == []
 
-    for args, expected_override, expected_mode in (
-        (["ergo", "Ship API", "--models", "architect:claude:opus"], {"architect": "claude:opus"}, None),
-        (["ergo", "Ship API", "--architect", "claude:opus"], {"architect": "claude:opus"}, None),
-        (["ergo", "Ship API", "--scout", "agy:x"], {"scout": "agy:x"}, None),
-        (["ergo", "Ship API", "--architect", "claude:opus", "--worker-mode", "balanced"], {"architect": "claude:opus"}, "balanced"),
+    # Core ergo rejects every squad override instead of silently discarding it.
+    for args in (
+        ["ergo", "Ship API", "--models", "architect:claude:opus"],
+        ["ergo", "Ship API", "--architect", "claude:opus"],
+        ["ergo", "Ship API", "--scout", "agy:x"],
+        ["ergo", "Ship API", "--architect", "claude:opus", "--worker-mode", "balanced"],
     ):
         res = runner.invoke(aihead_app, ["--backend", "core", *args, "--no-attach"])
-        assert res.exit_code == 0, res.output
-        _, kwargs = launched[-1]
-        assert kwargs["overrides"] == expected_override
-        assert kwargs["worker_mode"] == expected_mode
+        assert res.exit_code != 0, f"{args} should abort: {res.output}"
+        assert "Core ergo does not accept squad overrides" in res.output
 
-    # Root-level launch options are separate; coordinator selector is accepted only here.
+    assert launched == []
+
+    # Root-level launch options are separate; the coordinator selector is accepted here.
     res = runner.invoke(
         aihead_app,
         [
@@ -1014,8 +1206,11 @@ def test_cli_core_rejects_overrides_it_cannot_honor(
     )
     assert res.exit_code == 0, res.output
     assert launched[-1][0] == "ergo"
-    assert launched[-1][1]["overrides"] == {}
-    assert launched[-1][1]["worker_mode"] is None
+    assert launched[-1][1]["harness"] == "agy"
+    assert launched[-1][1]["model"] == "gemini-3.8-flash-medium"
+    assert launched[-1][1]["effort"] == "high"
+    assert "overrides" not in launched[-1][1]
+    assert "worker_mode" not in launched[-1][1]
 
 
 def test_cli_core_backend_inherited_by_triage_and_validate_route(
