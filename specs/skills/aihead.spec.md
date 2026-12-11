@@ -84,7 +84,7 @@ Before any implementation is dispatched, the plan is verified against the
 existing architecture and approved by AiHead (or the user when gated). Plans
 are presented in plain language.
 
-evidence: "Plan Approval & Architectural Alignment Gate"
+evidence: "Automode Delivery Contract & Architectural Alignment Gate"
 
 ### AIHEAD-9 Launch verification
 
@@ -138,6 +138,27 @@ The composition proposal is announced before dispatch; it does not replace
 the launchers' or `validate-route`'s enforcement.
 
 evidence: "The proposal is advisory, not a gate."
+
+### AIHEAD-16 End-to-end automode delivery
+
+For implementation requests, AiHead owns routing, delegated planning and
+execution, supervision and recovery, independent verification, and verified
+landing. Before implementation, a delegate persists `spec.md` with scope,
+acceptance checks and decisions. Routine plans are approved by AiHead and
+shown without stealing focus. Escalate only consequential decisions, required
+permissions and blockers that need human action; preserve explicit human
+approval gates and user pins. A plan-only request does not authorize edits.
+
+On recoverable failure, the direct parent validates a permitted replacement,
+resumes only unfinished work and verifies the replacement without duplicating
+workers. After independent checks, a delegate lands one squash commit on
+`develop` (or the explicit target). AiHead checks the actual target before
+reporting success; failed gates preserve the work. The final update links the
+spec and a concise `handoff.md` in durable storage outside cleanup scope and
+reports actual verification and the landed commit or blocker.
+
+evidence: "Automode Delivery Contract & Architectural Alignment Gate"
+evidence: "Confirm landing before cleanup"
 
 ## Non-goals
 
