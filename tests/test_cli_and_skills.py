@@ -382,7 +382,7 @@ def test_catalog_proposal_cli_payload_and_exit_codes(
 
     # An override without a reason is invalid: exit 1 and the error names the field.
     doc = _proposal_doc()
-    doc["plan"]["architect"] = "agy:gemini-3.8-flash-high"
+    doc["plan"]["architect"] = "pi:openai/gpt-6.1-terra:medium"
     res = _invoke_proposal(doc)
     assert res.exit_code == 1, res.output
     payload = json.loads(res.stdout)
@@ -398,6 +398,14 @@ def test_catalog_proposal_cli_payload_and_exit_codes(
     assert payload["gating"]["valid"] is True
     arch = next(dev for dev in payload["deviations"] if dev["field"] == "architect")
     assert arch["reason"] == "cheap well-scoped refactor, Tier 2 meets the floor"
+
+    # A reason never unlocks an effort above the balanced ceiling.
+    doc["plan"]["architect"] = "pi:openai/gpt-6.1-sol:max"
+    res = _invoke_proposal(doc)
+    assert res.exit_code == 1, res.output
+    payload = json.loads(res.stdout)
+    assert payload["gating"]["valid"] is False
+    assert any("architect" in err for err in payload["gating"]["errors"])
 
     # Human-readable mode summarizes without JSON.
     res = CliRunner().invoke(

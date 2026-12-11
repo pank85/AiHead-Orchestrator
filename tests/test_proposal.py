@@ -74,12 +74,16 @@ def _configured_host(project_dir: Path) -> Path:
         project_dir,
         available={
             "herdr": {
-                "pi": ["xai/grok-4.7", "openai-codex/gpt-6.1-sol"],
+                "pi": ["xai/grok-4.7", "openai-codex/gpt-6.1-sol", "openai/gpt-6.1-nebula"],
                 "agy": ["gemini-3.8-flash-medium"],
             }
         },
         ratings={
-            "pi": {"openai-codex/gpt-6.1-sol": _rating(3), "xai/grok-4.7": _rating(2)},
+            "pi": {
+                "openai-codex/gpt-6.1-sol": _rating(3),
+                "xai/grok-4.7": _rating(2),
+                "openai/gpt-6.1-nebula": _rating(3),
+            },
             "agy": {"gemini-3.8-flash-medium": _rating(1)},
         },
         worker_mode="fast",
@@ -111,19 +115,19 @@ def test_deviation_requires_reason(isolated_home: Path) -> None:
     cfg = _project_config(
         isolated_home / "proj",
         roles={
-            "scout": "claude:claude-sonnet-4-6",
-            "architect": "claude:claude-opus-4-6",
-            "reviewer": "claude:claude-opus-4-6",
+            "scout": "pi:openai/gpt-6-luna:low",
+            "architect": "pi:openai/gpt-6.1-terra:medium",
+            "reviewer": "pi:openai/gpt-6.1-sol:medium",
         },
-        workers={"worker-1": "claude:claude-sonnet-4-6"},
+        workers={"worker-1": "pi:openai/gpt-6-luna:low"},
     )
     plan = RoutingPlan(
         workflow="orchestration",
         target_mode="native",
-        target_harness="claude",
-        scout="claude-sonnet-4-6",
-        architect="claude-opus-4-5",  # differs from the project pin
-        reviewer="claude-opus-4-6",
+        target_harness="pi",
+        scout="pi:openai/gpt-6-luna:low",
+        architect="pi:openai/gpt-6.1-sol:medium",  # differs from the project pin
+        reviewer="pi:openai/gpt-6.1-sol:medium",
     )
 
     bare = build_proposal(ProposalRequest(plan=plan), project_path=cfg)
@@ -142,7 +146,7 @@ def test_deviation_requires_reason(isolated_home: Path) -> None:
     assert by_field["workflow"]["default"] == "ergo"
     assert by_field["architect"]["reason"] == supplied["architect"]
     assert by_field["architect"]["source"] == "override"
-    assert by_field["architect"]["chosen"] == "claude:claude-opus-4-5"
+    assert by_field["architect"]["chosen"] == "pi:openai/gpt-6.1-sol:medium"
     # Roles the plan merely echoed stay attributed to the project layer, not the caller.
     assert by_field["scout"]["source"] == "project"
     assert by_field["scout"]["reason"]
@@ -152,9 +156,9 @@ def test_council_is_planning_only(isolated_home: Path) -> None:
     plan = RoutingPlan(
         workflow="council",
         target_mode="herdr",
-        coordinator="agy:gemini-4-neon-medium",
-        scout="pi:openai/gpt-6-luna",
-        council_members=["pi:openai/gpt-6.1-sol", "agy:gemini-4-neon-medium"],
+        coordinator="agy:gemini-4-neon-medium:medium",
+        scout="pi:openai/gpt-6-luna:low",
+        council_members=["pi:openai/gpt-6.1-sol:medium", "agy:gemini-4-neon-medium:medium"],
     )
     reasons = {"workflow": "only a plan is needed here"}
 
@@ -183,7 +187,7 @@ def test_direct_route_for_trivial_work(isolated_home: Path) -> None:
         "pi": {"openai/gpt-6-luna": _rating(1)},
     }
     plan = RoutingPlan(
-        workflow="direct", target_mode="herdr", direct_binding="agy:gemini-4-neon-medium"
+        workflow="direct", target_mode="herdr", direct_binding="agy:gemini-4-neon-medium:medium"
     )
     out = build_proposal(
         ProposalRequest(plan=plan, trivial=True, reasons={"workflow": "one mechanical file edit"}),
@@ -201,23 +205,35 @@ def test_direct_route_for_trivial_work(isolated_home: Path) -> None:
     assert not_trivial["gating"]["valid"] is False
     assert any(err.startswith("trivial:") for err in not_trivial["gating"]["errors"])
 
-    # The no-Architect route still owes the frugal/quality Tier 2 floor.
-    weak = plan.model_copy(
-        update={"direct_binding": "pi:openai/gpt-6-luna", "worker_mode": "frugal"}
-    )
+    # The no-Architect route still owes the frugal Tier 2 floor. The inherited
+    # profile, not the generated plan.worker_mode, is the authority.
+    frugal = _project_config(isolated_home / "frugal", worker_mode="frugal")
+    weak = plan.model_copy(update={"direct_binding": "pi:openai/gpt-6-luna:medium"})
     floor = build_proposal(
         ProposalRequest(
             plan=weak,
             trivial=True,
-            reasons={"workflow": "one mechanical file edit", "worker_mode": "cheapest"},
+            reasons={"workflow": "one mechanical file edit"},
         ),
         ratings=ratings,
+        project_path=frugal,
     )
     assert floor["gating"]["valid"] is False
     assert any(
         err.startswith("direct_binding:") and "Tier 1" in err for err in floor["gating"]["errors"]
     )
-    assert _fields(floor)["worker_mode"]["reason"] == "cheapest"
+
+    # A generated worker mode is still a reported deviation with its own reason.
+    deviating = plan.model_copy(update={"worker_mode": "frugal"})
+    dev = build_proposal(
+        ProposalRequest(
+            plan=deviating,
+            trivial=True,
+            reasons={"workflow": "one mechanical file edit", "worker_mode": "cheapest"},
+        ),
+        ratings=ratings,
+    )
+    assert _fields(dev)["worker_mode"]["reason"] == "cheapest"
 
 
 def test_override_is_gated(isolated_home: Path) -> None:
@@ -248,9 +264,11 @@ def test_override_is_gated(isolated_home: Path) -> None:
 
 
 def test_project_pin_is_reported_not_replaced(isolated_home: Path) -> None:
-    cfg = _project_config(isolated_home / "proj", roles={"architect": "agy:gemini-4-neon-medium"})
+    cfg = _project_config(
+        isolated_home / "proj", roles={"architect": "agy:gemini-4-neon-medium:medium"}
+    )
     # The plan echoes the pin, so nothing here is a caller override.
-    plan = _ergo_plan(architect="agy:gemini-4-neon-medium")
+    plan = _ergo_plan(architect="agy:gemini-4-neon-medium:medium")
     out = build_proposal(ProposalRequest(plan=plan), project_path=cfg)
 
     assert out["gating"]["valid"] is True, out["gating"]["errors"]
@@ -267,12 +285,18 @@ def test_project_pin_is_reported_not_replaced(isolated_home: Path) -> None:
 
 
 def test_configured_host_reports_ordinary_work_as_defaults(isolated_home: Path) -> None:
-    """A plan echoing the product defaults is not a caller override on a configured host."""
+    """A plan echoing the host's resolved defaults is not a caller override."""
     cfg = _configured_host(isolated_home / "proj")
     base = resolve_squad(cfg, mode="herdr")
     assert base.squad.architect.model != Squad().architect.model  # dynamic adaptation ran
 
-    out = build_proposal(ProposalRequest(plan=_ergo_plan()), project_path=cfg)
+    plan = _ergo_plan(
+        worker_mode="fast",
+        scout=base.squad.scout.to_slug(),
+        architect=base.squad.architect.to_slug(),
+        reviewer=base.squad.reviewer.to_slug(),
+    )
+    out = build_proposal(ProposalRequest(plan=plan), project_path=cfg)
 
     assert out["gating"]["valid"] is True, out["gating"]["errors"]
     assert out["gating"]["errors"] == []
@@ -281,22 +305,31 @@ def test_configured_host_reports_ordinary_work_as_defaults(isolated_home: Path) 
     assert out["workers"]["mode"] == "fast"
     assert _fields(out) == {}
 
+    # Echoing the raw product defaults is not silently adapted: the fast ceiling rejects it.
+    raw = build_proposal(ProposalRequest(plan=_ergo_plan(worker_mode="fast")), project_path=cfg)
+    assert raw["gating"]["valid"] is False
+    assert any(err.startswith(("scout:", "reviewer:")) for err in raw["gating"]["errors"])
+
 
 def test_override_default_is_the_base_resolution(isolated_home: Path) -> None:
     """A real deviation reports the binding that would actually run as its default."""
     cfg = _configured_host(isolated_home / "proj")
     base = resolve_squad(cfg, mode="herdr")
-    chosen = f"pi:{base.squad.architect.model}:max"
+    chosen = "pi:openai/gpt-6.1-nebula:medium"
     assert chosen != base.squad.architect.to_slug()
-
-    bare = build_proposal(
-        ProposalRequest(plan=_ergo_plan(architect=chosen)), project_path=cfg
+    echo = dict(
+        worker_mode="fast",
+        scout=base.squad.scout.to_slug(),
+        architect=chosen,
+        reviewer=base.squad.reviewer.to_slug(),
     )
+
+    bare = build_proposal(ProposalRequest(plan=_ergo_plan(**echo)), project_path=cfg)
     assert bare["gating"]["valid"] is False
     assert any(err.startswith("architect:") for err in bare["gating"]["errors"])
 
     out = build_proposal(
-        ProposalRequest(plan=_ergo_plan(architect=chosen), reasons={"architect": "deep plan"}),
+        ProposalRequest(plan=_ergo_plan(**echo), reasons={"architect": "deep plan"}),
         project_path=cfg,
     )
     assert out["gating"]["valid"] is True, out["gating"]["errors"]
@@ -305,25 +338,45 @@ def test_override_default_is_the_base_resolution(isolated_home: Path) -> None:
     assert row["default"] == base.squad.architect.to_slug()
     assert row["chosen"] == chosen
 
+    # A reason never unlocks an effort above the inherited ceiling.
+    above = f"pi:{base.squad.architect.model}:max"
+    over = build_proposal(
+        ProposalRequest(
+            plan=_ergo_plan(**{**echo, "architect": above}),
+            reasons={"architect": "deep plan"},
+        ),
+        project_path=cfg,
+    )
+    assert over["gating"]["valid"] is False
+    assert any(err.startswith("architect:") for err in over["gating"]["errors"])
+
 
 def test_plan_worker_mode_resolves_under_that_mode(isolated_home: Path) -> None:
     """A plan-supplied worker mode is applied to resolution, not silently dropped."""
     cfg = _configured_host(isolated_home / "proj")
-    plan = _ergo_plan(worker_mode="quality")
+    base = resolve_squad(cfg, mode="herdr")
+    plan = _ergo_plan(
+        worker_mode="quality",
+        scout=base.squad.scout.to_slug(),
+        architect=base.squad.architect.to_slug(),
+        reviewer=base.squad.reviewer.to_slug(),
+    )
 
     bare = build_proposal(ProposalRequest(plan=plan), project_path=cfg)
-    assert bare["workers"]["mode"] == "quality"
+    # A generated worker mode is a deviation, never a ceiling escalation.
+    assert bare["workers"]["mode"] == "fast"
     assert bare["gating"]["valid"] is False
     assert any(err.startswith("worker_mode:") for err in bare["gating"]["errors"])
     assert _fields(bare)["worker_mode"]["default"] == "fast"
+    assert _fields(bare)["worker_mode"]["chosen"] == "quality"
 
     out = build_proposal(
         ProposalRequest(plan=plan, reasons={"worker_mode": "hard change, best coders"}),
         project_path=cfg,
     )
     assert out["gating"]["valid"] is True, out["gating"]["errors"]
-    assert out["workers"]["mode"] == "quality"
-    assert out["workers"]["source"] == "available_rated"
+    assert out["workers"]["mode"] == "fast"
+    assert out["workers"]["source"] == "product_default"
 
 
 def test_orchestration_requires_native_target_mode(isolated_home: Path) -> None:
@@ -348,9 +401,9 @@ def test_disabled_harness_blocks_a_non_squad_workflow(isolated_home: Path) -> No
     plan = RoutingPlan(
         workflow="council",
         target_mode="herdr",
-        coordinator="agy:gemini-4-neon-medium",
-        scout="pi:openai/gpt-6-luna",
-        council_members=["pi:openai/gpt-6.1-sol", "agy:gemini-4-neon-medium"],
+        coordinator="agy:gemini-4-neon-medium:medium",
+        scout="pi:openai/gpt-6-luna:low",
+        council_members=["pi:openai/gpt-6.1-sol:medium", "agy:gemini-4-neon-medium:medium"],
     )
     request = ProposalRequest(
         plan=plan, planning_only=True, reasons={"workflow": "only a plan is needed"}
@@ -390,8 +443,8 @@ def test_direct_route_reports_the_gated_reviewer(isolated_home: Path) -> None:
     plan = RoutingPlan(
         workflow="direct",
         target_mode="herdr",
-        direct_binding="agy:gemini-4-neon-medium",
-        direct_reviewer="agy:gemini-4-neon-medium",
+        direct_binding="agy:gemini-4-neon-medium:medium",
+        direct_reviewer="agy:gemini-4-neon-medium:medium",
     )
     out = build_proposal(
         ProposalRequest(plan=plan, trivial=True, reasons={"workflow": "one mechanical edit"}),
