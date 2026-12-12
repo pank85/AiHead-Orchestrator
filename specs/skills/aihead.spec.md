@@ -104,11 +104,13 @@ evidence: "No blind retry on ambiguous spawn/send"
 ### AIHEAD-11 Lifecycle and cleanup ownership
 
 Only the direct parent closes a child. Finished workers are closed after
-their deliverables are retained; post-integration cleanup (worktree,
-branch, workspace) is mandatory after the work is verified as landed.
+their deliverables are retained; post-delivery cleanup (worktree, workspace,
+agents) is mandatory after the work is verified as delivered, while the
+source branch is preserved until the MR/PR is merged.
 
 evidence: "Only the direct parent closes a pane/agent"
-evidence: "Post-integration cleanup is MANDATORY and automatic"
+evidence: "Post-delivery cleanup is MANDATORY and automatic"
+evidence: "Preserve the source branch until the MR/PR is merged"
 
 ### AIHEAD-12 Retain artifacts before closing
 
@@ -142,8 +144,8 @@ evidence: "The proposal is advisory, not a gate."
 ### AIHEAD-16 End-to-end automode delivery
 
 For implementation requests, AiHead owns routing, delegated planning and
-execution, supervision and recovery, independent verification, and verified
-landing. Before implementation, a delegate persists `spec.md` with scope,
+execution, supervision and recovery, independent verification, and reviewed
+delivery. Before implementation, a delegate persists `spec.md` with scope,
 acceptance checks and decisions. Routine plans are approved by AiHead and
 shown without stealing focus. Escalate only consequential decisions, required
 permissions and blockers that need human action; preserve explicit human
@@ -151,17 +153,34 @@ approval gates and user pins. A plan-only request does not authorize edits.
 
 On recoverable failure, the direct parent validates a permitted replacement,
 resumes only unfinished work and verifies the replacement without duplicating
-workers. After independent checks, a delegate lands one squash commit on
-`develop` (or the explicit target). AiHead checks the actual target before
-reporting success; failed gates preserve the work. The final update links the
-spec and a concise `handoff.md` in durable storage outside cleanup scope and
-reports actual verification and the landed commit or blocker.
+workers. After independent checks, a delegate delivers the reviewed source
+branch as an MR/PR targeting `develop` (or the explicit base); the MR/PR body
+carries the spec summary or link and the handoff (what, why, decisions, user
+impact, checks). AiHead checks the actual target and MR/PR before reporting
+success; failed gates preserve the work. The final update links the spec and
+a concise `handoff.md` in durable storage outside cleanup scope and reports
+actual verification and the MR/PR URL/head commit or blocker.
 
 evidence: "Automode Delivery Contract & Architectural Alignment Gate"
-evidence: "Confirm landing before cleanup"
+evidence: "Confirm delivery before cleanup"
+
+### AIHEAD-18 Never auto-merge: MR/PR delivery
+
+AiHead never auto-merges, including squash-merges, into `develop` or any base
+branch. Reviewed changes are delivered as an MR/PR targeting `develop` or the
+explicit base, with the spec summary/link and handoff in the body. The source
+branch is preserved until merged; only owned temporary handoffs are deleted
+after verifying they are in the MR/PR, and owned local worktrees and agents are
+cleaned up after delivery.
+
+evidence: "Never auto-merge (including squash)"
+evidence: "Deliver via MR/PR"
+evidence: "Preserve the source branch until merged"
+evidence: "Delete only your own temporary handoff after verifying it is in the MR/PR"
 
 ## Non-goals
 
-- AiHead does not edit files, run tests, or integrate branches itself.
+- AiHead does not edit files, run tests, or merge branches itself; it
+  delivers reviewed work as an MR/PR.
 - AiHead is not a security boundary: the shared-session reporting model does
   not authenticate senders.
