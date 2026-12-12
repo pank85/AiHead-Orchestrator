@@ -171,12 +171,15 @@ branch. Reviewed changes are delivered as an MR/PR targeting `develop` or the
 explicit base, with the spec summary/link and handoff in the body. The source
 branch is preserved until merged; only owned temporary handoffs are deleted
 after verifying they are in the MR/PR, and owned local worktrees and agents are
-cleaned up after delivery.
+cleaned up after delivery. A workflow whose documented behavior lands work when
+invoked standalone is dispatched branch-only or not at all; AiHead never
+dispatches a route with merge authority.
 
 evidence: "Never auto-merge (including squash)"
 evidence: "Deliver via MR/PR"
 evidence: "Preserve the source branch until merged"
 evidence: "Delete only your own temporary handoff after verifying it is in the MR/PR"
+evidence: "AiHead never dispatches a route with merge authority"
 
 ## Non-goals
 
