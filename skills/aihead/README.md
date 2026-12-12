@@ -52,7 +52,9 @@ Upon receiving an objective, problem statement, or feature request, AiHead immed
 | **2. `/orchestration`** | Fast, cohesive, self-contained tasks within a single agent ecosystem (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `kilo`). Ecosystem membership does not imply native adapter availability; `/orchestration` requires a host-native subagent tool and fails closed when absent. | Native host subagents (100% Herdr-free). | Scout → Architect → Parallel Coders → Blind Reviewer. Worktree branch `orchestration/<run-id>`. |
 | **3. `/ergo`** | Substantial feature work requiring best-of-breed models across different harnesses, strict isolation, and adversarial review. | Phased cross-harness Herdr pipeline (or explicit `--native`). | Scout → Architect → Parallel Specialist Coders → Reviewer loop. Worktree branch `ergo/<run-id>`. |
 | **4. `/council`** | Complex, ambiguous, or high-stakes architectural planning requiring multi-agent consensus before code is written. | Multi-member deliberation coordinated by `aihead council-state`. | Impartial Coordinator + Scout + $\ge$2 Council Members. Max 5 cycles. Produces `RUN_DIR/final_plan.md` only (no code/commits). |
-| **5. `/herdr-master`** | Multi-job coordination managing concurrent workstreams across parallel isolated worktrees. | Root multi-job orchestrator with async watchers. | Workspace-per-job delegation, native async watchers (`herdr agent wait`), serial squash-merge into `develop`. |
+| **5. `/herdr-master`** | Multi-job coordination managing concurrent workstreams across parallel isolated worktrees. | Root multi-job orchestrator with async watchers. | Workspace-per-job delegation, native async watchers (`herdr agent wait`), serial squash-merge into `develop` only for a standalone invocation; AiHead-directed runs are branch-only (§6). |
+
+Standalone workflows keep their own documented landing behavior when invoked directly. AiHead-directed implementation always uses the MR/PR delivery policy in `SKILL.md` §6: branch-only delegation, then MR/PR; AiHead never auto-merges.
 
 ---
 
@@ -128,7 +130,7 @@ Your direct parent is AiHead at <DIRECT_PARENT_PANE_ID>. Contact only this pane,
 2. For every question, decision, or plan approval, prompt AiHead directly:
    herdr agent prompt <DIRECT_PARENT_PANE_ID> "<question / plan / blocker>"
 3. Notify AiHead immediately via herdr agent prompt <DIRECT_PARENT_PANE_ID>:
-   - For an implementation pipeline, upon completion of the assigned branch commit and review, report the commit, review, and actual verification.
+   - For an implementation pipeline, upon completion of the assigned branch commit and review, report the branch commit, MR/PR URL, review, and actual verification. Do not merge into the base branch; AiHead owns delivery.
    - For plan-only Council, upon finalization report the outcome and RUN_DIR/final_plan.md; do not wait for or make an implementation commit.
    - If either workflow is blocked, report the blocker immediately.
 ```
@@ -169,7 +171,7 @@ User-facing tabs open in **AiHead's coordinator workspace** (`$HERDR_WORKSPACE_I
 |   - Stays OPEN for user acknowledgement, questions, or follow-ups           |
 |                                                                             |
 | [Tab 4: Update: <short>] (Completed-Work Summary Tab)                       |
-|   - Presents completed job summary, squash SHA, verification                |
+|   - Presents completed job summary, MR/PR URL and head SHA, verification    |
 |   - Stays OPEN for user acknowledgement, questions, or follow-ups           |
 +─────────────────────────────────────────────────────────────────────────────+
 ```
@@ -223,20 +225,20 @@ pane_id	role	tab_id	branch	worktree	run_dir	status	last_heartbeat
 ```
 - Opening a child immediately registers the row with `status=working`.
 - Closing a child immediately updates the row to `status=closed`.
-- Rows are removed only after the child is closed and its work is integrated.
+- Rows are removed only after the child is closed and its work is delivered.
 
 ### Run-scoped child health
 
 After the first confirmed child is registered, the spawning coordinator starts one detached `python -m herdr_master.pipeline.child_watch --run-dir "$RUN_DIR" --parent-pane "$PARENT"` process for its private mode-700 run directory, in the verified session (pin `--parent-generation` for detached handoff). It checks confirmed child identities every 600 seconds and reports verified loss only to that coordinator, not to the user. Idle or blocked is not dead; RPC uncertainty is unknown. This is separate from startup checks and completion callbacks; files alone do not establish success and no child is automatically retried. Stop with `touch "$RUN_DIR/child-watch.stop"`; never reuse the run directory or kill by watcher PID. No monitor agent or pane is created.
 
-### Tab Pruning & Mandatory Post-Landing Cleanup
+### Tab Pruning & Mandatory Post-Delivery Cleanup
 1. **Planning Pruning**: The direct owner closes finished Scout and Architect sessions immediately once AiHead or the human approves the exact plan and Coders verifiably start.
 2. **Review Pruning**: The direct owner closes each Coder only after explicit per-Coder `APPROVED` and retaining the work and evidence. Keep unreviewed and `NEEDS FIXES` sessions open.
-3. **Mandatory Post-Landing Cleanup**: After squash-merging into `develop`:
+3. **Mandatory Post-Delivery Cleanup**: After the MR/PR is verified open (or merged):
    - Close child tabs and panes.
    - Close job workspace (`herdr workspace close "$JOB_WORKSPACE_ID"`).
    - Remove git worktrees (`git worktree remove "$WORKTREE"`).
-   - Delete temporary branches (`git branch -D <branch>`).
+   - Preserve the source branch until the MR/PR is merged; delete only owned temporary branches whose MR/PR is merged or explicitly abandoned (`git branch -D <branch>`).
    - Cleanup is mandatory, automatic, and never prompted to the user.
 
 ---
