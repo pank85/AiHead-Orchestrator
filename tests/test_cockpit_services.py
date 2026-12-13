@@ -1,0 +1,208 @@
+import ast
+import asyncio
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from herdr_master.cockpit.core_bridge import CockpitError, CoreBridge, resolve_cockpit_socket
+from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+
+
+def test_artifact_containment_and_limit(tmp_path):
+    root = tmp_path / ".orchestration"
+    run = root / "run"
+    run.mkdir(parents=True)
+    (run / "plan.md").write_text("hello")
+    (run / "huge").write_bytes(b"x" * (MAX_ARTIFACT_BYTES + 1))
+    (run / "link").symlink_to(tmp_path, target_is_directory=True)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
+    assert service.read_artifact("run/plan.md")["content"] == "hello"
+    assert service.list_runs()["runs"][0]["has_plan"]
+    for path in ("../outside", "/etc/passwd", "run/link/x", "run/\x00"):
+        with pytest.raises(CockpitError) as exc:
+            service.read_artifact(path)
+        assert exc.value.status_code == 403
+    with pytest.raises(CockpitError) as exc:
+        service.read_artifact("run/huge")
+    assert exc.value.status_code == 413
+
+
+def test_skills_catalog_and_validation(tmp_path):
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
+    assert [s["name"] for s in service.list_skills()["skills"]] == [
+        "aihead",
+        "ergo",
+        "council",
+        "orchestration",
+        "herdr-master",
+    ]
+    assert service.get_skill_detail("ergo")["body"]
+    assert service.get_catalog()["core_capabilities"]
+    with pytest.raises(CockpitError):
+        service.evaluate_proposal({})
+
+
+def test_rpc_and_events(tmp_path):
+    async def run():
+        calls = []
+
+        async def handler(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    method = request["method"]
+                    calls.append(method)
+                    result = (
+                        {"seq": 1, "terminals": []}
+                        if method == "events.subscribe"
+                        else {"method": method}
+                    )
+                    writer.write(
+                        (
+                            json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                            + "\n"
+                        ).encode()
+                    )
+                    await writer.drain()
+                    if method == "events.subscribe":
+                        writer.write(b'{"jsonrpc":"2.0","method":"missed","params":{}}\n')
+                        await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(handler, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        try:
+            assert (await bridge.get_terminal("t1"))["method"] == "terminal.get"
+            assert (await bridge.send_terminal("t1", "hello"))["method"] == "terminal.send"
+            requests = [
+                (bridge.status(), "server.status"),
+                (bridge.list_terminals(), "terminal.list"),
+                (bridge.read_terminal("t1"), "terminal.read"),
+                (bridge.send_keys("t1", ["enter"]), "terminal.keys"),
+                (bridge.interrupt_terminal("t1"), "terminal.interrupt"),
+                (bridge.kill_terminal("t1"), "terminal.kill"),
+                (bridge.remove_terminal("t1"), "terminal.rm"),
+                (bridge.keep_terminal("t1", True), "terminal.keep"),
+                (bridge.label_terminal("t1", {"a": "b"}), "terminal.label"),
+                (bridge.run_terminal(["echo", "hello"]), "terminal.run"),
+                (bridge.list_templates(), "templates.list"),
+                (bridge.list_machines(), "machine.list"),
+            ]
+            for request, method in requests:
+                await request
+                assert method in calls
+            await bridge.start()
+            await asyncio.sleep(0.1)
+            assert any(event["type"] == "resync" for event in bridge.recent_events())
+            assert "events.subscribe" in calls
+        finally:
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_read_only_reconnects_but_mutation_never_retries(tmp_path):
+    async def run():
+        calls = []
+
+        async def handler(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    method = request["method"]
+                    calls.append(method)
+                    if method == "terminal.send" or calls.count(method) == 1:
+                        break
+                    writer.write(
+                        (
+                            json.dumps(
+                                {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(handler, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        try:
+            assert await bridge.get_terminal("t1") == {"ok": True}
+            assert calls.count("terminal.get") == 2
+            with pytest.raises(CockpitError) as exc:
+                await bridge.send_terminal("t1", "message")
+            assert exc.value.status_code == 503
+            assert calls.count("terminal.send") == 1
+        finally:
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_late_subscriber_receives_snapshot_and_buffer(tmp_path):
+    async def run():
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(lambda r, w: None, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        snapshot = {"type": "snapshot", "seq": 1}
+        bridge._snapshot = snapshot
+        bridge._publish(snapshot)
+        bridge._publish({"type": "event", "seq": 2})
+        bridge._publish({"type": "event", "seq": 3})
+        stream = bridge.subscribe_events()
+        try:
+            assert await anext(stream) == snapshot
+            assert (await anext(stream))["seq"] == 2
+            assert (await anext(stream))["seq"] == 3
+            bridge._publish({"type": "event", "seq": 4})
+            assert (await anext(stream))["seq"] == 4
+        finally:
+            await stream.aclose()
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_no_direct_legacy_imports():
+    root = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit"
+    forbidden = {
+        "client",
+        "socket",
+        "subscribe",
+        "snapshot",
+        "discovery",
+        "aihead_discovery",
+        "menu",
+    }
+    for path in (root / "__init__.py", root / "core_bridge.py", root / "services.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not any(node.module == f"herdr_master.herdr.{name}" for name in forbidden)
+            if isinstance(node, ast.Import):
+                assert not any(
+                    alias.name in {f"herdr_master.herdr.{name}" for name in forbidden}
+                    for alias in node.names
+                )
+
+
+def test_ambiguous_socket_rejected():
+    with pytest.raises(Exception, match="ambiguous endpoint"):
+        resolve_cockpit_socket(environ={"HC_SOCKET": "/tmp/socket"})
