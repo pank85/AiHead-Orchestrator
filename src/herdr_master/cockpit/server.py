@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import mimetypes
 import secrets
@@ -58,6 +59,11 @@ _SECURITY = {
 _COOKIE = "aihead_cockpit_session"
 _LIMIT = 1024 * 1024
 _STATIC = Path(__file__).parent / "static"
+
+
+def _norm_origin(scheme, hostname, port):
+    scheme = scheme.lower()
+    return scheme, hostname.lower(), port or (443 if scheme == "https" else 80)
 
 
 class HTTPError(Exception):
@@ -136,27 +142,54 @@ class CockpitServer:
         )
 
     def _check_host_origin(self, headers, method, websocket):
-        host = headers.get("host", "").lower()
+        https = self.config.behind_proxy or headers.get("x-forwarded-proto", "").lower() == "https"
+        scheme = "https" if https else "http"
+        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
         allowed = {self.config.host.lower()}
         if self.config.host in {"127.0.0.1", "localhost", "::1"}:
             allowed = {"127.0.0.1", "localhost", "::1"}
-        valid = {f"[{h}]:{self.port}" if ":" in h else f"{h}:{self.port}" for h in allowed}
-        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
-        if public and public.scheme in {"http", "https"} and public.netloc:
-            valid.add(public.netloc.lower())
-        if host not in valid:
-            raise HTTPError(403, "Invalid Host", "forbidden")
+        try:
+            host = urlsplit("//" + headers.get("host", ""))
+            if (
+                not host.hostname
+                or host.username
+                or host.password
+                or host.path
+                or host.query
+                or host.fragment
+            ):
+                raise ValueError
+            host_key = _norm_origin(scheme, host.hostname, host.port)
+            valid = {_norm_origin(scheme, h, self.port) for h in allowed}
+            if public and public.scheme in {"http", "https"} and public.hostname:
+                valid.add(_norm_origin(scheme, public.hostname, public.port))
+            if host_key not in valid:
+                raise ValueError
+        except ValueError:
+            raise HTTPError(403, "Invalid Host", "forbidden") from None
         origin = headers.get("origin")
         if (method in {"POST", "PUT", "PATCH", "DELETE"} or websocket) and origin:
-            parsed = urlsplit(origin)
-            if (
-                (parsed.scheme != "http" or parsed.netloc.lower() != host)
-                and (not public or origin != self.config.public_origin)
-                or parsed.path
-                or parsed.query
-                or parsed.fragment
-            ):
-                raise HTTPError(403, "Invalid Origin", "forbidden")
+            try:
+                parsed = urlsplit(origin)
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.path
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    raise ValueError
+                valid_origins = {_norm_origin("http", host.hostname, host.port)}
+                if https:
+                    valid_origins.add(_norm_origin("https", host.hostname, host.port))
+                if public and public.scheme in {"http", "https"} and public.hostname:
+                    valid_origins.add(_norm_origin(public.scheme, public.hostname, public.port))
+                if _norm_origin(parsed.scheme, parsed.hostname, parsed.port) not in valid_origins:
+                    raise ValueError
+            except ValueError:
+                raise HTTPError(403, "Invalid Origin", "forbidden") from None
         header, cookie = self._auth(headers)
         if websocket and cookie and not header and not origin:
             raise HTTPError(403, "Origin required", "forbidden")
@@ -300,10 +333,18 @@ class CockpitServer:
                         )
                     else:
                         result = self.auth_store.redeem_pairing_code(data.get("code", ""), **kwargs)
-                except RateLimitError as exc:
-                    raise HTTPError(429, str(exc), "rate_limited") from exc
-                except AuthError as exc:
-                    raise HTTPError(401, str(exc), "unauthorized") from exc
+                except (RateLimitError, AuthError) as exc:
+                    status = 429 if isinstance(exc, RateLimitError) else 401
+                    if form:
+                        await self._reply(
+                            writer,
+                            status,
+                            self._login_page(error=str(exc)),
+                            "text/html; charset=utf-8",
+                        )
+                        return
+                    code = "rate_limited" if status == 429 else "unauthorized"
+                    raise HTTPError(status, str(exc), code) from exc
                 response_headers = {
                     "Set-Cookie": self._cookie(
                         result["session_token"], headers=headers, max_age=7776000
@@ -375,11 +416,13 @@ class CockpitServer:
                 pass
             self._clients.discard(task)
 
-    def _login_page(self):
+    def _login_page(self, error: str | None = None):
         totp = (
-            '<form method="post" action="/api/auth/totp"><label>Authenticator code'
+            '<form method="post" action="/api/auth/totp"><label>'
+            "Bitwarden / Authenticator (6-digit TOTP code)"
             '<input name="code" inputmode="numeric" autocomplete="one-time-code" required>'
-            "</label><button>Sign in</button></form>"
+            '</label><label>Device Name (optional)<input name="device_name"></label>'
+            "<button>Sign in</button></form>"
             if self.auth_store.totp_enabled()
             else ""
         )
@@ -392,10 +435,11 @@ class CockpitServer:
             "input{display:block;box-sizing:border-box;width:100%;padding:.7rem;margin:.7rem 0}"
             "button{padding:.6rem 1rem;background:#9bd4b2;border:0;border-radius:.3rem}"
             "</style></head><body><h1>AiHead Cockpit</h1>"
+            + (f'<p role="alert">{html.escape(error)}</p>' if error else "")
             + totp
-            + '<form method="post" action="/api/auth/pair"><label>Pairing code'
+            + '<form method="post" action="/api/auth/pair"><label>Pairing Code'
             '<input name="code" required></label><button>Pair device</button></form>'
-            '<form method="post" action="/api/auth/session"><label>Token '
+            '<form method="post" action="/api/auth/session"><label>Launch Token '
             '<input name="token" type="password" required></label>'
             "<button>Sign in</button></form></body></html>"
         ).encode()
@@ -458,7 +502,8 @@ class CockpitServer:
             return s.reset_persona(), 200
         if path == "/api/persona/decisions" and method == "POST":
             return s.append_persona_decision(
-                topic=required("topic", str), decision=required("decision", str),
+                topic=required("topic", str),
+                decision=required("decision", str),
                 rationale=data.get("rationale", ""),
             ), 201
 

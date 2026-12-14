@@ -165,6 +165,77 @@ async def test_host_origin_and_traversal(server):
     assert b"403 Forbidden" in response
 
 
+async def test_proxy_origin_default_port(tmp_path):
+    instance = CockpitServer(
+        CockpitConfig(
+            port=0,
+            token="secret",
+            auth_dir=tmp_path,
+            behind_proxy=True,
+            public_origin="https://aihead.pkatopodis.me",
+        ),
+        bridge=Bridge(),
+        services=Services(),
+    )
+    await instance.start()
+    try:
+        for host in ("aihead.pkatopodis.me", "aihead.pkatopodis.me:443"):
+            for origin in ("https://aihead.pkatopodis.me", "https://aihead.pkatopodis.me:443"):
+                response = await request(
+                    instance,
+                    "/api/auth/session",
+                    method="POST",
+                    headers={"Host": host, "Origin": origin},
+                    body=b'{"token":"secret"}',
+                )
+                assert b"200 OK" in response
+            response = await request(
+                instance,
+                "/api/auth/session",
+                method="POST",
+                headers={"Host": host, "Origin": "https://evil.example"},
+            )
+            assert b"403 Forbidden" in response
+    finally:
+        await instance.stop()
+
+
+@pytest.mark.parametrize(
+    "path,exception,status",
+    [
+        ("totp", server_module.AuthError, b"401 Unauthorized"),
+        ("pair", server_module.RateLimitError, b"429 Too Many Requests"),
+    ],
+)
+async def test_login_form_errors(server, monkeypatch, path, exception, status):
+    monkeypatch.setattr(server.auth_store, "totp_enabled", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise exception("bad <code>")
+
+    name = "verify_totp_and_issue_device" if path == "totp" else "redeem_pairing_code"
+    monkeypatch.setattr(server.auth_store, name, fail)
+    response = await request(
+        server,
+        f"/api/auth/{path}",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=b"code=123456",
+    )
+    assert status in response
+    assert b"text/html" in response and b"bad &lt;code&gt;" in response
+    assert b"Bitwarden / Authenticator (6-digit TOTP code)" in response
+    assert b'action="/api/auth/session"' in response and b"<script" not in response
+    response = await request(
+        server,
+        f"/api/auth/{path}",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert status in response and b"application/json" in response
+
+
 async def test_vendored_terminal_assets(server):
     headers = {"X-Cockpit-Token": "secret"}
     for name in ("xterm.js", "xterm.css", "addon-fit.js"):
@@ -444,7 +515,9 @@ def test_inbox_plans_dispatch(tmp_path):
         )
         assert status == 201
         ai_plan, status = await server._dispatch(
-            "POST", "/api/plans", {},
+            "POST",
+            "/api/plans",
+            {},
             {"title": "AI plan", "plan": "Details", "status": "approved_by_ai"},
         )
         assert status == 201 and ai_plan["status"] == "approved_by_ai"
