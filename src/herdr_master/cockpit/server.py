@@ -770,7 +770,18 @@ class CockpitServer:
 
         pty = None
         background = None
+        heartbeat = None
         try:
+
+            async def ping_loop():
+                try:
+                    while True:
+                        await asyncio.sleep(25)
+                        await send(b"ping", 9)
+                except ConnectionError:
+                    pass
+
+            heartbeat = asyncio.create_task(ping_loop())
             if path == "/ws/events":
 
                 async def forward():
@@ -849,8 +860,10 @@ class CockpitServer:
             except ConnectionError:
                 pass
         finally:
-            if background:
-                background.cancel()
-                await asyncio.gather(background, return_exceptions=True)
+            tasks = [task for task in (heartbeat, background) if task]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             if pty:
                 await pty.aclose()

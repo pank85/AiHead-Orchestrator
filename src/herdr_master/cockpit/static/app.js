@@ -5,6 +5,7 @@ const $$ = selector => [...document.querySelectorAll(selector)];
 const state = {terminals:[], selected:null, open:[], split:false, views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
+  const custom=String(t.labels?.['aihead.name'] || '').trim(); if(custom) return custom;
   const name=String(t.name || '').trim(); if(name) return name;
   const folder=String(t.cwd || '').replace(/\/+$/, '').split('/').pop();
   const agent=t.agent || t.foreground?.name || t.title || t.where;
@@ -14,7 +15,13 @@ const status = t => String(t.status?.state || (typeof t.status === 'string' ? t.
 const finished = t => t.state === 'finished' || t.finished === true || t.exit_code != null;
 const text = (tag, value, className) => { const el=document.createElement(tag); el.textContent=String(value ?? ''); if(className) el.className=className; return el; };
 const path = address => `/api/terminals/${encodeURIComponent(address)}`;
-function notice(message) { $('#notice').textContent=message; }
+let noticeTimer = null;
+function notice(message) {
+  const el = $('#notice');
+  el.textContent = message;
+  clearTimeout(noticeTimer);
+  if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
+}
 async function api(url, method='GET', body) {
   const options={method, headers:{}}; if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
@@ -47,7 +54,16 @@ setFleetWidth(fleetWidth);syncFleet();
 document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); $$('.events[open]').forEach(d=>d.open=false); } });
 $$('[data-close]').forEach(button=>button.addEventListener('click',()=>button.closest('dialog').close()));
 function openDialog(selector) { $(selector).showModal(); }
-async function openLauncher(skill='') { await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]); const form=$('#spawn-form'); form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
+let spawnNameManual = false;
+function suggestSessionName() {
+  const form=$('#spawn-form');
+  if (spawnNameManual) return;
+  const skill=form.elements.skill.value;
+  const folder=String(form.elements.cwd.value || '').replace(/\/+$/, '').split('/').pop();
+  const prefix=skill || 'shell';
+  form.elements.name.value=folder ? `${prefix}-${folder}` : prefix;
+}
+async function openLauncher(skill='') { spawnNameManual=false; await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]); const form=$('#spawn-form'); form.elements.name.value=''; form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
 $('#spawn-open').onclick=$('#spawn-main').onclick=action(()=>openLauncher());
 $('#open-aihead').onclick=action(()=>state.aihead?.terminal ? openTerminal(addr(state.aihead.terminal)) : openLauncher('aihead'));
 $('#skill-launch').onclick=action(()=>openLauncher(state.skill));
@@ -100,11 +116,33 @@ function renderTerminals() {
   const panes=$('#terminal-panes'); const shown=state.selected?[state.selected,...(state.split?state.open.filter(a=>a!==state.selected).slice(-1):[])]:[]; for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);} panes.replaceChildren(); panes.classList.toggle('split',state.split);
   if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
   $('#terminal-controls').hidden=!state.selected;
-  for(const address of shown) { let view=state.views.get(address); if(!view) { const pane=document.createElement('section'); pane.className='terminal-pane'; pane.setAttribute('role','tabpanel'); const head=document.createElement('div'); head.className='terminal-head'; const mode=text('span','CONNECTING'); const terminal=state.terminals.find(t=>addr(t)===address); const name=text('span',label(terminal||{address})); name.title=address; head.append(name,mode); pane.append(head); panes.append(pane); view=new TerminalPane(pane,address,m=>{mode.textContent=m==='pty'?'PTY LIVE':'SNAPSHOT FALLBACK';}); view.pane=pane; state.views.set(address,view); } panes.append(view.pane); requestAnimationFrame(() => view.resize()); }
+  for(const address of shown) { let view=state.views.get(address); if(!view) { const pane=document.createElement('section'); pane.className='terminal-pane'; pane.setAttribute('role','tabpanel'); const head=document.createElement('div'); head.className='terminal-head'; const mode=text('span','CONNECTING'); const terminal=state.terminals.find(t=>addr(t)===address); const name=text('span',label(terminal||{address})); name.title=address; head.append(name,mode); pane.append(head); panes.append(pane); view=new TerminalPane(pane,address,m=>{mode.textContent=m==='pty'?'PTY LIVE':m==='reconnecting'?'RECONNECTING':'SNAPSHOT FALLBACK';}); view.pane=pane; state.views.set(address,view); } panes.append(view.pane); requestAnimationFrame(() => view.resize()); }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
 }
 $('#layout-toggle').onclick=()=>{state.split=!state.split;renderTerminals();};
-async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); notice(`${endpoint} sent to ${state.selected}`); await refreshFleet(); }
+async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); const terminal=state.terminals.find(x=>addr(x)===state.selected); notice(`${endpoint} sent to ${terminal ? label(terminal) : state.selected}`); await refreshFleet(); }
+$('#send-text').addEventListener('paste', action(async event => {
+  const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
+  if (!item || !state.selected) return;
+  const file = item.getAsFile();
+  if (!file) return;
+  event.preventDefault();
+  if (file.size > 10 * 1024 * 1024) throw new Error('File exceeds 10 MiB');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const ext = (file.type && file.type.includes('/')) ? file.type.split('/')[1] : 'png';
+  const filename = file.name || `paste.${ext}`;
+  const result = await api(`${path(state.selected)}/put`, 'POST', {filename, data_base64: btoa(binary)});
+  const input = $('#send-text');
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const prefix = start > 0 && !/\s$/.test(input.value.slice(0, start)) ? ' ' : '';
+  const insert = `${prefix}${result.path} `;
+  input.value = input.value.slice(0, start) + insert + input.value.slice(end);
+  input.selectionStart = input.selectionEnd = start + insert.length;
+  notice(`Attached ${result.filename} -> ${result.path}`);
+}));
 $('#send-form').onsubmit=action(async e=>{e.preventDefault();await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});$('#send-text').value='';});
 $('#quick-keys').onclick=action(async e=>{const b=e.target.closest('[data-keys]');if(b) await terminalAction('keys',{keys:b.dataset.keys.split(',')});});
 $('#interrupt').onclick=action(()=>terminalAction('interrupt'));
@@ -121,14 +159,14 @@ async function loadFolders() {
   for(const folder of new Set([...(data.favorites||[]),...(data.recent||[])])) {
     options.append(new Option(folder,folder));
     const button=text('button',folder,'folder-chip'); button.type='button'; button.title=folder;
-    button.onclick=()=>{form.elements.cwd.value=folder;}; chips.append(button);
+    button.onclick=()=>{form.elements.cwd.value=folder;suggestSessionName();}; chips.append(button);
   }
 }
 async function loadLauncherData() { const [skills,head]=await Promise.all([api('/api/skills'),api('/api/aihead')]); state.skills=skills.skills||[]; state.models=head.available_models?.core||{}; state.aihead=head; }
 function updateLauncherModels() { const form=$('#spawn-form'), models=state.models[form.elements.harness.value]||[]; const list=$('#spawn-model-options'); list.replaceChildren(); for(const item of Array.isArray(models)?models:Object.keys(models)) { const model=typeof item==='string'?item:item.model||item.id; if(model) list.append(new Option(model,model)); } }
-function updateLauncher() { const form=$('#spawn-form'), skill=form.elements.skill.value, binding=state.skills.find(s=>s.name===skill)?.default_binding||{}; $('#spawn-shell').hidden=!!skill; $('#spawn-skill').hidden=!skill; $('#spawn-automode').hidden=skill!=='aihead'; $('#spawn-standalone').hidden=!skill||skill==='aihead'; form.elements.argv.required=!skill; form.elements.intent.required=!!skill&&skill!=='aihead'; form.elements.harness.value=binding.harness||''; form.elements.model.value=binding.model||''; form.elements.effort.value=binding.effort||''; $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`; updateLauncherModels(); }
-$('#spawn-form').elements.skill.onchange=updateLauncher; $('#spawn-form').elements.harness.onchange=updateLauncherModels;
-$('#spawn-form').onsubmit=action(async e=>{e.preventDefault();const form=e.currentTarget, skill=form.elements.skill.value; let result; if(!skill) { const data={argv:form.elements.argv.value.split('\n').map(s=>s.trim()).filter(Boolean),keep:form.elements.keep.checked}; for(const key of ['cwd','name']) if(form.elements[key].value) data[key]=form.elements[key].value; result=await api('/api/terminals','POST',data); } else { const data={}; for(const key of ['cwd','harness','model','effort']) if(form.elements[key].value) data[key]=form.elements[key].value; if(skill==='aihead') {data.kind=data.harness;delete data.harness;if(form.elements.intent.value) data.task=form.elements.intent.value;data.automode=form.elements.automode.checked;result=await api('/api/aihead/ensure','POST',data);} else {data.skill=skill;data.intent=form.elements.intent.value;data.allow_standalone=form.elements.allow_standalone.checked;result=await api('/api/workflows/launch','POST',data);} } $('#spawn-dialog').close();await refreshFleet();if(result.address||result.terminal?.address) openTerminal(result.address||result.terminal.address);else notice(result.reason||result.state||'Launch did not return a terminal address'); });
+function updateLauncher() { const form=$('#spawn-form'), skill=form.elements.skill.value, binding=state.skills.find(s=>s.name===skill)?.default_binding||{}; $('#spawn-shell').hidden=!!skill; $('#spawn-skill').hidden=!skill; $('#spawn-automode').hidden=skill!=='aihead'; $('#spawn-standalone').hidden=!skill||skill==='aihead'; form.elements.argv.required=!skill; form.elements.intent.required=!!skill&&skill!=='aihead'; form.elements.harness.value=binding.harness||''; form.elements.model.value=binding.model||''; form.elements.effort.value=binding.effort||''; $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`; updateLauncherModels(); suggestSessionName(); }
+$('#spawn-form').elements.skill.onchange=updateLauncher; $('#spawn-form').elements.harness.onchange=updateLauncherModels; $('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName); $('#spawn-form').elements.cwd.addEventListener('change', suggestSessionName); $('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.currentTarget.value.trim().length>0;});
+$('#spawn-form').onsubmit=action(async e=>{e.preventDefault();const form=e.currentTarget, skill=form.elements.skill.value; let result; if(!skill) { const data={argv:form.elements.argv.value.split('\n').map(s=>s.trim()).filter(Boolean),keep:form.elements.keep.checked}; for(const key of ['cwd','name']) if(form.elements[key].value) data[key]=form.elements[key].value; result=await api('/api/terminals','POST',data); } else { const data={}; for(const key of ['cwd','name','harness','model','effort']) if(form.elements[key].value) data[key]=form.elements[key].value; if(skill==='aihead') {data.kind=data.harness;delete data.harness;if(form.elements.intent.value) data.task=form.elements.intent.value;data.automode=form.elements.automode.checked;result=await api('/api/aihead/ensure','POST',data);} else {data.skill=skill;data.intent=form.elements.intent.value;data.allow_standalone=form.elements.allow_standalone.checked;result=await api('/api/workflows/launch','POST',data);} } $('#spawn-dialog').close();await refreshFleet();if(result.address||result.terminal?.address) openTerminal(result.address||result.terminal.address);else notice(result.reason||result.state||'Launch did not return a terminal address'); });
 async function templates() { try {const data=await api('/api/templates');const entries=data.templates||[];for(const t of Array.isArray(entries)?entries:Object.values(entries)) {const name=typeof t==='string'?t:t.name;if(!name)continue;const option=new Option(name,name);option.dataset.argv=JSON.stringify(t.argv||[]);$('#spawn-form').elements.template.add(option);}} catch {} }
 $('#spawn-form').elements.template.onchange=e=>{try {const argv=JSON.parse(e.target.selectedOptions[0].dataset.argv||'[]');if(argv.length) e.target.form.elements.argv.value=argv.join('\n');} catch {}};
 
@@ -226,6 +264,29 @@ async function refreshInbox() {
   const data=await api('/api/inbox'); centers.items=data.items||[]; countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
   const key=JSON.stringify(centers.items); if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
 }
+function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl+Enter to send)', followUp=false}={}) {
+  const form=document.createElement('form'); form.className='composer';
+  const input=document.createElement('textarea'); input.rows=2; input.required=true; input.placeholder=placeholder; input.setAttribute('aria-label',`${followUp?'Follow-up reply':'Reply'} to ${item.title||'item'}`);
+  const send=text('button','Send Reply','primary'); send.type='submit';
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();form.requestSubmit();}});
+  form.append(input,send);
+  form.onsubmit=action(async e=>{
+    e.preventDefault();
+    const value=input.value.trim();
+    if(!value) return;
+    send.disabled=true;
+    try {
+      const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});
+      input.value='';
+      if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.');
+      else notice(followUp?'Follow-up reply sent.':'Reply sent.');
+      await refreshInbox();
+    } finally {
+      send.disabled=false;
+    }
+  });
+  return form;
+}
 function renderInbox() {
   const list=$('#inbox-list'); list.replaceChildren();
   const items=centers.items.filter(item=>centers.filter==='all'||(centers.filter==='pending'?item.status==='pending':centers.filter==='questions'?['question','blocker'].includes(item.kind):item.kind==='update'));
@@ -237,9 +298,12 @@ function renderInbox() {
     if(item.reply) card.append(text('div',`Reply: ${item.reply}`,'center-reply'));
     const controls=document.createElement('div'); controls.className='button-row';
     if(item.status==='pending') {
-      const form=document.createElement('form'); form.className='composer'; const input=document.createElement('input'); input.required=true;input.placeholder='Write a reply';input.setAttribute('aria-label',`Reply to ${item.title||'item'}`);const send=text('button','Send Reply','primary');send.type='submit';form.append(input,send);
-      form.onsubmit=action(async e=>{e.preventDefault();const value=input.value.trim();if(!value)return;send.disabled=true;try {const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.'); await refreshInbox();} finally {send.disabled=false;}});card.append(form);
+      card.append(buildInboxReplyForm(item));
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
+    } else if(item.source_terminal) {
+      const details=document.createElement('details'); details.className='inbox-followup';
+      details.append(text('summary','Send follow-up'),buildInboxReplyForm(item,{placeholder:'Write a follow-up reply... (Enter or Ctrl+Enter to send)',followUp:true}));
+      card.append(details);
     }
     controls.append(centerButton('Delete',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
     if(item.source_terminal) controls.append(sessionButton(item)); card.append(controls);list.append(card);
@@ -260,7 +324,25 @@ function renderPlanDetail() {
   const detail=centers.detail, container=$('#plan-detail');if(!detail)return;container.replaceChildren();
   const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton('Delete',async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}));container.append(text('h3',detail.title||'Untitled plan'),meta);
   if(detail.decision_note)container.append(text('p',`Decision note: ${detail.decision_note}`,'center-reply'));
-  const actions=document.createElement('div');actions.className='decision-actions';const note=document.createElement('input');note.placeholder='Optional feedback note';note.setAttribute('aria-label','Optional feedback note');actions.append(note);
+  const actions=document.createElement('div');actions.className='decision-actions';
+  const note=document.createElement('textarea');note.id='plan-note';note.rows=2;note.placeholder='Write a freetext reply, comment, or revision notes...';note.setAttribute('aria-label','Plan freetext reply or feedback note');
+  actions.append(note);
+  const sendReplyBtn=centerButton('Send Reply',async()=>{
+    const value=note.value.trim();
+    if(!value || !detail.source_terminal) return;
+    sendReplyBtn.disabled=true;
+    try {
+      await api(`${path(detail.source_terminal)}/send`,'POST',{text:`Plan reply (${detail.title||'Untitled plan'}): ${value}`,force:false});
+      note.value='';
+      notice('Reply sent to session.');
+    } finally {
+      sendReplyBtn.disabled=!detail.source_terminal;
+    }
+  });
+  sendReplyBtn.disabled=!detail.source_terminal;
+  if(!detail.source_terminal) sendReplyBtn.title='No source terminal attached to this plan';
+  note.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&detail.source_terminal&&note.value.trim()){e.preventDefault();sendReplyBtn.click();}});
+  actions.append(sendReplyBtn);
   for(const [label,decision] of [['Approve','approve'],['Request Changes','request_changes'],['Archive','archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);
   const tabs=document.createElement('div');tabs.className='plan-tabs';tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Plan sections');
   for(const [key,label] of Object.entries(viewNames)) {const button=text('button',label);button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const keys=Object.keys(viewNames),next=keys[(keys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+keys.length)%keys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}container.append(tabs);

@@ -2,6 +2,7 @@ export class TerminalPane {
   constructor(container, address, onMode = () => {}) {
     this.container = container; this.address = address; this.onMode = onMode; this.closed = false;
     this.lastCols = null; this.lastRows = null; this.connected = false;
+    this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.screen = document.createElement('div'); this.screen.className = 'terminal-screen';
     this.screen.setAttribute('aria-label', `Terminal ${address}`); container.append(this.screen);
     this.term = new window.Terminal({cursorBlink:true, fontFamily:'ui-monospace, Consolas, monospace', fontSize:13, lineHeight:1.0, letterSpacing:0, scrollback:5000, convertEol:false, theme:{background:'#080e17', foreground:'#d9e3ef', cursor:'#38bdf8'}});
@@ -43,6 +44,8 @@ export class TerminalPane {
     if (!this.status.isConnected) this.screen.append(this.status);
   }
   handleKey(event) {
+    if (event.key === 'F5' || (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'r')) return false;
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'v') return false;
     if (!event.ctrlKey || !event.shiftKey || !['c', 'v'].includes(event.key.toLowerCase())) return true;
     if (event.type !== 'keydown') return false;
     event.preventDefault();
@@ -72,23 +75,57 @@ export class TerminalPane {
     this.connect();
   }
   connect() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.socket = new WebSocket(`${scheme}//${location.host}/ws/terminals/${encodeURIComponent(this.address)}?cols=${this.term.cols}&rows=${this.term.rows}`);
-    this.socket.onopen = () => { this.connected = true; this.resize(false); };
-    this.socket.onmessage = event => {
+    const socket = new WebSocket(`${scheme}//${location.host}/ws/terminals/${encodeURIComponent(this.address)}?cols=${this.term.cols}&rows=${this.term.rows}`);
+    this.socket = socket;
+    socket.onopen = () => {
+      if (this.socket !== socket) return;
+      this.connected = true;
+      this.reconnectAttempt = 0;
+      this.resize(false);
+    };
+    socket.onmessage = event => {
+      if (this.socket !== socket) return;
       let msg; try { msg = JSON.parse(event.data); } catch { return; }
-      if (msg.type === 'mode') { this.mode = msg.mode; this.onMode(msg.mode); if (msg.mode === 'snapshot') this.startPolling(); else this.resize(); }
+      if (msg.type === 'mode') {
+        this.mode = msg.mode;
+        this.onMode(msg.mode);
+        if (msg.mode === 'snapshot') this.startPolling();
+        else { clearInterval(this.poller); this.poller = null; this.resize(true); }
+      }
       if (msg.type === 'output') { try { this.term.write(Uint8Array.from(atob(msg.data || ''), c => c.charCodeAt(0))); } catch {} }
       if (msg.type === 'snapshot') this.replace(msg.text || '');
       if (msg.type === 'closed') this.startPolling();
     };
-    this.socket.onerror = () => this.startPolling(); this.socket.onclose = () => { this.connected = false; if (!this.closed) this.startPolling(); };
+    socket.onerror = () => {
+      if (this.socket !== socket) return;
+      socket.close();
+    };
+    socket.onclose = () => {
+      if (this.socket !== socket) return;
+      this.connected = false;
+      this.socket = null;
+      if (this.closed) return;
+      if (this.mode === 'pty' || !this.mode) this.scheduleReconnect();
+    };
+  }
+  scheduleReconnect() {
+    if (this.closed || this.reconnectTimer) return;
+    this.onMode('reconnecting');
+    const delay = this.reconnectDelays[Math.min(this.reconnectAttempt, this.reconnectDelays.length - 1)];
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closed) this.connect();
+    }, delay);
   }
   startPolling() { if (this.closed || this.poller) return; this.mode = 'snapshot'; this.onMode('snapshot'); this.poll(); this.poller = setInterval(() => this.poll(), 2000); }
   async poll() { try { const r = await fetch(`/api/terminals/${encodeURIComponent(this.address)}/read?lines=200`); if (r.ok) { const data = await r.json(); if (!this.closed) this.replace(data.text || ''); } } catch {} }
   resize(force = false) {
     if (this.closed || !this.host.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
-    if (!this.socket) { this.mountAndConnect(); return; }
+    if (!this.socket) { if (!this.reconnectTimer) this.mountAndConnect(); return; }
     this.fitAddon.fit();
     if (this.connected && (force || this.term.cols !== this.lastCols || this.term.rows !== this.lastRows)) {
       this.send({type:'resize', cols:this.term.cols, rows:this.term.rows});
@@ -97,5 +134,5 @@ export class TerminalPane {
   }
   send(data) { if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(data)); }
   replace(text) { this.term.reset(); this.term.write(text.replace(/\r?\n/g, '\r\n')); }
-  destroy() { this.closed=true; clearInterval(this.poller); clearTimeout(this.resizeTimer); clearTimeout(this.statusTimer); window.removeEventListener('resize', this.onWindowResize); this.observer.disconnect(); this.socket?.close(); this.term.dispose(); }
+  destroy() { this.closed=true; clearInterval(this.poller); clearTimeout(this.resizeTimer); clearTimeout(this.statusTimer); clearTimeout(this.reconnectTimer); window.removeEventListener('resize', this.onWindowResize); this.observer.disconnect(); this.socket?.close(); this.term.dispose(); }
 }

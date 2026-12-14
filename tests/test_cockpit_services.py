@@ -72,6 +72,29 @@ async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
     assert error.value.status_code == 413
 
 
+@pytest.mark.asyncio
+async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    expected_path = "/home/pank/.local/state/herdr-core/default/files/t78/foo.png"
+
+    async def spawn(*args, **kwargs):
+        class Process:
+            returncode = 0
+
+            async def communicate(self):
+                return json.dumps({"bytes": 2, "path": expected_path}).encode() + b"\n", b""
+
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await bridge.put_file("t78", "foo.png", b"hi")
+    assert result == {"path": expected_path, "filename": "foo.png", "size": 2}
+
+
 def test_list_folders(tmp_path, monkeypatch):
     cfg = SimpleNamespace(
         projects=SimpleNamespace(
@@ -530,3 +553,232 @@ def test_persona_store(tmp_path):
     with pytest.raises(ValueError):
         service.save_persona(prompt="not written", decisions=3)
     assert not (directory / "human-architect.md").exists()
+
+
+def test_inbox_filters_child_workers_but_keeps_parents_aihead_and_standalone(tmp_path):
+    terminals = [
+        {
+            "address": "t_head",
+            "state": "live",
+            "name": "aihead-1234",
+            "labels": {"aihead.role": "head", "aihead.name": "aihead-project"},
+            "status": {"state": "blocked", "kind": "question", "message": "Approve deploy?"},
+        },
+        {
+            "address": "t_child",
+            "state": "live",
+            "name": "coder-1",
+            "parent": "t_head",
+            "status": {"state": "blocked", "kind": "permission", "message": "Allow bash?"},
+        },
+        {
+            "address": "t_child_insp",
+            "state": "live",
+            "name": "child-inspector",
+            "parent": {"address": "t_head"},
+            "labels": {"herdr.role": "inspector"},
+        },
+        {
+            "address": "t_mid",
+            "state": "live",
+            "name": "ergo-coord",
+            "parent": "t_head",
+            "status": {"state": "blocked", "kind": "question", "message": "Mid question"},
+        },
+        {
+            "address": "t_grandchild",
+            "state": "live",
+            "name": "scout-1",
+            "parent": "t_mid",
+            "status": {"state": "blocked", "kind": "question", "message": "Leaf question"},
+        },
+        {
+            "address": "t_standalone",
+            "state": "live",
+            "name": "solo",
+            "parent": "t_exited_parent",
+            "status": {"state": "blocked", "kind": "auth", "message": "Login needed"},
+        },
+    ]
+
+    class Bridge:
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": terminals}
+
+    service = CockpitServices(
+        project_root=tmp_path, bridge=Bridge(), dropbox_dir=tmp_path / "dropbox"
+    )
+    inbox = asyncio.run(service.list_inbox())
+    ids = {item["id"] for item in inbox["items"]}
+    assert ids == {"live:t_head", "live:t_mid", "live:t_standalone"}
+    by_id = {item["id"]: item for item in inbox["items"]}
+    assert by_id["live:t_head"]["title"] == "aihead-project"
+    assert by_id["live:t_head"]["source_name"] == "aihead-project"
+
+
+def test_dropbox_inbox_and_plans_lifecycle_and_symlink_rejection(tmp_path):
+    class Bridge:
+        def __init__(self):
+            self.calls = []
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            self.calls.append((address, text, force))
+            return {"sent": True}
+
+    dropbox = tmp_path / "dropbox"
+    inbox_dir = dropbox / "inbox"
+    plans_dir = dropbox / "plans"
+    inbox_dir.mkdir(parents=True)
+    plans_dir.mkdir(parents=True)
+    proj_inbox = tmp_path / ".orchestration" / "inbox"
+    proj_inbox.mkdir(parents=True)
+
+    secret = tmp_path / "secret.md"
+    secret.write_text("TOP SECRET", encoding="utf-8")
+
+    # Inbox drop-in files
+    q1 = inbox_dir / "q1.md"
+    q1.write_text(
+        "---\n"
+        "kind: question\n"
+        'title: "Deploy: prod?"\n'
+        "status: pending\n"
+        "source_terminal: t78\n"
+        "source_name: aihead-demo\n"
+        "source_role: aihead\n"
+        "created_ms: 2000\n"
+        "---\n\n"
+        "Ready to deploy?",
+        encoding="utf-8",
+    )
+    q2 = proj_inbox / "q2.md"
+    q2.write_text(
+        "---\nkind: update\ntitle: Keep pending\ncreated_ms: 1000\n---\n\nStill waiting.",
+        encoding="utf-8",
+    )
+    (inbox_dir / "evil.md").symlink_to(secret)
+    (inbox_dir / "huge.md").write_bytes(b"x" * (MAX_ARTIFACT_BYTES + 1))
+
+    # Plan drop-in files
+    spec_file = tmp_path / "spec.md"
+    spec_file.write_text("# Spec body", encoding="utf-8")
+    summary_file = tmp_path / "summary.md"
+    summary_file.write_text("# Summary body", encoding="utf-8")
+    prompt_link = tmp_path / "prompt_link.md"
+    prompt_link.symlink_to(secret)
+
+    p1 = plans_dir / "p1.md"
+    p1.write_text(
+        "---\n"
+        "title: Refactor Auth\n"
+        "status: pending\n"
+        "source_terminal: t78\n"
+        "source_name: aihead-demo\n"
+        "source_role: aihead\n"
+        f"spec_path: {spec_file}\n"
+        f"summary_path: {summary_file}\n"
+        f"prompt_path: {prompt_link}\n"
+        "created_ms: 3000\n"
+        "---\n\n"
+        "# Plan Body",
+        encoding="utf-8",
+    )
+    (plans_dir / "badlink.md").symlink_to(secret)
+
+    bridge = Bridge()
+    service = CockpitServices(project_root=tmp_path, bridge=bridge, dropbox_dir=dropbox)
+
+    async def run():
+        # Inbox discovery ignores symlink and huge file
+        inbox = await service.list_inbox()
+        assert [i["id"] for i in inbox["items"]] == ["drop:q1", "drop:q2"]
+        assert inbox["unread_count"] == 2
+        assert inbox["items"][0]["title"] == "Deploy: prod?"
+        assert inbox["items"][0]["body"] == "Ready to deploy?"
+
+        # Symlink deletion rejected with 403
+        with pytest.raises(CockpitError) as exc:
+            await service.delete_inbox_item("drop:evil")
+        assert exc.value.status_code == 403
+        assert secret.exists()
+
+        # Reply persists in drop_states and delivers to terminal
+        replied = await service.reply_inbox("drop:q1", "Ship it")
+        assert replied["delivered"] is True
+        assert replied["item"]["status"] == "answered"
+        assert bridge.calls[-1] == ("t78", "Inbox reply (Deploy: prod?): Ship it", False)
+        assert (await service.list_inbox())["unread_count"] == 1
+
+        # Clear non-pending removes answered drop-in file q1, keeps pending q2
+        cleared = await service.clear_non_pending_inbox()
+        assert cleared == {"deleted_count": 1, "unread_count": 1}
+        assert not q1.exists()
+        assert q2.exists()
+
+        # Single delete removes remaining drop-in file
+        assert await service.delete_inbox_item("drop:q2") == {"deleted": "drop:q2"}
+        assert not q2.exists()
+
+        # Plans discovery & views (symlinked prompt_path safely ignored)
+        plans = service.list_plans()
+        assert [p["id"] for p in plans["plans"]] == ["drop:p1"]
+        assert plans["pending_count"] == 1
+        detail = service.get_plan("drop:p1")
+        assert detail["views"]["plan"]["content"] == "# Plan Body"
+        assert detail["views"]["spec"]["content"] == "# Spec body"
+        assert detail["views"]["summary"]["content"] == "# Summary body"
+        assert detail["views"]["prompt"]["content"] == ""
+
+        # Symlink plan deletion rejected with 403
+        with pytest.raises(CockpitError) as exc:
+            service.delete_plan("drop:badlink")
+        assert exc.value.status_code == 403
+        assert secret.exists()
+
+        # Decide plan persists in plan_decisions and delivers
+        decided = await service.decide_plan("drop:p1", "approve", "Looks good")
+        assert decided["delivered"] is True
+        assert decided["plan"]["status"] == "approved"
+        assert bridge.calls[-1] == ("t78", "APPROVED: Looks good", False)
+        assert service.get_plan("drop:p1")["status"] == "approved"
+
+        # Clear non-pending plans unlinks approved drop-in plan
+        cleared_plans = service.clear_non_pending_plans()
+        assert cleared_plans == {"deleted_count": 1, "pending_count": 0}
+        assert not p1.exists()
+
+    asyncio.run(run())
+
+
+def test_custom_session_name_labels_launched_terminals(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Result:
+        state: str = "started"
+        address: str = "t99"
+
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.ensure_core_aihead", AsyncMock(return_value=Result())
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.launch_core_workflow", AsyncMock(return_value=Result())
+    )
+    bridge = SimpleNamespace(label_terminal=AsyncMock(return_value={"ok": True}))
+    service = CockpitServices(
+        project_root=tmp_path, bridge=bridge, dropbox_dir=tmp_path / "dropbox"
+    )
+
+    asyncio.run(service.ensure_aihead(name="aihead-readable"))
+    bridge.label_terminal.assert_awaited_with("t99", {"aihead.name": "aihead-readable"})
+
+    asyncio.run(service.launch_workflow(skill="ergo", intent="build", name="ergo-readable"))
+    bridge.label_terminal.assert_awaited_with("t99", {"aihead.name": "ergo-readable"})
+
+    # Labeling failure is best-effort and does not fail launch
+    bridge.label_terminal = AsyncMock(side_effect=RuntimeError("rpc error"))
+    res = asyncio.run(service.ensure_aihead(name="still-ok"))
+    assert res["address"] == "t99"

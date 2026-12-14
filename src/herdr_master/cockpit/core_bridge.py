@@ -242,7 +242,15 @@ class CoreBridge:
                     raise CockpitError(
                         stderr.decode(errors="replace").strip() or "hc put failed", status_code=502
                     )
-                landed = stdout.decode(errors="replace").strip()
+                raw_output = stdout.decode(errors="replace").strip()
+                landed = raw_output
+                if raw_output.startswith("{"):
+                    try:
+                        parsed = json.loads(raw_output)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+                            landed = parsed["path"].strip()
+                    except ValueError:
+                        pass
                 if not landed:
                     raise CockpitError("hc put returned no path", status_code=502)
                 return {"path": landed, "filename": safe_name, "size": len(content)}
