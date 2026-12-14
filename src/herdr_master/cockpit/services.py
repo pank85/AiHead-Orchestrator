@@ -629,10 +629,32 @@ class CockpitServices:
             summary, sp = artifact(["scout_report.md"])
             summary = summary or f"# Run summary\n\nOrchestration run: {run_id}"
         decision = self._store().get("plan_decisions", {}).get(f"run:{run_id}", {})
+        _, progressed_path = artifact(["handoff.md", "review_report.md", "final_plan.md"])
+        briefs = root / "briefs"
+        brief_progress = False
+        if briefs.is_dir() and not briefs.is_symlink():
+            brief_progress = any(
+                p.is_file() and not p.is_symlink()
+                and (p.name == "integrator.md" or p.match("coder-*.md"))
+                for p in briefs.iterdir()
+            )
+        metadata, _ = artifact(["approval.json"])
+        try:
+            approval = json.loads(metadata) if metadata else {}
+        except (ValueError, TypeError):
+            approval = {}
+        ai_approved = isinstance(approval, dict) and (
+            approval.get("status") == "approved_by_ai"
+            or approval.get("approved_by") in ("ai", "aihead")
+            or approval.get("auto_approved") is True
+        )
+        inferred_status = (
+            "approved_by_ai" if progressed_path or brief_progress or ai_approved else "pending"
+        )
         return {
             "id": f"run:{run_id}",
             "title": run_id,
-            "status": decision.get("status", "pending"),
+            "status": decision.get("status", inferred_status),
             "source_role": "aihead",
             "source_terminal": None,
             "source_name": run_id,
@@ -675,14 +697,14 @@ class CockpitServices:
             raise ValueError("title and plan are required")
         if data.get("source_role", "aihead") not in {"aihead", "herdr-master", "ergo", "council"}:
             raise ValueError("Invalid source role")
-        if data.get("status", "pending") != "pending":
+        if data.get("status", "pending") not in {"pending", "approved_by_ai"}:
             raise ValueError("Invalid initial status")
         if not all(isinstance(data.get(k, ""), str) for k in ("summary", "spec", "prompt")):
             raise ValueError("Plan views must be strings")
         plan = {
             "id": str(uuid.uuid4()),
             "title": data["title"],
-            "status": "pending",
+            "status": data.get("status", "pending"),
             "source_role": data.get("source_role", "aihead"),
             "source_terminal": data.get("source_terminal"),
             "source_name": data.get("source_name", ""),

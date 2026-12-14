@@ -289,6 +289,42 @@ def test_inbox_and_plans_lifecycle(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "progress",
+    [
+        "handoff.md", "review_report.md", "final_plan.md", "briefs/coder-1.md",
+        "briefs/integrator.md", "approval.json",
+    ],
+)
+def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
+    root = tmp_path / ".orchestration"
+    pending = root / "pending"
+    pending.mkdir(parents=True)
+    (pending / "plan.md").write_text("Plan")
+    run = root / "progressed"
+    run.mkdir()
+    (run / "plan.md").write_text("Plan")
+    marker = run / progress
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text('{"approved_by": "ai"}' if progress == "approval.json" else "Done")
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    assert service.get_plan("run:progressed")["status"] == "approved_by_ai"
+    assert service.get_plan("run:pending")["status"] == "pending"
+    assert service.list_plans()["pending_count"] == 1
+    asyncio.run(service.decide_plan("run:progressed", "archive"))
+    assert service.get_plan("run:progressed")["status"] == "archived"
+    assert service.list_plans()["pending_count"] == 1
+
+
+def test_create_ai_approved_plan_persists(tmp_path):
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    plan = service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
+    assert plan["status"] == "approved_by_ai"
+    reloaded = CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+    assert reloaded["status"] == "approved_by_ai"
+    assert service.list_plans()["pending_count"] == 0
+
+
 def test_discovered_plan_containment_and_decisions(tmp_path):
     run = tmp_path / ".orchestration" / "run"
     run.mkdir(parents=True)

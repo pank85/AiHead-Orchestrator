@@ -442,6 +442,13 @@ def test_inbox_plans_dispatch(tmp_path):
             "POST", "/api/plans", {}, {"title": "Plan", "plan": "Details"}
         )
         assert status == 201
+        ai_plan, status = await server._dispatch(
+            "POST", "/api/plans", {},
+            {"title": "AI plan", "plan": "Details", "status": "approved_by_ai"},
+        )
+        assert status == 201 and ai_plan["status"] == "approved_by_ai"
+        saved, status = await server._dispatch("GET", f"/api/plans/{ai_plan['id']}", {}, {})
+        assert status == 200 and saved["status"] == "approved_by_ai"
         result, status = await server._dispatch(
             "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "archive"}
         )

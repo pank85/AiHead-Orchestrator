@@ -638,6 +638,10 @@ dialog .button-row {
 .inbox-card h3 { margin: .65rem 0 .35rem; }
 .center-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .75rem; }
 .center-pill { border: 1px solid #53677d; border-radius: 999px; padding: .15rem .5rem; color: #c1e0ee; }
+.center-pill.status-pending, .center-pill.status-changes_requested { border-color: #b9853e; background: #44331e; color: #ffd393; }
+.center-pill.status-approved_by_ai { border-color: #4aa99f; background: #173c3b; color: #a7eee4; }
+.center-pill.status-approved { border-color: #63a36c; background: #223b27; color: #b9efbf; }
+.center-pill.status-archived { border-color: #6d7885; background: #303942; color: #d3dce4; }
 .center-source, .center-meta time { color: #a9bac7; }
 .center-body, .center-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
 .center-reply { border-left: 2px solid #e8a451; padding: .5rem .75rem; margin: .75rem 0; }
