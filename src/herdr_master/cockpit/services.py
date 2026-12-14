@@ -17,6 +17,7 @@ from herdr_master.core.catalog import (
     HarnessKind,
     catalog_document,
     core_capability_matrix,
+    default_squad_data,
 )
 from herdr_master.core.config import (
     load_effective_models_state,
@@ -26,6 +27,7 @@ from herdr_master.core.config import (
     validate_routing_profile,
 )
 from herdr_master.core.model_ratings import find_unrated_models
+from herdr_master.core.models import HarnessBinding
 from herdr_master.herdr.core_aihead import ensure_core_aihead
 from herdr_master.herdr.core_delegation import delegate_core_task, launch_core_workflow
 from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
@@ -138,8 +140,55 @@ class CockpitServices:
         return await self.get_aihead_status()
 
     def list_skills(self):
+        cfg = load_effective_project_config(self.project_root)
+        bindings = {
+            "aihead": getattr(cfg.ai_head, "binding", None),
+            "ergo": getattr(cfg.ergo, "coordinator", None)
+            or (getattr(cfg.models, "default_squad", None) or {}).get("scout"),
+            "council": getattr(cfg.council, "coordinator", None),
+            "orchestration": getattr(cfg.orchestration, "default_harness", None)
+            or getattr(cfg.orchestration, "harness", None),
+            "herdr-master": getattr(cfg, "master_coordinator", None),
+        }
+        if not bindings["ergo"]:
+            scout = default_squad_data()["scout"]
+            bindings["ergo"] = HarnessBinding(**scout)
+            ergo_source = "catalog"
+        else:
+            ergo_source = "config"
         skills = []
         for name in _SKILLS:
+            binding = bindings[name]
+            if isinstance(binding, str) and ":" in binding:
+                try:
+                    binding = HarnessBinding.from_slug(binding)
+                except ValueError:
+                    binding = None
+            def value(item):
+                return getattr(item, "value", item) or None
+
+            harness = value(getattr(binding, "kind", binding if isinstance(binding, str) else None))
+            source = "config"
+            if name == "ergo":
+                source = ergo_source
+            elif name in ("aihead", "council"):
+                section = cfg.ai_head if name == "aihead" else cfg.council
+                field = "binding" if name == "aihead" else "coordinator"
+                if field not in getattr(section, "model_fields_set", {field}):
+                    source = "catalog"
+            elif name == "orchestration" and "orchestration" not in getattr(
+                cfg, "model_fields_set", {"orchestration"}
+            ):
+                source = "catalog"
+            default_binding = {
+                "harness": harness,
+                "model": value(getattr(binding, "model", None)),
+                "effort": value(getattr(binding, "effort", None)),
+                "source": source if binding else "unset",
+            }
+            if name == "orchestration":
+                default_binding["model"] = value(getattr(cfg.orchestration, "model", None))
+                default_binding["effort"] = value(getattr(cfg.orchestration, "effort", None))
             detail = self.get_skill_detail(name)
             source = skill_resources.get_skill_source(name).read_text(encoding="utf-8")
             description = next(
@@ -153,6 +202,7 @@ class CockpitServices:
             skills.append(
                 {
                     "name": name,
+                    "default_binding": default_binding,
                     "title": name,
                     "description": description,
                     "has_core_overlay": bool(detail["core_overlay"]),
