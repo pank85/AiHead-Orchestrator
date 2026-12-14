@@ -7,9 +7,17 @@ from herdr_master.cockpit.auth import (
     AuthError,
     CockpitAuthStore,
     RateLimitError,
+    render_systemd_unit,
     totp_code,
     verify_totp,
 )
+
+
+def test_systemd_unit_sets_user_local_bin_path(tmp_path):
+    unit = render_systemd_unit(
+        executable="aihead", env_file=tmp_path / "env", working_dir=tmp_path
+    )
+    assert "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n" in unit
 
 
 def test_rfc6238_vector():

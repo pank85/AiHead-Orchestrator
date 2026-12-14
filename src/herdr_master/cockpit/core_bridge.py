@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import pty
+import shutil
 import signal
 import struct
 import tempfile
@@ -24,6 +25,17 @@ from herdr_master.herdr.core_client import (
     pin_endpoint,
     resolve_session_socket,
 )
+
+
+def _resolve_executable(executable: str) -> str:
+    resolved = shutil.which(executable)
+    if resolved:
+        return resolved
+    if executable == "hc":
+        fallback = Path.home() / ".local" / "bin" / "hc"
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback)
+    return executable
 
 
 class CockpitError(Exception):
@@ -217,7 +229,7 @@ class CoreBridge:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(content)
                 process = await asyncio.create_subprocess_exec(
-                    self.executable,
+                    _resolve_executable(self.executable),
                     "put",
                     address,
                     str(path),
@@ -370,7 +382,7 @@ class CoreBridge:
                 struct.pack("HHHH", max(5, min(200, rows)), max(20, min(500, cols)), 0, 0),
             )
             process = await asyncio.create_subprocess_exec(
-                self.executable,
+                _resolve_executable(self.executable),
                 "attach",
                 address,
                 stdin=slave,

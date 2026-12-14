@@ -8,8 +8,27 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from herdr_master.cockpit.core_bridge import CockpitError, CoreBridge, resolve_cockpit_socket
+from herdr_master.cockpit.core_bridge import (
+    CockpitError,
+    CoreBridge,
+    _resolve_executable,
+    resolve_cockpit_socket,
+)
 from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+
+
+def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hc = tmp_path / ".local" / "bin" / "hc"
+    hc.parent.mkdir(parents=True)
+    hc.write_text("#!/bin/sh\n")
+    assert _resolve_executable("hc") == "hc"
+    hc.chmod(0o755)
+    assert _resolve_executable("hc") == str(hc)
+    assert _resolve_executable("other") == "other"
+    monkeypatch.setenv("PATH", str(hc.parent))
+    assert _resolve_executable("hc") == str(hc)
 
 
 @pytest.mark.asyncio

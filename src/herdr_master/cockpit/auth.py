@@ -223,6 +223,7 @@ def render_systemd_unit(*, executable: str, env_file: Path, working_dir: Path) -
     return (
         "[Unit]\nDescription=AiHead Web Cockpit\nAfter=network.target\n\n[Service]\n"
         f"WorkingDirectory={shlex.quote(str(working_dir))}\nEnvironmentFile={shlex.quote(str(env_file))}\n"
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
         f"ExecStart={shlex.quote(executable)} cockpit --behind-proxy --no-open\n"
         "Restart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
     )
