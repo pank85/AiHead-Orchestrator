@@ -668,3 +668,21 @@ dialog .button-row {
   .shell.fleet-collapsed #fleet, .shell.fleet-collapsed #fleet-resizer { visibility: hidden; overflow: hidden; padding: 0; border: 0; }
 }
 @media (max-width: 959px) { #fleet-resizer { display: none; } }
+
+/* Keep the terminal workspace within the viewport; other views scroll internally. */
+body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.shell { flex: 1; min-height: 0; overflow: hidden; }
+#workspace { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+#view-terminals:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; gap: 6px; padding: 8px 12px; }
+#terminal-panes { flex: 1; min-height: 0; overflow: hidden; }
+#view-inbox, #view-plans, #view-skills, #view-settings { flex: 1; min-height: 0; overflow-y: auto; }
+#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; }
+#view-terminals .page-heading h2 { margin: 0; }
+#terminal-controls { padding: 6px; }
+#terminal-controls .composer, #terminal-controls .control-row { gap: 4px; margin: 0; }
+#terminal-controls .control-row { display: flex; flex-wrap: wrap; }
+#terminal-controls button { padding: 4px 8px; }
+
+#workspace { padding: 0; }
+#terminal-panes { height: auto; margin: 0; }
+#view-inbox, #view-plans, #view-skills, #view-settings { padding: 24px clamp(18px, 3vw, 48px); }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import tempfile
 import time
@@ -481,6 +482,9 @@ class CockpitServices:
             if not addr:
                 continue
             turn = status.get("turn", term.get("turn"))
+            if addr in store.get("dismissed_live", {}):
+                if store["dismissed_live"][addr] == turn:
+                    continue
             state = store.get("live_states", {}).get(addr, {})
             if state.get("turn") != turn:
                 state = {}
@@ -587,6 +591,27 @@ class CockpitServices:
     async def dismiss_inbox(self, item_id):
         return {"item": self._update_inbox(await self._find_inbox(item_id), status="dismissed")}
 
+    async def delete_inbox_item(self, item_id):
+        item = await self._find_inbox(item_id)
+        store = self._store()
+        if item_id.startswith("live:"):
+            addr = item["source_terminal"]
+            store.setdefault("dismissed_live", {})[addr] = item.get("_turn")
+            store.get("live_states", {}).pop(addr, None)
+        else:
+            store["inbox"] = [i for i in store.get("inbox", []) if i["id"] != item_id]
+        self._save_store(store)
+        return {"deleted": item_id}
+
+    async def clear_non_pending_inbox(self):
+        store = self._store()
+        items = store.get("inbox", [])
+        kept = [item for item in items if item["status"] == "pending"]
+        store["inbox"] = kept
+        self._save_store(store)
+        listing = await self.list_inbox()
+        return {"deleted_count": len(items) - len(kept), "unread_count": listing["unread_count"]}
+
     @staticmethod
     def _views(plan, summary, spec, prompt, paths=None):
         titles = ("Plan", "AiHead Summary & Decisions", "Spec", "Original Prompt (User Request)")
@@ -691,6 +716,37 @@ class CockpitServices:
                 if plan["id"] == plan_id:
                     return plan
         raise CockpitError("Plan not found", status_code=404, code="not_found")
+
+    def delete_plan(self, plan_id):
+        store = self._store()
+        plans = store.get("plans", [])
+        if any(plan["id"] == plan_id for plan in plans):
+            store["plans"] = [plan for plan in plans if plan["id"] != plan_id]
+            self._save_store(store)
+            return {"deleted": plan_id}
+        if plan_id.startswith("run:"):
+            run_id = plan_id[4:]
+            root = self.project_root / ".orchestration"
+            if (not run_id or run_id == "." or "/" in run_id or ".." in run_id or "\x00" in run_id
+                    or run_id == "cockpit_inbox.json" or root.is_symlink()):
+                raise CockpitError("Forbidden plan path", status_code=403, code="path_forbidden")
+            target = root / run_id
+            if (target.is_symlink() or target.resolve() == root.resolve()
+                    or not target.resolve().is_relative_to(root.resolve())):
+                raise CockpitError("Forbidden plan path", status_code=403, code="path_forbidden")
+            if target.is_dir() and self._run_plan(run_id):
+                shutil.rmtree(target)
+                store.get("plan_decisions", {}).pop(plan_id, None)
+                self._save_store(store)
+                return {"deleted": plan_id}
+        raise CockpitError("Plan not found", status_code=404, code="not_found")
+
+    def clear_non_pending_plans(self):
+        listing = self.list_plans()
+        ids = [p["id"] for p in listing["plans"] if p["status"] != "pending"]
+        for plan_id in ids:
+            self.delete_plan(plan_id)
+        return {"deleted_count": len(ids), "pending_count": self.list_plans()["pending_count"]}
 
     def create_plan(self, data):
         if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("title", "plan")):

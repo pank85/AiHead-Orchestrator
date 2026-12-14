@@ -420,6 +420,7 @@ async def test_ws_terminal_pty_and_errors(server):
 
 
 def test_inbox_plans_dispatch(tmp_path):
+    from herdr_master.cockpit.core_bridge import CockpitError
     from herdr_master.cockpit.services import CockpitServices
 
     async def run():
@@ -458,5 +459,26 @@ def test_inbox_plans_dispatch(tmp_path):
                 "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "invalid"}
             )
         assert exc.value.status_code == 400
+        pending, _ = await server._dispatch(
+            "POST", "/api/plans", {}, {"title": "Pending", "plan": "Details"}
+        )
+        result, status = await server._dispatch("POST", "/api/plans/clear-non-pending", {}, {})
+        assert status == 200 and result == {"deleted_count": 2, "pending_count": 1}
+        assert services.get_plan(pending["id"])["status"] == "pending"
+        result, status = await server._dispatch("DELETE", f"/api/plans/{pending['id']}", {}, {})
+        assert status == 200 and result == {"deleted": pending["id"]}
+        result, status = await server._dispatch("POST", "/api/inbox/clear-non-pending", {}, {})
+        assert status == 200 and result == {"deleted_count": 1, "unread_count": 0}
+        new_item = services.create_inbox({"kind": "update", "title": "New", "body": "body"})
+        result, status = await server._dispatch("DELETE", f"/api/inbox/{new_item['id']}", {}, {})
+        assert status == 200 and result == {"deleted": new_item["id"]}
+        for path in ("/api/plans/run:../escape", "/api/plans/run:link"):
+            if path.endswith("link"):
+                (tmp_path / ".orchestration" / "link").symlink_to(
+                    tmp_path, target_is_directory=True
+                )
+            with pytest.raises(CockpitError) as forbidden:
+                await server._dispatch("DELETE", path, {}, {})
+            assert forbidden.value.status_code == 403
 
     asyncio.run(run())

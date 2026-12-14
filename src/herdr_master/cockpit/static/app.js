@@ -189,6 +189,10 @@ function countBadge(selector,count) { const badge=$(selector); badge.hidden=!(co
 function pill(value) { const labels={approved_by_ai:'Approved by AI'};const el=text('span',labels[value]||nice(value),'center-pill');if(['pending','approved_by_ai','approved','changes_requested','archived'].includes(value))el.classList.add(`status-${value}`);return el; }
 function centerButton(label,handler,cls='') {const button=text('button',label,cls);button.type='button';button.onclick=action(handler);return button;}
 function sessionButton(item) { return centerButton('Open Session',()=>openTerminal(item.source_terminal)); }
+function confirmDeletion(message) {const dialog=$('#confirm-dialog');$('#confirm-message').textContent=message;dialog.returnValue='cancel';return new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='delete'),{once:true});dialog.showModal();});}
+async function clearCenter(kind) {if(!await confirmDeletion(`Delete all non-pending ${kind}? Pending items are kept.`))return;await api(`/api/${kind}/clear-non-pending`,'POST',{});if(kind==='inbox')await refreshInbox();else {centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}}
+$('#inbox-clear').onclick=action(()=>clearCenter('inbox'));
+$('#plans-clear').onclick=action(()=>clearCenter('plans'));
 async function refreshInbox() {
   const data=await api('/api/inbox'); centers.items=data.items||[]; countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
   const key=JSON.stringify(centers.items); if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
@@ -208,6 +212,7 @@ function renderInbox() {
       form.onsubmit=action(async e=>{e.preventDefault();const value=input.value.trim();if(!value)return;send.disabled=true;try {const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.'); await refreshInbox();} finally {send.disabled=false;}});card.append(form);
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
     }
+    controls.append(centerButton('Delete',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
     if(item.source_terminal) controls.append(sessionButton(item)); card.append(controls);list.append(card);
   }
 }
@@ -224,7 +229,7 @@ function renderPlanList() {
 async function selectPlan(id) {centers.selected=id;renderPlanList();const detail=await api(`/api/plans/${encodeURIComponent(id)}`);if(centers.selected!==id)return;centers.detail=detail;centers.view='plan';renderPlanDetail();}
 function renderPlanDetail() {
   const detail=centers.detail, container=$('#plan-detail');if(!detail)return;container.replaceChildren();
-  const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));container.append(text('h3',detail.title||'Untitled plan'),meta);
+  const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton('Delete',async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}));container.append(text('h3',detail.title||'Untitled plan'),meta);
   if(detail.decision_note)container.append(text('p',`Decision note: ${detail.decision_note}`,'center-reply'));
   const actions=document.createElement('div');actions.className='decision-actions';const note=document.createElement('input');note.placeholder='Optional feedback note';note.setAttribute('aria-label','Optional feedback note');actions.append(note);
   for(const [label,decision] of [['Approve','approve'],['Request Changes','request_changes'],['Archive','archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);

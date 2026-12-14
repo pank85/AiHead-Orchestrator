@@ -338,3 +338,36 @@ def test_discovered_plan_containment_and_decisions(tmp_path):
     assert plan["views"]["summary"]["content"]
     asyncio.run(service.decide_plan("run:run", "request_changes", "fix"))
     assert service.get_plan("run:run")["status"] == "changes_requested"
+
+
+def test_delete_and_clear_inbox_and_plans(tmp_path):
+    class Bridge:
+        async def list_terminals(self, **kwargs):
+            return {"terminals": [{"address": "t1", "labels": {"aihead.view": "question"}}]}
+
+    async def run():
+        service = CockpitServices(project_root=tmp_path, bridge=Bridge())
+        pending = service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
+        done = service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
+        await service.dismiss_inbox(done["id"])
+        assert await service.clear_non_pending_inbox() == {"deleted_count": 1, "unread_count": 2}
+        assert (await service._find_inbox(pending["id"])) == pending
+        assert await service.delete_inbox_item("live:t1") == {"deleted": "live:t1"}
+        assert (await service.list_inbox())["unread_count"] == 1
+        assert await service.delete_inbox_item(pending["id"]) == {"deleted": pending["id"]}
+        with pytest.raises(CockpitError) as missing:
+            await service.delete_inbox_item(pending["id"])
+        assert missing.value.status_code == 404
+        keep = service.create_plan({"title": "Keep", "plan": "body"})
+        service.create_plan({"title": "Done", "plan": "body", "status": "approved_by_ai"})
+        root = tmp_path / ".orchestration"
+        run = root / "done-run"
+        run.mkdir()
+        (run / "plan.md").write_text("body")
+        (run / "handoff.md").write_text("done")
+        assert service.clear_non_pending_plans() == {"deleted_count": 2, "pending_count": 1}
+        assert not run.exists()
+        assert service.get_plan(keep["id"]) == keep
+        assert service.delete_plan(keep["id"]) == {"deleted": keep["id"]}
+
+    asyncio.run(run())

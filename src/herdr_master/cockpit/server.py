@@ -347,6 +347,10 @@ class CockpitServer:
                     return await s.list_inbox(), 200
                 if method == "POST":
                     return s.create_inbox(data), 201
+            if path == "/api/inbox/clear-non-pending" and method == "POST":
+                return await s.clear_non_pending_inbox(), 200
+            if path.startswith("/api/inbox/") and method == "DELETE":
+                return await s.delete_inbox_item(path[len("/api/inbox/"):]), 200
             if path.startswith("/api/inbox/") and method == "POST":
                 parts = path[len("/api/inbox/") :].split("/")
                 if len(parts) == 2 and parts[0]:
@@ -361,6 +365,10 @@ class CockpitServer:
                     return s.list_plans(), 200
                 if method == "POST":
                     return s.create_plan(data), 201
+            if path == "/api/plans/clear-non-pending" and method == "POST":
+                return s.clear_non_pending_plans(), 200
+            if path.startswith("/api/plans/") and method == "DELETE":
+                return s.delete_plan(path[len("/api/plans/"):]), 200
             if path.startswith("/api/plans/"):
                 parts = path[len("/api/plans/") :].split("/")
                 if len(parts) == 1 and parts[0] and method == "GET":
