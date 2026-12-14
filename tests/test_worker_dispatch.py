@@ -19,6 +19,7 @@ from herdr_master.core.config import (
     save_project_config,
 )
 from herdr_master.core.model_ratings import ModelRating
+from herdr_master.pipeline.squad import canonical_frozen_content, resolve_squad
 from herdr_master.pipeline.worker_dispatch import (
     Difficulty,
     WorkerApproval,
@@ -27,6 +28,7 @@ from herdr_master.pipeline.worker_dispatch import (
     WorkerTask,
     _worker_descriptor,
     canonical_digest,
+    canonical_frozen_worker_pool,
     classify_difficulty,
     create_run_policy,
     policy_snapshot,
@@ -77,6 +79,26 @@ def _setup_worktree(tmp_path: Path) -> Path:
     }
     save_project_config(cfg, worktree / ".herdr-master.toml")
     return worktree
+
+
+def _frozen_content(
+    worktree: Path, *, worker_mode: str = "balanced", workers: str | None = None
+) -> dict:
+    """Canonical frozen content with legal role overrides for the current catalog."""
+    overrides = {
+        "scout": "pi:openai/gpt-6-luna:low",
+        "architect": "pi:openai/gpt-6-terra:medium",
+        "reviewer": "pi:openai/gpt-6-luna:low",
+    }
+    if workers is not None:
+        overrides["workers"] = workers
+    resolved = resolve_squad(
+        worktree,
+        mode="herdr",
+        worker_mode=worker_mode,
+        overrides=overrides,
+    )
+    return canonical_frozen_content(resolved, agy_mode="subagents")
 
 
 def _routine_difficulty() -> Difficulty:
@@ -142,7 +164,12 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
         native_host=None,
         run_squad_path=None,
         workers_override=None,
+        frozen_content=_frozen_content(
+            worktree,
+            workers="pi:openai/gpt-6-luna,pi:openai/gpt-6-terra,pi:openai/gpt-6.1-sol",
+        ),
     )
+    # The frozen policy is the approval basis end to end.
     run_policy_path = isolated_home / "run-policy.json"
     run_policy_path.write_text(
         json.dumps(run_policy.model_dump(mode="json")),
@@ -150,7 +177,12 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
     )
     run_policy_digest = canonical_digest(run_policy.model_dump(mode="json"))
 
-    def make_manifest(worker_mode: str, model: str, difficulty: Difficulty) -> WorkerManifest:
+    def make_manifest(
+        worker_mode: str,
+        model: str,
+        difficulty: Difficulty,
+        effort: str | None = "medium",
+    ) -> WorkerManifest:
         return WorkerManifest(
             schema_version=1,
             classifier_version=1,
@@ -173,7 +205,7 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
                     prompt="Implement feature",
                     kind="pi",
                     model=model,
-                    effort=None,
+                    effort=effort,
                     difficulty=difficulty,
                     attempt=1,
                 )
@@ -209,7 +241,9 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
     # Frugal mode excludes Tier 3 even when task difficulty is very hard.
     m_frugal_hard = make_manifest("frugal", "openai/gpt-6.1-sol", _hard_difficulty())
     with pytest.raises(WorkerDispatchError) as exc_info:
-        validate_worker_assignment(m_frugal_hard, approve(m_frugal_hard), "task-1", snap, run_policy)
+        validate_worker_assignment(
+            m_frugal_hard, approve(m_frugal_hard), "task-1", snap, run_policy
+        )
     assert exc_info.value.code == "ineligible_tier"
 
     # Approval digest mismatch fails closed
@@ -222,6 +256,26 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
     )
     with pytest.raises(WorkerDispatchError):
         validate_worker_assignment(m_qual_t3, bad_approval, "task-1", snap, run_policy)
+
+    # Missing frozen content fails closed before any pool is trusted.
+    with pytest.raises(WorkerDispatchError) as exc_info:
+        create_run_policy(
+            run_id="run-1",
+            worktree=worktree,
+            mode="herdr",
+            native_host=None,
+            run_squad_path=None,
+            workers_override=None,
+        )
+    assert exc_info.value.code == "unverified_context"
+
+    # Omitted effort on a configurable coder is rejected, never re-picked.
+    m_no_effort = make_manifest("balanced", "openai/gpt-6-luna", _routine_difficulty(), effort=None)
+    with pytest.raises(WorkerDispatchError) as exc_info:
+        validate_worker_assignment(
+            m_no_effort, approve(m_no_effort), "task-1", snap, run_policy
+        )
+    assert exc_info.value.code == "effort_rejected"
 
 
 def test_create_run_policy_frugal_excludes_tier_three_from_pool(
@@ -240,10 +294,71 @@ def test_create_run_policy_frugal_excludes_tier_three_from_pool(
         native_host=None,
         run_squad_path=None,
         workers_override=None,
+        frozen_content=_frozen_content(worktree, worker_mode="frugal"),
     )
 
     assert all(route.model != "openai/gpt-6.1-sol" for route in run_policy.worker_pool)
     assert any(route.model == "openai/gpt-6-luna" for route in run_policy.worker_pool)
+
+
+def test_frozen_herdr_policy_preserves_exact_model_and_effort(
+    isolated_home: Path,
+) -> None:
+    """The frozen policy is the assignment basis: exact model and effort, no re-pick."""
+    worktree = _setup_worktree(isolated_home)
+    content = _frozen_content(worktree)
+    policy = create_run_policy(
+        run_id="run-frozen",
+        worktree=worktree,
+        mode="herdr",
+        native_host=None,
+        run_squad_path=None,
+        workers_override=None,
+        frozen_content=content,
+    )
+    assert [(route.kind, route.model) for route in policy.worker_pool] == [
+        (row["kind"], row["model"]) for row in canonical_frozen_worker_pool(content)
+    ]
+    policy_path = isolated_home / "frozen-policy.json"
+    policy_path.write_text(json.dumps(policy.model_dump(mode="json")), encoding="utf-8")
+    snapshot = policy_snapshot(worktree)
+    manifest = WorkerManifest(
+        schema_version=1,
+        classifier_version=1,
+        run_id="run-frozen",
+        workspace_id="w1",
+        worktree=str(worktree.resolve()),
+        mode="herdr",
+        worker_mode="balanced",
+        native_host=None,
+        parent_pane_id="w1:p1",
+        session="default",
+        socket_path="/tmp/fake.sock",
+        snapshot_digest=canonical_digest(snapshot),
+        run_policy_path=str(policy_path.resolve()),
+        run_policy_digest=canonical_digest(policy.model_dump(mode="json")),
+        tasks=[
+            WorkerTask(
+                id="task-1",
+                scope="tests",
+                prompt="Exact frozen assignment",
+                kind="pi",
+                model="openai/gpt-6-luna",
+                effort="medium",
+                difficulty=_routine_difficulty(),
+                attempt=1,
+            )
+        ],
+    )
+    approval = WorkerApproval(
+        schema_version=1,
+        approver_type="human",
+        approver="tester",
+        manifest_digest=canonical_digest(manifest.model_dump(mode="json")),
+        snapshot_digest=manifest.snapshot_digest,
+    )
+    task = validate_worker_assignment(manifest, approval, "task-1", snapshot, policy)
+    assert (task.kind, task.model, task.effort) == ("pi", "openai/gpt-6-luna", "medium")
 
 
 def test_worker_cli_snapshot_policy_validate_approval_dispatch(
@@ -258,6 +373,8 @@ def test_worker_cli_snapshot_policy_validate_approval_dispatch(
     rp_path = out_dir / "run-policy.json"
     manifest_path = out_dir / "manifest.json"
     approval_path = out_dir / "approval.json"
+    frozen_path = out_dir / "frozen-content.json"
+    frozen_path.write_text(json.dumps(_frozen_content(worktree)), encoding="utf-8")
 
     r_snap = runner.invoke(
         aihead_app,
@@ -278,11 +395,30 @@ def test_worker_cli_snapshot_policy_validate_approval_dispatch(
             str(worktree),
             "--mode",
             "herdr",
+            "--frozen-content",
+            str(frozen_path),
             "--output",
             str(rp_path),
         ],
     )
     assert r_rp.exit_code == 0, r_rp.output
+    r_rp_denied = runner.invoke(
+        aihead_app,
+        [
+            "worker",
+            "run-policy",
+            "create",
+            "--run-id",
+            "run-cli-denied",
+            "--worktree",
+            str(worktree),
+            "--mode",
+            "herdr",
+            "--output",
+            str(out_dir / "run-policy-denied.json"),
+        ],
+    )
+    assert r_rp_denied.exit_code == 1
     rp_digest = json.loads(r_rp.output)["run_policy_digest"]
 
     manifest_data = {
@@ -307,7 +443,7 @@ def test_worker_cli_snapshot_policy_validate_approval_dispatch(
                 "prompt": "Do routine work",
                 "kind": "pi",
                 "model": "openai/gpt-6-luna",
-                "effort": None,
+                "effort": "low",
                 "difficulty": _routine_difficulty().model_dump(),
                 "attempt": 1,
             }

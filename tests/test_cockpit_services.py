@@ -1,0 +1,532 @@
+import ast
+import asyncio
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from herdr_master.cockpit.core_bridge import (
+    CockpitError,
+    CoreBridge,
+    _resolve_executable,
+    resolve_cockpit_socket,
+)
+from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+
+
+def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hc = tmp_path / ".local" / "bin" / "hc"
+    hc.parent.mkdir(parents=True)
+    hc.write_text("#!/bin/sh\n")
+    assert _resolve_executable("hc") == "hc"
+    hc.chmod(0o755)
+    assert _resolve_executable("hc") == str(hc)
+    assert _resolve_executable("other") == "other"
+    monkeypatch.setenv("PATH", str(hc.parent))
+    assert _resolve_executable("hc") == str(hc)
+
+
+@pytest.mark.asyncio
+async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
+    monkeypatch.delenv("HC_SOCKET", raising=False)
+    monkeypatch.setenv("HC_SESSION", "unwanted")
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    seen = {}
+
+    async def spawn(*args, **kwargs):
+        path = Path(args[3])
+        seen.update(
+            name=path.name,
+            data=path.read_bytes(),
+            mode=path.stat().st_mode & 0o777,
+            env=kwargs["env"],
+            path=path,
+        )
+
+        class Process:
+            returncode = 0
+
+            async def communicate(self):
+                return b"/remote/image.png\n", b""
+
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await bridge.put_file("t1", "../../image.png", b"image")
+    assert result == {"path": "/remote/image.png", "filename": "image.png", "size": 5}
+    assert seen["name"] == "image.png" and seen["data"] == b"image"
+    assert seen["mode"] == 0o600 and not seen["path"].exists()
+    assert seen["env"]["HC_SOCKET"] == str(bridge.socket_path)
+    assert "HC_SESSION" not in seen["env"]
+    with pytest.raises(CockpitError) as error:
+        await bridge.put_file("t1", "x", b"x" * (10 * 1024 * 1024 + 1))
+    assert error.value.status_code == 413
+
+
+def test_list_folders(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(
+        projects=SimpleNamespace(
+            default_folder="~/default",
+            favorites=[SimpleNamespace(path="~/favorite"), SimpleNamespace(path="~/favorite")],
+        )
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    bridge = SimpleNamespace(
+        list_terminals=AsyncMock(
+            return_value={
+                "terminals": [
+                    {"cwd": "/one"},
+                    {"cwd": "/one"},
+                    {"cwd": "/two"},
+                    {},
+                ]
+            }
+        )
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    result = asyncio.run(service.list_folders())
+    assert result == {
+        "default_folder": str(Path("~/default").expanduser()),
+        "favorites": [str(Path("~/favorite").expanduser())],
+        "recent": ["/one", "/two"],
+    }
+    bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
+    cfg.projects.default_folder = None
+    assert asyncio.run(service.list_folders())["default_folder"] == str(tmp_path.resolve())
+
+
+def test_launch_cwd_validation(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Result:
+        state: str = "ok"
+
+    head = AsyncMock(return_value=Result())
+    workflow = AsyncMock(return_value=Result())
+    monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", head)
+    monkeypatch.setattr("herdr_master.cockpit.services.launch_core_workflow", workflow)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
+    folder = tmp_path / "project"
+    folder.mkdir()
+    asyncio.run(service.ensure_aihead(cwd=str(folder / ".." / "project")))
+    asyncio.run(service.launch_workflow(skill="ergo", intent="task", cwd=str(folder)))
+    assert head.await_args.kwargs["cwd"] == folder.resolve()
+    assert workflow.await_args.kwargs["cwd"] == folder.resolve()
+    asyncio.run(service.ensure_aihead())
+    asyncio.run(service.launch_workflow(skill="ergo", intent="task"))
+    assert head.await_args.kwargs["cwd"] == tmp_path.resolve()
+    assert workflow.await_args.kwargs["cwd"] == tmp_path.resolve()
+    calls = (
+        service.ensure_aihead,
+        lambda **kw: service.launch_workflow(skill="ergo", intent="task", **kw),
+    )
+    for call in calls:
+        for invalid in (tmp_path / "missing", __file__):
+            with pytest.raises(CockpitError, match="Working directory does not exist") as exc:
+                asyncio.run(call(cwd=str(invalid)))
+            assert exc.value.status_code == 400
+
+
+def test_artifact_containment_and_limit(tmp_path):
+    root = tmp_path / ".orchestration"
+    run = root / "run"
+    run.mkdir(parents=True)
+    (run / "plan.md").write_text("hello")
+    (run / "huge").write_bytes(b"x" * (MAX_ARTIFACT_BYTES + 1))
+    (run / "link").symlink_to(tmp_path, target_is_directory=True)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
+    assert service.read_artifact("run/plan.md")["content"] == "hello"
+    assert service.list_runs()["runs"][0]["has_plan"]
+    for path in ("../outside", "/etc/passwd", "run/link/x", "run/\x00"):
+        with pytest.raises(CockpitError) as exc:
+            service.read_artifact(path)
+        assert exc.value.status_code == 403
+    with pytest.raises(CockpitError) as exc:
+        service.read_artifact("run/huge")
+    assert exc.value.status_code == 413
+
+
+def test_skills_catalog_and_validation(tmp_path):
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
+    assert [s["name"] for s in service.list_skills()["skills"]] == [
+        "aihead",
+        "ergo",
+        "council",
+        "orchestration",
+        "herdr-master",
+    ]
+    assert service.get_skill_detail("ergo")["body"]
+    assert service.get_catalog()["core_capabilities"]
+    with pytest.raises(CockpitError):
+        service.evaluate_proposal({})
+
+
+def test_skill_default_bindings(tmp_path, monkeypatch):
+    binding = SimpleNamespace(kind="pi", model="test/model", effort="low")
+    cfg = SimpleNamespace(
+        ai_head=SimpleNamespace(binding=binding),
+        ergo=SimpleNamespace(coordinator=None),
+        models=SimpleNamespace(default_squad={"scout": "pi:scout:high"}),
+        council=SimpleNamespace(coordinator=binding),
+        orchestration=SimpleNamespace(default_harness="agy", harness="pi"),
+        master_coordinator=binding,
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
+    skills = {item["name"]: item["default_binding"] for item in service.list_skills()["skills"]}
+    assert len(skills) == 5
+    assert skills["aihead"] == {
+        "harness": "pi",
+        "model": "test/model",
+        "effort": "low",
+        "source": "config",
+    }
+    assert skills["ergo"]["model"] == "scout"
+    assert skills["ergo"]["effort"] == "high"
+    assert skills["orchestration"]["harness"] == "agy"
+    assert skills["council"] == skills["herdr-master"] == skills["aihead"]
+    cfg.models.default_squad = None
+    cfg.master_coordinator = None
+    skills = {item["name"]: item["default_binding"] for item in service.list_skills()["skills"]}
+    assert skills["ergo"]["source"] == "catalog"
+    assert skills["ergo"]["harness"]
+    assert skills["herdr-master"]["source"] == "unset"
+
+
+def test_rpc_and_events(tmp_path):
+    async def run():
+        calls = []
+
+        async def handler(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    method = request["method"]
+                    calls.append(method)
+                    result = (
+                        {"seq": 1, "terminals": []}
+                        if method == "events.subscribe"
+                        else {"method": method}
+                    )
+                    writer.write(
+                        (
+                            json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                            + "\n"
+                        ).encode()
+                    )
+                    await writer.drain()
+                    if method == "events.subscribe":
+                        writer.write(b'{"jsonrpc":"2.0","method":"missed","params":{}}\n')
+                        await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(handler, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        try:
+            assert (await bridge.get_terminal("t1"))["method"] == "terminal.get"
+            assert (await bridge.send_terminal("t1", "hello"))["method"] == "terminal.send"
+            requests = [
+                (bridge.status(), "server.status"),
+                (bridge.list_terminals(), "terminal.list"),
+                (bridge.read_terminal("t1"), "terminal.read"),
+                (bridge.send_keys("t1", ["enter"]), "terminal.keys"),
+                (bridge.interrupt_terminal("t1"), "terminal.interrupt"),
+                (bridge.kill_terminal("t1"), "terminal.kill"),
+                (bridge.remove_terminal("t1"), "terminal.rm"),
+                (bridge.keep_terminal("t1", True), "terminal.keep"),
+                (bridge.label_terminal("t1", {"a": "b"}), "terminal.label"),
+                (bridge.run_terminal(["echo", "hello"]), "terminal.run"),
+                (bridge.list_templates(), "templates.list"),
+                (bridge.list_machines(), "machine.list"),
+            ]
+            for request, method in requests:
+                await request
+                assert method in calls
+            await bridge.start()
+            await asyncio.sleep(0.1)
+            assert any(event["type"] == "resync" for event in bridge.recent_events())
+            assert "events.subscribe" in calls
+        finally:
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_read_only_reconnects_but_mutation_never_retries(tmp_path):
+    async def run():
+        calls = []
+
+        async def handler(reader, writer):
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    method = request["method"]
+                    calls.append(method)
+                    if method == "terminal.send" or calls.count(method) == 1:
+                        break
+                    writer.write(
+                        (
+                            json.dumps(
+                                {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(handler, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        try:
+            assert await bridge.get_terminal("t1") == {"ok": True}
+            assert calls.count("terminal.get") == 2
+            with pytest.raises(CockpitError) as exc:
+                await bridge.send_terminal("t1", "message")
+            assert exc.value.status_code == 503
+            assert calls.count("terminal.send") == 1
+        finally:
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_late_subscriber_receives_snapshot_and_buffer(tmp_path):
+    async def run():
+        path = tmp_path / "core.sock"
+        server = await asyncio.start_unix_server(lambda r, w: None, path=str(path))
+        os.chmod(path, 0o600)
+        bridge = CoreBridge(socket_path=path)
+        snapshot = {"type": "snapshot", "seq": 1}
+        bridge._snapshot = snapshot
+        bridge._publish(snapshot)
+        bridge._publish({"type": "event", "seq": 2})
+        bridge._publish({"type": "event", "seq": 3})
+        stream = bridge.subscribe_events()
+        try:
+            assert await anext(stream) == snapshot
+            assert (await anext(stream))["seq"] == 2
+            assert (await anext(stream))["seq"] == 3
+            bridge._publish({"type": "event", "seq": 4})
+            assert (await anext(stream))["seq"] == 4
+        finally:
+            await stream.aclose()
+            await bridge.stop()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_no_direct_legacy_imports():
+    root = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit"
+    forbidden = {
+        "client",
+        "socket",
+        "subscribe",
+        "snapshot",
+        "discovery",
+        "aihead_discovery",
+        "menu",
+    }
+    for path in (root / "__init__.py", root / "core_bridge.py", root / "services.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not any(node.module == f"herdr_master.herdr.{name}" for name in forbidden)
+            if isinstance(node, ast.Import):
+                assert not any(
+                    alias.name in {f"herdr_master.herdr.{name}" for name in forbidden}
+                    for alias in node.names
+                )
+
+
+def test_ambiguous_socket_rejected():
+    with pytest.raises(Exception, match="ambiguous endpoint"):
+        resolve_cockpit_socket(environ={"HC_SOCKET": "/tmp/socket"})
+
+
+def test_inbox_and_plans_lifecycle(tmp_path):
+    class Bridge:
+        def __init__(self):
+            self.turn = 1
+            self.calls = []
+
+        async def list_terminals(self, *, all_terminals):
+            return {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "name": "worker",
+                        "turn": self.turn,
+                        "status": {"state": "blocked", "kind": "question"},
+                    }
+                ]
+            }
+
+        async def send_terminal(self, address, text, *, force=False):
+            self.calls.append((address, text, force))
+            return {"sent": True}
+
+    async def run():
+        bridge = Bridge()
+        service = CockpitServices(project_root=tmp_path, bridge=bridge)
+        item = service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
+        assert (await service.list_inbox())["unread_count"] == 2
+        reply = await service.reply_inbox(item["id"], "answer")
+        assert reply["item"]["status"] == "answered" and not reply["delivered"]
+        await service.dismiss_inbox("live:t1")
+        assert (await service.list_inbox())["unread_count"] == 0
+        bridge.turn = 2
+        assert (await service.list_inbox())["unread_count"] == 1
+        await service.reply_inbox("live:t1", "yes", True)
+        assert bridge.calls[-1] == ("t1", "Inbox reply (worker): yes", True)
+        plan = service.create_plan({"title": "Plan", "plan": "body", "source_terminal": "t1"})
+        assert service.list_plans()["pending_count"] == 1
+        result = await service.decide_plan(plan["id"], "approve", "fine")
+        assert result["delivered"] and result["plan"]["status"] == "approved"
+        assert bridge.calls[-1][1] == "APPROVED: fine"
+        assert service.get_plan(plan["id"])["views"]["plan"]["content"] == "body"
+        assert (tmp_path / ".orchestration").stat().st_mode & 0o777 == 0o700
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "progress",
+    [
+        "handoff.md",
+        "review_report.md",
+        "final_plan.md",
+        "briefs/coder-1.md",
+        "briefs/integrator.md",
+        "approval.json",
+    ],
+)
+def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
+    root = tmp_path / ".orchestration"
+    pending = root / "pending"
+    pending.mkdir(parents=True)
+    (pending / "plan.md").write_text("Plan")
+    run = root / "progressed"
+    run.mkdir()
+    (run / "plan.md").write_text("Plan")
+    marker = run / progress
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text('{"approved_by": "ai"}' if progress == "approval.json" else "Done")
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    assert service.get_plan("run:progressed")["status"] == "approved_by_ai"
+    assert service.get_plan("run:pending")["status"] == "pending"
+    assert service.list_plans()["pending_count"] == 1
+    asyncio.run(service.decide_plan("run:progressed", "archive"))
+    assert service.get_plan("run:progressed")["status"] == "archived"
+    assert service.list_plans()["pending_count"] == 1
+
+
+def test_create_ai_approved_plan_persists(tmp_path):
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    plan = service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
+    assert plan["status"] == "approved_by_ai"
+    reloaded = CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+    assert reloaded["status"] == "approved_by_ai"
+    assert service.list_plans()["pending_count"] == 0
+
+
+def test_discovered_plan_containment_and_decisions(tmp_path):
+    run = tmp_path / ".orchestration" / "run"
+    run.mkdir(parents=True)
+    (run / "plan.md").write_text("Plan")
+    (run / "spec.md").write_text("Spec")
+    (run / "prompt.md").symlink_to(tmp_path / "secret")
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    plan = service.get_plan("run:run")
+    assert plan["views"]["plan"]["content"] == "Plan"
+    assert plan["views"]["prompt"]["content"] == ""
+    assert plan["views"]["summary"]["content"]
+    asyncio.run(service.decide_plan("run:run", "request_changes", "fix"))
+    assert service.get_plan("run:run")["status"] == "changes_requested"
+
+
+def test_delete_and_clear_inbox_and_plans(tmp_path):
+    class Bridge:
+        async def list_terminals(self, **kwargs):
+            return {"terminals": [{"address": "t1", "labels": {"aihead.view": "question"}}]}
+
+    async def run():
+        service = CockpitServices(project_root=tmp_path, bridge=Bridge())
+        pending = service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
+        done = service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
+        await service.dismiss_inbox(done["id"])
+        assert await service.clear_non_pending_inbox() == {"deleted_count": 1, "unread_count": 2}
+        assert (await service._find_inbox(pending["id"])) == pending
+        assert await service.delete_inbox_item("live:t1") == {"deleted": "live:t1"}
+        assert (await service.list_inbox())["unread_count"] == 1
+        assert await service.delete_inbox_item(pending["id"]) == {"deleted": pending["id"]}
+        with pytest.raises(CockpitError) as missing:
+            await service.delete_inbox_item(pending["id"])
+        assert missing.value.status_code == 404
+        keep = service.create_plan({"title": "Keep", "plan": "body"})
+        service.create_plan({"title": "Done", "plan": "body", "status": "approved_by_ai"})
+        root = tmp_path / ".orchestration"
+        run = root / "done-run"
+        run.mkdir()
+        (run / "plan.md").write_text("body")
+        (run / "handoff.md").write_text("done")
+        assert service.clear_non_pending_plans() == {"deleted_count": 2, "pending_count": 1}
+        assert not run.exists()
+        assert service.get_plan(keep["id"]) == keep
+        assert service.delete_plan(keep["id"]) == {"deleted": keep["id"]}
+
+    asyncio.run(run())
+
+
+def test_persona_store(tmp_path):
+    from herdr_master.cockpit.services import CockpitServices
+
+    directory = tmp_path / "persona"
+    service = CockpitServices(project_root=tmp_path, bridge=None, persona_dir=directory)
+    initial = service.get_persona()
+    assert not initial["is_custom"] and "read_only: true" in initial["prompt"]
+    saved = service.save_persona(prompt="custom", decisions="history\n")
+    assert saved["is_custom"] and saved["prompt"] == "custom"
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert (directory / "human-architect.md").stat().st_mode & 0o777 == 0o600
+    appended = service.append_persona_decision(topic="Scope", decision="Keep it small")
+    assert "history\n## [" in appended["decisions"]
+    assert "- **Decision:** Keep it small" in appended["decisions"]
+    assert (directory / "decisions.md").stat().st_mode & 0o777 == 0o600
+    reset = service.reset_persona()
+    assert not reset["is_custom"] and reset["decisions"] == appended["decisions"]
+    service.reset_persona()
+    import pytest
+
+    with pytest.raises(ValueError):
+        service.append_persona_decision(topic=" ", decision="yes")
+    with pytest.raises(ValueError):
+        service.save_persona(prompt="not written", decisions=3)
+    assert not (directory / "human-architect.md").exists()

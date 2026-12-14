@@ -452,7 +452,50 @@ def test_e2e_core_ergo_adapter_launch_send_kill_over_fake_core(
 @pytest.mark.parametrize(
     "plan",
     [
+        RoutingPlan(workflow="direct", target_mode="core", direct_binding="pi:xai/grok-4.7:medium"),
+        RoutingPlan(
+            workflow="orchestration",
+            target_mode="native",
+            target_harness="pi",
+            scout="pi:openai/gpt-6-luna:low",
+            architect="pi:openai/gpt-6.1-terra:medium",
+            reviewer="pi:openai/gpt-6.1-terra:medium",
+        ),
+        RoutingPlan(
+            workflow="ergo",
+            target_mode="core",
+            scout="agy:gemini-4-hydrogen-low:low",
+            architect="agy:gemini-4-neon-medium:medium",
+            reviewer="pi:xai/grok-4.7:medium",
+        ),
+        RoutingPlan(
+            workflow="council",
+            target_mode="core",
+            coordinator="agy:gemini-4-neon-medium:medium",
+            scout="agy:gemini-4-hydrogen-low:low",
+            council_members=["agy:gemini-4-neon-medium:medium", "pi:xai/grok-4.7:medium"],
+        ),
+        RoutingPlan(
+            workflow="herdr-master", target_mode="core", coordinator="pi:xai/grok-4.7:medium"
+        ),
+    ],
+    ids=["direct", "orchestration", "ergo", "council", "herdr-master"],
+)
+def test_e2e_validate_route_core_plans(plan: RoutingPlan) -> None:
+    result = validate_route(plan, backend="core")
+    assert result.valid is True, result.errors
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        # Prompt-only Claude models never certify an effort bound.
         RoutingPlan(workflow="direct", target_mode="core", direct_binding="claude:claude-sonnet-4-6"),
+        # Flagless Codex cannot certify effort either.
+        RoutingPlan(workflow="direct", target_mode="core", direct_binding="codex:gpt-6.1-codex"),
+        # A configurable model without an explicit effort is not certified.
+        RoutingPlan(workflow="direct", target_mode="core", direct_binding="pi:xai/grok-4.7"),
+        # Native Claude is prompt-only.
         RoutingPlan(
             workflow="orchestration",
             target_mode="native",
@@ -461,29 +504,21 @@ def test_e2e_core_ergo_adapter_launch_send_kill_over_fake_core(
             architect="opus",
             reviewer="sonnet",
         ),
+        # Native Agy ids do not encode effort.
         RoutingPlan(
-            workflow="ergo",
-            target_mode="core",
-            scout="agy:gemini-4-hydrogen-low",
-            architect="agy:gemini-4-neon-medium",
-            reviewer="claude:claude-sonnet-4-6",
-        ),
-        RoutingPlan(
-            workflow="council",
-            target_mode="core",
-            coordinator="agy:gemini-4-neon-medium",
-            scout="agy:gemini-4-hydrogen-low",
-            council_members=["agy:gemini-4-neon-medium", "claude:claude-sonnet-4-6"],
-        ),
-        RoutingPlan(
-            workflow="herdr-master", target_mode="core", coordinator="claude:claude-sonnet-4-6"
+            workflow="orchestration",
+            target_mode="native",
+            target_harness="agy",
+            scout="flash_lite",
+            architect="pro",
+            reviewer="flash",
         ),
     ],
-    ids=["direct", "orchestration", "ergo", "council", "herdr-master"],
+    ids=["direct-claude", "direct-codex", "direct-omitted", "native-claude", "native-agy"],
 )
-def test_e2e_validate_route_core_plans(plan: RoutingPlan) -> None:
+def test_e2e_validate_route_core_rejects_uncertified_effort(plan: RoutingPlan) -> None:
     result = validate_route(plan, backend="core")
-    assert result.valid is True, result.errors
+    assert result.valid is False
 
 
 def test_e2e_validate_route_rejects_non_native_orchestration_target() -> None:

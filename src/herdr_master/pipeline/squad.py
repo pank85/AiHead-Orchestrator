@@ -69,6 +69,7 @@ from herdr_master.core.selection_policy import (
     resolve_boundary_profile,
     resolve_effort,
     role_guidance,
+    worker_mode_rank_score,
 )
 from herdr_master.core.slug import InvalidBindingSlugError, parse_binding, parse_slug_components
 
@@ -204,48 +205,6 @@ def _coder_evidence_rank(rating: Optional[ModelRating], worker_mode: str) -> int
     if worker_mode != "frugal" or rating is None:
         return 0
     return 0 if "coder" in rating.recommended_roles else 1
-
-
-def worker_mode_rank_score(rating: Optional[ModelRating], worker_mode: str = "balanced") -> float:
-    """Compute an intra-tier sorting score for a candidate model under ``worker_mode``.
-
-    ``cost_efficiency`` always weighs in ``frugal`` and ``balanced`` even on
-    ``subscription`` because expensive models consume subscription limits faster.
-    """
-    if rating is None:
-        return -1.0
-    mode = validate_routing_profile(worker_mode)
-    billing_bonus = (
-        3.0
-        if rating.billing_tier == "free"
-        else (1.5 if rating.billing_tier == "subscription" else 0.0)
-    )
-    if mode == "quality":
-        return (
-            0.42 * rating.coding
-            + 0.36 * rating.intelligence
-            + 0.20 * rating.agentic
-            + 0.02 * rating.cost_efficiency
-        )
-    if mode == "fast":
-        return 0.50 * rating.speed + 0.30 * rating.coding + 0.20 * rating.cost_efficiency
-    if mode == "frugal":
-        return (
-            0.65 * rating.cost_efficiency
-            + 0.15 * rating.speed
-            + 0.15 * rating.coding
-            + 0.05 * rating.agentic
-            + billing_bonus
-        )
-    # balanced: best value within tier (capability balanced with cost/quota efficiency)
-    return (
-        0.30 * rating.coding
-        + 0.25 * rating.intelligence
-        + 0.15 * rating.agentic
-        + 0.20 * rating.cost_efficiency
-        + 0.10 * rating.speed
-        + (billing_bonus * 0.5)
-    )
 
 
 def tier_preference_rank(tier: int, worker_mode: str = "balanced") -> int:
@@ -615,6 +574,7 @@ def _selection_candidate(
         rating=rating,
         tier=tier,
         family=rating.family if rating is not None else None,
+        cost=-float(rating.cost_efficiency) if rating is not None else None,
         speed=rating.speed if rating is not None else None,
     )
 
@@ -1769,28 +1729,39 @@ def select_dynamic_roles(
         avoid = None
         if role == "reviewer":
             avoid = detect_model_family(squad.architect.kind.value, squad.architect.model)
-        pool = [
-            _selection_candidate(kind, model, policy_mode, rating)
-            for _, kind, model, rating in candidates
-            if (kind, model) not in used
-        ]
-        ranked = rank_candidates(
-            pool,
-            profile=profile,
-            role=role,
-            avoid_family=avoid,
-            effort_pin=(effort_constraints or {}).get(role),
-        )
-        chosen = None
-        for assessment in ranked.selected:
-            slug = _ranked_slug(assessment, role)
-            if slug is None:
-                continue
-            _apply_role_slug(
-                squad, sources, role, slug, "dynamic", mode=mode_key, native_harness=host
+
+        def _try_pool(
+            entries: List[tuple[int, str, str, ModelRating]],
+            role: str = role,
+            avoid: Optional[str] = avoid,
+        ) -> Optional[tuple[str, str]]:
+            pool = [
+                _selection_candidate(kind, model, policy_mode, rating)
+                for _, kind, model, rating in entries
+            ]
+            ranked = rank_candidates(
+                pool,
+                profile=profile,
+                role=role,
+                avoid_family=avoid,
+                effort_pin=(effort_constraints or {}).get(role),
             )
-            chosen = (get_harness(assessment.candidate.kind).kind, assessment.candidate.model)
-            break
+            for assessment in ranked.selected:
+                slug = _ranked_slug(assessment, role)
+                if slug is None:
+                    continue
+                _apply_role_slug(
+                    squad, sources, role, slug, "dynamic", mode=mode_key, native_harness=host
+                )
+                return (get_harness(assessment.candidate.kind).kind, assessment.candidate.model)
+            return None
+
+        # Prefer an unused model, but never leave a role unadapted when every unused
+        # candidate is illegal and an already-assigned legal model exists. The second
+        # pass keeps every tier, registry-evidence, and effort gate unchanged.
+        chosen = _try_pool([item for item in candidates if (item[1], item[2]) not in used])
+        if chosen is None:
+            chosen = _try_pool(candidates)
         if chosen is not None:
             used.add(chosen)
             continue

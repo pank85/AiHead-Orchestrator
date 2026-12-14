@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,7 +32,11 @@ from herdr_master.pipeline.squad import (
     worker_tier_allowed,
 )
 from herdr_master.pipeline.triage import (
-    RoutingPlan, TriageScoutReport, build_router_prompt, select_triage_models, validate_route,
+    RoutingPlan,
+    TriageScoutReport,
+    build_router_prompt,
+    select_triage_models,
+    validate_route,
 )
 
 
@@ -245,12 +250,29 @@ def test_select_dynamic_roles_changes_only_product_defaults() -> None:
     )
     pinned_sources = _sources()
     pinned_sources["architect"] = "override"
-    with pytest.raises(CatalogError, match="conflicts with frugal mode"):
+    select_dynamic_roles(
+        pinned_frontier,
+        pinned_sources,
+        available=available,
+        ratings=ratings,
+        mode="herdr",
+        worker_mode="frugal",
+    )
+    # An explicit legal Tier 3 pin is preserved; frugal ranking applies to automatic only.
+    assert pinned_frontier.architect.model == "openai/gpt-6.1-sol"
+    assert pinned_sources["architect"] == "override"
+
+    # Automatic frugal selection never picks Tier 3: it fails closed when only Tier 3 exists.
+    tier3_only = AvailableModels(herdr={"pi": ["openai/gpt-6.1-sol"]})
+    tier3_ratings = {"pi": {"openai/gpt-6.1-sol": _rating(
+        intelligence=93, coding=94, agentic=92, worker_tier=3
+    )}}
+    with pytest.raises(CatalogError, match="Frugal Architect"):
         select_dynamic_roles(
-            pinned_frontier,
-            pinned_sources,
-            available=available,
-            ratings=ratings,
+            Squad(),
+            _sources(),
+            available=tier3_only,
+            ratings=tier3_ratings,
             mode="herdr",
             worker_mode="frugal",
         )
@@ -281,9 +303,14 @@ def test_select_dynamic_roles_resolves_mode_effort_and_requires_it() -> None:
     squad = Squad()
     _select(squad, _sources(), available=available, ratings=ratings)
 
-    assert squad.architect.to_slug() == "pi:openai/gpt-6.1-sol:max"
-    assert squad.reviewer.effort is not None and squad.reviewer.effort.value == "high"
+    assert squad.architect.to_slug() == "pi:openai/gpt-6.1-terra:medium"
+    assert squad.reviewer.effort is not None and squad.reviewer.effort.value == "medium"
     assert squad.scout.effort is not None
+
+    # Quality keeps the Tier 3 preference and a higher effort than balanced.
+    quality_squad = Squad()
+    _select(quality_squad, _sources(), available=available, ratings=ratings, worker_mode="quality")
+    assert quality_squad.architect.to_slug() == "pi:openai/gpt-6.1-sol:high"
 
     # A flash-base model cannot take an unsupported effort, but must never end up effort-less.
     flash = AvailableModels(herdr={"agy": ["gemini-3.8-flash"]})
@@ -316,10 +343,12 @@ def test_select_dynamic_roles_falls_back_by_tier_reuse_and_ratings() -> None:
     squad = Squad()
     sources = _sources()
     _select(squad, sources, available=luna_only, ratings=tier1)
-    assert [sources[role] for role in ("scout", "architect", "reviewer")] == ["dynamic"] * 3
-    assert all(
-        r.model == "openai/gpt-6-luna" for r in (squad.scout, squad.architect, squad.reviewer)
-    )
+    # The Architect hard floor rejects Tier 1, while reviewer and scout reuse it.
+    assert sources["architect"] == "product_default"
+    assert sources["scout"] == "dynamic"
+    assert sources["reviewer"] == "dynamic"
+    assert squad.scout.model == "openai/gpt-6-luna"
+    assert squad.reviewer.model == "openai/gpt-6-luna"
 
     # Frugal cannot fall back to Tier 1 for the Architect.
     with pytest.raises(CatalogError, match="[Tt]ier 2.*[Aa]rchitect|[Aa]rchitect.*[Tt]ier 2"):
@@ -340,7 +369,7 @@ def test_select_dynamic_roles_falls_back_by_tier_reuse_and_ratings() -> None:
             )
         }
     }
-    with pytest.raises(CatalogError, match="Tier 3 product default"):
+    with pytest.raises(CatalogError, match="Frugal Architect"):
         _select(
             Squad(),
             _sources(),
@@ -410,7 +439,7 @@ def test_select_dynamic_roles_rejects_slug_that_parses_lossily() -> None:
     assert effort_squad.architect.kind.value == "agy"
     assert effort_squad.architect.model == "gemini-4-hydrogen"
     assert effort_squad.architect.effort is not None
-    assert effort_squad.architect.effort.value == "max"
+    assert effort_squad.architect.effort.value == "medium"
 
 
 def test_frugal_guidance_prioritizes_capability_and_architect_effort() -> None:
@@ -429,13 +458,44 @@ def test_frugal_architect_uses_supported_non_low_effort_or_fails() -> None:
     ratings = {"pi": {"openai/gpt-6.1-terra": _rating(
         intelligence=86, coding=88, agentic=84, worker_tier=2
     )}}
-    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=["low", "high"]):
-        squad = Squad()
-        _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
-        assert squad.architect.effort.value == "high"
-    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=["low"]):
+    # (a) A legal medium effort is selected for the frugal Architect.
+    squad = Squad()
+    _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.effort is not None
+    assert squad.architect.effort.value == "medium"
+
+    # (b) Evidence without medium fails closed: no first-effort fallback to high.
+    from herdr_master.core import selection_policy as policy_module
+
+    real_evidence = policy_module.adapter_effort_evidence
+
+    def only_low_high(kind, model, effort=None, *, mode="herdr"):
+        evidence = real_evidence(kind, model, effort, mode=mode)
+        if effort is not None and str(effort).lower() == "medium":
+            return replace(
+                evidence,
+                effective_effort=None,
+                applied_effort=None,
+                launch_legal=False,
+                certifies_bound=False,
+                reason="mocked: medium unsupported",
+            )
+        return evidence
+
+    with patch(
+        "herdr_master.core.selection_policy.adapter_effort_evidence",
+        side_effect=only_low_high,
+    ):
         with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
             _select(Squad(), _sources(), available=available, ratings=ratings, worker_mode="frugal")
+
+    # (c) A catalog fixed low-only model is below the frugal Architect floor.
+    low = AvailableModels(herdr={"agy": ["gemini-3.8-flash-low"]})
+    low_ratings = {"agy": {"gemini-3.8-flash-low": _rating(
+        intelligence=86, coding=88, agentic=84, family="google", worker_tier=2
+    )}}
+    with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
+        _select(Squad(), _sources(), available=low, ratings=low_ratings, worker_mode="frugal")
 
 
 def test_frugal_explicit_architect_is_preserved() -> None:
@@ -536,15 +596,41 @@ def test_frugal_architect_without_registry_evidence_fails_with_actionable_error(
 
 
 def test_frugal_architect_accepts_fixed_effort_models() -> None:
-    available = AvailableModels(herdr={"pi": ["openai/gpt-6-solid"]})
-    ratings = {"pi": {"openai/gpt-6-solid": _rating(
-        intelligence=86, coding=88, agentic=86, worker_tier=2
+    # agy Flash medium is catalog-recognized fixed effort that certifies the bound.
+    available = AvailableModels(herdr={"agy": ["gemini-3.8-flash-medium"]})
+    ratings = {"agy": {"gemini-3.8-flash-medium": _rating(
+        intelligence=86, coding=88, agentic=86, family="google", worker_tier=2
     )}}
-    with patch("herdr_master.pipeline.squad.infer_supported_efforts", return_value=[]):
-        squad = Squad()
-        _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
-    assert squad.architect.model == "openai/gpt-6-solid"
-    assert squad.architect.effort is None
+    squad = Squad()
+    _select(squad, _sources(), available=available, ratings=ratings, worker_mode="frugal")
+    assert squad.architect.model == "gemini-3.8-flash-medium"
+    assert squad.architect.effort is not None
+    assert squad.architect.effort.value == "medium"
+
+    # Opaque, uncertified fixed behavior never certifies an automatic bound.
+    from herdr_master.core import selection_policy as policy_module
+
+    real_evidence = policy_module.adapter_effort_evidence
+
+    def opaque(kind, model, effort=None, *, mode="herdr"):
+        evidence = real_evidence(kind, model, effort, mode=mode)
+        return replace(
+            evidence,
+            classification="opaque",
+            control="unverifiable",
+            effective_effort=None,
+            applied_effort=None,
+            launch_legal=False,
+            certifies_bound=False,
+            reason="mocked: opaque fixed effort",
+        )
+
+    with patch(
+        "herdr_master.core.selection_policy.adapter_effort_evidence",
+        side_effect=opaque,
+    ):
+        with pytest.raises(CatalogError, match="[Aa]rchitect.*[Tt]ier 2"):
+            _select(Squad(), _sources(), available=available, ratings=ratings, worker_mode="frugal")
 
 
 def test_frugal_worker_pool_keeps_coder_recommended_candidate_under_quota() -> None:
@@ -678,7 +764,20 @@ def test_resolve_squad_refuses_default_pool_when_frugal_excludes_all_workers(
     cfg_path = save_project_config(cfg, project_dir / ".herdr-master.toml")
 
     with pytest.raises(CatalogError, match="no Tier 1 or Tier 2 coder model"):
-        resolve_squad(cfg_path, worker_mode="frugal")
+        resolve_squad(cfg_path, worker_mode="frugal", implementation=True)
+
+    # Without implementation the shortlist stays empty instead of falling back to the pool,
+    # even with a valid Tier 2 Architect pin.
+    cfg.models.ratings["pi"]["openai/gpt-6-terra"] = _rating(
+        intelligence=86, coding=84, agentic=82, worker_tier=2
+    )
+    save_project_config(cfg, cfg_path)
+    planned = resolve_squad(
+        cfg_path,
+        worker_mode="frugal",
+        overrides={"architect": "pi:openai/gpt-6-terra"},
+    )
+    assert planned.squad.worker_pool == []
 
 
 def test_select_dynamic_roles_uses_rated_fallback_without_herdr_allowlist() -> None:
@@ -703,10 +802,12 @@ def test_select_dynamic_roles_uses_rated_fallback_without_herdr_allowlist() -> N
         assert squad.architect.kind.value == "pi"
 
 
-def test_select_dynamic_roles_native_agy_uses_rated_fallback() -> None:
-    # Native agy without swarm takes tier IDs and gets no herdr allowlist retry, so a native
-    # map without an agy key must still fall back to ratings instead of leaving roles unadapted.
-    ratings = {"agy": {"pro": _rating(intelligence=80, coding=82, agentic=80, family="google")}}
+def test_select_dynamic_roles_native_pi_uses_rated_fallback() -> None:
+    # Native pi encodes :effort and is certified, so a native map without a pi key still
+    # falls back to ratings instead of leaving roles unadapted.
+    ratings = {"pi": {"openai/gpt-6.1-sol": _rating(
+        intelligence=93, coding=94, agentic=92, worker_tier=3
+    )}}
     squad = Squad()
     sources = _sources()
     select_dynamic_roles(
@@ -716,11 +817,26 @@ def test_select_dynamic_roles_native_agy_uses_rated_fallback() -> None:
         ratings=ratings,
         mode="native",
         worker_mode="balanced",
-        native_harness="agy",
+        native_harness="pi",
     )
     assert sources["architect"] == "dynamic"
-    assert squad.architect.kind.value == "agy"
-    assert squad.architect.model == "pro"
+    assert squad.architect.kind.value == "pi"
+    assert squad.architect.model == "openai/gpt-6.1-sol"
+    assert squad.architect.effort is not None
+
+    # Native agy is prompt-only: it never certifies an automatic role adaptation.
+    agy_squad = Squad()
+    agy_sources = _sources()
+    select_dynamic_roles(
+        agy_squad,
+        agy_sources,
+        available=AvailableModels(native={"claude": ["claude-sonnet-5-5"]}),
+        ratings={"agy": {"pro": _rating(intelligence=80, coding=82, agentic=80, family="google")}},
+        mode="native",
+        worker_mode="balanced",
+        native_harness="agy",
+    )
+    assert agy_sources["architect"] == "product_default"
 
 
 def test_resolve_squad_frugal_skips_rated_pool_when_workers_supplied(
@@ -819,12 +935,23 @@ def test_dynamic_coder_pool_and_triage_route_validation() -> None:
     valid_ergo = RoutingPlan(
         workflow="ergo",
         target_mode="herdr",
-        coordinator="agy:gemini-4-hydrogen-low",
-        scout="agy:gemini-4-hydrogen-low",
-        architect="pi:openai/gpt-6.1-sol",
-        reviewer="agy:claude-opus-5-5-high",
+        coordinator="agy:gemini-4-hydrogen-low:low",
+        scout="agy:gemini-4-hydrogen-low:low",
+        architect="pi:openai/gpt-6.1-sol:medium",
+        reviewer="agy:claude-opus-5-5-high:medium",
     )
     assert validate_route(valid_ergo, available=available, ratings=ratings).valid is True
+
+    # Omitted effort on a configurable adapter fails closed.
+    omitted_effort = RoutingPlan(
+        workflow="ergo",
+        target_mode="herdr",
+        coordinator="agy:gemini-4-hydrogen-low:low",
+        scout="agy:gemini-4-hydrogen-low:low",
+        architect="pi:openai/gpt-6.1-sol",
+        reviewer="agy:claude-opus-5-5-high:medium",
+    )
+    assert validate_route(omitted_effort, available=available, ratings=ratings).valid is False
 
     hallucinated = RoutingPlan(
         workflow="direct",
@@ -928,9 +1055,9 @@ def test_validate_route_rejects_tier_one_architect() -> None:
         return RoutingPlan(
             workflow="ergo",
             target_mode="herdr",
-            scout="pi:openai/gpt-6-luna",
-            architect=architect,
-            reviewer="pi:openai/gpt-6.1-terra",
+            scout="pi:openai/gpt-6-luna:low",
+            architect=f"{architect}:medium",
+            reviewer="pi:openai/gpt-6.1-terra:medium",
         )
 
     bad = validate_route(plan("pi:openai/gpt-6-luna"), available=available, ratings=ratings)

@@ -181,6 +181,21 @@ evidence: "Preserve the source branch until merged"
 evidence: "Delete only your own temporary handoff after verifying it is in the MR/PR"
 evidence: "AiHead never dispatches a route with merge authority"
 
+### AIHEAD-17 Startup settings contract
+
+Before triage, AiHead MUST resolve the effective `.herdr-master.toml`
+configuration (inline launch overrides > project file > inherited ancestor
+files > catalog defaults), record each value's source, and keep that snapshot
+for the run's proposals, dispatches, and recovery. It MUST re-resolve when the
+run moves to a different project, MUST NOT expose secrets or mutate
+configuration, and MUST derive eligible coder models dynamically from the
+effective allowlists, enabled harnesses, catalog and ratings rather than a
+fixed shortlist.
+
+evidence: "Startup settings contract (resolve before triage)"
+evidence: "Eligible coder models are dynamic"
+evidence: "Never expose secrets or mutate config"
+
 ## Non-goals
 
 - AiHead does not edit files, run tests, or merge branches itself; it

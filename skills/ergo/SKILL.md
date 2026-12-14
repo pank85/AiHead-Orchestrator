@@ -612,3 +612,8 @@ In the full review and scoped fix-verification, record an explicit per-Coder `AP
      "Reviewer finished: verdict <APPROVED|NEEDS FIXES> at RUN_DIR/review.md"
      If you encounter a blocker or question requiring a decision, notify ONLY your direct parent via the routing directive in the first prompt:
      "Reviewer blocked/decision needed: <reason>"
+
+
+## Persona Checker (`persona-human-architect`)
+
+Consult the read-only persona from `~/.herdr-master/persona/human-architect.md`, falling back to the packaged `cockpit/personas/human-architect.md`, and read `~/.herdr-master/persona/decisions.md`. In /aihead, check plans and diffs before approval: with `automode=true`, AiHead makes the final decision using the persona verdict and escalates ALWAYS ASK or unresolved issues to the human via Cockpit Inbox/Plans; with `automode=false`, the human approves. In /ergo and /herdr-master, use the persona to check plans, diffs, and sub-session questions before escalating to the human.

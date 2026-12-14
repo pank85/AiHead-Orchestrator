@@ -1,0 +1,609 @@
+import asyncio
+import base64
+import json
+import struct
+
+import pytest
+
+from herdr_master.cockpit import server as server_module
+from herdr_master.cockpit.server import CockpitConfig, CockpitServer, validate_bind_config
+
+
+class PtyAttachUnavailableError(Exception):
+    pass
+
+
+class FakePty:
+    def __init__(self):
+        self.writes = []
+        self.sizes = []
+        self.closed = False
+        self.chunks = asyncio.Queue()
+
+    def write(self, data):
+        self.writes.append(data)
+
+    def resize(self, cols, rows):
+        self.sizes.append((cols, rows))
+
+    async def read_chunks(self):
+        while True:
+            yield await self.chunks.get()
+
+    async def aclose(self):
+        self.closed = True
+
+
+class Bridge:
+    def __init__(self):
+        self.calls = []
+        self.events = asyncio.Queue()
+        self.pty = None
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+    async def status(self):
+        return {"connected": True}
+
+    async def subscribe_events(self):
+        yield {"type": "snapshot", "terminals": []}
+        while True:
+            yield await self.events.get()
+
+    async def open_pty_attach(self, addr, **kwargs):
+        self.calls.append(("open_pty_attach", (addr,), kwargs))
+        if self.pty is None:
+            raise PtyAttachUnavailableError()
+        return self.pty
+
+    def __getattr__(self, name):
+        async def call(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            if name == "list_terminals":
+                return {"terminals": [], "hidden_finished": 0}
+            if name == "list_machines":
+                return {"machines": []}
+            if name == "read_terminal":
+                return {"text": "screen", "complete": True, "how": "capture", "why": "test"}
+            return {"method": name}
+
+        return call
+
+
+class Services:
+    def __init__(self):
+        self.calls = []
+
+    async def workspace_summary(self):
+        return {"name": "test"}
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            return {"method": name}
+
+        if name in {
+            "get_aihead_status",
+            "ensure_aihead",
+            "send_aihead_objective",
+            "update_aihead_settings",
+            "launch_workflow",
+            "launch_worker",
+        }:
+
+            async def async_call(*args, **kwargs):
+                return call(*args, **kwargs)
+
+            return async_call
+        return call
+
+
+@pytest.fixture
+async def server():
+    instance = CockpitServer(
+        CockpitConfig(port=0, token="secret"), bridge=Bridge(), services=Services()
+    )
+    await instance.start()
+    yield instance
+    await instance.stop()
+
+
+async def request(server, path, *, method="GET", headers=None, body=b""):
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    headers = {"Host": f"127.0.0.1:{server.port}", **(headers or {})}
+    writer.write(
+        (
+            f"{method} {path} HTTP/1.1\r\n"
+            + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            + f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        + body
+    )
+    await writer.drain()
+    data = await reader.read()
+    writer.close()
+    await writer.wait_closed()
+    return data
+
+
+@pytest.mark.asyncio
+async def test_put_upload(server):
+    async def put_file(address, filename, content):
+        return {"path": "/remote/" + filename, "filename": filename, "size": len(content)}
+
+    server.bridge.put_file = put_file
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+
+    async def post(payload):
+        return await request(
+            server,
+            "/api/terminals/t1/put",
+            method="POST",
+            headers=headers,
+            body=json.dumps(payload).encode(),
+        )
+
+    response = await post({"filename": "x.png", "data_base64": base64.b64encode(b"abc").decode()})
+    assert b"200 OK" in response and b'"path": "/remote/x.png"' in response
+    response = await post({"filename": "x", "data_base64": "not base64!"})
+    assert b"400 Bad Request" in response
+    response = await post(
+        {"filename": "x", "data_base64": base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode()}
+    )
+    assert b"413" in response
+
+
+def test_bind_validation():
+    with pytest.raises(ValueError):
+        validate_bind_config(CockpitConfig(host="0.0.0.0", allow_remote=True, token="short"))
+    assert validate_bind_config(CockpitConfig(port=0)).token
+    with pytest.raises(ValueError):
+        validate_bind_config(CockpitConfig(token="bad\r\nheader"))
+    assert (
+        validate_bind_config(
+            CockpitConfig(host="0.0.0.0", allow_remote=True, token="abcdefghijklmnop")
+        ).token
+        == "abcdefghijklmnop"
+    )
+
+
+async def test_auth_and_cookie(server):
+    assert b"401 Unauthorized" in await request(server, "/api/health")
+    response = await request(server, "/?token=secret")
+    assert b"302 Found" in response
+    assert b"HttpOnly; SameSite=Strict; Path=/" in response
+    response = await request(
+        server, "/api/health", headers={"Cookie": "aihead_cockpit_session=secret"}
+    )
+    assert b"200 OK" in response
+    assert json.loads(response.split(b"\r\n\r\n")[1])["ok"]
+    assert b"Content-Security-Policy:" in response
+    assert b"Referrer-Policy: same-origin\r\n" in response
+
+
+async def test_host_origin_and_traversal(server):
+    assert b"403 Forbidden" in await request(server, "/api/health", headers={"Host": "evil.test"})
+    assert b"403 Forbidden" in await request(
+        server, "/api/auth/session", method="POST", headers={"Origin": "http://evil.test"}
+    )
+    response = await request(server, "/static/../secret", headers={"X-Cockpit-Token": "secret"})
+    assert b"403 Forbidden" in response
+
+
+async def test_proxy_origin_default_port(tmp_path):
+    instance = CockpitServer(
+        CockpitConfig(
+            port=0,
+            token="secret",
+            auth_dir=tmp_path,
+            behind_proxy=True,
+            public_origin="https://aihead.pkatopodis.me",
+        ),
+        bridge=Bridge(),
+        services=Services(),
+    )
+    await instance.start()
+    try:
+        for host in ("aihead.pkatopodis.me", "aihead.pkatopodis.me:443"):
+            for origin in ("https://aihead.pkatopodis.me", "https://aihead.pkatopodis.me:443"):
+                response = await request(
+                    instance,
+                    "/api/auth/session",
+                    method="POST",
+                    headers={"Host": host, "Origin": origin},
+                    body=b'{"token":"secret"}',
+                )
+                assert b"200 OK" in response
+            response = await request(
+                instance,
+                "/api/auth/session",
+                method="POST",
+                headers={"Host": host, "Origin": "https://evil.example"},
+            )
+            assert b"403 Forbidden" in response
+    finally:
+        await instance.stop()
+
+
+@pytest.mark.parametrize(
+    "path,exception,status",
+    [
+        ("totp", server_module.AuthError, b"401 Unauthorized"),
+        ("pair", server_module.RateLimitError, b"429 Too Many Requests"),
+    ],
+)
+async def test_login_form_errors(server, monkeypatch, path, exception, status):
+    monkeypatch.setattr(server.auth_store, "totp_enabled", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise exception("bad <code>")
+
+    name = "verify_totp_and_issue_device" if path == "totp" else "redeem_pairing_code"
+    monkeypatch.setattr(server.auth_store, name, fail)
+    response = await request(
+        server,
+        f"/api/auth/{path}",
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=b"code=123456",
+    )
+    assert status in response
+    assert b"text/html" in response and b"bad &lt;code&gt;" in response
+    assert b"Bitwarden / Authenticator (6-digit TOTP code)" in response
+    assert b'action="/api/auth/session"' in response and b"<script" not in response
+    response = await request(
+        server,
+        f"/api/auth/{path}",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert status in response and b"application/json" in response
+
+
+async def test_vendored_terminal_assets(server):
+    headers = {"X-Cockpit-Token": "secret"}
+    for name in ("xterm.js", "xterm.css", "addon-fit.js"):
+        assert b"200 OK" in await request(server, f"/static/vendor/{name}", headers=headers)
+    assert b"403 Forbidden" in await request(
+        server, "/static/vendor/../../server.py", headers=headers
+    )
+
+
+async def test_static_containment(server, tmp_path, monkeypatch):
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "app.js").write_text("hello")
+    (tmp_path / "private").write_text("secret")
+    (static / "link").symlink_to(tmp_path / "private")
+    monkeypatch.setattr(server_module, "_STATIC", static)
+    headers = {"X-Cockpit-Token": "secret"}
+    assert b"200 OK" in await request(server, "/static/app.js", headers=headers)
+    assert b"403 Forbidden" in await request(server, "/static/link", headers=headers)
+    assert b"403 Forbidden" in await request(server, "/static/%2e%2e/private", headers=headers)
+    assert b"404 Not Found" in await request(server, "/static/missing", headers=headers)
+
+
+async def test_session_exchange(server):
+    response = await request(server, "/api/auth/session", method="POST", body=b'{"token":"secret"}')
+    assert b"200 OK" in response
+    assert b"Set-Cookie:" in response
+    response = await request(server, "/api/auth/session", method="POST", body=b'{"token":"bad"}')
+    assert b"401 Unauthorized" in response
+
+
+CASES = [
+    ("GET", "/api/health", None, 200, None),
+    ("GET", "/api/terminals?all=true", None, 200, "list_terminals"),
+    ("POST", "/api/terminals", {"argv": ["echo", "hi"]}, 201, "run_terminal"),
+    ("GET", "/api/terminals/t1", None, 200, "get_terminal"),
+    ("GET", "/api/terminals/t1/read?lines=42", None, 200, "read_terminal"),
+    ("POST", "/api/terminals/t1/send", {"text": "hi", "force": True}, 200, "send_terminal"),
+    ("POST", "/api/terminals/t1/keys", {"keys": ["enter"]}, 200, "send_keys"),
+    ("POST", "/api/terminals/t1/interrupt", {}, 200, "interrupt_terminal"),
+    ("POST", "/api/terminals/t1/keep", {"keep": True}, 200, "keep_terminal"),
+    ("POST", "/api/terminals/t1/label", {"labels": {"role": "coder"}}, 200, "label_terminal"),
+    ("POST", "/api/terminals/t1/kill", {}, 200, "kill_terminal"),
+    ("DELETE", "/api/terminals/t1", None, 200, "remove_terminal"),
+    ("GET", "/api/templates", None, 200, "list_templates"),
+    ("GET", "/api/aihead", None, 200, "get_aihead_status"),
+    ("POST", "/api/aihead/ensure", {"kind": "pi"}, 200, "ensure_aihead"),
+    ("POST", "/api/aihead/send", {"text": "work"}, 200, "send_aihead_objective"),
+    ("PATCH", "/api/aihead/settings", {"automode": True}, 200, "update_aihead_settings"),
+    ("GET", "/api/skills", None, 200, "list_skills"),
+    ("GET", "/api/skills/ergo?harness=pi", None, 200, "get_skill_detail"),
+    ("POST", "/api/workflows/launch", {"skill": "ergo", "intent": "x"}, 201, "launch_workflow"),
+    ("POST", "/api/workers/launch", {"objective": "x", "parent": "t1"}, 201, "launch_worker"),
+    ("GET", "/api/catalog", None, 200, "get_catalog"),
+    ("GET", "/api/squad?mode=core&worker_mode=pi", None, 200, "get_squad_preview"),
+    ("POST", "/api/proposal", {"task": "x"}, 200, "evaluate_proposal"),
+    ("POST", "/api/route/validate", {"steps": []}, 200, "validate_route_plan"),
+    ("GET", "/api/runs", None, 200, "list_runs"),
+    ("GET", "/api/runs/artifact?path=run%2Fplan.md", None, 200, "read_artifact"),
+]
+
+
+@pytest.mark.parametrize("method,path,payload,status,called", CASES)
+async def test_rest_routes(server, method, path, payload, status, called):
+    body = json.dumps(payload).encode() if payload is not None else b""
+    response = await request(
+        server, path, method=method, body=body, headers={"X-Cockpit-Token": "secret"}
+    )
+    head, body = response.split(b"\r\n\r\n", 1)
+    assert f" {status} ".encode() in head
+    assert json.loads(body)
+    assert b"Content-Security-Policy:" in head
+    assert b"X-Content-Type-Options: nosniff" in head
+    assert b"X-Frame-Options: DENY" in head
+    if called:
+        calls = server.bridge.calls + server.services.calls
+        assert called in [entry[0] for entry in calls]
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/terminals", {}),
+        ("/api/terminals", {"argv": "oops"}),
+        ("/api/terminals/t1/send", {}),
+        ("/api/terminals/t1/send", {"text": 2}),
+        ("/api/terminals/t1/keys", {"keys": [1]}),
+        ("/api/terminals/t1/keep", {"keep": "true"}),
+    ],
+)
+async def test_bad_rest_payloads(server, path, body):
+    response = await request(
+        server,
+        path,
+        method="POST",
+        body=json.dumps(body).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in response
+    assert "error" in json.loads(response.split(b"\r\n\r\n", 1)[1])
+
+
+async def stream_request(server, path, extra=""):
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    writer.write(
+        (
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n"
+            f"X-Cockpit-Token: secret\r\n{extra}\r\n"
+        ).encode()
+    )
+    await writer.drain()
+    headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    return reader, writer, headers
+
+
+async def test_sse_snapshot_and_live(server):
+    reader, writer, headers = await stream_request(server, "/api/events")
+    assert b"200 OK" in headers and b"text/event-stream" in headers
+    snapshot = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+    assert b"event: snapshot" in snapshot
+    await server.bridge.events.put({"type": "event", "seq": 1})
+    live = await asyncio.wait_for(reader.readuntil(b"\n\n"), 2)
+    assert b"event: core" in live and b'"seq": 1' in live
+    writer.close()
+    await writer.wait_closed()
+
+
+WS_HEADERS = (
+    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+)
+
+
+async def ws_read(reader):
+    first, second = await asyncio.wait_for(reader.readexactly(2), 2)
+    length = second & 127
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    return first & 15, await reader.readexactly(length)
+
+
+async def ws_send(writer, data, opcode=1):
+    payload = json.dumps(data).encode() if not isinstance(data, bytes) else data
+    mask = b"abcd"
+    size = len(payload)
+    if size < 126:
+        length = bytes([0x80 | size])
+    elif size < 65536:
+        length = b"\xfe" + struct.pack("!H", size)
+    else:
+        length = b"\xff" + struct.pack("!Q", size)
+    writer.write(
+        bytes([0x80 | opcode])
+        + length
+        + mask
+        + bytes(v ^ mask[i % 4] for i, v in enumerate(payload))
+    )
+    await writer.drain()
+
+
+async def test_ws_cookie_requires_origin(server):
+    headers = {
+        "Cookie": "aihead_cockpit_session=secret",
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+    }
+    response = await request(server, "/ws/events", headers=headers)
+    assert b"403 Forbidden" in response
+    response = await request(server, "/ws/events", headers={**headers, "Origin": "http://evil"})
+    assert b"403 Forbidden" in response
+    response = await request(server, "/ws/events", headers={**headers, "Host": "evil"})
+    assert b"403 Forbidden" in response
+
+
+async def test_ws_origin_and_events(server):
+    reader, writer, headers = await stream_request(
+        server, "/ws/events", WS_HEADERS + "Origin: http://evil.test\r\n"
+    )
+    assert b"403 Forbidden" in headers
+    writer.close()
+    await writer.wait_closed()
+    reader, writer, headers = await stream_request(server, "/ws/events", WS_HEADERS)
+    assert b"101 Switching Protocols" in headers
+    assert b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in headers
+    assert json.loads((await ws_read(reader))[1])["type"] == "snapshot"
+    await server.bridge.events.put({"type": "event", "seq": 3})
+    assert json.loads((await ws_read(reader))[1])["event"]["seq"] == 3
+    await ws_send(writer, b"ping", opcode=9)
+    assert await ws_read(reader) == (10, b"ping")
+    await ws_send(writer, b"", opcode=8)
+    assert (await ws_read(reader))[0] == 8
+    writer.close()
+    await writer.wait_closed()
+
+
+async def test_ws_terminal_snapshot_fallback(server):
+    reader, writer, headers = await stream_request(server, "/ws/terminals/t1", WS_HEADERS)
+    assert b"101 Switching Protocols" in headers
+    assert json.loads((await ws_read(reader))[1]) == {"type": "mode", "mode": "snapshot"}
+    assert json.loads((await ws_read(reader))[1])["text"] == "screen"
+    await ws_send(writer, {"type": "input", "data": "y" * 66000})
+    await ws_send(writer, {"type": "input", "data": "x" * 200})
+    await ws_send(writer, {"type": "input", "data": "hello"})
+    await ws_send(writer, {"type": "keys", "keys": ["enter"]})
+    await ws_send(writer, {"type": "refresh", "lines": 5})
+    assert json.loads((await ws_read(reader))[1])["type"] == "snapshot"
+    assert ("send_terminal", ("t1", "y" * 66000), {}) in server.bridge.calls
+    assert ("send_terminal", ("t1", "x" * 200), {}) in server.bridge.calls
+    assert ("send_terminal", ("t1", "hello"), {}) in server.bridge.calls
+    assert ("send_keys", ("t1", ["enter"]), {}) in server.bridge.calls
+    await ws_send(writer, b"", opcode=8)
+    await ws_read(reader)
+    writer.close()
+    await writer.wait_closed()
+
+
+async def test_ws_rejects_unmasked_frames(server):
+    reader, writer, headers = await stream_request(server, "/ws/events", WS_HEADERS)
+    assert b"101 Switching Protocols" in headers
+    await ws_read(reader)
+    writer.write(b"\x81\x02{}")
+    await writer.drain()
+    opcode, payload = await ws_read(reader)
+    assert opcode == 8 and struct.unpack("!H", payload)[0] == 1002
+    writer.close()
+    await writer.wait_closed()
+
+
+async def test_ws_terminal_pty_and_errors(server):
+    pty = server.bridge.pty = FakePty()
+    reader, writer, headers = await stream_request(
+        server, "/ws/terminals/t1?cols=90&rows=25", WS_HEADERS
+    )
+    assert b"101 Switching Protocols" in headers
+    assert json.loads((await ws_read(reader))[1])["mode"] == "pty"
+    await pty.chunks.put(b"hello")
+    assert json.loads((await ws_read(reader))[1])["data"] == "aGVsbG8="
+    await ws_send(writer, {"type": "input", "data": "x"})
+    await ws_send(writer, {"type": "resize", "cols": 100, "rows": 30})
+    await ws_send(writer, {"type": "keys", "keys": ["enter"]})
+    await ws_send(writer, b"bad json")
+    assert json.loads((await ws_read(reader))[1])["type"] == "closed"
+    assert (await ws_read(reader))[0] == 8
+    writer.close()
+    await writer.wait_closed()
+    await asyncio.sleep(0)
+    assert pty.writes == [b"x"] and pty.sizes == [(100, 30)] and pty.closed
+    assert ("send_keys", ("t1", ["enter"]), {}) in server.bridge.calls
+
+
+def test_inbox_plans_dispatch(tmp_path):
+    from herdr_master.cockpit.core_bridge import CockpitError
+    from herdr_master.cockpit.services import CockpitServices
+
+    async def run():
+        bridge = Bridge()
+        services = CockpitServices(project_root=tmp_path, bridge=bridge)
+        server = CockpitServer(
+            CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
+        )
+        item, status = await server._dispatch(
+            "POST", "/api/inbox", {}, {"kind": "question", "title": "Question", "body": "Details"}
+        )
+        assert status == 201
+        listing, status = await server._dispatch("GET", "/api/inbox", {}, {})
+        assert status == 200 and listing["unread_count"] == 1
+        result, status = await server._dispatch(
+            "POST", f"/api/inbox/{item['id']}/reply", {}, {"text": "yes"}
+        )
+        assert status == 200 and result["item"]["status"] == "answered"
+        plan, status = await server._dispatch(
+            "POST", "/api/plans", {}, {"title": "Plan", "plan": "Details"}
+        )
+        assert status == 201
+        ai_plan, status = await server._dispatch(
+            "POST",
+            "/api/plans",
+            {},
+            {"title": "AI plan", "plan": "Details", "status": "approved_by_ai"},
+        )
+        assert status == 201 and ai_plan["status"] == "approved_by_ai"
+        saved, status = await server._dispatch("GET", f"/api/plans/{ai_plan['id']}", {}, {})
+        assert status == 200 and saved["status"] == "approved_by_ai"
+        result, status = await server._dispatch(
+            "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "archive"}
+        )
+        assert status == 200 and result["plan"]["status"] == "archived"
+        with pytest.raises(server_module.HTTPError) as exc:
+            await server._dispatch(
+                "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "invalid"}
+            )
+        assert exc.value.status_code == 400
+        pending, _ = await server._dispatch(
+            "POST", "/api/plans", {}, {"title": "Pending", "plan": "Details"}
+        )
+        result, status = await server._dispatch("POST", "/api/plans/clear-non-pending", {}, {})
+        assert status == 200 and result == {"deleted_count": 2, "pending_count": 1}
+        assert services.get_plan(pending["id"])["status"] == "pending"
+        result, status = await server._dispatch("DELETE", f"/api/plans/{pending['id']}", {}, {})
+        assert status == 200 and result == {"deleted": pending["id"]}
+        result, status = await server._dispatch("POST", "/api/inbox/clear-non-pending", {}, {})
+        assert status == 200 and result == {"deleted_count": 1, "unread_count": 0}
+        new_item = services.create_inbox({"kind": "update", "title": "New", "body": "body"})
+        result, status = await server._dispatch("DELETE", f"/api/inbox/{new_item['id']}", {}, {})
+        assert status == 200 and result == {"deleted": new_item["id"]}
+        for path in ("/api/plans/run:../escape", "/api/plans/run:link"):
+            if path.endswith("link"):
+                (tmp_path / ".orchestration" / "link").symlink_to(
+                    tmp_path, target_is_directory=True
+                )
+            with pytest.raises(CockpitError) as forbidden:
+                await server._dispatch("DELETE", path, {}, {})
+            assert forbidden.value.status_code == 403
+
+    asyncio.run(run())
+
+
+def test_persona_dispatch(tmp_path):
+    from herdr_master.cockpit.services import CockpitServices
+
+    async def run():
+        bridge = Bridge()
+        services = CockpitServices(project_root=tmp_path, bridge=bridge, persona_dir=tmp_path / "p")
+        server = CockpitServer(
+            CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
+        )
+        persona, status = await server._dispatch("GET", "/api/persona", {}, {})
+        assert status == 200 and not persona["is_custom"]
+        persona, status = await server._dispatch("PUT", "/api/persona", {}, {"prompt": "custom"})
+        assert status == 200 and persona["prompt"] == "custom"
+        persona, status = await server._dispatch(
+            "POST", "/api/persona/decisions", {}, {"topic": "T", "decision": "D"}
+        )
+        assert status == 201 and "**Decision:** D" in persona["decisions"]
+        persona, status = await server._dispatch("POST", "/api/persona/reset", {}, {})
+        assert status == 200 and not persona["is_custom"]
+
+    asyncio.run(run())

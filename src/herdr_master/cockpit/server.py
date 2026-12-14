@@ -1,0 +1,856 @@
+"""Local, authenticated asyncio HTTP server for the cockpit."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import html
+import json
+import mimetypes
+import secrets
+import struct
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .auth import AuthError, CockpitAuthStore, RateLimitError
+
+
+@dataclass(frozen=True)
+class CockpitConfig:
+    host: str = "127.0.0.1"
+    port: int = 7420
+    project_root: Path = field(default_factory=Path.cwd)
+    socket_path: Path | None = None
+    session: str | None = None
+    token: str = ""
+    allow_remote: bool = False
+    executable: str = "hc"
+    rpc_timeout: float = 10.0
+    auth_dir: Path | None = None
+    behind_proxy: bool = False
+    public_origin: str | None = None
+
+
+def validate_bind_config(config: CockpitConfig) -> CockpitConfig:
+    if config.token and any(ord(c) < 33 or ord(c) > 126 or c in ';,\\"' for c in config.token):
+        raise ValueError("Token contains characters unsafe for an HTTP cookie")
+    if config.host not in {"127.0.0.1", "localhost", "::1"}:
+        if not config.allow_remote or len(config.token.strip()) < 16:
+            raise ValueError(
+                "Remote binding requires --allow-remote and a token of at least 16 characters"
+            )
+    if not config.token:
+        return replace(config, token=secrets.token_urlsafe(32))
+    return config
+
+
+_SECURITY = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+}
+_COOKIE = "aihead_cockpit_session"
+_LIMIT = 1024 * 1024
+_STATIC = Path(__file__).parent / "static"
+
+
+def _norm_origin(scheme, hostname, port):
+    scheme = scheme.lower()
+    return scheme, hostname.lower(), port or (443 if scheme == "https" else 80)
+
+
+class HTTPError(Exception):
+    def __init__(self, status_code: int, message: str, code: str = "bad_request"):
+        super().__init__(message)
+        self.status_code, self.code = status_code, code
+
+
+class CockpitServer:
+    def __init__(self, config: CockpitConfig, *, bridge=None, services=None):
+        self.config = validate_bind_config(config)
+        self.bridge, self.services = bridge, services
+        self.server = None
+        self._clients = set()
+        self.auth_store = CockpitAuthStore(self.config.auth_dir)
+
+    @property
+    def port(self):
+        return self.server.sockets[0].getsockname()[1] if self.server else self.config.port
+
+    async def start(self):
+        if self.bridge is None:
+            from .core_bridge import CoreBridge
+
+            self.bridge = CoreBridge(
+                socket_path=self.config.socket_path,
+                session=self.config.session,
+                executable=self.config.executable,
+                rpc_timeout=self.config.rpc_timeout,
+            )
+        if self.services is None:
+            from .services import CockpitServices
+
+            self.services = CockpitServices(
+                project_root=self.config.project_root,
+                bridge=self.bridge,
+                executable=self.config.executable,
+            )
+        await self.bridge.start()
+        try:
+            self.server = await asyncio.start_server(
+                self._handle, self.config.host, self.config.port, limit=32769
+            )
+        except BaseException:
+            await self.bridge.stop()
+            raise
+        return self
+
+    async def stop(self):
+        if self.server:
+            self.server.close()
+        for task in list(self._clients):
+            task.cancel()
+        if self._clients:
+            await asyncio.gather(*self._clients, return_exceptions=True)
+        if self.server:
+            await self.server.wait_closed()
+        if self.bridge:
+            await self.bridge.stop()
+
+    def _valid_token(self, value):
+        return isinstance(value, str) and hmac.compare_digest(
+            value.encode(), self.config.token.encode()
+        )
+
+    def _auth(self, headers):
+        header = self._valid_token(headers.get("x-cockpit-token", ""))
+        cookies = {}
+        for part in headers.get("cookie", "").split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                cookies[k] = v
+        token = cookies.get(_COOKIE, "")
+        return header, self._valid_token(token) or bool(
+            self.auth_store.validate_device_token(token)
+        )
+
+    def _check_host_origin(self, headers, method, websocket):
+        https = self.config.behind_proxy or headers.get("x-forwarded-proto", "").lower() == "https"
+        scheme = "https" if https else "http"
+        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
+        allowed = {self.config.host.lower()}
+        if self.config.host in {"127.0.0.1", "localhost", "::1"}:
+            allowed = {"127.0.0.1", "localhost", "::1"}
+        try:
+            host = urlsplit("//" + headers.get("host", ""))
+            if (
+                not host.hostname
+                or host.username
+                or host.password
+                or host.path
+                or host.query
+                or host.fragment
+            ):
+                raise ValueError
+            host_key = _norm_origin(scheme, host.hostname, host.port)
+            valid = {_norm_origin(scheme, h, self.port) for h in allowed}
+            if public and public.scheme in {"http", "https"} and public.hostname:
+                valid.add(_norm_origin(scheme, public.hostname, public.port))
+            if host_key not in valid:
+                raise ValueError
+        except ValueError:
+            raise HTTPError(403, "Invalid Host", "forbidden") from None
+        origin = headers.get("origin")
+        if (method in {"POST", "PUT", "PATCH", "DELETE"} or websocket) and origin:
+            try:
+                parsed = urlsplit(origin)
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.path
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    raise ValueError
+                valid_origins = {_norm_origin("http", host.hostname, host.port)}
+                if https:
+                    valid_origins.add(_norm_origin("https", host.hostname, host.port))
+                if public and public.scheme in {"http", "https"} and public.hostname:
+                    valid_origins.add(_norm_origin(public.scheme, public.hostname, public.port))
+                if _norm_origin(parsed.scheme, parsed.hostname, parsed.port) not in valid_origins:
+                    raise ValueError
+            except ValueError:
+                raise HTTPError(403, "Invalid Origin", "forbidden") from None
+        header, cookie = self._auth(headers)
+        if websocket and cookie and not header and not origin:
+            raise HTTPError(403, "Origin required", "forbidden")
+
+    async def _reply(self, writer, status, body=b"", content_type="application/json", headers=None):
+        reasons = {
+            200: "OK",
+            201: "Created",
+            302: "Found",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            413: "Payload Too Large",
+            429: "Too Many Requests",
+            431: "Request Header Fields Too Large",
+            500: "Internal Server Error",
+            502: "Bad Gateway",
+            503: "Service Unavailable",
+        }
+        all_headers = {
+            **_SECURITY,
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+            **(headers or {}),
+        }
+        writer.write(
+            (
+                f"HTTP/1.1 {status} {reasons.get(status, 'Error')}\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in all_headers.items())
+                + "\r\n"
+            ).encode()
+            + body
+        )
+        await writer.drain()
+
+    async def _json(self, writer, status, obj, headers=None):
+        await self._reply(writer, status, json.dumps(obj).encode(), headers=headers)
+
+    def _cookie(self, token=None, *, headers=None, max_age=None):
+        value = self.config.token if token is None else token
+        cookie = f"{_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/"
+        if max_age is not None:
+            cookie += f"; Max-Age={max_age}"
+        if (
+            self.config.behind_proxy
+            or (headers or {}).get("x-forwarded-proto", "").lower() == "https"
+        ):
+            cookie += "; Secure"
+        return cookie
+
+    async def _handle(self, reader, writer):
+        task = asyncio.current_task()
+        self._clients.add(task)
+        try:
+            try:
+                raw = await reader.readuntil(b"\r\n\r\n")
+            except (asyncio.LimitOverrunError, ValueError):
+                raise HTTPError(431, "Headers too large") from None
+            if len(raw) > 32768:
+                raise HTTPError(431, "Headers too large")
+            lines = raw.decode("iso-8859-1").split("\r\n")
+            try:
+                method, target, version = lines[0].split(" ")
+                if version != "HTTP/1.1":
+                    raise ValueError()
+                headers = {}
+                for line in lines[1:]:
+                    if line:
+                        k, v = line.split(":", 1)
+                        k = k.lower().strip()
+                        if k in headers:
+                            raise ValueError()
+                        headers[k] = v.strip()
+                if "transfer-encoding" in headers:
+                    raise ValueError()
+                length = int(headers.get("content-length", "0"))
+                if length < 0:
+                    raise ValueError()
+            except ValueError:
+                raise HTTPError(400, "Malformed request") from None
+            parsed = urlsplit(target)
+            path, query = unquote(parsed.path), parse_qs(parsed.query, keep_blank_values=True)
+            parts = path.split("/")
+            is_put = (
+                method == "POST"
+                and len(parts) == 5
+                and parts[1:3] == ["api", "terminals"]
+                and bool(parts[3])
+                and parts[4] == "put"
+            )
+            if length > (15 * 1024 * 1024 if is_put else _LIMIT):
+                raise HTTPError(413, "Body too large")
+            body = await reader.readexactly(length)
+            ws = path.startswith("/ws/")
+            self._check_host_origin(headers, method, ws)
+            header_auth, cookie_auth = self._auth(headers)
+            if method == "GET" and path == "/" and "token" in query:
+                if not self._valid_token(query["token"][0]):
+                    raise HTTPError(401, "Invalid token", "unauthorized")
+                await self._reply(
+                    writer,
+                    302,
+                    headers={"Location": "/", "Set-Cookie": self._cookie(headers=headers)},
+                )
+                return
+            if path == "/api/auth/session" and method == "POST":
+                if headers.get("content-type", "").startswith("application/x-www-form-urlencoded"):
+                    token = parse_qs(body.decode()).get("token", [""])[0]
+                    if not self._valid_token(token):
+                        raise HTTPError(401, "Invalid token", "unauthorized")
+                    await self._reply(
+                        writer,
+                        302,
+                        headers={"Location": "/", "Set-Cookie": self._cookie(headers=headers)},
+                    )
+                else:
+                    data = self._body(body)
+                    if not self._valid_token(data.get("token")):
+                        raise HTTPError(401, "Invalid token", "unauthorized")
+                    await self._json(
+                        writer,
+                        200,
+                        {"authenticated": True},
+                        {"Set-Cookie": self._cookie(headers=headers)},
+                    )
+                return
+            if path in {"/api/auth/totp", "/api/auth/pair"} and method == "POST":
+                form = headers.get("content-type", "").startswith(
+                    "application/x-www-form-urlencoded"
+                )
+                data = (
+                    {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                    if form
+                    else self._body(body)
+                )
+                peer = writer.get_extra_info("peername")
+                try:
+                    kwargs = {
+                        "device_name": data.get("device_name") or "Browser",
+                        "user_agent": headers.get("user-agent", ""),
+                        "client_ip": str(peer[0]) if peer else "",
+                    }
+                    if path.endswith("totp"):
+                        result = self.auth_store.verify_totp_and_issue_device(
+                            data.get("code", ""), **kwargs
+                        )
+                    else:
+                        result = self.auth_store.redeem_pairing_code(data.get("code", ""), **kwargs)
+                except (RateLimitError, AuthError) as exc:
+                    status = 429 if isinstance(exc, RateLimitError) else 401
+                    if form:
+                        await self._reply(
+                            writer,
+                            status,
+                            self._login_page(error=str(exc)),
+                            "text/html; charset=utf-8",
+                        )
+                        return
+                    code = "rate_limited" if status == 429 else "unauthorized"
+                    raise HTTPError(status, str(exc), code) from exc
+                response_headers = {
+                    "Set-Cookie": self._cookie(
+                        result["session_token"], headers=headers, max_age=7776000
+                    )
+                }
+                if form:
+                    response_headers["Location"] = "/"
+                    await self._reply(writer, 302, headers=response_headers)
+                else:
+                    await self._json(
+                        writer,
+                        200,
+                        {"authenticated": True, "device": result["device"]},
+                        response_headers,
+                    )
+                return
+            if not (header_auth or cookie_auth):
+                if path == "/" and method == "GET":
+                    await self._reply(
+                        writer,
+                        401,
+                        self._login_page(),
+                        "text/html; charset=utf-8",
+                    )
+                    return
+                raise HTTPError(401, "Authentication required", "unauthorized")
+            if path == "/api/auth/logout" and method == "POST":
+                cookies = dict(
+                    part.strip().split("=", 1)
+                    for part in headers.get("cookie", "").split(";")
+                    if "=" in part
+                )
+                device = self.auth_store.validate_device_token(cookies.get(_COOKIE, ""))
+                if device:
+                    self.auth_store.revoke_device(device["id"])
+                await self._json(
+                    writer,
+                    200,
+                    {"logged_out": True},
+                    {"Set-Cookie": self._cookie("", headers=headers, max_age=0)},
+                )
+            elif method == "GET" and (path == "/" or path.startswith("/static/")):
+                relative = "index.html" if path == "/" else path[len("/static/") :]
+                await self._static(writer, relative)
+            elif method == "GET" and path == "/api/events":
+                await self._sse(writer)
+            elif ws and method == "GET":
+                await self._websocket(reader, writer, path, query, headers)
+            else:
+                try:
+                    result, status = await self._dispatch(method, path, query, self._body(body))
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise HTTPError(400, str(exc)) from exc
+                await self._json(writer, status, result)
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            status = getattr(exc, "status_code", 500)
+            code = getattr(exc, "code", "internal_error")
+            try:
+                await self._json(writer, status, {"error": {"code": code, "message": str(exc)}})
+            except ConnectionError:
+                pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+            self._clients.discard(task)
+
+    def _login_page(self, error: str | None = None):
+        totp = (
+            '<form method="post" action="/api/auth/totp"><label>'
+            "Bitwarden / Authenticator (6-digit TOTP code)"
+            '<input name="code" inputmode="numeric" autocomplete="one-time-code" required>'
+            '</label><label>Device Name (optional)<input name="device_name"></label>'
+            "<button>Sign in</button></form>"
+            if self.auth_store.totp_enabled()
+            else ""
+        )
+        return (
+            '<!doctype html><html><head><meta name="viewport" content="width=device-width, '
+            'initial-scale=1"><title>AiHead Cockpit</title><style>'
+            "body{background:#12191b;color:#e5efeb;font:16px sans-serif;max-width:28rem;"
+            "margin:10vh auto;padding:1rem}form{background:#202d2e;padding:1.2rem;"
+            "margin:1rem 0;border-radius:.5rem}label{display:block}"
+            "input{display:block;box-sizing:border-box;width:100%;padding:.7rem;margin:.7rem 0}"
+            "button{padding:.6rem 1rem;background:#9bd4b2;border:0;border-radius:.3rem}"
+            "</style></head><body><h1>AiHead Cockpit</h1>"
+            + (f'<p role="alert">{html.escape(error)}</p>' if error else "")
+            + totp
+            + '<form method="post" action="/api/auth/pair"><label>Pairing Code'
+            '<input name="code" required></label><button>Pair device</button></form>'
+            '<form method="post" action="/api/auth/session"><label>Launch Token '
+            '<input name="token" type="password" required></label>'
+            "<button>Sign in</button></form></body></html>"
+        ).encode()
+
+    @staticmethod
+    def _body(body):
+        if not body:
+            return {}
+        try:
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPError(400, "Expected a JSON object") from None
+
+    async def _static(self, writer, relative):
+        root = _STATIC.resolve()
+        candidate = _STATIC / relative
+        if (
+            not relative
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+            or "\x00" in relative
+        ):
+            raise HTTPError(403, "Invalid static path", "forbidden")
+        current = _STATIC
+        for component in Path(relative).parts:
+            current = current / component
+            if current.is_symlink():
+                raise HTTPError(403, "Invalid static path", "forbidden")
+        if not candidate.resolve().is_relative_to(root):
+            raise HTTPError(403, "Invalid static path", "forbidden")
+        if not candidate.is_file():
+            raise HTTPError(404, "Not found", "not_found")
+        await self._reply(
+            writer,
+            200,
+            candidate.read_bytes(),
+            mimetypes.guess_type(candidate.name)[0] or "application/octet-stream",
+        )
+
+    async def _dispatch(self, method, path, query, data):
+        b, s = self.bridge, self.services
+
+        def q(k, default=None):
+            return query.get(k, [default])[0]
+
+        def required(name, kind):
+            value = data.get(name)
+            if not isinstance(value, kind):
+                raise HTTPError(400, f"{name} has invalid type")
+            return value
+
+        if path == "/api/persona" and method == "GET":
+            return s.get_persona(), 200
+        if path == "/api/persona" and method == "PUT":
+            return s.save_persona(**data), 200
+        if path == "/api/persona/reset" and method == "POST":
+            return s.reset_persona(), 200
+        if path == "/api/persona/decisions" and method == "POST":
+            return s.append_persona_decision(
+                topic=required("topic", str),
+                decision=required("decision", str),
+                rationale=data.get("rationale", ""),
+            ), 201
+
+        if path == "/api/auth/devices" and method == "GET":
+            return {
+                "totp_enabled": self.auth_store.totp_enabled(),
+                "devices": self.auth_store.list_devices(),
+            }, 200
+        if path.startswith("/api/auth/devices/") and method == "DELETE":
+            device_id = path[len("/api/auth/devices/") :]
+            if not self.auth_store.revoke_device(device_id):
+                raise HTTPError(404, "Device not found", "not_found")
+            return {"revoked": device_id}, 200
+        if path == "/api/auth/pair-code" and method == "POST":
+            return self.auth_store.create_pairing_code(label=data.get("label", "")), 201
+        if path == "/api/folders" and method == "GET":
+            return await s.list_folders(), 200
+
+        try:
+            if path == "/api/inbox":
+                if method == "GET":
+                    return await s.list_inbox(), 200
+                if method == "POST":
+                    return s.create_inbox(data), 201
+            if path == "/api/inbox/clear-non-pending" and method == "POST":
+                return await s.clear_non_pending_inbox(), 200
+            if path.startswith("/api/inbox/") and method == "DELETE":
+                return await s.delete_inbox_item(path[len("/api/inbox/") :]), 200
+            if path.startswith("/api/inbox/") and method == "POST":
+                parts = path[len("/api/inbox/") :].split("/")
+                if len(parts) == 2 and parts[0]:
+                    if parts[1] == "reply":
+                        return await s.reply_inbox(
+                            parts[0], data.get("text"), data.get("force", False)
+                        ), 200
+                    if parts[1] == "dismiss":
+                        return await s.dismiss_inbox(parts[0]), 200
+            if path == "/api/plans":
+                if method == "GET":
+                    return s.list_plans(), 200
+                if method == "POST":
+                    return s.create_plan(data), 201
+            if path == "/api/plans/clear-non-pending" and method == "POST":
+                return s.clear_non_pending_plans(), 200
+            if path.startswith("/api/plans/") and method == "DELETE":
+                return s.delete_plan(path[len("/api/plans/") :]), 200
+            if path.startswith("/api/plans/"):
+                parts = path[len("/api/plans/") :].split("/")
+                if len(parts) == 1 and parts[0] and method == "GET":
+                    return s.get_plan(parts[0]), 200
+                if len(parts) == 2 and parts[0] and parts[1] == "decide" and method == "POST":
+                    return await s.decide_plan(
+                        parts[0], data.get("decision"), data.get("note", "")
+                    ), 200
+        except (TypeError, KeyError, ValueError) as exc:
+            raise HTTPError(400, str(exc)) from exc
+
+        if method == "GET":
+            if path == "/api/health":
+                return {
+                    "ok": True,
+                    "core": await b.status(),
+                    "workspace": await s.workspace_summary(),
+                }, 200
+            if path == "/api/terminals":
+                if q("all", "false").lower() not in {"true", "false"}:
+                    raise HTTPError(400, "all must be true or false")
+                result = await b.list_terminals(all_terminals=q("all", "false").lower() == "true")
+                machines = await b.list_machines()
+                return {**result, "machines": machines.get("machines", [])}, 200
+            if path == "/api/templates":
+                return await b.list_templates(), 200
+            if path == "/api/aihead":
+                return await s.get_aihead_status(), 200
+            if path == "/api/skills":
+                return s.list_skills(), 200
+            if path.startswith("/api/skills/"):
+                return s.get_skill_detail(path[12:], harness=q("harness")), 200
+            if path == "/api/catalog":
+                return s.get_catalog(), 200
+            if path == "/api/squad":
+                return s.get_squad_preview(
+                    mode=q("mode", "core"), worker_mode=q("worker_mode")
+                ), 200
+            if path == "/api/runs":
+                return s.list_runs(), 200
+            if path == "/api/runs/artifact":
+                return s.read_artifact(q("path", "")), 200
+        if path.startswith("/api/terminals/"):
+            parts = path[len("/api/terminals/") :].split("/")
+            addr = parts[0]
+            action = parts[1] if len(parts) == 2 else ""
+            if len(parts) > 2 or not addr:
+                raise HTTPError(404, "Not found", "not_found")
+            if method == "GET" and not action:
+                return await b.get_terminal(addr), 200
+            if method == "GET" and action == "read":
+                return await b.read_terminal(addr, lines=int(q("lines", "200"))), 200
+            if method == "DELETE" and not action:
+                return await b.remove_terminal(addr), 200
+            if method == "POST":
+                if action == "put":
+                    encoded = required("data_base64", str)
+                    try:
+                        content = base64.b64decode(encoded, validate=True)
+                    except (ValueError, UnicodeEncodeError) as exc:
+                        raise HTTPError(400, "Invalid base64") from exc
+                    if len(content) > 10 * 1024 * 1024:
+                        raise HTTPError(413, "File too large")
+                    return await b.put_file(addr, required("filename", str), content), 200
+                if action == "send":
+                    if not isinstance(data.get("force", False), bool):
+                        raise HTTPError(400, "force must be a boolean")
+                    return await b.send_terminal(
+                        addr, required("text", str), force=data.get("force", False)
+                    ), 200
+                if action == "keys":
+                    keys = required("keys", list)
+                    if not all(isinstance(key, str) for key in keys):
+                        raise HTTPError(400, "keys must contain strings")
+                    return await b.send_keys(addr, keys), 200
+                if action == "interrupt":
+                    return await b.interrupt_terminal(addr), 200
+                if action == "kill":
+                    return await b.kill_terminal(addr), 200
+                if action == "keep":
+                    return await b.keep_terminal(addr, required("keep", bool)), 200
+                if action == "label":
+                    return await b.label_terminal(addr, required("labels", dict)), 200
+        try:
+            if method == "POST":
+                if path == "/api/terminals":
+                    argv = required("argv", list)
+                    if not argv or not all(isinstance(arg, str) for arg in argv):
+                        raise HTTPError(400, "argv must be a non-empty list of strings")
+                    return await b.run_terminal(**data), 201
+                if path == "/api/aihead/ensure":
+                    return await s.ensure_aihead(**data), 200
+                if path == "/api/aihead/send":
+                    required("text", str)
+                    if not isinstance(data.get("force", False), bool):
+                        raise HTTPError(400, "force must be a boolean")
+                    return await s.send_aihead_objective(**data), 200
+                if path == "/api/workflows/launch":
+                    return await s.launch_workflow(**data), 201
+                if path == "/api/workers/launch":
+                    return await s.launch_worker(**data), 201
+                if path == "/api/proposal":
+                    return s.evaluate_proposal(data), 200
+                if path == "/api/route/validate":
+                    return s.validate_route_plan(data), 200
+            if method == "PATCH" and path == "/api/aihead/settings":
+                return await s.update_aihead_settings(**data), 200
+        except (TypeError, KeyError, ValueError) as exc:
+            raise HTTPError(400, str(exc)) from exc
+        raise HTTPError(404, "Not found", "not_found")
+
+    async def _sse(self, writer):
+        headers = {
+            **_SECURITY,
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        }
+        writer.write(
+            (
+                "HTTP/1.1 200 OK\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                + "\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        events = self.bridge.subscribe_events()
+        iterator = events.__aiter__()
+        pending = asyncio.create_task(anext(iterator))
+        try:
+            while True:
+                done, _ = await asyncio.wait({pending}, timeout=15)
+                if not done:
+                    writer.write(b": ping\n\n")
+                else:
+                    try:
+                        event = pending.result()
+                    except StopAsyncIteration:
+                        return
+                    kind = event.get("type", "core")
+                    if kind not in {"snapshot", "resync"}:
+                        kind = "core"
+                    writer.write(f"event: {kind}\ndata: {json.dumps(event)}\n\n".encode())
+                    pending = asyncio.create_task(anext(iterator))
+                await writer.drain()
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            await events.aclose()
+
+    async def _websocket(self, reader, writer, path, query, headers):
+        if path != "/ws/events" and not path.startswith("/ws/terminals/"):
+            raise HTTPError(404, "Not found", "not_found")
+        addr = None
+        cols, rows = 120, 36
+        if path != "/ws/events":
+            addr = path[len("/ws/terminals/") :]
+            if not addr or "/" in addr:
+                raise HTTPError(404, "Not found", "not_found")
+            try:
+                cols = int(query.get("cols", ["120"])[0])
+                rows = int(query.get("rows", ["36"])[0])
+            except ValueError:
+                raise HTTPError(400, "Invalid terminal dimensions") from None
+            if not 20 <= cols <= 500 or not 5 <= rows <= 200:
+                raise HTTPError(400, "Invalid terminal dimensions")
+            await self.bridge.get_terminal(addr)
+        try:
+            key = headers["sec-websocket-key"]
+            if (
+                len(base64.b64decode(key, validate=True)) != 16
+                or headers.get("sec-websocket-version") != "13"
+                or headers.get("upgrade", "").lower() != "websocket"
+                or "upgrade"
+                not in {v.strip() for v in headers.get("connection", "").lower().split(",")}
+            ):
+                raise ValueError()
+        except (KeyError, ValueError):
+            raise HTTPError(400, "Invalid WebSocket upgrade") from None
+        accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        writer.write(
+            (
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                + accept
+                + "\r\n"
+                + "".join(f"{k}: {v}\r\n" for k, v in _SECURITY.items())
+                + "\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        lock = asyncio.Lock()
+
+        async def send(payload, opcode=1):
+            if not isinstance(payload, bytes):
+                payload = json.dumps(payload).encode()
+            n = len(payload)
+            head = bytes([0x80 | opcode]) + (
+                bytes([n])
+                if n < 126
+                else b"\x7e" + struct.pack("!H", n)
+                if n < 65536
+                else b"\x7f" + struct.pack("!Q", n)
+            )
+            async with lock:
+                writer.write(head + payload)
+                await writer.drain()
+
+        pty = None
+        background = None
+        try:
+            if path == "/ws/events":
+
+                async def forward():
+                    async for event in self.bridge.subscribe_events():
+                        await send(
+                            event
+                            if event.get("type") in {"snapshot", "resync"}
+                            else {"type": "event", "event": event}
+                        )
+
+                background = asyncio.create_task(forward())
+            else:
+                try:
+                    pty = await self.bridge.open_pty_attach(addr, cols=cols, rows=rows)
+                except Exception as exc:
+                    if exc.__class__.__name__ != "PtyAttachUnavailableError":
+                        raise
+                await send({"type": "mode", "mode": "pty" if pty else "snapshot"})
+
+                async def forward_pty():
+                    async for chunk in pty.read_chunks():
+                        await send({"type": "output", "data": base64.b64encode(chunk).decode()})
+                    await send({"type": "closed", "reason": "PTY closed"})
+
+                async def snapshot(lines=200):
+                    result = await self.bridge.read_terminal(addr, lines=lines)
+                    await send({"type": "snapshot", **result})
+
+                if pty:
+                    background = asyncio.create_task(forward_pty())
+                else:
+                    await snapshot()
+            while True:
+                first, second = await reader.readexactly(2)
+                opcode, masked, n = first & 15, second & 128, second & 127
+                if not first & 128 or first & 0x70 or not masked or opcode not in {1, 2, 8, 9, 10}:
+                    await send(struct.pack("!H", 1002), 8)
+                    break
+                if n == 126:
+                    n = struct.unpack("!H", await reader.readexactly(2))[0]
+                elif n == 127:
+                    n = struct.unpack("!Q", await reader.readexactly(8))[0]
+                if n > _LIMIT:
+                    await send(struct.pack("!H", 1009), 8)
+                    break
+                if opcode >= 8 and n > 125:
+                    await send(struct.pack("!H", 1002), 8)
+                    break
+                mask = await reader.readexactly(4)
+                payload = bytes(v ^ mask[i % 4] for i, v in enumerate(await reader.readexactly(n)))
+                if opcode == 8:
+                    await send(payload, 8)
+                    break
+                if opcode == 9:
+                    await send(payload, 10)
+                elif opcode in {1, 2} and path != "/ws/events":
+                    data = json.loads(payload)
+                    kind = data.get("type")
+                    if kind == "input" and pty:
+                        pty.write(data["data"].encode())
+                    elif kind == "input":
+                        await self.bridge.send_terminal(addr, data["data"])
+                    elif kind == "resize" and pty:
+                        pty.resize(int(data["cols"]), int(data["rows"]))
+                    elif kind == "keys":
+                        await self.bridge.send_keys(addr, data["keys"])
+                    elif kind == "refresh":
+                        await snapshot(int(data.get("lines", 200)))
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+            raise
+        except Exception:
+            # After the upgrade, errors must be WebSocket frames, not HTTP responses.
+            try:
+                await send({"type": "closed", "reason": "WebSocket operation failed"})
+                await send(struct.pack("!H", 1011), 8)
+            except ConnectionError:
+                pass
+        finally:
+            if background:
+                background.cancel()
+                await asyncio.gather(background, return_exceptions=True)
+            if pty:
+                await pty.aclose()
