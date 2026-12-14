@@ -341,6 +341,37 @@ class CockpitServer:
                 raise HTTPError(400, f"{name} has invalid type")
             return value
 
+        try:
+            if path == "/api/inbox":
+                if method == "GET":
+                    return await s.list_inbox(), 200
+                if method == "POST":
+                    return s.create_inbox(data), 201
+            if path.startswith("/api/inbox/") and method == "POST":
+                parts = path[len("/api/inbox/") :].split("/")
+                if len(parts) == 2 and parts[0]:
+                    if parts[1] == "reply":
+                        return await s.reply_inbox(
+                            parts[0], data.get("text"), data.get("force", False)
+                        ), 200
+                    if parts[1] == "dismiss":
+                        return await s.dismiss_inbox(parts[0]), 200
+            if path == "/api/plans":
+                if method == "GET":
+                    return s.list_plans(), 200
+                if method == "POST":
+                    return s.create_plan(data), 201
+            if path.startswith("/api/plans/"):
+                parts = path[len("/api/plans/") :].split("/")
+                if len(parts) == 1 and parts[0] and method == "GET":
+                    return s.get_plan(parts[0]), 200
+                if len(parts) == 2 and parts[0] and parts[1] == "decide" and method == "POST":
+                    return await s.decide_plan(
+                        parts[0], data.get("decision"), data.get("note", "")
+                    ), 200
+        except (TypeError, KeyError, ValueError) as exc:
+            raise HTTPError(400, str(exc)) from exc
+
         if method == "GET":
             if path == "/api/health":
                 return {

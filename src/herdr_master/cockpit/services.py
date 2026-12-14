@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
+import tempfile
+import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -164,6 +168,7 @@ class CockpitServices:
                     binding = HarnessBinding.from_slug(binding)
                 except ValueError:
                     binding = None
+
             def value(item):
                 return getattr(item, "value", item) or None
 
@@ -417,3 +422,306 @@ class CockpitServices:
         finally:
             for fd in reversed(fds):
                 os.close(fd)
+
+    def _store(self):
+        root = self.project_root / ".orchestration"
+        path = root / "cockpit_inbox.json"
+        if root.is_symlink() or path.is_symlink():
+            raise CockpitError("Forbidden store path", status_code=403, code="path_forbidden")
+        try:
+            with path.open(encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def _save_store(self, store):
+        root = self.project_root / ".orchestration"
+        if root.is_symlink():
+            raise CockpitError("Forbidden store path", status_code=403, code="path_forbidden")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, path = tempfile.mkstemp(prefix=".cockpit-", dir=root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(store, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path, root / "cockpit_inbox.json")
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    @staticmethod
+    def _now():
+        return int(time.time() * 1000)
+
+    async def list_inbox(self, *, internal=False):
+        store = self._store()
+        items = list(store.get("inbox", []))
+        listing = await self.bridge.list_terminals(all_terminals=False)
+        for term in listing.get("terminals", []):
+            if term.get("state", "live") != "live":
+                continue
+            labels = term.get("labels") or {}
+            status = term.get("status") or {}
+            if not isinstance(status, dict):
+                status = {}
+            view = labels.get("aihead.view")
+            blocked = status.get("state") == "blocked" and status.get("kind") in {
+                "question",
+                "permission",
+                "auth",
+            }
+            if view == "plan" or not (
+                blocked
+                or view in {"question", "update", "info"}
+                or labels.get("herdr.role") == "inspector"
+            ):
+                continue
+            addr = term.get("address")
+            if not addr:
+                continue
+            turn = status.get("turn", term.get("turn"))
+            state = store.get("live_states", {}).get(addr, {})
+            if state.get("turn") != turn:
+                state = {}
+            items.append(
+                {
+                    "id": f"live:{addr}",
+                    "kind": "question" if blocked or view == "question" else "update",
+                    "status": state.get("status", "pending"),
+                    "title": term.get("name") or addr,
+                    "body": status.get("message") or "",
+                    "source_terminal": addr,
+                    "source_role": "inspector"
+                    if labels.get("herdr.role") == "inspector"
+                    else ("aihead" if labels.get("aihead.role") else "worker"),
+                    "source_name": term.get("name") or addr,
+                    "created_ms": term.get("created_ms") or status.get("updated_ms") or 0,
+                    "reply": state.get("reply"),
+                    "replied_ms": state.get("replied_ms"),
+                    "_turn": turn,
+                }
+            )
+        items.sort(key=lambda i: i.get("created_ms") or 0, reverse=True)
+        if not internal:
+            for item in items:
+                item.pop("_turn", None)
+        return {"unread_count": sum(i["status"] == "pending" for i in items), "items": items}
+
+    def create_inbox(self, data):
+        if data.get("kind") not in {"question", "update", "blocker"}:
+            raise ValueError("Invalid inbox kind")
+        if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("title", "body")):
+            raise ValueError("title and body are required")
+        if data.get("source_role", "aihead") not in {"aihead", "herdr-master", "worker"}:
+            raise ValueError("Invalid source role")
+        item = {
+            "id": str(uuid.uuid4()),
+            "kind": data["kind"],
+            "status": "pending",
+            "title": data["title"],
+            "body": data["body"],
+            "source_role": data.get("source_role", "aihead"),
+            "source_terminal": data.get("source_terminal"),
+            "source_name": data.get("source_name", ""),
+            "created_ms": self._now(),
+            "reply": None,
+            "replied_ms": None,
+        }
+        store = self._store()
+        store.setdefault("inbox", []).append(item)
+        self._save_store(store)
+        return item
+
+    async def _find_inbox(self, item_id):
+        if not item_id.startswith("live:"):
+            for item in self._store().get("inbox", []):
+                if item["id"] == item_id:
+                    return item
+        else:
+            for item in (await self.list_inbox(internal=True))["items"]:
+                if item["id"] == item_id:
+                    return item
+        raise CockpitError("Inbox item not found", status_code=404, code="not_found")
+
+    def _update_inbox(self, item, **updates):
+        store = self._store()
+        if item["id"].startswith("live:"):
+            store.setdefault("live_states", {})[item["source_terminal"]] = {
+                "turn": item.get("_turn"),
+                **updates,
+            }
+        else:
+            for saved in store.get("inbox", []):
+                if saved["id"] == item["id"]:
+                    saved.update(updates)
+                    break
+        self._save_store(store)
+        item.update(updates)
+        item.pop("_turn", None)
+        return item
+
+    async def _deliver(self, terminal, text, force=False):
+        if not terminal:
+            return {"sent": False, "error": "No source terminal"}
+        try:
+            result = await self.bridge.send_terminal(terminal, text, force=force)
+            if isinstance(result, dict) and (result.get("sent") is False or result.get("error")):
+                return {"sent": False, "error": str(result.get("error", "Delivery failed"))}
+            return {"sent": True}
+        except Exception as exc:
+            return {"sent": False, "error": str(exc)}
+
+    async def reply_inbox(self, item_id, text, force=False):
+        if not isinstance(text, str) or not text.strip() or not isinstance(force, bool):
+            raise ValueError("text must be non-empty and force must be a boolean")
+        item = await self._find_inbox(item_id)
+        delivery = await self._deliver(
+            item.get("source_terminal"), f"Inbox reply ({item['title']}): {text}", force
+        )
+        if item_id.startswith("live:") and not delivery["sent"]:
+            raise CockpitError(delivery["error"], status_code=502, code="delivery_failed")
+        item = self._update_inbox(item, status="answered", reply=text, replied_ms=self._now())
+        return {"item": item, "delivered": delivery["sent"], "delivery": delivery}
+
+    async def dismiss_inbox(self, item_id):
+        return {"item": self._update_inbox(await self._find_inbox(item_id), status="dismissed")}
+
+    @staticmethod
+    def _views(plan, summary, spec, prompt, paths=None):
+        titles = ("Plan", "AiHead Summary & Decisions", "Spec", "Original Prompt (User Request)")
+        return {
+            key: {"title": title, "content": content or "", "path": path}
+            for key, title, content, path in zip(
+                ("plan", "summary", "spec", "prompt"),
+                titles,
+                (plan, summary, spec, prompt),
+                paths or [None] * 4,
+                strict=False,
+            )
+        }
+
+    def _run_plan(self, run_id):
+        if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
+            return None
+        root = self._safe_orchestration_path(run_id)
+        if not root.is_dir():
+            return None
+
+        def artifact(names):
+            for name in names:
+                relative = f"{run_id}/{name}"
+                try:
+                    return self.read_artifact(relative)["content"], relative
+                except CockpitError as exc:
+                    if exc.status_code not in (403, 404):
+                        raise
+            return "", None
+
+        plan, pp = artifact(["plan.md", "final_plan.md"])
+        summary, sp = artifact(["summary.md", "handoff.md", "review_report.md"])
+        spec, xp = artifact(["spec.md"])
+        prompt, up = artifact(["prompt.md", "briefs/scout.md", "briefs/architect.md", "brief.md"])
+        _, handoff_path = artifact(["handoff.md"])
+        if not (pp or xp or handoff_path):
+            return None
+        if not summary:
+            summary, sp = artifact(["scout_report.md"])
+            summary = summary or f"# Run summary\n\nOrchestration run: {run_id}"
+        decision = self._store().get("plan_decisions", {}).get(f"run:{run_id}", {})
+        return {
+            "id": f"run:{run_id}",
+            "title": run_id,
+            "status": decision.get("status", "pending"),
+            "source_role": "aihead",
+            "source_terminal": None,
+            "source_name": run_id,
+            "created_ms": int(root.stat().st_mtime * 1000),
+            "decision_note": decision.get("decision_note"),
+            "views": self._views(plan, summary, spec, prompt, [pp, sp, xp, up]),
+            "artifacts": [
+                {"name": Path(p).name, "path": p}
+                for p in dict.fromkeys(p for p in (pp, sp, xp, up) if p)
+            ],
+        }
+
+    def list_plans(self):
+        plans = list(self._store().get("plans", []))
+        for run in self.list_runs()["runs"]:
+            plan = self._run_plan(run["run_id"])
+            if plan:
+                plans.append(plan)
+        plans.sort(key=lambda p: p.get("created_ms") or 0, reverse=True)
+        rows = []
+        for plan in plans:
+            row = {k: v for k, v in plan.items() if k not in {"views", "artifacts"}}
+            row.update({f"has_{k}": bool(v.get("content")) for k, v in plan["views"].items()})
+            rows.append(row)
+        return {"pending_count": sum(p["status"] == "pending" for p in plans), "plans": rows}
+
+    def get_plan(self, plan_id):
+        if plan_id.startswith("run:"):
+            plan = self._run_plan(plan_id[4:])
+            if plan:
+                return plan
+        else:
+            for plan in self._store().get("plans", []):
+                if plan["id"] == plan_id:
+                    return plan
+        raise CockpitError("Plan not found", status_code=404, code="not_found")
+
+    def create_plan(self, data):
+        if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("title", "plan")):
+            raise ValueError("title and plan are required")
+        if data.get("source_role", "aihead") not in {"aihead", "herdr-master", "ergo", "council"}:
+            raise ValueError("Invalid source role")
+        if data.get("status", "pending") != "pending":
+            raise ValueError("Invalid initial status")
+        if not all(isinstance(data.get(k, ""), str) for k in ("summary", "spec", "prompt")):
+            raise ValueError("Plan views must be strings")
+        plan = {
+            "id": str(uuid.uuid4()),
+            "title": data["title"],
+            "status": "pending",
+            "source_role": data.get("source_role", "aihead"),
+            "source_terminal": data.get("source_terminal"),
+            "source_name": data.get("source_name", ""),
+            "created_ms": self._now(),
+            "decision_note": None,
+            "views": self._views(
+                data["plan"], data.get("summary"), data.get("spec"), data.get("prompt")
+            ),
+            "artifacts": [],
+        }
+        store = self._store()
+        store.setdefault("plans", []).append(plan)
+        self._save_store(store)
+        return plan
+
+    async def decide_plan(self, plan_id, decision, note=""):
+        statuses = {
+            "approve": "approved",
+            "request_changes": "changes_requested",
+            "archive": "archived",
+        }
+        if decision not in statuses or not isinstance(note, str):
+            raise ValueError("Invalid decision or note")
+        plan = self.get_plan(plan_id)
+        plan.update(status=statuses[decision], decision_note=note)
+        store = self._store()
+        if plan_id.startswith("run:"):
+            store.setdefault("plan_decisions", {})[plan_id] = {
+                "status": plan["status"],
+                "decision_note": note,
+            }
+        else:
+            for index, saved in enumerate(store.get("plans", [])):
+                if saved["id"] == plan_id:
+                    store["plans"][index] = plan
+                    break
+        self._save_store(store)
+        delivery = {"sent": False}
+        if decision != "archive" and plan.get("source_terminal"):
+            prefix = "APPROVED" if decision == "approve" else "REVISE"
+            delivery = await self._deliver(plan["source_terminal"], f"{prefix}: {note}")
+        return {"plan": plan, "delivered": delivery["sent"]}

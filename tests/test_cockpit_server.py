@@ -417,3 +417,39 @@ async def test_ws_terminal_pty_and_errors(server):
     await asyncio.sleep(0)
     assert pty.writes == [b"x"] and pty.sizes == [(100, 30)] and pty.closed
     assert ("send_keys", ("t1", ["enter"]), {}) in server.bridge.calls
+
+
+def test_inbox_plans_dispatch(tmp_path):
+    from herdr_master.cockpit.services import CockpitServices
+
+    async def run():
+        bridge = Bridge()
+        services = CockpitServices(project_root=tmp_path, bridge=bridge)
+        server = CockpitServer(
+            CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
+        )
+        item, status = await server._dispatch(
+            "POST", "/api/inbox", {}, {"kind": "question", "title": "Question", "body": "Details"}
+        )
+        assert status == 201
+        listing, status = await server._dispatch("GET", "/api/inbox", {}, {})
+        assert status == 200 and listing["unread_count"] == 1
+        result, status = await server._dispatch(
+            "POST", f"/api/inbox/{item['id']}/reply", {}, {"text": "yes"}
+        )
+        assert status == 200 and result["item"]["status"] == "answered"
+        plan, status = await server._dispatch(
+            "POST", "/api/plans", {}, {"title": "Plan", "plan": "Details"}
+        )
+        assert status == 201
+        result, status = await server._dispatch(
+            "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "archive"}
+        )
+        assert status == 200 and result["plan"]["status"] == "archived"
+        with pytest.raises(server_module.HTTPError) as exc:
+            await server._dispatch(
+                "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "invalid"}
+            )
+        assert exc.value.status_code == 400
+
+    asyncio.run(run())

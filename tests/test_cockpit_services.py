@@ -62,7 +62,10 @@ def test_skill_default_bindings(tmp_path, monkeypatch):
     skills = {item["name"]: item["default_binding"] for item in service.list_skills()["skills"]}
     assert len(skills) == 5
     assert skills["aihead"] == {
-        "harness": "pi", "model": "test/model", "effort": "low", "source": "config"
+        "harness": "pi",
+        "model": "test/model",
+        "effort": "low",
+        "source": "config",
     }
     assert skills["ergo"]["model"] == "scout"
     assert skills["ergo"]["effort"] == "high"
@@ -237,3 +240,65 @@ def test_no_direct_legacy_imports():
 def test_ambiguous_socket_rejected():
     with pytest.raises(Exception, match="ambiguous endpoint"):
         resolve_cockpit_socket(environ={"HC_SOCKET": "/tmp/socket"})
+
+
+def test_inbox_and_plans_lifecycle(tmp_path):
+    class Bridge:
+        def __init__(self):
+            self.turn = 1
+            self.calls = []
+
+        async def list_terminals(self, *, all_terminals):
+            return {
+                "terminals": [
+                    {
+                        "address": "t1",
+                        "state": "live",
+                        "name": "worker",
+                        "turn": self.turn,
+                        "status": {"state": "blocked", "kind": "question"},
+                    }
+                ]
+            }
+
+        async def send_terminal(self, address, text, *, force=False):
+            self.calls.append((address, text, force))
+            return {"sent": True}
+
+    async def run():
+        bridge = Bridge()
+        service = CockpitServices(project_root=tmp_path, bridge=bridge)
+        item = service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
+        assert (await service.list_inbox())["unread_count"] == 2
+        reply = await service.reply_inbox(item["id"], "answer")
+        assert reply["item"]["status"] == "answered" and not reply["delivered"]
+        await service.dismiss_inbox("live:t1")
+        assert (await service.list_inbox())["unread_count"] == 0
+        bridge.turn = 2
+        assert (await service.list_inbox())["unread_count"] == 1
+        await service.reply_inbox("live:t1", "yes", True)
+        assert bridge.calls[-1] == ("t1", "Inbox reply (worker): yes", True)
+        plan = service.create_plan({"title": "Plan", "plan": "body", "source_terminal": "t1"})
+        assert service.list_plans()["pending_count"] == 1
+        result = await service.decide_plan(plan["id"], "approve", "fine")
+        assert result["delivered"] and result["plan"]["status"] == "approved"
+        assert bridge.calls[-1][1] == "APPROVED: fine"
+        assert service.get_plan(plan["id"])["views"]["plan"]["content"] == "body"
+        assert (tmp_path / ".orchestration").stat().st_mode & 0o777 == 0o700
+
+    asyncio.run(run())
+
+
+def test_discovered_plan_containment_and_decisions(tmp_path):
+    run = tmp_path / ".orchestration" / "run"
+    run.mkdir(parents=True)
+    (run / "plan.md").write_text("Plan")
+    (run / "spec.md").write_text("Spec")
+    (run / "prompt.md").symlink_to(tmp_path / "secret")
+    service = CockpitServices(project_root=tmp_path, bridge=None)
+    plan = service.get_plan("run:run")
+    assert plan["views"]["plan"]["content"] == "Plan"
+    assert plan["views"]["prompt"]["content"] == ""
+    assert plan["views"]["summary"]["content"]
+    asyncio.run(service.decide_plan("run:run", "request_changes", "fix"))
+    assert service.get_plan("run:run")["status"] == "changes_requested"
