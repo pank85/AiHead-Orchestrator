@@ -1,6 +1,6 @@
 # Web Cockpit (Herdr Core)
 
-The Web Cockpit is a browser interface for supervising AiHead and Herdr sessions. Its zero-dependency, pure-asyncio Python server serves vendored `xterm.js`; the `hc` Core bridge uses `PinnedCore`, `events.subscribe`, and PTY `hc attach` for live events and terminals. It also exposes the embedded `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master` skills. Keep Herdr Core running on the same host as the cockpit.
+The Web Cockpit is an optional browser interface for supervising AiHead and Herdr sessions. Its zero-dependency, pure-asyncio Python server serves vendored `xterm.js`; the `hc` Core bridge uses `PinnedCore`, `events.subscribe`, and PTY `hc attach` for live events and terminals. It also exposes the embedded `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master` skills. Keep Herdr Core running on the same host as the cockpit.
 
 ## Install
 
@@ -28,6 +28,10 @@ Set up a permanent authenticator before exposing the service:
 Alternatively, run `aihead cockpit pair` on the host and enter the one-time pairing code in the browser. The code expires after five minutes. Review and revoke individual devices under **Settings → Devices**, or use `aihead cockpit devices` and `aihead cockpit revoke <id>`. Revoke lost or shared devices promptly.
 
 The server defaults to loopback and fails closed on remote binds. Authentication includes replay protection and rate limiting; Host and Origin checks defend against CSRF and cross-site WebSocket hijacking. A strict CSP and `O_NOFOLLOW` file containment provide additional safeguards. Use HTTPS for remote access, protect the host account and authenticator secret, and restrict network access to trusted users.
+
+## Quick local launch
+
+Run `aihead cockpit` for a local session, with Herdr Core running on the same host.
 
 ## Run as a user service
 
@@ -82,19 +86,23 @@ server {
 
 `Upgrade` and `Connection` support terminal WebSockets; disabling buffering allows server-sent events (SSE) to arrive promptly. Check with `sudo nginx -t` before reloading Nginx. NetBird or Tailscale can limit access to a private network; use a DNS name and certificate trusted by clients, and set `--public-origin` to the exact URL they use. A VPN does not replace authentication.
 
+For **Docker Nginx Proxy Manager (NPM)**, bind the cockpit to the Docker proxy bridge gateway IP, for example `172.19.0.1:7420`, and set `AIHEAD_COCKPIT_ALLOW_REMOTE=1` and a strong `AIHEAD_COCKPIT_TOKEN` in `~/.config/aihead-cockpit/env`. Restrict access to the listener and protect that environment file. In NPM, enable Websockets Support and SSL, and add `proxy_buffering off;` and `proxy_read_timeout 3600s;` to the advanced configuration. Set the public origin to the exact HTTPS URL used by browsers.
+
 ## Daily use
 
-- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+ New** for the folder picker and auto-filled per-skill defaults. Switch between Focus and Split views and use Quick Controls for common actions.
+- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+ New** for the folder picker and auto-filled per-skill defaults. Switch between Focus and Split views and use Quick Controls for common actions. Paste images with `Ctrl+V`; drag and drop files or images, or use **Attach**, to upload via `hc put` (the herdr-core limit is approximately 8 MB). Use `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy and paste terminal text.
 - **Inbox:** Review questions, blockers, and updates from AiHeads and Herdr-Masters. Reply inline, delete individual entries, or clear non-pending entries.
 - **Plans:** Switch among Plan, AiHead Summary & Decisions, Spec, and Original Prompt. Filter by Pending, Approved by AI, or Approved; approve, request revision, delete, or clear non-pending plans.
 - **Skills:** Open the embedded workflows and launch work using their defaults.
 - **Settings:** Configure Automode, Routing Profile, Models & Ratings, Squad Preview, and eight-harness capabilities; inspect connected devices.
+- **Persona:** Edit the `persona-human-architect` prompt and `decisions.md`.
 
-Use `Alt+1` through `Alt+5` to change sections, `/` for search, and `Escape` to dismiss the active overlay.
+Use `Alt+1` through `Alt+6` to change sections, `/` for search, and `Escape` to dismiss the active overlay.
 
 ## Troubleshooting
 
 - Check Core with `hc server status`, and the service with `aihead cockpit service status` or `journalctl --user -u aihead-cockpit`.
+- If terminals open in SNAPSHOT FALLBACK instead of PTY LIVE under systemd, verify that `~/.local/bin` is in `PATH` in `~/.config/aihead-cockpit/env` so the service can find `hc`.
 - If the service stops after logout, check `loginctl show-user "$USER" -p Linger` and enable lingering as above.
 - For a WebSocket 403 behind a proxy, check that `--public-origin` exactly matches the browser origin and that Nginx forwards the expected `Host` and `Upgrade` headers. Validate the proxy config and reload it after changes.
 - If login fails, check the host and authenticator clocks, use a fresh code, and allow time for any rate limit to expire. Do not share codes or secrets while seeking help.

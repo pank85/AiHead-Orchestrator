@@ -245,9 +245,11 @@ aihead --automode --task "Refactor auth token refresh and add integration tests"
 
 ---
 
-## Web Cockpit (Herdr Core)
+## Web Cockpit (Optional, Herdr Core)
 
-Manage terminals, inbox, plans, skills, and settings from a browser. Install the package as above, verify `hc server status`, and configure authentication before starting the loopback-only service:
+The Web Cockpit is completely optional: AiHead-Orchestrator works standalone via CLI, Herdr Core, or Ovis without it, and the cockpit requires zero extra Python or Node dependencies. Its six browser tabs are Terminals (with xterm.js and image paste), Inbox, Plans, Skills, Settings, and Persona.
+
+For a quick local launch, run `aihead cockpit`. For a permanent service with Bitwarden TOTP and an Nginx HTTPS reverse proxy, install the package as above, verify `hc server status`, and configure authentication before starting the loopback-only service:
 
 ```bash
 aihead cockpit auth setup-totp

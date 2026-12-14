@@ -2,7 +2,7 @@ id = "pank85.aihead-cockpit"
 name = "AiHead"
 version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "AiHead orchestration actions for Herdr workspaces"
+description = "Autonomous AiHead orchestration for Herdr workspaces & Herdr Core — multi-harness pipelines (/ergo, /council, /orchestration, /herdr-master), persona-human-architect reviewer, and optional zero-dependency Web Cockpit (xterm.js, Inbox, Plans, Bitwarden TOTP)."
 platforms = ["linux", "macos"]
 
 [[panes]]
@@ -45,6 +45,20 @@ id = "settings"
 title = "Settings"
 placement = "tab"
 command = ["python3", "src/herdr_master/menu.py", "settings"]
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "cockpit"
+title = "Web Cockpit"
+placement = "tab"
+command = ["aihead", "cockpit"]
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "cockpit"
+title = "Web Cockpit"
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "pank85.aihead-cockpit", "--entrypoint", "cockpit", "--placement", "tab", "--focus"]
 platforms = ["linux", "macos"]
 
 [[actions]]

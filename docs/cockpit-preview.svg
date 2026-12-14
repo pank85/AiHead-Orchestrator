@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" role="img" aria-labelledby="title desc">
+  <title id="title">AiHead Web Cockpit</title>
+  <desc id="desc">A dark interface mockup with a fleet sidebar, live terminal, Inbox, Plans and Persona tabs, and a Bitwarden TOTP badge.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#142939"/><stop offset="1" stop-color="#080f1b"/></linearGradient>
+    <linearGradient id="accent" x2="1" y2="0"><stop stop-color="#64e3bb"/><stop offset="1" stop-color="#6ebbf0"/></linearGradient>
+  </defs>
+  <rect width="1200" height="675" fill="url(#bg)"/>
+  <circle cx="1050" cy="80" r="210" fill="#3e968e" opacity=".07"/>
+  <rect x="55" y="46" width="1090" height="583" rx="17" fill="#0c1521" stroke="#344b5a"/>
+  <path d="M56 100h1088M292 101v527" stroke="#263b49"/>
+  <circle cx="83" cy="73" r="5" fill="#ef827a"/><circle cx="101" cy="73" r="5" fill="#e6c77e"/><circle cx="119" cy="73" r="5" fill="#70d8a9"/>
+  <text x="151" y="79" fill="#e4f2f1" font-family="sans-serif" font-size="18" font-weight="700">AIHEAD <tspan fill="#7f9ca8" font-weight="400">/ WEB COCKPIT</tspan></text>
+  <rect x="930" y="57" width="184" height="31" rx="15" fill="#193c3e" stroke="#37776a"/>
+  <circle cx="948" cy="72" r="4" fill="#75e5b3"/>
+  <text x="960" y="77" fill="#a9f4d4" font-family="sans-serif" font-size="12" font-weight="700">BITWARDEN TOTP</text>
+  <text x="81" y="143" fill="#7f9ca8" font-family="sans-serif" font-size="12" font-weight="700" letter-spacing="2">FLEET</text>
+  <rect x="76" y="161" width="195" height="46" rx="8" fill="#1b383b"/>
+  <circle cx="94" cy="184" r="5" fill="#73e2b2"/>
+  <text x="109" y="189" fill="#dcf6ec" font-family="sans-serif" font-size="15" font-weight="700">AiHead session</text>
+  <path d="M95 218v69m0-45h15m-15 45h15" fill="none" stroke="#365260"/>
+  <text x="119" y="247" fill="#a7bec6" font-family="sans-serif" font-size="14">Architect</text>
+  <text x="119" y="292" fill="#a7bec6" font-family="sans-serif" font-size="14">Reviewer</text>
+  <text x="81" y="350" fill="#7f9ca8" font-family="sans-serif" font-size="12" font-weight="700" letter-spacing="2">STANDALONE</text>
+  <circle cx="94" cy="384" r="5" fill="#6ebbf0"/>
+  <text x="109" y="389" fill="#a7bec6" font-family="sans-serif" font-size="14">Workspace shell</text>
+  <rect x="319" y="116" width="112" height="36" rx="7" fill="#223f42"/>
+  <text x="336" y="139" fill="#a9f4d4" font-family="sans-serif" font-size="14" font-weight="700">Terminals</text>
+  <text x="458" y="139" fill="#93aab3" font-family="sans-serif" font-size="14">Inbox</text>
+  <text x="537" y="139" fill="#93aab3" font-family="sans-serif" font-size="14">Plans</text>
+  <text x="610" y="139" fill="#93aab3" font-family="sans-serif" font-size="14">Skills</text>
+  <text x="678" y="139" fill="#93aab3" font-family="sans-serif" font-size="14">Settings</text>
+  <text x="764" y="139" fill="#93aab3" font-family="sans-serif" font-size="14">Persona</text>
+  <rect x="319" y="173" width="798" height="409" rx="10" fill="#07111a" stroke="#29414c"/>
+  <path d="M320 221h796" stroke="#29414c"/>
+  <text x="341" y="203" fill="#e2f1f0" font-family="sans-serif" font-size="14" font-weight="700">workspace / terminal</text>
+  <circle cx="998" cy="198" r="4" fill="#74e3ad"/>
+  <text x="1010" y="203" fill="#86e5b7" font-family="sans-serif" font-size="12" font-weight="700">PTY LIVE</text>
+  <g font-family="monospace" font-size="16">
+    <text x="345" y="261" fill="#79dfb4">$ <tspan fill="#e0eceb">aihead</tspan></text>
+    <text x="345" y="300" fill="#8ba7b1">AiHead is ready.</text>
+    <text x="345" y="331" fill="#8ba7b1">Fleet connected. Waiting for your next task.</text>
+    <text x="345" y="386" fill="#79dfb4">$ <tspan fill="#e0eceb">_</tspan></text>
+  </g>
+  <rect x="319" y="600" width="798" height="3" rx="1.5" fill="url(#accent)" opacity=".65"/>
+</svg>
