@@ -686,3 +686,11 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #workspace { padding: 0; }
 #terminal-panes { height: auto; margin: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings { padding: 24px clamp(18px, 3vw, 48px); }
+
+.folder-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.folder-chip { max-width: 100%; overflow-wrap: anywhere; font-size: .8rem; padding: 4px 9px; border-radius: 999px; }
+.device-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #40516a; }
+.device-row div { min-width: 0; overflow-wrap: anywhere; }
+.device-row small { display: block; margin-top: 4px; color: var(--text-secondary); }
+.pair-code { display: inline-block; padding: 8px 12px; border: 1px solid #76c9a1; border-radius: 6px; font-family: monospace; overflow-wrap: anywhere; }
+.pair-code[hidden] { display: none; }

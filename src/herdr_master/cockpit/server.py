@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .auth import AuthError, CockpitAuthStore, RateLimitError
+
 
 @dataclass(frozen=True)
 class CockpitConfig:
@@ -26,6 +28,9 @@ class CockpitConfig:
     allow_remote: bool = False
     executable: str = "hc"
     rpc_timeout: float = 10.0
+    auth_dir: Path | None = None
+    behind_proxy: bool = False
+    public_origin: str | None = None
 
 
 def validate_bind_config(config: CockpitConfig) -> CockpitConfig:
@@ -67,6 +72,7 @@ class CockpitServer:
         self.bridge, self.services = bridge, services
         self.server = None
         self._clients = set()
+        self.auth_store = CockpitAuthStore(self.config.auth_dir)
 
     @property
     def port(self):
@@ -124,7 +130,10 @@ class CockpitServer:
             if "=" in part:
                 k, v = part.strip().split("=", 1)
                 cookies[k] = v
-        return header, self._valid_token(cookies.get(_COOKIE, ""))
+        token = cookies.get(_COOKIE, "")
+        return header, self._valid_token(token) or bool(
+            self.auth_store.validate_device_token(token)
+        )
 
     def _check_host_origin(self, headers, method, websocket):
         host = headers.get("host", "").lower()
@@ -132,14 +141,17 @@ class CockpitServer:
         if self.config.host in {"127.0.0.1", "localhost", "::1"}:
             allowed = {"127.0.0.1", "localhost", "::1"}
         valid = {f"[{h}]:{self.port}" if ":" in h else f"{h}:{self.port}" for h in allowed}
+        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
+        if public and public.scheme in {"http", "https"} and public.netloc:
+            valid.add(public.netloc.lower())
         if host not in valid:
             raise HTTPError(403, "Invalid Host", "forbidden")
         origin = headers.get("origin")
         if (method in {"POST", "PUT", "PATCH", "DELETE"} or websocket) and origin:
             parsed = urlsplit(origin)
             if (
-                parsed.scheme != "http"
-                or parsed.netloc.lower() != host
+                (parsed.scheme != "http" or parsed.netloc.lower() != host)
+                and (not public or origin != self.config.public_origin)
                 or parsed.path
                 or parsed.query
                 or parsed.fragment
@@ -160,6 +172,7 @@ class CockpitServer:
             404: "Not Found",
             405: "Method Not Allowed",
             413: "Payload Too Large",
+            429: "Too Many Requests",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
             502: "Bad Gateway",
@@ -185,8 +198,17 @@ class CockpitServer:
     async def _json(self, writer, status, obj, headers=None):
         await self._reply(writer, status, json.dumps(obj).encode(), headers=headers)
 
-    def _cookie(self):
-        return f"{_COOKIE}={self.config.token}; HttpOnly; SameSite=Strict; Path=/"
+    def _cookie(self, token=None, *, headers=None, max_age=None):
+        value = self.config.token if token is None else token
+        cookie = f"{_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/"
+        if max_age is not None:
+            cookie += f"; Max-Age={max_age}"
+        if (
+            self.config.behind_proxy
+            or (headers or {}).get("x-forwarded-proto", "").lower() == "https"
+        ):
+            cookie += "; Secure"
+        return cookie
 
     async def _handle(self, reader, writer):
         task = asyncio.current_task()
@@ -230,7 +252,9 @@ class CockpitServer:
                 if not self._valid_token(query["token"][0]):
                     raise HTTPError(401, "Invalid token", "unauthorized")
                 await self._reply(
-                    writer, 302, headers={"Location": "/", "Set-Cookie": self._cookie()}
+                    writer,
+                    302,
+                    headers={"Location": "/", "Set-Cookie": self._cookie(headers=headers)},
                 )
                 return
             if path == "/api/auth/session" and method == "POST":
@@ -239,14 +263,61 @@ class CockpitServer:
                     if not self._valid_token(token):
                         raise HTTPError(401, "Invalid token", "unauthorized")
                     await self._reply(
-                        writer, 302, headers={"Location": "/", "Set-Cookie": self._cookie()}
+                        writer,
+                        302,
+                        headers={"Location": "/", "Set-Cookie": self._cookie(headers=headers)},
                     )
                 else:
                     data = self._body(body)
                     if not self._valid_token(data.get("token")):
                         raise HTTPError(401, "Invalid token", "unauthorized")
                     await self._json(
-                        writer, 200, {"authenticated": True}, {"Set-Cookie": self._cookie()}
+                        writer,
+                        200,
+                        {"authenticated": True},
+                        {"Set-Cookie": self._cookie(headers=headers)},
+                    )
+                return
+            if path in {"/api/auth/totp", "/api/auth/pair"} and method == "POST":
+                form = headers.get("content-type", "").startswith(
+                    "application/x-www-form-urlencoded"
+                )
+                data = (
+                    {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                    if form
+                    else self._body(body)
+                )
+                peer = writer.get_extra_info("peername")
+                try:
+                    kwargs = {
+                        "device_name": data.get("device_name") or "Browser",
+                        "user_agent": headers.get("user-agent", ""),
+                        "client_ip": str(peer[0]) if peer else "",
+                    }
+                    if path.endswith("totp"):
+                        result = self.auth_store.verify_totp_and_issue_device(
+                            data.get("code", ""), **kwargs
+                        )
+                    else:
+                        result = self.auth_store.redeem_pairing_code(data.get("code", ""), **kwargs)
+                except RateLimitError as exc:
+                    raise HTTPError(429, str(exc), "rate_limited") from exc
+                except AuthError as exc:
+                    raise HTTPError(401, str(exc), "unauthorized") from exc
+                response_headers = {
+                    "Set-Cookie": self._cookie(
+                        result["session_token"], headers=headers, max_age=7776000
+                    )
+                }
+                if form:
+                    response_headers["Location"] = "/"
+                    await self._reply(writer, 302, headers=response_headers)
+                else:
+                    await self._json(
+                        writer,
+                        200,
+                        {"authenticated": True, "device": result["device"]},
+                        response_headers,
                     )
                 return
             if not (header_auth or cookie_auth):
@@ -254,14 +325,27 @@ class CockpitServer:
                     await self._reply(
                         writer,
                         401,
-                        b'<form method="post" action="/api/auth/session"><label>Token '
-                        b'<input name="token" type="password" required></label>'
-                        b"<button>Sign in</button></form>",
+                        self._login_page(),
                         "text/html; charset=utf-8",
                     )
                     return
                 raise HTTPError(401, "Authentication required", "unauthorized")
-            if method == "GET" and (path == "/" or path.startswith("/static/")):
+            if path == "/api/auth/logout" and method == "POST":
+                cookies = dict(
+                    part.strip().split("=", 1)
+                    for part in headers.get("cookie", "").split(";")
+                    if "=" in part
+                )
+                device = self.auth_store.validate_device_token(cookies.get(_COOKIE, ""))
+                if device:
+                    self.auth_store.revoke_device(device["id"])
+                await self._json(
+                    writer,
+                    200,
+                    {"logged_out": True},
+                    {"Set-Cookie": self._cookie("", headers=headers, max_age=0)},
+                )
+            elif method == "GET" and (path == "/" or path.startswith("/static/")):
                 relative = "index.html" if path == "/" else path[len("/static/") :]
                 await self._static(writer, relative)
             elif method == "GET" and path == "/api/events":
@@ -290,6 +374,31 @@ class CockpitServer:
             except ConnectionError:
                 pass
             self._clients.discard(task)
+
+    def _login_page(self):
+        totp = (
+            '<form method="post" action="/api/auth/totp"><label>Authenticator code'
+            '<input name="code" inputmode="numeric" autocomplete="one-time-code" required>'
+            "</label><button>Sign in</button></form>"
+            if self.auth_store.totp_enabled()
+            else ""
+        )
+        return (
+            '<!doctype html><html><head><meta name="viewport" content="width=device-width, '
+            'initial-scale=1"><title>AiHead Cockpit</title><style>'
+            "body{background:#12191b;color:#e5efeb;font:16px sans-serif;max-width:28rem;"
+            "margin:10vh auto;padding:1rem}form{background:#202d2e;padding:1.2rem;"
+            "margin:1rem 0;border-radius:.5rem}label{display:block}"
+            "input{display:block;box-sizing:border-box;width:100%;padding:.7rem;margin:.7rem 0}"
+            "button{padding:.6rem 1rem;background:#9bd4b2;border:0;border-radius:.3rem}"
+            "</style></head><body><h1>AiHead Cockpit</h1>"
+            + totp
+            + '<form method="post" action="/api/auth/pair"><label>Pairing code'
+            '<input name="code" required></label><button>Pair device</button></form>'
+            '<form method="post" action="/api/auth/session"><label>Token '
+            '<input name="token" type="password" required></label>'
+            "<button>Sign in</button></form></body></html>"
+        ).encode()
 
     @staticmethod
     def _body(body):
@@ -341,6 +450,21 @@ class CockpitServer:
                 raise HTTPError(400, f"{name} has invalid type")
             return value
 
+        if path == "/api/auth/devices" and method == "GET":
+            return {
+                "totp_enabled": self.auth_store.totp_enabled(),
+                "devices": self.auth_store.list_devices(),
+            }, 200
+        if path.startswith("/api/auth/devices/") and method == "DELETE":
+            device_id = path[len("/api/auth/devices/") :]
+            if not self.auth_store.revoke_device(device_id):
+                raise HTTPError(404, "Device not found", "not_found")
+            return {"revoked": device_id}, 200
+        if path == "/api/auth/pair-code" and method == "POST":
+            return self.auth_store.create_pairing_code(label=data.get("label", "")), 201
+        if path == "/api/folders" and method == "GET":
+            return await s.list_folders(), 200
+
         try:
             if path == "/api/inbox":
                 if method == "GET":
@@ -350,7 +474,7 @@ class CockpitServer:
             if path == "/api/inbox/clear-non-pending" and method == "POST":
                 return await s.clear_non_pending_inbox(), 200
             if path.startswith("/api/inbox/") and method == "DELETE":
-                return await s.delete_inbox_item(path[len("/api/inbox/"):]), 200
+                return await s.delete_inbox_item(path[len("/api/inbox/") :]), 200
             if path.startswith("/api/inbox/") and method == "POST":
                 parts = path[len("/api/inbox/") :].split("/")
                 if len(parts) == 2 and parts[0]:
@@ -368,7 +492,7 @@ class CockpitServer:
             if path == "/api/plans/clear-non-pending" and method == "POST":
                 return s.clear_non_pending_plans(), 200
             if path.startswith("/api/plans/") and method == "DELETE":
-                return s.delete_plan(path[len("/api/plans/"):]), 200
+                return s.delete_plan(path[len("/api/plans/") :]), 200
             if path.startswith("/api/plans/"):
                 parts = path[len("/api/plans/") :].split("/")
                 if len(parts) == 1 and parts[0] and method == "GET":

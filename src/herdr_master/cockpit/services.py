@@ -87,6 +87,33 @@ class CockpitServices:
             "inspectors": inspectors,
         }
 
+    async def list_folders(self) -> dict[str, Any]:
+        cfg = load_effective_project_config(self.project_root)
+        default = cfg.projects.default_folder
+        favorites = list(
+            dict.fromkeys(str(Path(f.path).expanduser()) for f in cfg.projects.favorites)
+        )
+        listing = await self.bridge.list_terminals(all_terminals=False)
+        recent = list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
+        return {
+            "default_folder": (
+                str(Path(default).expanduser()) if default else str(self.project_root)
+            ),
+            "favorites": favorites,
+            "recent": recent,
+        }
+
+    def _launch_cwd(self, cwd: str | None) -> Path:
+        if not cwd:
+            return self.project_root
+        try:
+            folder = Path(cwd).expanduser().resolve()
+            if folder.is_dir():
+                return folder
+        except (OSError, RuntimeError, ValueError):
+            pass
+        raise CockpitError("Working directory does not exist", status_code=400, code="bad_request")
+
     async def get_aihead_status(self):
         workspace = await self.workspace_summary()
         cfg = load_effective_project_config(self.project_root)
@@ -109,11 +136,14 @@ class CockpitServices:
 
     # The existing launch helpers resolve their own hc endpoint from the process environment;
     # an explicitly pinned bridge socket is not propagated by those helpers.
-    async def ensure_aihead(self, *, kind=None, model=None, effort=None, task=None, automode=None):
+    async def ensure_aihead(
+        self, *, kind=None, model=None, effort=None, task=None, automode=None,
+        cwd: str | None = None,
+    ):
         result = await ensure_core_aihead(
             backend="core",
             config_path=self.config_path,
-            cwd=self.project_root,
+            cwd=self._launch_cwd(cwd),
             kind=kind,
             model=model,
             effort=effort,
@@ -260,11 +290,12 @@ class CockpitServices:
         effort=None,
         parent=None,
         allow_standalone=True,
+        cwd: str | None = None,
     ):
         result = await launch_core_workflow(
             skill,
             intent,
-            cwd=self.project_root,
+            cwd=self._launch_cwd(cwd),
             config_path=self.config_path,
             harness=harness,
             model=model,

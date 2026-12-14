@@ -4,11 +4,68 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from herdr_master.cockpit.core_bridge import CockpitError, CoreBridge, resolve_cockpit_socket
 from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+
+
+def test_list_folders(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(projects=SimpleNamespace(
+        default_folder="~/default",
+        favorites=[SimpleNamespace(path="~/favorite"), SimpleNamespace(path="~/favorite")],
+    ))
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    bridge = SimpleNamespace(list_terminals=AsyncMock(return_value={"terminals": [
+        {"cwd": "/one"}, {"cwd": "/one"}, {"cwd": "/two"}, {},
+    ]}))
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    result = asyncio.run(service.list_folders())
+    assert result == {
+        "default_folder": str(Path("~/default").expanduser()),
+        "favorites": [str(Path("~/favorite").expanduser())],
+        "recent": ["/one", "/two"],
+    }
+    bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
+    cfg.projects.default_folder = None
+    assert asyncio.run(service.list_folders())["default_folder"] == str(tmp_path.resolve())
+
+
+def test_launch_cwd_validation(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Result:
+        state: str = "ok"
+
+    head = AsyncMock(return_value=Result())
+    workflow = AsyncMock(return_value=Result())
+    monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", head)
+    monkeypatch.setattr("herdr_master.cockpit.services.launch_core_workflow", workflow)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
+    folder = tmp_path / "project"
+    folder.mkdir()
+    asyncio.run(service.ensure_aihead(cwd=str(folder / ".." / "project")))
+    asyncio.run(service.launch_workflow(skill="ergo", intent="task", cwd=str(folder)))
+    assert head.await_args.kwargs["cwd"] == folder.resolve()
+    assert workflow.await_args.kwargs["cwd"] == folder.resolve()
+    asyncio.run(service.ensure_aihead())
+    asyncio.run(service.launch_workflow(skill="ergo", intent="task"))
+    assert head.await_args.kwargs["cwd"] == tmp_path.resolve()
+    assert workflow.await_args.kwargs["cwd"] == tmp_path.resolve()
+    calls = (
+        service.ensure_aihead,
+        lambda **kw: service.launch_workflow(skill="ergo", intent="task", **kw),
+    )
+    for call in calls:
+        for invalid in (tmp_path / "missing", __file__):
+            with pytest.raises(CockpitError, match="Working directory does not exist") as exc:
+                asyncio.run(call(cwd=str(invalid)))
+            assert exc.value.status_code == 400
 
 
 def test_artifact_containment_and_limit(tmp_path):

@@ -245,6 +245,18 @@ aihead --automode --task "Refactor auth token refresh and add integration tests"
 
 ---
 
+## Web Cockpit (Herdr Core)
+
+Manage terminals, inbox, plans, skills, and settings from a browser. Install the package as above, verify `hc server status`, and configure authentication before starting the loopback-only service:
+
+```bash
+aihead cockpit auth setup-totp
+aihead cockpit service install --host 127.0.0.1 --port 7420 --public-origin https://cockpit.example.com
+aihead cockpit service start
+```
+
+Replace the origin with your HTTPS address. See the [Web Cockpit guide](docs/web-cockpit.md) for authentication and reverse proxy setup, or use the [AI install prompt](docs/web-cockpit-install-prompt.md) to guide an agent through installation.
+
 ## 🔀 Execution Workflows Selected by AiHead
 
 | Workflow | When AiHead Selects It | Isolation & Execution | Review & Integration |
