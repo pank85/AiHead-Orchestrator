@@ -1,11 +1,14 @@
 """CLI entry point for the browser cockpit."""
 
 import asyncio
+import json
 import os
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Optional
@@ -218,3 +221,161 @@ def service_restart():
 @service_app.command("logs")
 def service_logs():
     _systemctl("logs")
+
+
+def _default_dropbox_dir(dropbox_dir: Optional[Path]) -> Path:
+    return dropbox_dir.expanduser() if dropbox_dir is not None else (
+        Path.home() / ".herdr-master" / "cockpit"
+    )
+
+
+def _format_fm_value(value: str) -> str:
+    if any(ch in value for ch in (":", "#", "\n", "\r", '"', "'")) or value != value.strip():
+        return json.dumps(value)
+    return value
+
+
+def _render_frontmatter(fields: dict[str, object], body: str) -> str:
+    lines = ["---"]
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        rendered = str(value) if isinstance(value, int) else _format_fm_value(str(value))
+        lines.append(f"{key}: {rendered}")
+    lines.append("---")
+    cleaned_body = body.lstrip("\r\n")
+    if cleaned_body and not cleaned_body.endswith("\n"):
+        cleaned_body += "\n"
+    return "\n".join(lines) + "\n\n" + cleaned_body
+
+
+def _write_dropbox_markdown(target_dir: Path, content: str, created_ms: int) -> Path:
+    if target_dir.parent.is_symlink() or target_dir.is_symlink():
+        raise ValueError("Refusing to write to a symlinked drop-box directory")
+    target_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    target = target_dir / f"{created_ms}-{uuid.uuid4().hex[:8]}.md"
+    fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".drop-")
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, target)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return target
+
+
+@cockpit_app.command("inbox-post")
+def inbox_post(
+    kind: str = typer.Option("question", "--kind"),
+    title: str = typer.Option(..., "--title"),
+    body: Optional[str] = typer.Option(None, "--body"),
+    body_file: Optional[Path] = typer.Option(None, "--body-file"),
+    terminal: Optional[str] = typer.Option(None, "--terminal", envvar="HC_TERMINAL_ID"),
+    name: str = typer.Option("", "--name"),
+    role: str = typer.Option("aihead", "--role"),
+    dropbox_dir: Optional[Path] = typer.Option(None, "--dropbox-dir"),
+):
+    """Write a file-based Inbox drop-in item without requiring the Cockpit HTTP server."""
+    if kind not in {"question", "update", "blocker"}:
+        typer.echo("Invalid --kind (expected question, update, or blocker)", err=True)
+        raise typer.Exit(1)
+    if not title.strip():
+        typer.echo("--title must be non-empty", err=True)
+        raise typer.Exit(1)
+    if role not in {"aihead", "herdr-master", "worker"}:
+        typer.echo("Invalid --role (expected aihead, herdr-master, or worker)", err=True)
+        raise typer.Exit(1)
+    if (body is None) == (body_file is None):
+        typer.echo("Provide exactly one of --body or --body-file", err=True)
+        raise typer.Exit(1)
+    if body_file is not None:
+        if body_file.is_symlink() or not body_file.is_file():
+            typer.echo(f"Body file not found: {body_file}", err=True)
+            raise typer.Exit(1)
+        body_text = body_file.read_text(encoding="utf-8")
+    else:
+        body_text = body or ""
+    if not body_text.strip():
+        typer.echo("Body must be non-empty", err=True)
+        raise typer.Exit(1)
+    created_ms = int(time.time() * 1000)
+    content = _render_frontmatter(
+        {
+            "kind": kind,
+            "title": title.strip(),
+            "status": "pending",
+            "source_terminal": terminal or "",
+            "source_name": name.strip(),
+            "source_role": role,
+            "created_ms": created_ms,
+        },
+        body_text,
+    )
+    try:
+        path = _write_dropbox_markdown(
+            _default_dropbox_dir(dropbox_dir) / "inbox", content, created_ms
+        )
+    except (OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(str(path))
+
+
+@cockpit_app.command("plan-post")
+def plan_post(
+    title: str = typer.Option(..., "--title"),
+    plan: Path = typer.Option(..., "--plan"),
+    summary: Optional[Path] = typer.Option(None, "--summary"),
+    spec: Optional[Path] = typer.Option(None, "--spec"),
+    prompt: Optional[Path] = typer.Option(None, "--prompt"),
+    status: str = typer.Option("pending", "--status"),
+    terminal: Optional[str] = typer.Option(None, "--terminal", envvar="HC_TERMINAL_ID"),
+    role: str = typer.Option("aihead", "--role"),
+    dropbox_dir: Optional[Path] = typer.Option(None, "--dropbox-dir"),
+):
+    """Write a file-based Plan drop-in item without requiring the Cockpit HTTP server."""
+    valid_statuses = {"pending", "approved_by_ai", "approved", "changes_requested", "archived"}
+    if status not in valid_statuses:
+        choices = ", ".join(sorted(valid_statuses))
+        typer.echo(f"Invalid --status (expected one of {choices})", err=True)
+        raise typer.Exit(1)
+    if not title.strip():
+        typer.echo("--title must be non-empty", err=True)
+        raise typer.Exit(1)
+    if role not in {"aihead", "herdr-master", "ergo", "council"}:
+        typer.echo("Invalid --role (expected aihead, herdr-master, ergo, or council)", err=True)
+        raise typer.Exit(1)
+    if plan.is_symlink() or not plan.is_file():
+        typer.echo(f"Plan file not found: {plan}", err=True)
+        raise typer.Exit(1)
+    plan_text = plan.read_text(encoding="utf-8")
+    if not plan_text.strip():
+        typer.echo("Plan file must be non-empty", err=True)
+        raise typer.Exit(1)
+    created_ms = int(time.time() * 1000)
+    content = _render_frontmatter(
+        {
+            "title": title.strip(),
+            "status": status,
+            "source_terminal": terminal or "",
+            "source_role": role,
+            "summary_path": str(summary.expanduser().resolve()) if summary else "",
+            "spec_path": str(spec.expanduser().resolve()) if spec else "",
+            "prompt_path": str(prompt.expanduser().resolve()) if prompt else "",
+            "created_ms": created_ms,
+        },
+        plan_text,
+    )
+    try:
+        path = _write_dropbox_markdown(
+            _default_dropbox_dir(dropbox_dir) / "plans", content, created_ms
+        )
+    except (OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(str(path))

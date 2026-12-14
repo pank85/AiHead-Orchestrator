@@ -55,6 +55,7 @@ class CockpitServices:
         config_path: Path | None = None,
         executable: str = "hc",
         persona_dir: Path | None = None,
+        dropbox_dir: Path | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
@@ -64,6 +65,11 @@ class CockpitServices:
         self.executable = executable
         self.persona_dir = Path(persona_dir) if persona_dir is not None else (
             Path.home() / ".herdr-master" / "persona"
+        )
+        self.dropbox_dir = (
+            Path(dropbox_dir)
+            if dropbox_dir is not None
+            else (Path.home() / ".herdr-master" / "cockpit")
         )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
 
@@ -201,12 +207,22 @@ class CockpitServices:
             "inspectors": workspace["inspectors"],
         }
 
+    async def _label_custom_name(self, address: str | None, name: str | None) -> None:
+        if not address or not name or not name.strip():
+            return
+        try:
+            await self.bridge.label_terminal(address, {"aihead.name": name.strip()})
+        except Exception:
+            pass
+
     # The existing launch helpers resolve their own hc endpoint from the process environment;
     # an explicitly pinned bridge socket is not propagated by those helpers.
     async def ensure_aihead(
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
-        cwd: str | None = None,
+        cwd: str | None = None, name: str | None = None,
     ):
+        if name is not None and not isinstance(name, str):
+            raise ValueError("name must be a string")
         result = await ensure_core_aihead(
             backend="core",
             config_path=self.config_path,
@@ -218,7 +234,9 @@ class CockpitServices:
             automode=automode,
             executable=self.executable,
         )
-        return asdict(result)
+        payload = asdict(result)
+        await self._label_custom_name(payload.get("address"), name)
+        return payload
 
     async def send_aihead_objective(self, text, *, force=False):
         terminal = (await self.workspace_summary())["aihead_terminal"]
@@ -358,7 +376,10 @@ class CockpitServices:
         parent=None,
         allow_standalone=True,
         cwd: str | None = None,
+        name: str | None = None,
     ):
+        if name is not None and not isinstance(name, str):
+            raise ValueError("name must be a string")
         result = await launch_core_workflow(
             skill,
             intent,
@@ -371,7 +392,9 @@ class CockpitServices:
             allow_standalone=allow_standalone,
             executable=self.executable,
         )
-        return {**asdict(result), "skill": skill}
+        payload = {**asdict(result), "skill": skill}
+        await self._label_custom_name(payload.get("address"), name)
+        return payload
 
     async def launch_worker(
         self, *, objective, harness="pi", model=None, effort=None, name=None, parent
@@ -461,7 +484,7 @@ class CockpitServices:
             return {"runs": []}
         runs = []
         for path in root.iterdir():
-            if path.is_symlink() or not path.is_dir():
+            if path.is_symlink() or not path.is_dir() or path.name in {"inbox", "plans"}:
                 continue
             files = sorted(p.name for p in path.iterdir() if p.is_file() and not p.is_symlink())
             runs.append(
@@ -553,14 +576,260 @@ class CockpitServices:
     def _now():
         return int(time.time() * 1000)
 
+    @staticmethod
+    def _terminal_parent(term: dict[str, Any]) -> str:
+        parent = term.get("parent")
+        if isinstance(parent, dict):
+            return str(parent.get("address") or "")
+        return str(parent or "")
+
+    @staticmethod
+    def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+        text = text.lstrip("\ufeff")
+        lines = text.splitlines(keepends=True)
+        if not lines or lines[0].strip() != "---":
+            return {}, text.strip()
+        end_idx = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is None:
+            return {}, text.strip()
+        meta: dict[str, str] = {}
+        for raw in lines[1:end_idx]:
+            line = raw.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                try:
+                    parsed = json.loads(val)
+                    val = parsed if isinstance(parsed, str) else str(parsed)
+                except ValueError:
+                    val = val[1:-1]
+            elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+                val = val[1:-1]
+            if key:
+                meta[key] = val
+        body = "".join(lines[end_idx + 1 :]).lstrip("\r\n")
+        return meta, body
+
+    @staticmethod
+    def _read_safe_regular_file(path: Path) -> tuple[str, int] | None:
+        if path.is_symlink():
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        fd = None
+        try:
+            fd = os.open(path, flags)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_BYTES:
+                return None
+            data = os.read(fd, MAX_ARTIFACT_BYTES + 1)
+            if len(data) > MAX_ARTIFACT_BYTES:
+                return None
+            return data.decode("utf-8", errors="replace"), int(info.st_mtime * 1000)
+        except OSError:
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _read_referenced_file(self, raw_path: str | None) -> tuple[str, str | None]:
+        if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path:
+            return "", None
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return "", None
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.project_root / candidate
+        result = self._read_safe_regular_file(candidate)
+        if result is None:
+            return "", None
+        return result[0], str(candidate)
+
+    def _dropbox_dirs(self, subdir: str) -> list[Path]:
+        dirs: list[Path] = []
+        if not self.dropbox_dir.is_symlink():
+            primary = self.dropbox_dir / subdir
+            if primary.is_dir() and not primary.is_symlink():
+                dirs.append(primary)
+        orch = self.project_root / ".orchestration"
+        if not orch.is_symlink():
+            secondary = orch / subdir
+            if secondary.is_dir() and not secondary.is_symlink():
+                if not dirs or secondary.resolve() != dirs[0].resolve():
+                    dirs.append(secondary)
+        return dirs
+
+    @staticmethod
+    def _validate_drop_stem(stem: str) -> str:
+        if (
+            not stem
+            or stem in {".", ".."}
+            or "/" in stem
+            or "\\" in stem
+            or "\x00" in stem
+            or Path(stem).name != stem
+        ):
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        return stem
+
+    def _find_drop_file(self, subdir: str, stem: str) -> Path | None:
+        self._validate_drop_stem(stem)
+        for directory in self._dropbox_dirs(subdir):
+            target = directory / f"{stem}.md"
+            if target.is_symlink():
+                raise CockpitError(
+                    "Forbidden drop-box path", status_code=403, code="path_forbidden"
+                )
+            if target.is_file() and target.resolve().is_relative_to(directory.resolve()):
+                return target
+        return None
+
+    def _unlink_drop_file(self, subdir: str, stem: str) -> bool:
+        target = self._find_drop_file(subdir, stem)
+        if target is None:
+            return False
+        if target.is_symlink():
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        target.unlink()
+        return True
+
+    def _iter_drop_files(self, subdir: str) -> list[tuple[str, Path, str, int]]:
+        results: list[tuple[str, Path, str, int]] = []
+        seen: set[str] = set()
+        for directory in self._dropbox_dirs(subdir):
+            resolved_dir = directory.resolve()
+            for path in sorted(directory.iterdir()):
+                if path.suffix != ".md" or path.is_symlink() or not path.is_file():
+                    continue
+                if not path.resolve().is_relative_to(resolved_dir):
+                    continue
+                stem = path.stem
+                if not stem or stem in seen:
+                    continue
+                loaded = self._read_safe_regular_file(path)
+                if loaded is None:
+                    continue
+                seen.add(stem)
+                results.append((stem, path, loaded[0], loaded[1]))
+        return results
+
+    @staticmethod
+    def _parse_created_ms(meta: dict[str, str], fallback_ms: int) -> int:
+        raw = meta.get("created_ms")
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                pass
+        return fallback_ms
+
+    def _list_drop_inbox(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+        drop_states = store.get("drop_states", {})
+        items: list[dict[str, Any]] = []
+        for stem, _path, text, mtime_ms in self._iter_drop_files("inbox"):
+            meta, body = self._parse_frontmatter(text)
+            item_id = f"drop:{stem}"
+            state = drop_states.get(item_id, {})
+            kind = meta.get("kind", "question")
+            if kind not in {"question", "update", "blocker"}:
+                kind = "update"
+            meta_status = meta.get("status") or "pending"
+            items.append(
+                {
+                    "id": item_id,
+                    "kind": kind,
+                    "status": state.get("status", meta_status),
+                    "title": meta.get("title") or stem,
+                    "body": body,
+                    "source_terminal": meta.get("source_terminal") or None,
+                    "source_role": meta.get("source_role") or "aihead",
+                    "source_name": meta.get("source_name") or "",
+                    "created_ms": self._parse_created_ms(meta, mtime_ms),
+                    "reply": state.get("reply"),
+                    "replied_ms": state.get("replied_ms"),
+                }
+            )
+        return items
+
+    def _build_drop_plan(
+        self, stem: str, path: Path, text: str, mtime_ms: int, store: dict[str, Any]
+    ) -> dict[str, Any]:
+        meta, body = self._parse_frontmatter(text)
+        plan_id = f"drop:{stem}"
+        valid_statuses = {"pending", "approved_by_ai", "approved", "changes_requested", "archived"}
+        meta_status = meta.get("status", "pending")
+        if meta_status not in valid_statuses:
+            meta_status = "pending"
+        decision = store.get("plan_decisions", {}).get(plan_id, {})
+        summary_text, sp = self._read_referenced_file(meta.get("summary_path"))
+        spec_text, xp = self._read_referenced_file(meta.get("spec_path"))
+        prompt_text, up = self._read_referenced_file(meta.get("prompt_path"))
+        pp = str(path)
+        return {
+            "id": plan_id,
+            "title": meta.get("title") or stem,
+            "status": decision.get("status", meta_status),
+            "source_role": meta.get("source_role") or "aihead",
+            "source_terminal": meta.get("source_terminal") or None,
+            "source_name": meta.get("source_name") or stem,
+            "created_ms": self._parse_created_ms(meta, mtime_ms),
+            "decision_note": decision.get("decision_note"),
+            "views": self._views(body, summary_text, spec_text, prompt_text, [pp, sp, xp, up]),
+            "artifacts": [
+                {"name": Path(p).name, "path": p}
+                for p in dict.fromkeys(p for p in (pp, sp, xp, up) if p)
+            ],
+        }
+
+    def _list_drop_plans(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            self._build_drop_plan(stem, path, text, mtime_ms, store)
+            for stem, path, text, mtime_ms in self._iter_drop_files("plans")
+        ]
+
+    def _drop_plan(self, stem: str) -> dict[str, Any] | None:
+        target = self._find_drop_file("plans", stem)
+        if target is None:
+            return None
+        loaded = self._read_safe_regular_file(target)
+        if loaded is None:
+            return None
+        return self._build_drop_plan(stem, target, loaded[0], loaded[1], self._store())
+
     async def list_inbox(self, *, internal=False):
         store = self._store()
         items = list(store.get("inbox", []))
+        items.extend(self._list_drop_inbox(store))
         listing = await self.bridge.list_terminals(all_terminals=False)
-        for term in listing.get("terminals", []):
-            if term.get("state", "live") != "live":
-                continue
+        live_terminals = [
+            t
+            for t in listing.get("terminals", [])
+            if t.get("state", "live") == "live" and t.get("address")
+        ]
+        live_addrs = {t["address"] for t in live_terminals}
+        has_live_children = {
+            parent_addr
+            for t in live_terminals
+            if (parent_addr := self._terminal_parent(t)) and parent_addr in live_addrs
+        }
+        for term in live_terminals:
             labels = term.get("labels") or {}
+            addr = term["address"]
+            parent_addr = self._terminal_parent(term)
+            if (
+                parent_addr
+                and parent_addr in live_addrs
+                and labels.get("aihead.role") != "head"
+                and addr not in has_live_children
+            ):
+                continue
             status = term.get("status") or {}
             if not isinstance(status, dict):
                 status = {}
@@ -576,9 +845,6 @@ class CockpitServices:
                 or labels.get("herdr.role") == "inspector"
             ):
                 continue
-            addr = term.get("address")
-            if not addr:
-                continue
             turn = status.get("turn", term.get("turn"))
             if addr in store.get("dismissed_live", {}):
                 if store["dismissed_live"][addr] == turn:
@@ -586,18 +852,19 @@ class CockpitServices:
             state = store.get("live_states", {}).get(addr, {})
             if state.get("turn") != turn:
                 state = {}
+            display_name = str(labels.get("aihead.name") or "").strip() or term.get("name") or addr
             items.append(
                 {
                     "id": f"live:{addr}",
                     "kind": "question" if blocked or view == "question" else "update",
                     "status": state.get("status", "pending"),
-                    "title": term.get("name") or addr,
+                    "title": display_name,
                     "body": status.get("message") or "",
                     "source_terminal": addr,
                     "source_role": "inspector"
                     if labels.get("herdr.role") == "inspector"
                     else ("aihead" if labels.get("aihead.role") else "worker"),
-                    "source_name": term.get("name") or addr,
+                    "source_name": display_name,
                     "created_ms": term.get("created_ms") or status.get("updated_ms") or 0,
                     "reply": state.get("reply"),
                     "replied_ms": state.get("replied_ms"),
@@ -636,12 +903,12 @@ class CockpitServices:
         return item
 
     async def _find_inbox(self, item_id):
-        if not item_id.startswith("live:"):
-            for item in self._store().get("inbox", []):
+        if item_id.startswith(("live:", "drop:")):
+            for item in (await self.list_inbox(internal=True))["items"]:
                 if item["id"] == item_id:
                     return item
         else:
-            for item in (await self.list_inbox(internal=True))["items"]:
+            for item in self._store().get("inbox", []):
                 if item["id"] == item_id:
                     return item
         raise CockpitError("Inbox item not found", status_code=404, code="not_found")
@@ -653,6 +920,9 @@ class CockpitServices:
                 "turn": item.get("_turn"),
                 **updates,
             }
+        elif item["id"].startswith("drop:"):
+            entry = store.setdefault("drop_states", {}).setdefault(item["id"], {})
+            entry.update(updates)
         else:
             for saved in store.get("inbox", []):
                 if saved["id"] == item["id"]:
@@ -690,6 +960,14 @@ class CockpitServices:
         return {"item": self._update_inbox(await self._find_inbox(item_id), status="dismissed")}
 
     async def delete_inbox_item(self, item_id):
+        if item_id.startswith("drop:"):
+            stem = item_id[5:]
+            if not self._unlink_drop_file("inbox", stem):
+                raise CockpitError("Inbox item not found", status_code=404, code="not_found")
+            store = self._store()
+            store.get("drop_states", {}).pop(item_id, None)
+            self._save_store(store)
+            return {"deleted": item_id}
         item = await self._find_inbox(item_id)
         store = self._store()
         if item_id.startswith("live:"):
@@ -705,10 +983,17 @@ class CockpitServices:
         store = self._store()
         items = store.get("inbox", [])
         kept = [item for item in items if item["status"] == "pending"]
+        deleted_count = len(items) - len(kept)
         store["inbox"] = kept
+        for drop_item in self._list_drop_inbox(store):
+            if drop_item["status"] != "pending":
+                stem = drop_item["id"][5:]
+                if self._unlink_drop_file("inbox", stem):
+                    store.get("drop_states", {}).pop(drop_item["id"], None)
+                    deleted_count += 1
         self._save_store(store)
         listing = await self.list_inbox()
-        return {"deleted_count": len(items) - len(kept), "unread_count": listing["unread_count"]}
+        return {"deleted_count": deleted_count, "unread_count": listing["unread_count"]}
 
     @staticmethod
     def _views(plan, summary, spec, prompt, paths=None):
@@ -791,7 +1076,9 @@ class CockpitServices:
         }
 
     def list_plans(self):
-        plans = list(self._store().get("plans", []))
+        store = self._store()
+        plans = list(store.get("plans", []))
+        plans.extend(self._list_drop_plans(store))
         for run in self.list_runs()["runs"]:
             plan = self._run_plan(run["run_id"])
             if plan:
@@ -809,6 +1096,10 @@ class CockpitServices:
             plan = self._run_plan(plan_id[4:])
             if plan:
                 return plan
+        elif plan_id.startswith("drop:"):
+            plan = self._drop_plan(plan_id[5:])
+            if plan:
+                return plan
         else:
             for plan in self._store().get("plans", []):
                 if plan["id"] == plan_id:
@@ -822,6 +1113,13 @@ class CockpitServices:
             store["plans"] = [plan for plan in plans if plan["id"] != plan_id]
             self._save_store(store)
             return {"deleted": plan_id}
+        if plan_id.startswith("drop:"):
+            stem = plan_id[5:]
+            if self._unlink_drop_file("plans", stem):
+                store.get("plan_decisions", {}).pop(plan_id, None)
+                self._save_store(store)
+                return {"deleted": plan_id}
+            raise CockpitError("Plan not found", status_code=404, code="not_found")
         if plan_id.startswith("run:"):
             run_id = plan_id[4:]
             root = self.project_root / ".orchestration"
@@ -885,7 +1183,7 @@ class CockpitServices:
         plan = self.get_plan(plan_id)
         plan.update(status=statuses[decision], decision_note=note)
         store = self._store()
-        if plan_id.startswith("run:"):
+        if plan_id.startswith(("run:", "drop:")):
             store.setdefault("plan_decisions", {})[plan_id] = {
                 "status": plan["status"],
                 "decision_note": note,
