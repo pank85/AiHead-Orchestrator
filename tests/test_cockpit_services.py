@@ -12,17 +12,69 @@ from herdr_master.cockpit.core_bridge import CockpitError, CoreBridge, resolve_c
 from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
 
 
+@pytest.mark.asyncio
+async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
+    monkeypatch.delenv("HC_SOCKET", raising=False)
+    monkeypatch.setenv("HC_SESSION", "unwanted")
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    seen = {}
+
+    async def spawn(*args, **kwargs):
+        path = Path(args[3])
+        seen.update(
+            name=path.name,
+            data=path.read_bytes(),
+            mode=path.stat().st_mode & 0o777,
+            env=kwargs["env"],
+            path=path,
+        )
+
+        class Process:
+            returncode = 0
+
+            async def communicate(self):
+                return b"/remote/image.png\n", b""
+
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await bridge.put_file("t1", "../../image.png", b"image")
+    assert result == {"path": "/remote/image.png", "filename": "image.png", "size": 5}
+    assert seen["name"] == "image.png" and seen["data"] == b"image"
+    assert seen["mode"] == 0o600 and not seen["path"].exists()
+    assert seen["env"]["HC_SOCKET"] == str(bridge.socket_path)
+    assert "HC_SESSION" not in seen["env"]
+    with pytest.raises(CockpitError) as error:
+        await bridge.put_file("t1", "x", b"x" * (10 * 1024 * 1024 + 1))
+    assert error.value.status_code == 413
+
+
 def test_list_folders(tmp_path, monkeypatch):
-    cfg = SimpleNamespace(projects=SimpleNamespace(
-        default_folder="~/default",
-        favorites=[SimpleNamespace(path="~/favorite"), SimpleNamespace(path="~/favorite")],
-    ))
+    cfg = SimpleNamespace(
+        projects=SimpleNamespace(
+            default_folder="~/default",
+            favorites=[SimpleNamespace(path="~/favorite"), SimpleNamespace(path="~/favorite")],
+        )
+    )
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
-    bridge = SimpleNamespace(list_terminals=AsyncMock(return_value={"terminals": [
-        {"cwd": "/one"}, {"cwd": "/one"}, {"cwd": "/two"}, {},
-    ]}))
+    bridge = SimpleNamespace(
+        list_terminals=AsyncMock(
+            return_value={
+                "terminals": [
+                    {"cwd": "/one"},
+                    {"cwd": "/one"},
+                    {"cwd": "/two"},
+                    {},
+                ]
+            }
+        )
+    )
     service = CockpitServices(project_root=tmp_path, bridge=bridge)
     result = asyncio.run(service.list_folders())
     assert result == {
@@ -349,8 +401,12 @@ def test_inbox_and_plans_lifecycle(tmp_path):
 @pytest.mark.parametrize(
     "progress",
     [
-        "handoff.md", "review_report.md", "final_plan.md", "briefs/coder-1.md",
-        "briefs/integrator.md", "approval.json",
+        "handoff.md",
+        "review_report.md",
+        "final_plan.md",
+        "briefs/coder-1.md",
+        "briefs/integrator.md",
+        "approval.json",
     ],
 )
 def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):

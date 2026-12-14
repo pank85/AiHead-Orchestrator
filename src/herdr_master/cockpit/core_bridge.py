@@ -9,6 +9,7 @@ import os
 import pty
 import signal
 import struct
+import tempfile
 import termios
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
@@ -199,6 +200,42 @@ class CoreBridge:
 
     async def send_terminal(self, address, text, *, force=False):
         return await self._rpc("terminal.send", {"terminal": address, "text": text, "force": force})
+
+    async def put_file(self, address: str, filename: str, content: bytes) -> dict:
+        if len(content) > 10 * 1024 * 1024:
+            raise CockpitError("File too large", status_code=413, code="file_too_large")
+        safe_name = filename.replace("\\", "/").replace("\0", "").split("/")[-1]
+        if safe_name in {"", ".", ".."}:
+            safe_name = "paste.png"
+        env = os.environ.copy()
+        env.pop("HC_SESSION", None)
+        env["HC_SOCKET"] = str(self.socket_path)
+        try:
+            with tempfile.TemporaryDirectory(prefix="cockpit-put-") as directory:
+                path = Path(directory) / safe_name
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+                process = await asyncio.create_subprocess_exec(
+                    self.executable,
+                    "put",
+                    address,
+                    str(path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout, stderr = await process.communicate()
+                if process.returncode:
+                    raise CockpitError(
+                        stderr.decode(errors="replace").strip() or "hc put failed", status_code=502
+                    )
+                landed = stdout.decode(errors="replace").strip()
+                if not landed:
+                    raise CockpitError("hc put returned no path", status_code=502)
+                return {"path": landed, "filename": safe_name, "size": len(content)}
+        except OSError as exc:
+            raise CockpitError(str(exc), status_code=503, code="core_unavailable") from exc
 
     async def send_keys(self, address, keys):
         return await self._rpc("terminal.keys", {"terminal": address, "keys": keys})

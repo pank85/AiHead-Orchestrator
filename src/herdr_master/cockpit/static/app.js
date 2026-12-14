@@ -21,6 +21,8 @@ async function api(url, method='GET', body) {
   if(!response.ok) throw new Error(result.error?.message || `${response.status} ${response.statusText}`); return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
+$('#attach-file').addEventListener('click', () => $('#attachment-input').click());
+$('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
 function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }

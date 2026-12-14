@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import struct
 
@@ -127,6 +128,33 @@ async def request(server, path, *, method="GET", headers=None, body=b""):
     writer.close()
     await writer.wait_closed()
     return data
+
+
+@pytest.mark.asyncio
+async def test_put_upload(server):
+    async def put_file(address, filename, content):
+        return {"path": "/remote/" + filename, "filename": filename, "size": len(content)}
+
+    server.bridge.put_file = put_file
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+
+    async def post(payload):
+        return await request(
+            server,
+            "/api/terminals/t1/put",
+            method="POST",
+            headers=headers,
+            body=json.dumps(payload).encode(),
+        )
+
+    response = await post({"filename": "x.png", "data_base64": base64.b64encode(b"abc").decode()})
+    assert b"200 OK" in response and b'"path": "/remote/x.png"' in response
+    response = await post({"filename": "x", "data_base64": "not base64!"})
+    assert b"400 Bad Request" in response
+    response = await post(
+        {"filename": "x", "data_base64": base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode()}
+    )
+    assert b"413" in response
 
 
 def test_bind_validation():

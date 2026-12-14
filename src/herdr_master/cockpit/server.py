@@ -273,11 +273,19 @@ class CockpitServer:
                     raise ValueError()
             except ValueError:
                 raise HTTPError(400, "Malformed request") from None
-            if length > _LIMIT:
-                raise HTTPError(413, "Body too large")
-            body = await reader.readexactly(length)
             parsed = urlsplit(target)
             path, query = unquote(parsed.path), parse_qs(parsed.query, keep_blank_values=True)
+            parts = path.split("/")
+            is_put = (
+                method == "POST"
+                and len(parts) == 5
+                and parts[1:3] == ["api", "terminals"]
+                and bool(parts[3])
+                and parts[4] == "put"
+            )
+            if length > (15 * 1024 * 1024 if is_put else _LIMIT):
+                raise HTTPError(413, "Body too large")
+            body = await reader.readexactly(length)
             ws = path.startswith("/ws/")
             self._check_host_origin(headers, method, ws)
             header_auth, cookie_auth = self._auth(headers)
@@ -605,6 +613,15 @@ class CockpitServer:
             if method == "DELETE" and not action:
                 return await b.remove_terminal(addr), 200
             if method == "POST":
+                if action == "put":
+                    encoded = required("data_base64", str)
+                    try:
+                        content = base64.b64decode(encoded, validate=True)
+                    except (ValueError, UnicodeEncodeError) as exc:
+                        raise HTTPError(400, "Invalid base64") from exc
+                    if len(content) > 10 * 1024 * 1024:
+                        raise HTTPError(413, "File too large")
+                    return await b.put_file(addr, required("filename", str), content), 200
                 if action == "send":
                     if not isinstance(data.get("force", False), bool):
                         raise HTTPError(400, "force must be a boolean")
