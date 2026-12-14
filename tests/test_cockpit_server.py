@@ -482,3 +482,26 @@ def test_inbox_plans_dispatch(tmp_path):
             assert forbidden.value.status_code == 403
 
     asyncio.run(run())
+
+
+def test_persona_dispatch(tmp_path):
+    from herdr_master.cockpit.services import CockpitServices
+
+    async def run():
+        bridge = Bridge()
+        services = CockpitServices(project_root=tmp_path, bridge=bridge, persona_dir=tmp_path / "p")
+        server = CockpitServer(
+            CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
+        )
+        persona, status = await server._dispatch("GET", "/api/persona", {}, {})
+        assert status == 200 and not persona["is_custom"]
+        persona, status = await server._dispatch("PUT", "/api/persona", {}, {"prompt": "custom"})
+        assert status == 200 and persona["prompt"] == "custom"
+        persona, status = await server._dispatch(
+            "POST", "/api/persona/decisions", {}, {"topic": "T", "decision": "D"}
+        )
+        assert status == 201 and "**Decision:** D" in persona["decisions"]
+        persona, status = await server._dispatch("POST", "/api/persona/reset", {}, {})
+        assert status == 200 and not persona["is_custom"]
+
+    asyncio.run(run())

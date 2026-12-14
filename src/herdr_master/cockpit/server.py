@@ -450,6 +450,18 @@ class CockpitServer:
                 raise HTTPError(400, f"{name} has invalid type")
             return value
 
+        if path == "/api/persona" and method == "GET":
+            return s.get_persona(), 200
+        if path == "/api/persona" and method == "PUT":
+            return s.save_persona(**data), 200
+        if path == "/api/persona/reset" and method == "POST":
+            return s.reset_persona(), 200
+        if path == "/api/persona/decisions" and method == "POST":
+            return s.append_persona_decision(
+                topic=required("topic", str), decision=required("decision", str),
+                rationale=data.get("rationale", ""),
+            ), 201
+
         if path == "/api/auth/devices" and method == "GET":
             return {
                 "totp_enabled": self.auth_store.totp_enabled(),

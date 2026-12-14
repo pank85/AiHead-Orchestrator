@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,7 @@ class CockpitServices:
         bridge: CoreBridge,
         config_path: Path | None = None,
         executable: str = "hc",
+        persona_dir: Path | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
@@ -60,7 +62,72 @@ class CockpitServices:
             Path(config_path).resolve() if config_path else self.project_root / ".herdr-master.toml"
         )
         self.executable = executable
+        self.persona_dir = Path(persona_dir) if persona_dir is not None else (
+            Path.home() / ".herdr-master" / "persona"
+        )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
+
+    def get_persona(self) -> dict[str, Any]:
+        default_path = Path(__file__).resolve().parent / "personas" / "human-architect.md"
+        prompt_path = self.persona_dir / "human-architect.md"
+        decisions_path = self.persona_dir / "decisions.md"
+        default_prompt = default_path.read_text(encoding="utf-8")
+        is_custom = prompt_path.is_file()
+        return {
+            "name": "persona-human-architect",
+            "prompt": prompt_path.read_text(encoding="utf-8") if is_custom else default_prompt,
+            "default_prompt": default_prompt,
+            "is_custom": is_custom,
+            "prompt_path": str(prompt_path),
+            "decisions": (
+                decisions_path.read_text(encoding="utf-8") if decisions_path.is_file() else ""
+            ),
+            "decisions_path": str(decisions_path),
+        }
+
+    def _write_persona_file(self, name: str, content: str) -> None:
+        self.persona_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.persona_dir, 0o700)
+        fd, temporary = tempfile.mkstemp(prefix=".persona-", dir=self.persona_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            os.replace(temporary, self.persona_dir / name)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def save_persona(self, *, prompt: str | None = None, decisions: str | None = None) -> dict:
+        if prompt is not None and not isinstance(prompt, str):
+            raise ValueError("prompt must be a string")
+        if decisions is not None and not isinstance(decisions, str):
+            raise ValueError("decisions must be a string")
+        if prompt is not None:
+            self._write_persona_file("human-architect.md", prompt)
+        if decisions is not None:
+            self._write_persona_file("decisions.md", decisions)
+        return self.get_persona()
+
+    def reset_persona(self) -> dict:
+        (self.persona_dir / "human-architect.md").unlink(missing_ok=True)
+        return self.get_persona()
+
+    def append_persona_decision(
+        self, *, topic: str, decision: str, rationale: str = ""
+    ) -> dict:
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError("topic must be non-empty")
+        if not isinstance(decision, str) or not decision.strip():
+            raise ValueError("decision must be non-empty")
+        if not isinstance(rationale, str):
+            raise ValueError("rationale must be a string")
+        existing = self.get_persona()["decisions"]
+        separator = "\n" if existing and not existing.endswith("\n") else ""
+        block = (f"## [{date.today().isoformat()}] {topic.strip()}\n"
+                 f"- **Decision:** {decision.strip()}\n"
+                 f"- **Rationale:** {rationale.strip()}\n")
+        self._write_persona_file("decisions.md", existing + separator + block)
+        return self.get_persona()
 
     async def workspace_summary(self) -> dict[str, Any]:
         listing = await self.bridge.list_terminals(all_terminals=True)

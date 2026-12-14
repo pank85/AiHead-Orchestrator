@@ -23,7 +23,7 @@ async function api(url, method='GET', body) {
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -42,7 +42,7 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-5]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); $$('.events[open]').forEach(d=>d.open=false); } });
 $$('[data-close]').forEach(button=>button.addEventListener('click',()=>button.closest('dialog').close()));
 function openDialog(selector) { $(selector).showModal(); }
 async function openLauncher(skill='') { await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]); const form=$('#spawn-form'); form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
@@ -208,7 +208,7 @@ function stream() {
 }
 $('#events-pause').onclick=e=>{state.eventsPaused=!state.eventsPaused;e.currentTarget.textContent=state.eventsPaused?'Resume':'Pause';};$('#events-clear').onclick=()=>$('#event-list').replaceChildren();
 const centers={items:[], plans:[], filter:'pending', planFilter:'all', selected:null, detail:null, view:'plan', inboxKey:'', plansKey:''};
-const viewNames={plan:'1. Plan',summary:'2. AiHead Summary & Decisions',spec:'3. Spec',prompt:'4. Original Prompt'};
+const viewNames={plan:'1. Plan',summary:'2. Persona / AiHead Summary & Decisions',spec:'3. Spec',prompt:'4. Original Prompt'};
 const nice=value=>String(value||'unknown').split('_').map(word=>word.charAt(0).toUpperCase()+word.slice(1)).join(' ');
 const sourceName=item=>`${({aihead:'AiHead','herdr-master':'Herdr-Master'})[item.source_role]||nice(item.source_role)}${item.source_name?` · ${item.source_name}`:''}`;
 function countBadge(selector,count) { const badge=$(selector); badge.hidden=!(count>0); badge.textContent=String(count||0); }
@@ -270,3 +270,21 @@ function refreshCenters() {refreshInbox().catch(()=>{});refreshPlans().catch(()=
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
 setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);
+
+// Keep the other editor intact when saving only one part of the persona.
+let personaLoaded=false, personaDecisionsSaved='';
+function renderPersona(data, parts={prompt:true,decisions:true}) {
+  $('#persona-kind').textContent=data.is_custom?'Custom Override':'Repo Default';
+  $('#persona-prompt-path').textContent=data.prompt_path || '';
+  $('#persona-decisions-path').textContent=data.decisions_path || '';
+  if(parts.prompt) $('#persona-prompt').value=data.prompt || '';
+  if(parts.decisions) { personaDecisionsSaved=data.decisions || ''; $('#persona-decisions').value=personaDecisionsSaved; }
+  personaLoaded=true;
+}
+async function loadPersona() { renderPersona(await api('/api/persona')); $('#persona-status').textContent='Persona loaded.'; }
+$('#persona-reload').onclick=action(async()=>{if(personaLoaded && !confirm('Reload both editors and discard unsaved changes?')) return; await loadPersona();});
+$('#persona-save-prompt').onclick=action(async()=>{renderPersona(await api('/api/persona','PUT',{prompt:$('#persona-prompt').value}),{prompt:true,decisions:false});$('#persona-status').textContent='Prompt saved.';});
+$('#persona-save-decisions').onclick=action(async()=>{renderPersona(await api('/api/persona','PUT',{decisions:$('#persona-decisions').value}),{prompt:false,decisions:true});$('#persona-status').textContent='Decisions saved.';});
+$('#persona-reset').onclick=()=>{const dialog=$('#persona-reset-dialog');dialog.returnValue='';dialog.showModal();};
+$('#persona-reset-dialog').addEventListener('close',action(async()=>{if($('#persona-reset-dialog').returnValue!=='reset') return; renderPersona(await api('/api/persona/reset','POST',{}),{prompt:true,decisions:false});$('#persona-status').textContent='Prompt reset to default.';}));
+$('#persona-add-form').onsubmit=action(async e=>{e.preventDefault();if($('#persona-decisions').value!==personaDecisionsSaved) {$('#persona-status').textContent='Save or reload your decisions edits before adding a decision.';return;} const form=e.currentTarget;renderPersona(await api('/api/persona/decisions','POST',fields(form)),{prompt:false,decisions:true});form.reset();$('#persona-status').textContent='Decision added.';});

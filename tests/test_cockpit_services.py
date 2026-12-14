@@ -428,3 +428,30 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
         assert service.delete_plan(keep["id"]) == {"deleted": keep["id"]}
 
     asyncio.run(run())
+
+
+def test_persona_store(tmp_path):
+    from herdr_master.cockpit.services import CockpitServices
+
+    directory = tmp_path / "persona"
+    service = CockpitServices(project_root=tmp_path, bridge=None, persona_dir=directory)
+    initial = service.get_persona()
+    assert not initial["is_custom"] and "read_only: true" in initial["prompt"]
+    saved = service.save_persona(prompt="custom", decisions="history\n")
+    assert saved["is_custom"] and saved["prompt"] == "custom"
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert (directory / "human-architect.md").stat().st_mode & 0o777 == 0o600
+    appended = service.append_persona_decision(topic="Scope", decision="Keep it small")
+    assert "history\n## [" in appended["decisions"]
+    assert "- **Decision:** Keep it small" in appended["decisions"]
+    assert (directory / "decisions.md").stat().st_mode & 0o777 == 0o600
+    reset = service.reset_persona()
+    assert not reset["is_custom"] and reset["decisions"] == appended["decisions"]
+    service.reset_persona()
+    import pytest
+
+    with pytest.raises(ValueError):
+        service.append_persona_decision(topic=" ", decision="yes")
+    with pytest.raises(ValueError):
+        service.save_persona(prompt="not written", decisions=3)
+    assert not (directory / "human-architect.md").exists()

@@ -694,3 +694,23 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 .device-row small { display: block; margin-top: 4px; color: var(--text-secondary); }
 .pair-code { display: inline-block; padding: 8px 12px; border: 1px solid #76c9a1; border-radius: 6px; font-family: monospace; overflow-wrap: anywhere; }
 .pair-code[hidden] { display: none; }
+
+/* Persona editors live outside the compact terminal workspace. */
+.persona-view { overflow: auto; }
+.persona-content { max-width: 1000px; margin: 0 auto; padding: 28px; }
+.persona-heading h1 { margin: 6px 0 12px; }
+.persona-card { border: 1px solid var(--border, #45505a); border-radius: 8px; padding: 20px; margin: 18px 0; }
+.persona-card h2 { margin: 0 0 8px; }
+.persona-card h2 small { font-size: .65em; font-weight: normal; }
+.persona-card-heading { display: flex; justify-content: space-between; gap: 12px; align-items: start; }
+.persona-path { opacity: .7; overflow-wrap: anywhere; font-family: monospace; }
+.persona-chip { border: 1px solid currentColor; border-radius: 999px; padding: 4px 10px; white-space: nowrap; font-size: .8rem; }
+.persona-card label { display: block; margin: 12px 0 6px; }
+.persona-card textarea, .persona-card input { display: block; width: 100%; box-sizing: border-box; }
+.persona-card textarea { resize: vertical; }
+#persona-prompt, #persona-decisions { min-height: 420px; font-family: monospace; line-height: 1.5; }
+.persona-add { margin: 18px 0; }
+.persona-add summary { cursor: pointer; }
+.persona-add form { padding: 8px 0; }
+.persona-add button { margin-top: 10px; }
+@media (max-width: 600px) { .persona-content { padding: 16px; } .persona-card-heading { flex-wrap: wrap; } }
