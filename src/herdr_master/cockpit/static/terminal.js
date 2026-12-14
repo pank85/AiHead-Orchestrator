@@ -45,6 +45,7 @@ export class TerminalPane {
   }
   handleKey(event) {
     if (event.key === 'F5' || (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'r')) return false;
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'v') return false;
     if (!event.ctrlKey || !event.shiftKey || !['c', 'v'].includes(event.key.toLowerCase())) return true;
     if (event.type !== 'keydown') return false;
     event.preventDefault();
