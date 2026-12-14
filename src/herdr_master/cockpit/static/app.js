@@ -14,7 +14,13 @@ const status = t => String(t.status?.state || (typeof t.status === 'string' ? t.
 const finished = t => t.state === 'finished' || t.finished === true || t.exit_code != null;
 const text = (tag, value, className) => { const el=document.createElement(tag); el.textContent=String(value ?? ''); if(className) el.className=className; return el; };
 const path = address => `/api/terminals/${encodeURIComponent(address)}`;
-function notice(message) { $('#notice').textContent=message; }
+let noticeTimer = null;
+function notice(message) {
+  const el = $('#notice');
+  el.textContent = message;
+  clearTimeout(noticeTimer);
+  if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
+}
 async function api(url, method='GET', body) {
   const options={method, headers:{}}; if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
@@ -100,11 +106,33 @@ function renderTerminals() {
   const panes=$('#terminal-panes'); const shown=state.selected?[state.selected,...(state.split?state.open.filter(a=>a!==state.selected).slice(-1):[])]:[]; for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);} panes.replaceChildren(); panes.classList.toggle('split',state.split);
   if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
   $('#terminal-controls').hidden=!state.selected;
-  for(const address of shown) { let view=state.views.get(address); if(!view) { const pane=document.createElement('section'); pane.className='terminal-pane'; pane.setAttribute('role','tabpanel'); const head=document.createElement('div'); head.className='terminal-head'; const mode=text('span','CONNECTING'); const terminal=state.terminals.find(t=>addr(t)===address); const name=text('span',label(terminal||{address})); name.title=address; head.append(name,mode); pane.append(head); panes.append(pane); view=new TerminalPane(pane,address,m=>{mode.textContent=m==='pty'?'PTY LIVE':'SNAPSHOT FALLBACK';}); view.pane=pane; state.views.set(address,view); } panes.append(view.pane); requestAnimationFrame(() => view.resize()); }
+  for(const address of shown) { let view=state.views.get(address); if(!view) { const pane=document.createElement('section'); pane.className='terminal-pane'; pane.setAttribute('role','tabpanel'); const head=document.createElement('div'); head.className='terminal-head'; const mode=text('span','CONNECTING'); const terminal=state.terminals.find(t=>addr(t)===address); const name=text('span',label(terminal||{address})); name.title=address; head.append(name,mode); pane.append(head); panes.append(pane); view=new TerminalPane(pane,address,m=>{mode.textContent=m==='pty'?'PTY LIVE':m==='reconnecting'?'RECONNECTING':'SNAPSHOT FALLBACK';}); view.pane=pane; state.views.set(address,view); } panes.append(view.pane); requestAnimationFrame(() => view.resize()); }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
 }
 $('#layout-toggle').onclick=()=>{state.split=!state.split;renderTerminals();};
-async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); notice(`${endpoint} sent to ${state.selected}`); await refreshFleet(); }
+async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); const terminal=state.terminals.find(x=>addr(x)===state.selected); notice(`${endpoint} sent to ${terminal ? label(terminal) : state.selected}`); await refreshFleet(); }
+$('#send-text').addEventListener('paste', action(async event => {
+  const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
+  if (!item || !state.selected) return;
+  const file = item.getAsFile();
+  if (!file) return;
+  event.preventDefault();
+  if (file.size > 10 * 1024 * 1024) throw new Error('File exceeds 10 MiB');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const ext = (file.type && file.type.includes('/')) ? file.type.split('/')[1] : 'png';
+  const filename = file.name || `paste.${ext}`;
+  const result = await api(`${path(state.selected)}/put`, 'POST', {filename, data_base64: btoa(binary)});
+  const input = $('#send-text');
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const prefix = start > 0 && !/\s$/.test(input.value.slice(0, start)) ? ' ' : '';
+  const insert = `${prefix}${result.path} `;
+  input.value = input.value.slice(0, start) + insert + input.value.slice(end);
+  input.selectionStart = input.selectionEnd = start + insert.length;
+  notice(`Attached ${result.filename} -> ${result.path}`);
+}));
 $('#send-form').onsubmit=action(async e=>{e.preventDefault();await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});$('#send-text').value='';});
 $('#quick-keys').onclick=action(async e=>{const b=e.target.closest('[data-keys]');if(b) await terminalAction('keys',{keys:b.dataset.keys.split(',')});});
 $('#interrupt').onclick=action(()=>terminalAction('interrupt'));

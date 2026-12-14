@@ -72,6 +72,29 @@ async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
     assert error.value.status_code == 413
 
 
+@pytest.mark.asyncio
+async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    expected_path = "/home/pank/.local/state/herdr-core/default/files/t78/foo.png"
+
+    async def spawn(*args, **kwargs):
+        class Process:
+            returncode = 0
+
+            async def communicate(self):
+                return json.dumps({"bytes": 2, "path": expected_path}).encode() + b"\n", b""
+
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await bridge.put_file("t78", "foo.png", b"hi")
+    assert result == {"path": expected_path, "filename": "foo.png", "size": 2}
+
+
 def test_list_folders(tmp_path, monkeypatch):
     cfg = SimpleNamespace(
         projects=SimpleNamespace(
