@@ -1,6 +1,6 @@
 # AiHead Orchestrator
 
-Autonomous, multi-harness orchestration for Herdr workspaces, with an optional browser cockpit.
+Autonomous, multi-harness orchestration for Herdr workspaces, with a native Herdr App mod (`aihead-cockpit`) and an optional browser cockpit.
 
 ![AiHead Web Cockpit preview](docs/cockpit-preview.svg)
 
@@ -9,7 +9,28 @@ Autonomous, multi-harness orchestration for Herdr workspaces, with an optional b
 - AiHead's routing and orchestration CLI.
 - Five skills: `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master`.
 - The `persona-human-architect` reviewer.
+- A native Herdr App mod (`herdr-app/mods/aihead-cockpit/`) docking a live right-side panel (`AiHead Cockpit`, 320px) for active space tabs, reported agents, labeled AiHead terminals, and live child terminals.
 - An optional, zero-extra-dependency Herdr Core Web Cockpit for terminals, inbox, plans, skills, settings, and persona.
+
+## Install as a Herdr App Mod (herdr-mod)
+
+To install the native `aihead-cockpit` panel mod in `herdr-app`:
+
+1. Clone the repository (or use an existing checkout):
+   ```bash
+   git clone https://github.com/pank85/AiHead-Orchestrator.git && cd AiHead-Orchestrator
+   ```
+2. Copy `herdr-app/mods/aihead-cockpit/` (`mod.json` and `main.js`) into your Herdr App mods directory:
+   ```bash
+   mkdir -p ~/.config/herdr-app/mods/aihead-cockpit
+   cp herdr-app/mods/aihead-cockpit/mod.json herdr-app/mods/aihead-cockpit/main.js ~/.config/herdr-app/mods/aihead-cockpit/
+   ```
+3. Verify the mod with Herdr App:
+   ```bash
+   herdr-app check
+   ```
+
+The full AiHead-Orchestrator CLI (`aihead`) and optional Herdr Core Web Cockpit (`aihead cockpit`) can be installed alongside this mod using the sections below.
 
 ## Quick install
 
