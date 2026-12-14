@@ -264,6 +264,29 @@ async function refreshInbox() {
   const data=await api('/api/inbox'); centers.items=data.items||[]; countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
   const key=JSON.stringify(centers.items); if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
 }
+function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl+Enter to send)', followUp=false}={}) {
+  const form=document.createElement('form'); form.className='composer';
+  const input=document.createElement('textarea'); input.rows=2; input.required=true; input.placeholder=placeholder; input.setAttribute('aria-label',`${followUp?'Follow-up reply':'Reply'} to ${item.title||'item'}`);
+  const send=text('button','Send Reply','primary'); send.type='submit';
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();form.requestSubmit();}});
+  form.append(input,send);
+  form.onsubmit=action(async e=>{
+    e.preventDefault();
+    const value=input.value.trim();
+    if(!value) return;
+    send.disabled=true;
+    try {
+      const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});
+      input.value='';
+      if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.');
+      else notice(followUp?'Follow-up reply sent.':'Reply sent.');
+      await refreshInbox();
+    } finally {
+      send.disabled=false;
+    }
+  });
+  return form;
+}
 function renderInbox() {
   const list=$('#inbox-list'); list.replaceChildren();
   const items=centers.items.filter(item=>centers.filter==='all'||(centers.filter==='pending'?item.status==='pending':centers.filter==='questions'?['question','blocker'].includes(item.kind):item.kind==='update'));
@@ -275,9 +298,12 @@ function renderInbox() {
     if(item.reply) card.append(text('div',`Reply: ${item.reply}`,'center-reply'));
     const controls=document.createElement('div'); controls.className='button-row';
     if(item.status==='pending') {
-      const form=document.createElement('form'); form.className='composer'; const input=document.createElement('input'); input.required=true;input.placeholder='Write a reply';input.setAttribute('aria-label',`Reply to ${item.title||'item'}`);const send=text('button','Send Reply','primary');send.type='submit';form.append(input,send);
-      form.onsubmit=action(async e=>{e.preventDefault();const value=input.value.trim();if(!value)return;send.disabled=true;try {const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.'); await refreshInbox();} finally {send.disabled=false;}});card.append(form);
+      card.append(buildInboxReplyForm(item));
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
+    } else if(item.source_terminal) {
+      const details=document.createElement('details'); details.className='inbox-followup';
+      details.append(text('summary','Send follow-up'),buildInboxReplyForm(item,{placeholder:'Write a follow-up reply... (Enter or Ctrl+Enter to send)',followUp:true}));
+      card.append(details);
     }
     controls.append(centerButton('Delete',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
     if(item.source_terminal) controls.append(sessionButton(item)); card.append(controls);list.append(card);
@@ -298,7 +324,25 @@ function renderPlanDetail() {
   const detail=centers.detail, container=$('#plan-detail');if(!detail)return;container.replaceChildren();
   const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton('Delete',async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}));container.append(text('h3',detail.title||'Untitled plan'),meta);
   if(detail.decision_note)container.append(text('p',`Decision note: ${detail.decision_note}`,'center-reply'));
-  const actions=document.createElement('div');actions.className='decision-actions';const note=document.createElement('input');note.placeholder='Optional feedback note';note.setAttribute('aria-label','Optional feedback note');actions.append(note);
+  const actions=document.createElement('div');actions.className='decision-actions';
+  const note=document.createElement('textarea');note.id='plan-note';note.rows=2;note.placeholder='Write a freetext reply, comment, or revision notes...';note.setAttribute('aria-label','Plan freetext reply or feedback note');
+  actions.append(note);
+  const sendReplyBtn=centerButton('Send Reply',async()=>{
+    const value=note.value.trim();
+    if(!value || !detail.source_terminal) return;
+    sendReplyBtn.disabled=true;
+    try {
+      await api(`${path(detail.source_terminal)}/send`,'POST',{text:`Plan reply (${detail.title||'Untitled plan'}): ${value}`,force:false});
+      note.value='';
+      notice('Reply sent to session.');
+    } finally {
+      sendReplyBtn.disabled=!detail.source_terminal;
+    }
+  });
+  sendReplyBtn.disabled=!detail.source_terminal;
+  if(!detail.source_terminal) sendReplyBtn.title='No source terminal attached to this plan';
+  note.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&detail.source_terminal&&note.value.trim()){e.preventDefault();sendReplyBtn.click();}});
+  actions.append(sendReplyBtn);
   for(const [label,decision] of [['Approve','approve'],['Request Changes','request_changes'],['Archive','archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);
   const tabs=document.createElement('div');tabs.className='plan-tabs';tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Plan sections');
   for(const [key,label] of Object.entries(viewNames)) {const button=text('button',label);button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const keys=Object.keys(viewNames),next=keys[(keys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+keys.length)%keys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}container.append(tabs);

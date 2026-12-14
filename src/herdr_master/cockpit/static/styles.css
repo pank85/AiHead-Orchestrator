@@ -662,13 +662,20 @@ dialog .button-row {
 .center-source, .center-meta time { color: #a9bac7; }
 .center-body, .center-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
 .center-reply { border-left: 2px solid #e8a451; padding: .5rem .75rem; margin: .75rem 0; }
-.inbox-card .composer { margin: .75rem 0; }
+.inbox-card .composer { margin: .75rem 0; align-items: stretch; }
+.inbox-card .composer textarea { flex: 1 1 auto; min-height: 2.8rem; resize: vertical; }
+.inbox-card .composer button { align-self: flex-end; white-space: nowrap; }
+.inbox-followup { margin: .65rem 0; }
+.inbox-followup > summary { cursor: pointer; color: var(--accent); font-size: .8rem; font-weight: 600; }
+.inbox-followup[open] > summary { margin-bottom: .4rem; }
 .plan-layout { display: grid; grid-template-columns: minmax(13rem, 1fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
 .plan-row { display: grid; gap: .5rem; width: 100%; text-align: left; margin: .5rem 0; }
 .plan-row[aria-pressed="true"] { border-color: #e8a451; }
 .plan-row small { line-height: 1.5; }
-.decision-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; }
-.decision-actions input { flex: 1 1 14rem; min-width: 0; }
+.decision-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; align-items: flex-end; }
+.decision-actions input,
+.decision-actions textarea { flex: 1 1 100%; min-width: 0; }
+.decision-actions textarea { min-height: 3.2rem; resize: vertical; }
 .plan-tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 1rem 0; }
 .artifact-links { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: 1rem; }
 .artifact-links h4 { flex-basis: 100%; }
