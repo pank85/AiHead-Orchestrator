@@ -165,6 +165,15 @@ async def test_host_origin_and_traversal(server):
     assert b"403 Forbidden" in response
 
 
+async def test_vendored_terminal_assets(server):
+    headers = {"X-Cockpit-Token": "secret"}
+    for name in ("xterm.js", "xterm.css", "addon-fit.js"):
+        assert b"200 OK" in await request(server, f"/static/vendor/{name}", headers=headers)
+    assert b"403 Forbidden" in await request(
+        server, "/static/vendor/../../server.py", headers=headers
+    )
+
+
 async def test_static_containment(server, tmp_path, monkeypatch):
     static = tmp_path / "static"
     static.mkdir()

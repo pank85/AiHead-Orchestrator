@@ -323,8 +323,9 @@ class CoreBridge:
     ) -> PtyAttachSession:
         master, slave = pty.openpty()
         env = os.environ.copy()
-        env.pop("HC_SESSION", None)
-        env.update(HC_SOCKET=str(self.socket_path), TERM="xterm-256color")
+        for key in ("HC_SESSION", "HC_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"):
+            env.pop(key, None)
+        env.update(HC_TERMINAL_SOCKET=str(self.socket_path), TERM="xterm-256color")
         try:
             fcntl.ioctl(
                 master,
