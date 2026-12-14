@@ -437,6 +437,8 @@ pre.reader {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  max-height: 100%;
   overflow: hidden;
   background: #080e17;
   border: 1px solid #263449;
@@ -444,6 +446,7 @@ pre.reader {
 }
 .terminal-head {
   display: flex;
+  flex-shrink: 0;
   justify-content: space-between;
   color: #91aac0;
   font: 0.68rem monospace;
@@ -451,14 +454,15 @@ pre.reader {
   border-bottom: 1px solid #263449;
 }
 .terminal-screen {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
-  height: 100%;
   overflow: hidden;
-  padding: 12px;
+  padding: 6px;
+  box-sizing: border-box;
   color: #d9e3ef;
   outline: none;
 }
+.terminal-screen .xterm { height: 100%; }
 .terminal-screen:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
@@ -596,6 +600,10 @@ dialog .button-row {
     grid-template-rows: 1fr 1fr;
     height: clamp(600px, 90vh, 1000px);
   }
+  #terminal-panes.split {
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    height: auto;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   * {
@@ -674,18 +682,17 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 .shell { flex: 1; min-height: 0; overflow: hidden; }
 #workspace { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 #view-terminals:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; gap: 6px; padding: 8px 12px; }
-#terminal-panes { flex: 1; min-height: 0; overflow: hidden; }
-#view-inbox, #view-plans, #view-skills, #view-settings { flex: 1; min-height: 0; overflow-y: auto; }
+#terminal-panes { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; height: auto; overflow: hidden; margin: 0; }
+#view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { flex: 1; min-height: 0; overflow-y: auto; }
 #view-terminals .page-heading { margin: 0; padding: 0; align-items: center; }
 #view-terminals .page-heading h2 { margin: 0; }
-#terminal-controls { padding: 6px; }
+#terminal-controls { flex-shrink: 0; margin: 0; padding: 6px; }
 #terminal-controls .composer, #terminal-controls .control-row { gap: 4px; margin: 0; }
 #terminal-controls .control-row { display: flex; flex-wrap: wrap; }
 #terminal-controls button { padding: 4px 8px; }
 
 #workspace { padding: 0; }
-#terminal-panes { height: auto; margin: 0; }
-#view-inbox, #view-plans, #view-skills, #view-settings { padding: 24px clamp(18px, 3vw, 48px); }
+#view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { padding: 24px clamp(18px, 3vw, 48px); }
 
 .folder-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
 .folder-chip { max-width: 100%; overflow-wrap: anywhere; font-size: .8rem; padding: 4px 9px; border-radius: 999px; }
