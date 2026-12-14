@@ -154,6 +154,7 @@ async def test_auth_and_cookie(server):
     assert b"200 OK" in response
     assert json.loads(response.split(b"\r\n\r\n")[1])["ok"]
     assert b"Content-Security-Policy:" in response
+    assert b"Referrer-Policy: same-origin\r\n" in response
 
 
 async def test_host_origin_and_traversal(server):

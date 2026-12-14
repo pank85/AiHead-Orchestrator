@@ -54,7 +54,7 @@ _SECURITY = {
     ),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
 }
 _COOKIE = "aihead_cockpit_session"
 _LIMIT = 1024 * 1024

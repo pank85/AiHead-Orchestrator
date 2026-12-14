@@ -248,7 +248,7 @@ server {{
     ssl_certificate_key /etc/letsencrypt/live/{server_name}/privkey.pem;
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
-    add_header Referrer-Policy no-referrer always;
+    add_header Referrer-Policy same-origin always;
     location / {{
         proxy_pass http://{upstream_host}:{upstream_port};
         proxy_http_version 1.1;
