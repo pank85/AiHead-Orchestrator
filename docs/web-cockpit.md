@@ -33,6 +33,33 @@ The server defaults to loopback and fails closed on remote binds. Authentication
 
 Run `aihead cockpit` for a local session, with Herdr Core running on the same host.
 
+## Run in Docker (with Host `hc` Discovery & Skill Sync)
+
+The Web Cockpit can run inside Docker while `herdr-core` (`hc`) and your AI harnesses (`agy`, `pi`, `claude`, `codex`, `gemini`, `opencode`, `hermes`, `kilo`) stay on the host.
+
+1. Set a strong token (>=16 characters) and start the container using the published Docker Hub image (`pank85/aihead-cockpit:latest`) or a local build via `docker-compose.yml`:
+
+```bash
+export AIHEAD_COCKPIT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export UID GID="$(id -g)"
+docker compose pull && docker compose up -d
+# Or build locally:
+# docker compose up -d --build
+```
+
+2. The container mounts:
+   - `/run/user/$UID/herdr-core` — the host `herdr-core` Unix socket (works both on the same host and over an SSH-forwarded remote socket).
+   - `~/.local/bin/hc:/usr/local/bin/hc:ro` *(optional)* — enables live `PTY LIVE` terminal attach via `hc attach` (without it, terminals still work in `SNAPSHOT FALLBACK` mode).
+   - `cockpit-home:/data/home` — persists auth, paired devices, persona, inbox, and plans.
+3. **Automatic host harness discovery via `hc`:** Because the Cockpit connects to the host's `hc`, it does not need harnesses installed inside the container. When launching AiHead, workflows, or workers (or via `GET /api/host/capabilities` and **Skills → Host harnesses & skill sync → Detect host harnesses**), it probes the connected `hc` host to discover installed harnesses and their host executable paths.
+4. **Sync/install skills to the host via `hc`:** All canonical skills (`/aihead`, `/ergo`, `/council`, `/orchestration`, `/herdr-master`) and their per-harness overlays are bundled inside the Docker image. Open **Skills → Host harnesses & skill sync** and click **Install / Sync Skills to Host** (or `POST /api/host/skills/install`) to extract and install the rendered skills directly into `$HOME` on the connected `hc` host—no SSH keys or extra host daemon required.
+
+For TOTP setup inside Docker, run:
+
+```bash
+docker compose exec aihead-cockpit aihead cockpit auth setup-totp
+```
+
 ## Run as a user service
 
 Replace the origin with your actual HTTPS origin (scheme and hostname, and port if non-default):

@@ -93,6 +93,8 @@ class Services:
             "update_aihead_settings",
             "launch_workflow",
             "launch_worker",
+            "discover_host_capabilities",
+            "install_skills_to_host",
         }:
 
             async def async_call(*args, **kwargs):
@@ -316,6 +318,8 @@ CASES = [
     ("PATCH", "/api/aihead/settings", {"automode": True}, 200, "update_aihead_settings"),
     ("GET", "/api/skills", None, 200, "list_skills"),
     ("GET", "/api/skills/ergo?harness=pi", None, 200, "get_skill_detail"),
+    ("GET", "/api/host/capabilities?refresh=true", None, 200, "discover_host_capabilities"),
+    ("POST", "/api/host/skills/install", {"all_harnesses": False}, 200, "install_skills_to_host"),
     ("POST", "/api/workflows/launch", {"skill": "ergo", "intent": "x"}, 201, "launch_workflow"),
     ("POST", "/api/workers/launch", {"objective": "x", "parent": "t1"}, 201, "launch_worker"),
     ("GET", "/api/catalog", None, 200, "get_catalog"),

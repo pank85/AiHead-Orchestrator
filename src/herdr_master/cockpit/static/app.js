@@ -565,6 +565,37 @@ $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path(
 
 function renderSquad(data) { const node=$('#squad');node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
 async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');tbody.replaceChildren();const select=$('#skill-harness');const previous=select.value;select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {select.add(new Option(name,name));const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);}select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
+function renderHostCapabilities(data) {
+  const box = $('#host-capabilities'); if (!box) return;
+  box.replaceChildren();
+  box.append(text('p', `Host: ${data.hostname || 'unknown'} · HOME: ${data.home || '—'}`));
+  const entries = Object.entries(data.harnesses || {});
+  if (!entries.length) { box.append(text('p', 'No harnesses detected on host PATH.', 'warning')); return; }
+  for (const [kind, pathVal] of entries) {
+    const chip = text('span', `${kind}`, 'chip good');
+    chip.title = pathVal;
+    box.append(chip);
+  }
+}
+async function loadHostCapabilities(refresh = false) {
+  const statusEl = $('#host-sync-status');
+  if (statusEl) statusEl.textContent = 'Probing host via hc...';
+  const data = await api(`/api/host/capabilities?refresh=${refresh ? 'true' : 'false'}`);
+  renderHostCapabilities(data);
+  if (statusEl) statusEl.textContent = `Detected ${data.detected_count ?? Object.keys(data.harnesses || {}).length} harness(es) on ${data.hostname || 'host'}.`;
+}
+$('#host-detect')?.addEventListener('click', action(() => loadHostCapabilities(true)));
+$('#host-sync-skills')?.addEventListener('click', action(async () => {
+  const btn = $('#host-sync-skills'), statusEl = $('#host-sync-status');
+  btn.disabled = true;
+  if (statusEl) statusEl.textContent = 'Installing canonical skills onto host via hc...';
+  try {
+    const res = await api('/api/host/skills/install', 'POST', {all_harnesses: !!$('#host-sync-all')?.checked});
+    if (statusEl) statusEl.textContent = `Installed ${res.count} skill file(s) for ${(res.harnesses || []).join(', ')} on ${res.hostname || 'host'}.`;
+    notice(`Synced ${res.count} skill files to ${res.hostname || 'host'}.`);
+    await loadHostCapabilities(false);
+  } finally { btn.disabled = false; }
+}));
 async function loadSkillDetail() {try {const harness=$('#skill-harness').value;state.skillDetail=await api(`/api/skills/${encodeURIComponent(state.skill)}${harness?`?harness=${encodeURIComponent(harness)}`:''}`);renderSkill();}catch(e){notice(e.message);}}
 function renderSkill() {$('#skill-description').textContent=state.skills.find(s=>s.name===state.skill)?.description||'';$('#skill-launch').textContent=`Launch with /${state.skill}`;$('#skill-content').textContent=state.skillDetail?.[state.part]||'No content available.';}
 $('#skill-harness').onchange=loadSkillDetail;$('#skill-parts').onclick=e=>{const b=e.target.closest('[data-part]');if(b){state.part=b.dataset.part;renderSkill();}};
