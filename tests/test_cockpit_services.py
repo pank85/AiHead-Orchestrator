@@ -782,3 +782,63 @@ def test_custom_session_name_labels_launched_terminals(tmp_path, monkeypatch):
     bridge.label_terminal = AsyncMock(side_effect=RuntimeError("rpc error"))
     res = asyncio.run(service.ensure_aihead(name="still-ok"))
     assert res["address"] == "t99"
+
+
+def test_run_terminal_labels_display_name_and_supports_plain_shell_or_line(tmp_path):
+    from herdr_master.cockpit.core_bridge import CoreBridge
+
+    bridge = CoreBridge.__new__(CoreBridge)
+    rpc = AsyncMock(return_value={"address": "t12", "state": "live"})
+    bridge._rpc = rpc
+
+    asyncio.run(
+        bridge.run_terminal(
+            [],
+            cwd=str(tmp_path),
+            name="shell-AiHead-Orchestrator",
+            keep=True,
+        )
+    )
+    method, params = rpc.await_args.args
+    assert method == "terminal.run"
+    assert params["argv"] == []
+    assert "name" not in params
+    assert params["labels"] == {"aihead.name": "shell-AiHead-Orchestrator"}
+    assert params["keep"] is True
+
+    asyncio.run(bridge.run_terminal(line="python -m http.server", name="My Server"))
+    method, params = rpc.await_args.args
+    assert method == "terminal.run"
+    assert params["line"] == "python -m http.server"
+    assert "argv" not in params
+    assert params["labels"] == {"aihead.name": "My Server"}
+
+
+def test_aihead_status_exposes_harness_models_from_herdr_fallback(tmp_path, monkeypatch):
+    from herdr_master.core.available_models import AvailableModels
+
+    fake_state = SimpleNamespace(
+        available=AvailableModels(
+            herdr={
+                "pi": ["litellm/coding-flash", "litellm/hermes-flash"],
+                "claude": ["sonnet", "opus"],
+                "codex": ["gpt-6.1-terra"],
+            },
+            core=None,
+        ),
+        disabled_harnesses={"codex"},
+        ratings={"agy": {"gemini-4-neon-medium": SimpleNamespace(manual_override=True)}},
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_models_state", lambda _root: fake_state
+    )
+    bridge = SimpleNamespace(
+        socket_path=tmp_path / "core.sock",
+        list_terminals=AsyncMock(return_value={"terminals": []}),
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    status = asyncio.run(service.get_aihead_status())
+    assert status["harness_models"]["pi"] == ["litellm/coding-flash", "litellm/hermes-flash"]
+    assert status["harness_models"]["claude"] == ["sonnet", "opus"]
+    assert status["harness_models"]["agy"] == ["gemini-4-neon-medium"]
+    assert "codex" not in status["harness_models"]

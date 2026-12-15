@@ -35,7 +35,11 @@ from herdr_master.core.config import (
 from herdr_master.core.model_ratings import find_unrated_models
 from herdr_master.core.models import HarnessBinding
 from herdr_master.herdr.core_aihead import ensure_core_aihead
-from herdr_master.herdr.core_delegation import delegate_core_task, launch_core_workflow
+from herdr_master.herdr.core_delegation import (
+    core_allowlist_for_harness,
+    delegate_core_task,
+    launch_core_workflow,
+)
 from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
 from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
@@ -187,12 +191,26 @@ class CockpitServices:
             pass
         raise CockpitError("Working directory does not exist", status_code=400, code="bad_request")
 
+    def _effective_harness_models(self, state: Any) -> dict[str, list[str]]:
+        """Resolve suggested available models per harness (core -> herdr -> ratings fallback)."""
+        result: dict[str, list[str]] = {}
+        for kind in HarnessKind:
+            harness = kind.value
+            if harness in state.disabled_harnesses:
+                continue
+            allowed = core_allowlist_for_harness(state.available, harness)
+            if allowed is not None:
+                result[harness] = list(allowed)
+            elif state.ratings.get(harness):
+                result[harness] = sorted(state.ratings[harness].keys())
+        return result
+
     async def get_aihead_status(self):
         workspace = await self.workspace_summary()
         cfg = load_effective_project_config(self.project_root)
         state = load_effective_models_state(self.project_root)
         available = state.available.model_dump(mode="json") if state.available else None
-        models = state.available.core if state.available and state.available.core else {}
+        harness_models = self._effective_harness_models(state)
         return {
             "running": workspace["aihead_terminal"] is not None,
             "terminal": workspace["aihead_terminal"],
@@ -201,8 +219,9 @@ class CockpitServices:
             "routing_profile": cfg.ai_head.routing_profile,
             "binding": cfg.ai_head.binding.model_dump(mode="json"),
             "available_models": available,
+            "harness_models": harness_models,
             "disabled_harnesses": sorted(state.disabled_harnesses),
-            "unrated_models": find_unrated_models(models, state.ratings),
+            "unrated_models": find_unrated_models(harness_models, state.ratings),
             "ratings_count": sum(len(v) for v in state.ratings.values()),
             "inspectors": workspace["inspectors"],
         }
