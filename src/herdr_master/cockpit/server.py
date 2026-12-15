@@ -491,6 +491,7 @@ class CockpitServer:
             200,
             candidate.read_bytes(),
             mimetypes.guess_type(candidate.name)[0] or "application/octet-stream",
+            headers={"Cache-Control": "no-store"},
         )
 
     async def _dispatch(self, method, path, query, data):

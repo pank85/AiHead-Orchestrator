@@ -177,7 +177,7 @@ label select {
 aside {
   border-right: 1px solid var(--border-subtle);
   background: #0e1623;
-  padding: 22px 16px;
+  padding: 14px 14px 16px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -187,14 +187,124 @@ aside {
 aside > :not(.fleet-list) {
   flex-shrink: 0;
 }
+.fleet-brand-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.fleet-brand-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.fleet-brand-bar .brand {
+  font-size: 0.92rem;
+  letter-spacing: 0.11em;
+}
+.fleet-brand-bar .connection {
+  margin-left: 0;
+  font-size: 0.62rem;
+}
+.fleet-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  overflow: visible;
+  align-self: stretch;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.fleet-nav > button[role="tab"] {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: #141e2e;
+  color: var(--text-muted);
+  padding: 0.35rem 0.52rem;
+  font: 600 0.75rem "Trebuchet MS", sans-serif;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+.fleet-nav > button[role="tab"]:hover {
+  border-color: #33425a;
+  color: var(--text-primary);
+}
+.fleet-nav > button[role="tab"].active {
+  border-color: var(--accent);
+  background: #162a3d;
+  color: var(--text-primary);
+}
+.fleet-settings-wrap {
+  position: relative;
+  margin-left: auto;
+}
+.fleet-nav .fleet-settings-toggle {
+  border: 1px solid #33425a;
+  border-radius: 5px;
+  background: #1b273a;
+  font-size: 1rem;
+  padding: 0.25rem 0.48rem;
+  line-height: 1;
+  color: var(--text-muted);
+}
+.fleet-nav .fleet-settings-toggle:hover,
+.fleet-nav .fleet-settings-toggle.has-active,
+.fleet-nav .fleet-settings-toggle[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.fleet-settings-menu {
+  display: none;
+}
+.fleet-settings-wrap.open .fleet-settings-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 8;
+  min-width: 140px;
+  padding: 6px;
+  background: #141e2d;
+  border: 1px solid #33425a;
+  border-radius: 6px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+.fleet-settings-menu button[role="tab"] {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0.42rem 0.65rem;
+  text-align: left;
+  font: 600 0.78rem "Trebuchet MS", sans-serif;
+  letter-spacing: 0;
+}
+.fleet-settings-menu button[role="tab"]:hover {
+  background: #1b273a;
+  color: var(--text-primary);
+}
+.fleet-settings-menu button[role="tab"].active {
+  border-color: var(--accent);
+  background: #162a3d;
+  color: var(--text-primary);
+}
 .fleet-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
 .fleet-heading h1 {
-  font-size: 1.5rem;
-  margin: 0.25rem 0 1rem;
+  font-size: 1.25rem;
+  margin: 0.15rem 0 0.6rem;
 }
 .fleet-heading h1 span {
   font: normal 0.75rem monospace;
@@ -570,34 +680,18 @@ dialog .button-row {
   display: none !important;
 }
 @media (max-width: 959px) {
-  #fleet-toggle {
-    display: block;
-  }
-  .topbar {
-    gap: 0.7rem;
-    padding: 0 12px;
-  }
-  .brand span {
-    display: none;
-  }
-  .navigation button {
-    padding: 0.5rem;
-  }
-  .navigation button span {
-    display: none;
-  }
   .shell {
     display: flex;
     flex-direction: column;
   }
   aside {
     position: fixed;
-    z-index: 4;
-    top: 64px;
+    z-index: 10;
+    top: 0;
     bottom: 0;
     left: 0;
     width: min(290px, 90vw);
-    overflow: auto;
+    overflow-y: auto;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
   }
@@ -651,6 +745,29 @@ dialog .button-row {
 .label-row input { flex: 1; }
 .fleet-row-heading { display: flex; align-items: center; gap: .35rem; min-width: 0; }
 .fleet-row-heading strong { flex: 1; min-width: 0; }
+.harness-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: #94a3b8;
+}
+.harness-icon svg { width: 14px; height: 14px; display: block; }
+.harness-agy { color: #38bdf8; }
+.harness-pi { color: #a78bfa; }
+.harness-claude { color: #e07a5f; }
+.harness-codex { color: #10b981; }
+.harness-gemini { color: #60a5fa; }
+.harness-opencode { color: #2dd4bf; }
+.harness-hermes { color: #fbbf24; }
+.harness-kilo { color: #a3e635; }
+.harness-shell { color: #94a3b8; }
+.fleet-model {
+  color: #b6d6ec;
+  margin-right: 0.4rem;
+}
 .fleet-badge { flex: 0 1 auto; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid #40516a; border-radius: 999px; padding: .12rem .35rem; color: #b6d6ec; font: .6rem monospace; }
 .fleet-empty { color: var(--text-muted); font-size: .75rem; }
 .advanced > summary { cursor: pointer; font-weight: 700; }
@@ -692,7 +809,15 @@ dialog .button-row {
 @media (max-width: 760px) { .plan-layout { grid-template-columns: minmax(0, 1fr); } .navigation button .count-badge { display: inline-block; } }
 
 /* Resizable desktop fleet; the mobile fleet remains an overlay. */
-#fleet-toggle { display: block; }
+#fleet-toggle {
+  display: none;
+  position: fixed;
+  top: 8px;
+  left: 10px;
+  z-index: 6;
+  align-items: center;
+  justify-content: center;
+}
 .fleet-heading-actions { display: flex; align-items: center; gap: .25rem; }
 #fleet-resizer { touch-action: none; cursor: col-resize; background: var(--border-subtle); }
 #fleet-resizer:hover, #fleet-resizer:focus-visible { background: var(--accent); outline: none; }
@@ -700,8 +825,16 @@ dialog .button-row {
   .shell { grid-template-columns: var(--fleet-width, 290px) 6px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .shell.fleet-collapsed { grid-template-columns: 0 0 minmax(0, 1fr); }
   .shell.fleet-collapsed #fleet, .shell.fleet-collapsed #fleet-resizer { visibility: hidden; overflow: hidden; padding: 0; border: 0; }
+  .shell.fleet-collapsed #fleet-toggle { display: inline-flex; }
+  .shell.fleet-collapsed #workspace .page-heading,
+  .shell.fleet-collapsed #workspace .persona-heading { padding-left: 44px; }
 }
-@media (max-width: 959px) { #fleet-resizer { display: none; } }
+@media (max-width: 959px) {
+  #fleet-resizer { display: none; }
+  #fleet-toggle { display: inline-flex; }
+  #workspace .page-heading,
+  #workspace .persona-heading { padding-left: 44px; }
+}
 
 /* Keep the terminal workspace within the viewport; other views scroll internally. */
 body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
@@ -711,8 +844,50 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #view-terminals > :not(#terminal-panes) { flex-shrink: 0; }
 #terminal-panes { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; height: auto; overflow: hidden; margin: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { flex: 1; min-height: 0; overflow-y: auto; }
-#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; }
+#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; gap: 0.5rem; }
 #view-terminals .page-heading h2 { margin: 0; }
+.terminal-title-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.help-icon-button {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font: 700 0.78rem monospace;
+  color: var(--text-muted);
+}
+.help-icon-button[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.terminal-help-panel { margin: 0; }
+.terminal-help-panel p { margin: 0; }
+.terminal-actions { position: relative; flex-shrink: 0; }
+.terminal-actions-toggle { display: none; }
+@media (max-width: 959px) {
+  #view-terminals .page-heading h2 { font-size: clamp(1.15rem, 4.5vw, 1.5rem); }
+  .terminal-actions-toggle { display: inline-flex; align-items: center; justify-content: center; }
+  .terminal-actions-menu { display: none; }
+  .terminal-actions.open .terminal-actions-menu {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 6;
+    min-width: 150px;
+    padding: 6px;
+    background: #141e2d;
+    border: 1px solid #33425a;
+    border-radius: 6px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+  }
+  .terminal-actions.open .terminal-actions-menu button { width: 100%; text-align: left; }
+}
 #terminal-controls { flex-shrink: 0; margin: 0; padding: 6px; }
 #terminal-controls .composer, #terminal-controls .control-row { gap: 4px; margin: 0; }
 #terminal-controls .control-row { display: flex; flex-wrap: wrap; }
