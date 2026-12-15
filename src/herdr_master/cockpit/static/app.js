@@ -2,7 +2,7 @@ import {TerminalPane} from './terminal.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
-const state = {terminals:[], selected:null, open:[], split:false, views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
+const state = {terminals:[], selected:null, open:[], split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
   const custom=String(t.labels?.['aihead.name'] || '').trim(); if(custom) return custom;
@@ -119,13 +119,13 @@ function closeMobileFleet() {if(fleetMedia.matches) {fleet.classList.remove('ope
 function setFleetWidth(width) {fleetWidth=Math.round(Math.max(200,Math.min(560,width)));shell.style.setProperty('--fleet-width',`${fleetWidth}px`);resizer.setAttribute('aria-valuenow',String(fleetWidth));saveFleet('cockpit.fleetWidth',fleetWidth);fitTerminals();}
 function toggleFleet() {if(fleetMedia.matches) fleet.classList.toggle('open');else {shell.classList.toggle('fleet-collapsed');saveFleet('cockpit.fleetCollapsed',shell.classList.contains('fleet-collapsed'));}syncFleet();fitTerminals();}
 $('#fleet-toggle').addEventListener('click',toggleFleet);$('#fleet-collapse').addEventListener('click',toggleFleet);
-fleetMedia.addEventListener('change',()=>{fleet.classList.remove('open');closeTerminalActions();syncFleet();fitTerminals();});
+fleetMedia.addEventListener('change',()=>{fleet.classList.remove('open');syncFleet();fitTerminals();});
 resizer.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();resizer.setPointerCapture(e.pointerId);});
 resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointerId))setFleetWidth(e.clientX-shell.getBoundingClientRect().left);});
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); closeTerminalActions(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
 function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
 if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
@@ -134,13 +134,8 @@ if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
 }
 const terminalHelpToggle=$('#terminal-help-toggle'), terminalHelpPanel=$('#terminal-help-panel');
 if(terminalHelpToggle && terminalHelpPanel) terminalHelpToggle.addEventListener('click',()=>{ const expanded=terminalHelpPanel.hidden; terminalHelpPanel.hidden=!expanded; terminalHelpToggle.setAttribute('aria-expanded',String(expanded)); fitTerminals(); });
-const terminalActions=$('.terminal-actions'), terminalActionsToggle=$('#terminal-actions-toggle'), terminalActionsMenu=$('#terminal-actions-menu');
-function closeTerminalActions() { if(!terminalActions || !terminalActionsToggle) return; terminalActions.classList.remove('open'); terminalActionsToggle.setAttribute('aria-expanded','false'); }
-if(terminalActions && terminalActionsToggle && terminalActionsMenu) {
-  terminalActionsToggle.addEventListener('click',e=>{ e.stopPropagation(); const open=terminalActions.classList.toggle('open'); terminalActionsToggle.setAttribute('aria-expanded',String(open)); });
-  terminalActionsMenu.addEventListener('click',()=>closeTerminalActions());
-  document.addEventListener('click',e=>{ if(terminalActions.classList.contains('open') && !terminalActions.contains(e.target)) closeTerminalActions(); });
-}
+const fleetHelpToggle=$('#fleet-help-toggle'), fleetHelpPanel=$('#fleet-help-panel');
+if(fleetHelpToggle && fleetHelpPanel) fleetHelpToggle.addEventListener('click',()=>{ const expanded=fleetHelpPanel.hidden; fleetHelpPanel.hidden=!expanded; fleetHelpToggle.setAttribute('aria-expanded',String(expanded)); });
 $$('[data-close]').forEach(button=>button.addEventListener('click',()=>button.closest('dialog').close()));
 function openDialog(selector) { $(selector).showModal(); }
 let spawnNameManual = false;
@@ -153,8 +148,7 @@ function suggestSessionName() {
   form.elements.name.value=folder ? `${prefix}-${folder}` : prefix;
 }
 async function openLauncher(skill='') { spawnNameManual=false; await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]); const form=$('#spawn-form'); form.elements.name.value=''; form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
-$('#spawn-open').onclick=$('#spawn-main').onclick=action(()=>openLauncher());
-$('#open-aihead').onclick=action(()=>state.aihead?.terminal ? openTerminal(addr(state.aihead.terminal)) : openLauncher('aihead'));
+$('#spawn-open').onclick=action(()=>openLauncher());
 $('#skill-launch').onclick=action(()=>openLauncher(state.skill));
 
 function renderFleet() {
@@ -199,17 +193,191 @@ function renderFleet() {
 async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished} hidden)`:''; renderFleet(); }
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
 async function health() { try { const h=await api('/api/health'); const core=h.core||{}; const live=state.terminals.filter(t=>!finished(t)).length; $('#health').textContent=`${core.name||'HERDR CORE'}  ${core.version||''}\nUptime: ${core.uptime ?? core.uptime_seconds ?? '—'}  |  Live: ${live}  Finished: ${state.terminals.length-live}\n${(core.machines || []).length || 0} connected machines`; } catch(e) { $('#health').textContent=`Core unavailable: ${e.message}`; } }
-function openTerminal(address) { if(!address) return; if(!state.open.includes(address)) state.open.push(address); state.selected=address; switchView('terminals'); renderFleet(); renderTerminals(); }
+function paneOf(address) {
+  if (state.panes.left.includes(address)) return 'left';
+  if (state.panes.right.includes(address)) return 'right';
+  return null;
+}
+function syncSplitPanes() {
+  state.panes.left = state.panes.left.filter(Boolean);
+  state.panes.right = state.panes.right.filter(a => a && !state.panes.left.includes(a));
+  state.open = [...state.panes.left, ...state.panes.right];
+  for (const side of ['left', 'right']) {
+    if (!state.panes[side].includes(state.active[side])) state.active[side] = state.panes[side].at(-1) || null;
+  }
+  if (!state.active[state.activePane]) {
+    const other = state.activePane === 'left' ? 'right' : 'left';
+    if (state.active[other]) state.activePane = other;
+  }
+  if (!state.selected || !state.open.includes(state.selected)) {
+    state.selected = state.active[state.activePane] || state.open.at(-1) || null;
+  }
+}
+function closeTab(address) {
+  for (const side of ['left', 'right']) {
+    const idx = state.panes[side].indexOf(address);
+    if (idx !== -1) {
+      state.panes[side].splice(idx, 1);
+      if (state.active[side] === address) state.active[side] = state.panes[side][Math.min(idx, state.panes[side].length - 1)] || null;
+    }
+  }
+  if (state.selected === address) state.selected = state.active[state.activePane] || state.active.left || state.active.right || null;
+  syncSplitPanes();
+}
+function moveTab(address, targetSide) {
+  const fromSide = paneOf(address);
+  if (!address || !fromSide || fromSide === targetSide) return;
+  const idx = state.panes[fromSide].indexOf(address);
+  state.panes[fromSide].splice(idx, 1);
+  if (state.active[fromSide] === address) state.active[fromSide] = state.panes[fromSide][Math.min(idx, state.panes[fromSide].length - 1)] || null;
+  if (!state.panes[targetSide].includes(address)) state.panes[targetSide].push(address);
+  state.active[targetSide] = address;
+  state.activePane = targetSide;
+  state.selected = address;
+  renderFleet();
+  renderTerminals();
+}
+function makeMoveArrow(symbol, title, onMove) {
+  const el = text('span', symbol, 'tab-move');
+  el.setAttribute('role', 'button');
+  el.setAttribute('aria-label', title);
+  el.title = title;
+  el.onclick = e => { e.stopPropagation(); onMove(); };
+  return el;
+}
+function makeTabButton(address, side) {
+  const button = document.createElement('button');
+  const t = state.terminals.find(x => addr(x) === address);
+  const isSelected = side ? address === state.active[side] : address === state.selected;
+  button.setAttribute('role', 'tab');
+  button.setAttribute('aria-selected', String(isSelected));
+  if (side && address === state.selected && state.activePane === side) button.classList.add('focused-tab');
+  button.append(text('span', label(t || {address})));
+  if (side === 'left') {
+    button.append(makeMoveArrow('→', 'Move to right pane', () => moveTab(address, 'right')));
+  } else if (side === 'right') {
+    button.append(makeMoveArrow('←', 'Move to left pane', () => moveTab(address, 'left')));
+  }
+  button.onclick = () => {
+    const targetSide = side || paneOf(address) || 'left';
+    state.active[targetSide] = address;
+    state.activePane = targetSide;
+    state.selected = address;
+    renderFleet();
+    renderTerminals();
+  };
+  button.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    e.preventDefault();
+    const list = side ? state.panes[side] : state.open;
+    const i = list.indexOf(address);
+    if (i === -1 || !list.length) return;
+    const next = list[(i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length];
+    const targetSide = side || paneOf(next) || 'left';
+    state.active[targetSide] = next;
+    state.activePane = targetSide;
+    state.selected = next;
+    renderTerminals();
+    const scope = side ? `.split-column[data-pane="${side}"] .pane-tabs` : '#terminal-tabs';
+    $$(`${scope} [role=tab]`).find(b => b.getAttribute('aria-selected') === 'true')?.focus();
+  });
+  const close = text('span', '×', 'tab-close');
+  close.setAttribute('aria-label', 'Close tab');
+  close.onclick = e => { e.stopPropagation(); closeTab(address); renderFleet(); renderTerminals(); };
+  button.append(close);
+  return button;
+}
+function ensureTerminalView(address, hostContainer) {
+  let view = state.views.get(address);
+  if (!view) {
+    const pane = document.createElement('section');
+    pane.className = 'terminal-pane';
+    pane.setAttribute('role', 'tabpanel');
+    const head = document.createElement('div');
+    head.className = 'terminal-head';
+    const mode = text('span', 'CONNECTING');
+    const terminal = state.terminals.find(t => addr(t) === address);
+    const name = text('span', label(terminal || {address}));
+    name.title = address;
+    head.append(name, mode);
+    pane.append(head);
+    hostContainer.append(pane);
+    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; });
+    view.pane = pane;
+    state.views.set(address, view);
+  } else {
+    hostContainer.append(view.pane);
+  }
+  requestAnimationFrame(() => view.resize());
+  return view;
+}
+function openTerminal(address) {
+  if(!address) return;
+  let side = paneOf(address);
+  if (!side) {
+    side = state.split && !state.panes.right.length && state.panes.left.length ? 'right' : (state.split ? state.activePane : 'left');
+    state.panes[side].push(address);
+  }
+  state.active[side] = address;
+  state.activePane = side;
+  state.selected = address;
+  switchView('terminals'); renderFleet(); renderTerminals();
+}
 function renderTerminals() {
+  syncSplitPanes();
   const tabs=$('#terminal-tabs'); tabs.replaceChildren();
-  for(const address of state.open) { const button=document.createElement('button'); const t=state.terminals.find(x=>addr(x)===address); button.setAttribute('role','tab'); button.setAttribute('aria-selected',String(address===state.selected)); button.textContent=label(t||{address}); button.onclick=()=>{state.selected=address;renderFleet();renderTerminals();}; button.addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();const i=state.open.indexOf(address), next=state.open[(i+(e.key==='ArrowRight'?1:-1)+state.open.length)%state.open.length];state.selected=next;renderTerminals(); $$('#terminal-tabs [role=tab]').find(b=>b.getAttribute('aria-selected')==='true')?.focus();}}); const close=text('span',' ×'); close.setAttribute('aria-label','Close tab'); close.onclick=e=>{e.stopPropagation();state.open=state.open.filter(a=>a!==address);if(state.selected===address)state.selected=state.open.at(-1)||null; renderTerminals();}; button.append(close); tabs.append(button); }
-  const panes=$('#terminal-panes'); const shown=state.selected?[state.selected,...(state.split?state.open.filter(a=>a!==state.selected).slice(-1):[])]:[]; for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);} panes.replaceChildren(); panes.classList.toggle('split',state.split);
-  if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
+  const panes=$('#terminal-panes');
+  const shown = state.split ? [state.active.left, state.active.right].filter(Boolean) : (state.selected ? [state.selected] : []);
+  for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);}
+  panes.replaceChildren(); panes.classList.toggle('split',state.split);
   $('#terminal-controls').hidden=!state.selected;
-  for(const address of shown) { let view=state.views.get(address); if(!view) { const pane=document.createElement('section'); pane.className='terminal-pane'; pane.setAttribute('role','tabpanel'); const head=document.createElement('div'); head.className='terminal-head'; const mode=text('span','CONNECTING'); const terminal=state.terminals.find(t=>addr(t)===address); const name=text('span',label(terminal||{address})); name.title=address; head.append(name,mode); pane.append(head); panes.append(pane); view=new TerminalPane(pane,address,m=>{mode.textContent=m==='pty'?'PTY LIVE':m==='reconnecting'?'RECONNECTING':'SNAPSHOT FALLBACK';}); view.pane=pane; state.views.set(address,view); } panes.append(view.pane); requestAnimationFrame(() => view.resize()); }
+  if (state.split) {
+    tabs.hidden = true;
+    for (const side of ['left', 'right']) {
+      const col = document.createElement('div');
+      col.className = `split-column${state.activePane === side ? ' focused' : ''}`;
+      col.dataset.pane = side;
+      const paneTabs = document.createElement('div');
+      paneTabs.className = 'tabs pane-tabs';
+      paneTabs.setAttribute('role', 'tablist');
+      paneTabs.setAttribute('aria-label', side === 'left' ? 'Left pane terminals' : 'Right pane terminals');
+      for (const address of state.panes[side]) paneTabs.append(makeTabButton(address, side));
+      col.append(paneTabs);
+      const activeAddr = state.active[side];
+      if (activeAddr) {
+        const view = ensureTerminalView(activeAddr, col);
+        view.pane.onpointerdown = () => {
+          if (state.activePane !== side || state.selected !== activeAddr) {
+            state.activePane = side; state.selected = activeAddr;
+            $$('.split-column').forEach(el => el.classList.toggle('focused', el.dataset.pane === side));
+            renderFleet();
+          }
+        };
+      } else {
+        col.append(text('div', side === 'right' ? 'Move a tab here with → or select a terminal from the fleet.' : 'Select a terminal from the fleet or move a tab here with ←.', 'empty'));
+      }
+      panes.append(col);
+    }
+  } else {
+    tabs.hidden = false;
+    for(const address of state.open) tabs.append(makeTabButton(address, null));
+    if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
+    else ensureTerminalView(shown[0], panes);
+  }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
 }
-$('#layout-toggle').onclick=()=>{state.split=!state.split;renderTerminals();};
+$('#layout-toggle').onclick=()=>{
+  state.split=!state.split;
+  if (state.split && !state.panes.right.length && state.panes.left.length >= 2) {
+    const moveAddr = state.panes.left.filter(a => a !== state.selected).at(-1);
+    if (moveAddr) {
+      state.panes.left = state.panes.left.filter(a => a !== moveAddr);
+      state.panes.right.push(moveAddr);
+      state.active.right = moveAddr;
+    }
+  }
+  renderTerminals();
+};
 async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); const terminal=state.terminals.find(x=>addr(x)===state.selected); notice(`${endpoint} sent to ${terminal ? label(terminal) : state.selected}`); await refreshFleet(); }
 $('#send-text').addEventListener('paste', action(async event => {
   const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
@@ -242,7 +410,7 @@ $('#label-add').onclick=()=>addLabelRow();
 $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.selected);$('#label-rows').replaceChildren(); for(const [k,v] of Object.entries(t?.labels||{})) addLabelRow(k,v); openDialog('#labels-dialog');};
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
 $('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{await terminalAction('kill');$('#kill-dialog').close();});
-$('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');state.open=state.open.filter(a=>a!==address);state.selected=state.open.at(-1)||null;await refreshFleet();renderTerminals();});
+$('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
 async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
   form.elements.cwd.value=data.default_folder||''; chips.replaceChildren(); options.replaceChildren();
@@ -387,7 +555,7 @@ function display(value) { return value == null ? '—' : typeof value === 'objec
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
 function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
 async function populateHarnesses() { const catalog=await api('/api/catalog'); const names=Object.keys(catalog.core_capabilities?.harnesses||{}); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
-async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;$('#open-aihead').textContent=data.running?'Open AiHead':'+ AiHead';const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
+async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});
 $('#settings-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/settings','PATCH',{automode:e.currentTarget.elements.automode.checked,routing_profile:e.currentTarget.elements.routing_profile.value});notice('Settings saved.');await loadAihead();});
