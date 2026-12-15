@@ -1001,8 +1001,11 @@ def _bound_labels(
         raise CoreTransportError(
             "invalid_request", "labels must be a mapping of non-empty strings."
         )
-    if any(key in _RESERVED_LABELS for key in extra):
-        raise CoreTransportError("invalid_request", "reserved launch labels cannot be overridden.")
+    for key, item in extra.items():
+        if key in _RESERVED_LABELS and labels[key] != item:
+            raise CoreTransportError(
+                "invalid_request", "reserved launch labels cannot be overridden."
+            )
     labels.update(extra)
     return labels
 

@@ -104,6 +104,7 @@ label select {
 }
 .topbar {
   height: 64px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 2rem;
@@ -180,6 +181,11 @@ aside {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+aside > :not(.fleet-list) {
+  flex-shrink: 0;
 }
 .fleet-heading {
   display: flex;
@@ -233,7 +239,10 @@ kbd {
   accent-color: var(--accent);
 }
 .fleet-list {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 120px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   margin-top: 1rem;
 }
 .group-title {
@@ -430,7 +439,7 @@ pre.reader {
   margin-bottom: 14px;
 }
 .panes.split {
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 .terminal-pane {
   display: flex;
@@ -578,7 +587,8 @@ dialog .button-row {
     display: none;
   }
   .shell {
-    display: block;
+    display: flex;
+    flex-direction: column;
   }
   aside {
     position: fixed;
@@ -605,7 +615,7 @@ dialog .button-row {
     align-items: flex-start;
   }
   .panes.split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 1fr 1fr;
     height: clamp(600px, 90vh, 1000px);
   }
@@ -687,7 +697,7 @@ dialog .button-row {
 #fleet-resizer { touch-action: none; cursor: col-resize; background: var(--border-subtle); }
 #fleet-resizer:hover, #fleet-resizer:focus-visible { background: var(--accent); outline: none; }
 @media (min-width: 960px) {
-  .shell { grid-template-columns: var(--fleet-width, 290px) 6px minmax(0, 1fr); }
+  .shell { grid-template-columns: var(--fleet-width, 290px) 6px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .shell.fleet-collapsed { grid-template-columns: 0 0 minmax(0, 1fr); }
   .shell.fleet-collapsed #fleet, .shell.fleet-collapsed #fleet-resizer { visibility: hidden; overflow: hidden; padding: 0; border: 0; }
 }
@@ -696,8 +706,9 @@ dialog .button-row {
 /* Keep the terminal workspace within the viewport; other views scroll internally. */
 body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .shell { flex: 1; min-height: 0; overflow: hidden; }
-#workspace { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+#workspace { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 #view-terminals:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; gap: 6px; padding: 8px 12px; }
+#view-terminals > :not(#terminal-panes) { flex-shrink: 0; }
 #terminal-panes { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; height: auto; overflow: hidden; margin: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { flex: 1; min-height: 0; overflow-y: auto; }
 #view-terminals .page-heading { margin: 0; padding: 0; align-items: center; }
