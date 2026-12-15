@@ -51,14 +51,25 @@ docker compose pull && docker compose up -d
    - `/run/user/$UID/herdr-core` — the host `herdr-core` Unix socket (works both on the same host and over an SSH-forwarded remote socket).
    - `~/.local/bin/hc:/usr/local/bin/hc:ro` *(optional)* — enables live `PTY LIVE` terminal attach via `hc attach` (without it, terminals still work in `SNAPSHOT FALLBACK` mode).
    - `cockpit-home:/data/home` — persists auth, paired devices, persona, inbox, and plans.
+   - `~/.herdr-master.toml:/data/home/.herdr-master.toml` *(recommended)* — shares your host models, ratings, squad, and settings so the Cockpit UI and host `aihead` CLI stay in sync.
 3. **Automatic host harness discovery via `hc`:** Because the Cockpit connects to the host's `hc`, it does not need harnesses installed inside the container. When launching AiHead, workflows, or workers (or via `GET /api/host/capabilities` and **Skills → Host harnesses & skill sync → Detect host harnesses**), it probes the connected `hc` host to discover installed harnesses and their host executable paths.
 4. **Sync/install skills to the host via `hc`:** All canonical skills (`/aihead`, `/ergo`, `/council`, `/orchestration`, `/herdr-master`) and their per-harness overlays are bundled inside the Docker image. Open **Skills → Host harnesses & skill sync** and click **Install / Sync Skills to Host** (or `POST /api/host/skills/install`) to extract and install the rendered skills directly into `$HOME` on the connected `hc` host—no SSH keys or extra host daemon required.
 
-For TOTP setup inside Docker, run:
+### Authentication & login inside Docker
 
-```bash
-docker compose exec aihead-cockpit aihead cockpit auth setup-totp
-```
+A fresh Docker deployment starts with its own auth/state directory (`/data/home/.herdr-master/cockpit`), separate from any native host install:
+
+- **One-time pairing code** (valid for 5 minutes):
+  ```bash
+  docker compose exec aihead-cockpit aihead cockpit pair
+  ```
+- **Permanent Bitwarden / TOTP authenticator:**
+  ```bash
+  docker compose exec aihead-cockpit aihead cockpit auth setup-totp
+  ```
+- **Token login:** Sign in using the `AIHEAD_COCKPIT_TOKEN` configured in your `.env` (never print or commit `.env`).
+- **Migrate from an existing native install:** Copy `~/.herdr-master/cockpit` into the container's mounted `/data/home/.herdr-master/cockpit` directory to keep your existing TOTP secret and paired devices.
+- **Host / Origin check:** Set `AIHEAD_COCKPIT_PUBLIC_ORIGIN` in `.env` to the exact URL you open in the browser (for example `http://172.16.0.50:7421` for direct LAN testing, or `https://cockpit.example.com` behind a reverse proxy). Requests with a mismatched `Host` header are rejected with `403 Forbidden`.
 
 ## Run as a user service
 

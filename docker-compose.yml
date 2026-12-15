@@ -31,7 +31,9 @@ services:
       - "${HC_BIN:-/home/${USER}/.local/bin/hc}:/usr/local/bin/hc:ro"
       # 3. Persistent cockpit state (auth, paired devices, persona, inbox, plans):
       - cockpit-home:/data/home
-      # 4. Optional: mount your projects directory at the same path to read .orchestration/ artifacts directly:
+      # 4. Recommended: share host ~/.herdr-master.toml so Cockpit & host CLI share models, ratings, squad, and settings:
+      - "${HERDR_MASTER_TOML:-/home/${USER}/.herdr-master.toml}:/data/home/.herdr-master.toml"
+      # 5. Optional: mount your projects directory at the same path to read .orchestration/ artifacts directly:
       # - "/home/${USER}/projects:/home/${USER}/projects"
 
 volumes:

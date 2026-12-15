@@ -19,4 +19,21 @@ Help me install the AiHead Web Cockpit on this Linux machine. Work carefully wit
 Finish with service status, verification results, any remaining manual steps, and the paths of changed configuration files. Never report secrets.
 ```
 
+## Docker Install Prompt (`pank85/aihead-cockpit:latest`)
+
+Use this prompt to deploy the Web Cockpit in Docker while keeping `herdr-core` (`hc`) and AI harnesses on the host:
+
+```text
+Help me deploy the AiHead Web Cockpit in Docker (`pank85/aihead-cockpit:latest`) on this Linux host. Do not commit or print any secrets.
+
+1. Ask me for the target bind port (default 7420) and exact browser origin (`AIHEAD_COCKPIT_PUBLIC_ORIGIN`, e.g. `https://<DOMAIN>` or `http://<HOST_IP>:7420`).
+2. Verify `hc server status` on the host and locate `/run/user/$(id -u)/herdr-core/default.sock` and the `hc` binary (e.g. `~/.local/bin/hc`).
+3. Create a compose folder with `docker-compose.yml` (based on AiHead-Orchestrator's `docker-compose.yml`) and a `chmod 600` `.env` containing a generated strong `AIHEAD_COCKPIT_TOKEN` (>=16 chars), `UID`/`GID` matching my host user, and `AIHEAD_COCKPIT_PUBLIC_ORIGIN`. Mount `/run/user/$UID/herdr-core`, the `hc` binary (`:ro` for PTY LIVE), a persistent `/data/home` volume, and `~/.herdr-master.toml:/data/home/.herdr-master.toml` (if present on the host) so the Cockpit shares models, ratings, squad, and settings with the host CLI.
+4. Run `docker compose pull && docker compose up -d`. Verify `/api/health` (`ok: true`) and `/api/host/capabilities` (host harnesses detected via `hc`) without echoing the token.
+5. Guide me through first login inside the container using either:
+   - `docker compose exec aihead-cockpit aihead cockpit auth setup-totp` (permanent Bitwarden/TOTP authenticator — I must handle the secret privately), or
+   - `docker compose exec aihead-cockpit aihead cockpit pair` (5-minute one-time pairing code).
+6. Remind me that I can click **Skills → Host harnesses & skill sync → Install / Sync Skills to Host** in the UI to install all bundled canonical skills directly onto the host via `hc`.
+```
+
 See the [Web Cockpit guide](web-cockpit.md) for authentication, proxy configuration, daily usage, and troubleshooting.
