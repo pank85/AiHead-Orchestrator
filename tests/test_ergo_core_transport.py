@@ -387,6 +387,57 @@ async def test_matrix_uses_private_brief_ref_and_one_connection(
         assert os.fspath(brief) in sent[-1]
 
 
+async def test_core_run_state_labels_merge_identity_and_keep_token(tmp_path: Path) -> None:
+    brief = _private_brief(tmp_path)
+    adapter, conn, connects = _adapter(tmp_path, [])
+    bound = {
+        "herdr.kind": "pi",
+        "herdr.role": "coder",
+        "herdr.run": "run-1",
+        "herdr.task": "task-1",
+        "herdr.attempt": "1",
+        "herdr.policy": "worktree-write",
+        "ergo.run": "run-1",
+        "ergo.role": "coder",
+        "ergo.attempt": "1",
+    }
+    executable = os.fspath(adapter._trusted["pi"])
+    text = _bootstrap("coder", os.fspath(brief))
+    argv = [
+        executable,
+        *build_agent_args("pi", "openai-codex/gpt-6.1-sol", "high", skip_permissions=False),
+        "--",
+        text,
+    ]
+    conn.script = _launch_script(argv, {**bound, "ergo.token": "tok-1"})
+    launch = await _launch(
+        adapter,
+        "pi",
+        brief,
+        labels={
+            "ergo.run": "run-1",
+            "ergo.role": "coder",
+            "ergo.attempt": "1",
+            "ergo.token": "tok-1",
+        },
+    )
+    assert connects == [1]
+    assert launch.state == LAUNCH_STATE_AWAITING_START
+    sent = conn.calls[2][1]["labels"]
+    assert sent["ergo.token"] == "tok-1"
+    assert sent["herdr.run"] == "run-1"
+
+
+async def test_conflicting_reserved_label_is_still_rejected(tmp_path: Path) -> None:
+    brief = _private_brief(tmp_path)
+    adapter, conn, connects = _adapter(tmp_path, [])
+    with pytest.raises(CoreTransportError) as caught:
+        await _launch(adapter, "pi", brief, labels={"ergo.run": "run-2"})
+    assert caught.value.code == "invalid_request"
+    assert "reserved launch labels" in str(caught.value)
+    assert connects == []
+
+
 async def test_caller_prompt_and_bad_executable_do_not_connect(tmp_path: Path) -> None:
     brief = _private_brief(tmp_path)
     adapter, conn, connects = _adapter(tmp_path, [])
