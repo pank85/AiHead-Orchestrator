@@ -11,6 +11,80 @@ const label = t => {
   const agent=t.agent || t.foreground?.name || t.title || t.where;
   return [folder,agent].filter(Boolean).join(' · ') || addr(t);
 };
+const HARNESS_ICONS = {
+  agy: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M8 2.2 13.2 12.8 8 10.2 2.8 12.8Z"/><circle cx="8" cy="7.2" r="1.2" fill="currentColor"/></svg>',
+  pi: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M2.5 5h11M5.6 5v7.5c0 .7-.4 1.2-1 1.2M10.4 5v6.4c0 1.3.7 2 1.8 2"/></svg>',
+  claude: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4"/></svg>',
+  codex: '<svg viewBox="0 0 16 16" aria-hidden="true"><polygon fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" points="8,1.8 13.4,4.9 13.4,11.1 8,14.2 2.6,11.1 2.6,4.9"/><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  gemini: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.5c.6 3.5 3 5.9 6.5 6.5-3.5.6-5.9 3-6.5 6.5-.6-3.5-3-5.9-6.5-6.5 3.5-.6 5.9-3 6.5-6.5Z"/></svg>',
+  opencode: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M5 6.5 7.2 8.2 5 10M8.5 10H11"/></svg>',
+  hermes: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M2.2 9.5C4.5 5 8.5 3 13.8 3c-1.4 3.4-3.7 5.5-7 6.5M5.5 10.5c2 .2 4.6-.3 6.8-2.2-.9 2.6-3 4.3-6.3 4.7"/></svg>',
+  kilo: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4.2 2.8v10.4M11.8 2.8 5.4 8l6.6 5.2"/></svg>',
+  shell: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M3 4.5 7 8 3 11.5M8.5 11.5H13"/></svg>',
+};
+const HARNESS_NAMES = {agy:'Antigravity', pi:'Pi', claude:'Claude', codex:'Codex', gemini:'Gemini', opencode:'OpenCode', hermes:'Hermes', kilo:'Kilo', shell:'Shell'};
+function normalizeHarness(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/^.*\//, '');
+  if (!s) return '';
+  if (s === 'agy' || s.includes('antigravity')) return 'agy';
+  if (s === 'pi') return 'pi';
+  if (s === 'claude' || s.startsWith('claude-')) return 'claude';
+  if (s === 'codex' || s.startsWith('codex-')) return 'codex';
+  if (s === 'gemini' || s.startsWith('gemini-')) return 'gemini';
+  if (s === 'opencode' || s.startsWith('opencode-')) return 'opencode';
+  if (s === 'hermes' || s.startsWith('hermes-')) return 'hermes';
+  if (s === 'kilo' || s.startsWith('kilo')) return 'kilo';
+  return '';
+}
+function harnessOf(t) {
+  const candidates = [
+    t.labels?.['herdr.kind'], t.labels?.['aihead.harness'], t.labels?.['harness'],
+    t.status?.app, t.agent, t.foreground?.name,
+    Array.isArray(t.foreground?.argv) ? t.foreground.argv[0] : '',
+    Array.isArray(t.argv) ? t.argv[0] : '',
+  ];
+  for (const c of candidates) { const k = normalizeHarness(c); if (k) return k; }
+  return 'shell';
+}
+function harnessIcon(kind) {
+  const k = HARNESS_ICONS[kind] ? kind : 'shell';
+  const span = document.createElement('span');
+  span.className = `harness-icon harness-${k}`;
+  span.title = HARNESS_NAMES[k] || k;
+  span.innerHTML = HARNESS_ICONS[k];
+  return span;
+}
+function parseArgvModelEffort(argv) {
+  let model = '', effort = '';
+  if (!Array.isArray(argv)) return {model, effort};
+  for (let i = 0; i < argv.length; i++) {
+    const a = String(argv[i] || '');
+    if (a === '--') break;
+    if ((a === '--model' || a === '-m') && argv[i + 1]) { model = String(argv[++i]); }
+    else if (a.startsWith('--model=')) { model = a.slice(8); }
+    else if ((a === '--effort' || a === '--thinking' || a === '--reasoning-effort' || a === '--variant') && argv[i + 1]) { effort = String(argv[++i]); }
+    else if (a.startsWith('--effort=')) { effort = a.slice(9); }
+    else if (a.startsWith('--thinking=')) { effort = a.slice(11); }
+    else if (a.startsWith('--reasoning-effort=')) { effort = a.slice(19); }
+    else if (a.startsWith('--variant=')) { effort = a.slice(10); }
+    else if (a === '-c' && typeof argv[i + 1] === 'string' && argv[i + 1].startsWith('model_reasoning_effort=')) {
+      effort = argv[++i].split('=', 2)[1].replace(/^["']|["']$/g, '');
+    }
+  }
+  return {model, effort};
+}
+function modelEffortOf(t) {
+  let model = String(t.labels?.['aihead.model'] || t.labels?.['herdr.model'] || t.labels?.['model'] || '').trim();
+  let effort = String(t.labels?.['aihead.effort'] || t.labels?.['herdr.effort'] || t.labels?.['effort'] || '').trim();
+  for (const argv of [t.foreground?.argv, t.argv]) {
+    if (model && effort) break;
+    const parsed = parseArgvModelEffort(argv);
+    if (!model && parsed.model) model = parsed.model;
+    if (!effort && parsed.effort) effort = parsed.effort;
+  }
+  if (model && effort) return `${model}/${effort}`;
+  return model || effort || '';
+}
 const status = t => String(t.status?.state || (typeof t.status === 'string' ? t.status : null) || t.state || 'idle').toLowerCase();
 const finished = t => t.state === 'finished' || t.finished === true || t.exit_code != null;
 const text = (tag, value, className) => { const el=document.createElement(tag); el.textContent=String(value ?? ''); if(className) el.className=className; return el; };
@@ -32,7 +106,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -45,13 +119,28 @@ function closeMobileFleet() {if(fleetMedia.matches) {fleet.classList.remove('ope
 function setFleetWidth(width) {fleetWidth=Math.round(Math.max(200,Math.min(560,width)));shell.style.setProperty('--fleet-width',`${fleetWidth}px`);resizer.setAttribute('aria-valuenow',String(fleetWidth));saveFleet('cockpit.fleetWidth',fleetWidth);fitTerminals();}
 function toggleFleet() {if(fleetMedia.matches) fleet.classList.toggle('open');else {shell.classList.toggle('fleet-collapsed');saveFleet('cockpit.fleetCollapsed',shell.classList.contains('fleet-collapsed'));}syncFleet();fitTerminals();}
 $('#fleet-toggle').addEventListener('click',toggleFleet);$('#fleet-collapse').addEventListener('click',toggleFleet);
-fleetMedia.addEventListener('change',()=>{fleet.classList.remove('open');syncFleet();fitTerminals();});
+fleetMedia.addEventListener('change',()=>{fleet.classList.remove('open');closeTerminalActions();syncFleet();fitTerminals();});
 resizer.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();resizer.setPointerCapture(e.pointerId);});
 resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointerId))setFleetWidth(e.clientX-shell.getBoundingClientRect().left);});
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); closeTerminalActions(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
+function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
+if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
+  fleetSettingsToggle.addEventListener('click',e=>{ e.stopPropagation(); const open=fleetSettingsWrap.classList.toggle('open'); fleetSettingsToggle.setAttribute('aria-expanded',String(open)); });
+  document.addEventListener('click',e=>{ if(fleetSettingsWrap.classList.contains('open') && !fleetSettingsWrap.contains(e.target)) closeFleetSettings(); });
+}
+const terminalHelpToggle=$('#terminal-help-toggle'), terminalHelpPanel=$('#terminal-help-panel');
+if(terminalHelpToggle && terminalHelpPanel) terminalHelpToggle.addEventListener('click',()=>{ const expanded=terminalHelpPanel.hidden; terminalHelpPanel.hidden=!expanded; terminalHelpToggle.setAttribute('aria-expanded',String(expanded)); fitTerminals(); });
+const terminalActions=$('.terminal-actions'), terminalActionsToggle=$('#terminal-actions-toggle'), terminalActionsMenu=$('#terminal-actions-menu');
+function closeTerminalActions() { if(!terminalActions || !terminalActionsToggle) return; terminalActions.classList.remove('open'); terminalActionsToggle.setAttribute('aria-expanded','false'); }
+if(terminalActions && terminalActionsToggle && terminalActionsMenu) {
+  terminalActionsToggle.addEventListener('click',e=>{ e.stopPropagation(); const open=terminalActions.classList.toggle('open'); terminalActionsToggle.setAttribute('aria-expanded',String(open)); });
+  terminalActionsMenu.addEventListener('click',()=>closeTerminalActions());
+  document.addEventListener('click',e=>{ if(terminalActions.classList.contains('open') && !terminalActions.contains(e.target)) closeTerminalActions(); });
+}
 $$('[data-close]').forEach(button=>button.addEventListener('click',()=>button.closest('dialog').close()));
 function openDialog(selector) { $(selector).showModal(); }
 let spawnNameManual = false;
@@ -92,10 +181,11 @@ function renderFleet() {
     section.append(text(name==='Finished'?'summary':'div',`${name}  ${visible.length}`,'group-title'));
     for(const [t,depth] of visible) {
       const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.55+Math.min(depth,5)*.8}rem`;
-      const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(text('strong',label(t)));
+      const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
       const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
       heading.append(text('span',role,'fleet-badge')); button.append(heading);
       const detail=document.createElement('small'); detail.append(text('span',status(t),`status ${status(t).replace(/[^a-z]/g,'')}`));
+      const spec=modelEffortOf(t); if(spec) detail.append(text('span',spec,'fleet-model'));
       const folder=String(t.cwd||'').replace(/\/+$/,'').split('/').pop();
       const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
       detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
