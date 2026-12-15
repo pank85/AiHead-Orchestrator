@@ -257,7 +257,21 @@ aihead cockpit service install --host 127.0.0.1 --port 7420 --public-origin http
 aihead cockpit service start
 ```
 
-Replace the origin with your HTTPS address. You can also run the Web Cockpit in **Docker** (`Dockerfile` + `docker-compose.yml`) connected to the host's `herdr-core` (`hc`) socket—the container automatically discovers installed harnesses on the host via `hc` and can push/install all bundled canonical skills directly onto the host from **Skills → Host harnesses & skill sync**. See the [Web Cockpit guide](docs/web-cockpit.md) for Docker, authentication, and reverse proxy setup, or use the [AI install prompt](docs/web-cockpit-install-prompt.md) to guide an agent through installation.
+Replace the origin with your HTTPS address.
+
+**Or run in Docker** (`pank85/aihead-cockpit:latest`) while keeping `herdr-core` (`hc`) and your harnesses on the host:
+
+```bash
+export AIHEAD_COCKPIT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export AIHEAD_COCKPIT_PUBLIC_ORIGIN="http://127.0.0.1:7420" # or your HTTPS origin
+export UID GID="$(id -g)"
+docker compose pull && docker compose up -d
+# First login: generate a one-time pairing code or configure permanent TOTP:
+docker compose exec aihead-cockpit aihead cockpit pair
+# docker compose exec aihead-cockpit aihead cockpit auth setup-totp
+```
+
+The container automatically discovers installed harnesses on the host via `hc` and can install/sync all bundled canonical skills directly onto the host from **Skills → Host harnesses & skill sync**. See the [Web Cockpit guide](docs/web-cockpit.md) for Docker, authentication, and reverse proxy setup, or use the [AI install prompt](docs/web-cockpit-install-prompt.md) to guide an agent through installation.
 
 ## 🔀 Execution Workflows Selected by AiHead
 
