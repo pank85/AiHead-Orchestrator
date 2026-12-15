@@ -257,7 +257,7 @@ aihead cockpit service install --host 127.0.0.1 --port 7420 --public-origin http
 aihead cockpit service start
 ```
 
-Replace the origin with your HTTPS address. See the [Web Cockpit guide](docs/web-cockpit.md) for authentication and reverse proxy setup, or use the [AI install prompt](docs/web-cockpit-install-prompt.md) to guide an agent through installation.
+Replace the origin with your HTTPS address. You can also run the Web Cockpit in **Docker** (`Dockerfile` + `docker-compose.yml`) connected to the host's `herdr-core` (`hc`) socket—the container automatically discovers installed harnesses on the host via `hc` and can push/install all bundled canonical skills directly onto the host from **Skills → Host harnesses & skill sync**. See the [Web Cockpit guide](docs/web-cockpit.md) for Docker, authentication, and reverse proxy setup, or use the [AI install prompt](docs/web-cockpit-install-prompt.md) to guide an agent through installation.
 
 ## 🔀 Execution Workflows Selected by AiHead
 

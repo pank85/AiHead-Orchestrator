@@ -592,6 +592,10 @@ class CockpitServer:
                 return await s.get_aihead_status(), 200
             if path == "/api/skills":
                 return s.list_skills(), 200
+            if path == "/api/host/capabilities":
+                return await s.discover_host_capabilities(
+                    refresh=q("refresh", "false").lower() == "true"
+                ), 200
             if path.startswith("/api/skills/"):
                 return s.get_skill_detail(path[12:], harness=q("harness")), 200
             if path == "/api/catalog":
@@ -670,6 +674,12 @@ class CockpitServer:
                     return await s.launch_workflow(**data), 201
                 if path == "/api/workers/launch":
                     return await s.launch_worker(**data), 201
+                if path == "/api/host/skills/install":
+                    return await s.install_skills_to_host(
+                        harnesses=data.get("harnesses"),
+                        skills=data.get("skills"),
+                        all_harnesses=bool(data.get("all_harnesses", False)),
+                    ), 200
                 if path == "/api/proposal":
                     return s.evaluate_proposal(data), 200
                 if path == "/api/route/validate":

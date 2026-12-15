@@ -311,6 +311,53 @@ class CoreBridge:
             params["parent"] = parent
         return await self._rpc("terminal.run", params)
 
+    async def exec_probe(self, argv: list[str], *, timeout: float = 15.0) -> dict[str, Any]:
+        """Run a short-lived one-shot command on the connected Core host and clean it up."""
+        created = await self.run_terminal(
+            argv=argv,
+            no_parent=True,
+            keep=True,
+            labels={"aihead.probe": "1"},
+        )
+        address = str(
+            created.get("address")
+            or created.get("addr")
+            or created.get("id")
+            or (created.get("terminal") or {}).get("address")
+            or ""
+        ).strip()
+        if not address:
+            raise CockpitError("Core did not return a terminal address for host probe", status_code=502)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1.0, float(timeout))
+        exit_code: int | None = None
+        finished = False
+        try:
+            while loop.time() < deadline:
+                info = await self.get_terminal(address)
+                term = info.get("terminal") if isinstance(info.get("terminal"), dict) else info
+                if term.get("state") == "finished" or term.get("exit_code") is not None:
+                    exit_code = term.get("exit_code")
+                    finished = True
+                    break
+                await asyncio.sleep(0.15)
+            if not finished:
+                try:
+                    await self.kill_terminal(address)
+                except Exception:
+                    pass
+                raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
+            read = await self.read_terminal(address, lines=500)
+            return {
+                "exit_code": exit_code if exit_code is not None else 0,
+                "text": str(read.get("text") or ""),
+            }
+        finally:
+            try:
+                await self.remove_terminal(address)
+            except Exception:
+                pass
+
     def _publish(self, event):
         self._events.append(event)
         for queue in tuple(self._subscribers):

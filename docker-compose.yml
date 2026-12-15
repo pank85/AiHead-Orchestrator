@@ -1,0 +1,38 @@
+services:
+  aihead-cockpit:
+    image: pank85/aihead-cockpit:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aihead-cockpit
+    restart: unless-stopped
+    # Match your host UID:GID so the container can access the host's herdr-core Unix socket.
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "${AIHEAD_COCKPIT_BIND:-127.0.0.1:7420}:7420"
+    environment:
+      HOME: /data/home
+      AIHEAD_COCKPIT_HOST: "0.0.0.0"
+      AIHEAD_COCKPIT_PORT: "7420"
+      AIHEAD_COCKPIT_ALLOW_REMOTE: "1"
+      AIHEAD_COCKPIT_NO_OPEN: "1"
+      AIHEAD_COCKPIT_SOCKET: "/run/user/${UID:-1000}/herdr-core/default.sock"
+      AIHEAD_COCKPIT_AUTH_DIR: "/data/home/.herdr-master/cockpit"
+      AIHEAD_COCKPIT_PROJECT: "${AIHEAD_COCKPIT_PROJECT:-/data/home}"
+      # Required when AIHEAD_COCKPIT_ALLOW_REMOTE=1 (use a strong >=16 char token):
+      AIHEAD_COCKPIT_TOKEN: "${AIHEAD_COCKPIT_TOKEN:?Set AIHEAD_COCKPIT_TOKEN in .env}"
+      # Optional reverse-proxy settings:
+      AIHEAD_COCKPIT_BEHIND_PROXY: "${AIHEAD_COCKPIT_BEHIND_PROXY:-0}"
+      AIHEAD_COCKPIT_PUBLIC_ORIGIN: "${AIHEAD_COCKPIT_PUBLIC_ORIGIN:-}"
+    volumes:
+      # 1. Host herdr-core Unix socket (same host or SSH-forwarded from a remote host):
+      - "/run/user/${UID:-1000}/herdr-core:/run/user/${UID:-1000}/herdr-core"
+      # 2. Optional host `hc` binary for live PTY attach (without it, terminals use snapshot fallback):
+      - "${HC_BIN:-/home/${USER}/.local/bin/hc}:/usr/local/bin/hc:ro"
+      # 3. Persistent cockpit state (auth, paired devices, persona, inbox, plans):
+      - cockpit-home:/data/home
+      # 4. Optional: mount your projects directory at the same path to read .orchestration/ artifacts directly:
+      # - "/home/${USER}/projects:/home/${USER}/projects"
+
+volumes:
+  cockpit-home:

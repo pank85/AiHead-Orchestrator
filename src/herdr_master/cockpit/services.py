@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import os
 import shutil
 import stat
+import tarfile
 import tempfile
 import time
 import uuid
@@ -24,6 +27,7 @@ from herdr_master.core.catalog import (
     catalog_document,
     core_capability_matrix,
     default_squad_data,
+    get_harness,
 )
 from herdr_master.core.config import (
     load_effective_models_state,
@@ -76,6 +80,7 @@ class CockpitServices:
             else (Path.home() / ".herdr-master" / "cockpit")
         )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
+        self._host_capabilities: dict[str, Any] | None = None
 
     def get_persona(self) -> dict[str, Any]:
         default_path = Path(__file__).resolve().parent / "personas" / "human-architect.md"
@@ -236,12 +241,172 @@ class CockpitServices:
 
     # The existing launch helpers resolve their own hc endpoint from the process environment;
     # an explicitly pinned bridge socket is not propagated by those helpers.
+    async def discover_host_capabilities(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Probe the connected Core host via `hc` for installed harnesses and $HOME."""
+        if self._host_capabilities is not None and not refresh:
+            return dict(self._host_capabilities)
+        if not hasattr(self.bridge, "exec_probe"):
+            raise CockpitError("Host discovery is unavailable on this bridge", status_code=501)
+        harness_list = " ".join(kind.value for kind in HarnessKind)
+        script = (
+            "printf '__AIHEAD_PROBE_START__\\n'; "
+            "printf 'HOME=%s\\n' \"$HOME\"; "
+            "printf 'HOST=%s\\n' \"$(hostname 2>/dev/null || echo unknown)\"; "
+            f"for h in {harness_list}; do "
+            "p=$(command -v \"$h\" 2>/dev/null || true); "
+            "[ -n \"$p\" ] && printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
+            "done; "
+            "printf '__AIHEAD_PROBE_END__\\n'"
+        )
+        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
+        text = str(result.get("text") or "")
+        home = ""
+        hostname = ""
+        harnesses: dict[str, str] = {}
+        in_block = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line == "__AIHEAD_PROBE_START__":
+                in_block = True
+                continue
+            if line == "__AIHEAD_PROBE_END__":
+                break
+            if not in_block:
+                continue
+            if line.startswith("HOME="):
+                home = line[5:].strip()
+            elif line.startswith("HOST="):
+                hostname = line[5:].strip()
+            elif line.startswith("HARNESS:") and "=" in line:
+                kind, path_val = line[8:].split("=", 1)
+                kind = kind.strip()
+                path_val = path_val.strip()
+                if kind in {k.value for k in HarnessKind} and path_val:
+                    harnesses[kind] = path_val
+        payload = {
+            "hostname": hostname or "unknown",
+            "home": home,
+            "harnesses": harnesses,
+            "detected_count": len(harnesses),
+            "discovered_at": int(time.time()),
+        }
+        self._host_capabilities = payload
+        return dict(payload)
+
+    async def _resolve_host_harness_executable(self, harness: str | None) -> str | None:
+        if not harness or shutil.which(harness):
+            return None
+        if not hasattr(self.bridge, "exec_probe"):
+            return None
+        try:
+            caps = await self.discover_host_capabilities(refresh=False)
+        except Exception:
+            return None
+        exe = caps.get("harnesses", {}).get(harness)
+        if not exe:
+            try:
+                caps = await self.discover_host_capabilities(refresh=True)
+                exe = caps.get("harnesses", {}).get(harness)
+            except Exception:
+                return None
+        return exe or None
+
+    async def install_skills_to_host(
+        self,
+        *,
+        harnesses: list[str] | None = None,
+        skills: list[str] | None = None,
+        all_harnesses: bool = False,
+    ) -> dict[str, Any]:
+        """Bundle canonical rendered skills and extract them into $HOME on the hc host."""
+        if not hasattr(self.bridge, "exec_probe"):
+            raise CockpitError("Host skill sync is unavailable on this bridge", status_code=501)
+        caps = await self.discover_host_capabilities(refresh=True)
+        known_kinds = {kind.value for kind in HarnessKind}
+        if harnesses is not None:
+            target_harnesses = [h for h in harnesses if isinstance(h, str) and h in known_kinds]
+            if not target_harnesses:
+                raise CockpitError("No valid harnesses selected", code="bad_request")
+        elif all_harnesses:
+            target_harnesses = [kind.value for kind in HarnessKind]
+        else:
+            target_harnesses = list(caps.get("harnesses", {}).keys())
+            if not target_harnesses:
+                target_harnesses = [kind.value for kind in HarnessKind]
+
+        target_skills = (
+            [s for s in skills if isinstance(s, str) and s in CANONICAL_SKILLS]
+            if skills is not None
+            else list(CANONICAL_SKILLS)
+        )
+        if not target_skills:
+            raise CockpitError("No valid skills selected", code="bad_request")
+
+        buf = io.BytesIO()
+        installed_paths: list[str] = []
+        seen_rel: set[str] = set()
+        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+            for skill_name in target_skills:
+                for harness_kind in target_harnesses:
+                    spec = get_harness(harness_kind)
+                    if not spec.install_targets:
+                        continue
+                    rendered = skill_resources.render_skill_for_harness(skill_name, harness_kind)
+                    data = rendered.encode("utf-8")
+                    for target in spec.install_targets:
+                        formatted = target.path_template.format(home="", skill=skill_name).lstrip("/")
+                        rel = Path(formatted)
+                        if rel.is_absolute() or ".." in rel.parts or not formatted:
+                            continue
+                        if formatted in seen_rel:
+                            continue
+                        seen_rel.add(formatted)
+                        info = tarfile.TarInfo(name=formatted)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        archive.addfile(info, io.BytesIO(data))
+                        installed_paths.append(formatted)
+
+        if not installed_paths:
+            raise CockpitError("No skill install targets matched", code="bad_request")
+
+        b64_payload = base64.b64encode(buf.getvalue()).decode("ascii")
+        script = (
+            f"printf '%s' '{b64_payload}' | base64 -d | tar -xzf - -C \"$HOME\" "
+            "&& printf '__AIHEAD_SYNC_OK__\\n'"
+        )
+        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=20.0)
+        text = str(result.get("text") or "")
+        exit_code = result.get("exit_code", 0)
+        if exit_code not in (0, None) or "__AIHEAD_SYNC_OK__" not in text:
+            raise CockpitError(
+                f"Host skill install failed (exit={exit_code}): {text.strip()[:240]}",
+                status_code=502,
+                code="host_sync_failed",
+            )
+        return {
+            "ok": True,
+            "hostname": caps.get("hostname") or "unknown",
+            "home": caps.get("home") or "",
+            "harnesses": target_harnesses,
+            "skills": target_skills,
+            "installed_paths": installed_paths,
+            "count": len(installed_paths),
+        }
+
     async def ensure_aihead(
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
         cwd: str | None = None, name: str | None = None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
+        cfg = load_project_config(self.config_path)
+        effective_kind = (
+            kind
+            or getattr(getattr(cfg.ai_head, "binding", None), "kind", None)
+            or getattr(cfg.ai_head, "harness", None)
+        )
+        host_exe = await self._resolve_host_harness_executable(effective_kind)
         result = await ensure_core_aihead(
             backend="core",
             config_path=self.config_path,
@@ -252,6 +417,7 @@ class CockpitServices:
             task=task,
             automode=automode,
             executable=self.executable,
+            harness_executable=host_exe,
         )
         payload = asdict(result)
         await self._label_custom_name(payload.get("address"), name)
@@ -399,6 +565,7 @@ class CockpitServices:
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
+        host_exe = await self._resolve_host_harness_executable(harness)
         result = await launch_core_workflow(
             skill,
             intent,
@@ -410,6 +577,7 @@ class CockpitServices:
             parent=parent,
             allow_standalone=allow_standalone,
             executable=self.executable,
+            harness_executable=host_exe,
         )
         payload = {**asdict(result), "skill": skill}
         await self._label_custom_name(payload.get("address"), name)
@@ -418,6 +586,7 @@ class CockpitServices:
     async def launch_worker(
         self, *, objective, harness="pi", model=None, effort=None, name=None, parent
     ):
+        host_exe = await self._resolve_host_harness_executable(harness)
         result = await delegate_core_task(
             objective,
             cwd=self.project_root,
@@ -428,6 +597,7 @@ class CockpitServices:
             name=name,
             parent=parent,
             executable=self.executable,
+            harness_executable=host_exe,
         )
         return asdict(result)
 

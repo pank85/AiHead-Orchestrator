@@ -339,6 +339,7 @@ async def delegate_core_task(
     parent: str | None = None,
     timeout: float = 10.0,
     executable: str = "hc",
+    harness_executable: str | None = None,
     query_dir: str | Path | None = None,
     frozen_run: dict[str, Any] | None = None,
 ) -> CoreDelegationResult:
@@ -452,9 +453,13 @@ async def delegate_core_task(
             f"for Core harness {spec.kind!r}. Refusing to re-resolve."
         )
 
-    worker_exe = shutil.which(spec.kind)
-    if not worker_exe:
-        raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+    if harness_executable:
+        resolved_worker_exe = str(harness_executable).strip()
+    else:
+        worker_exe = shutil.which(spec.kind)
+        if not worker_exe:
+            raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+        resolved_worker_exe = str(Path(worker_exe).resolve())
 
     prompt = (
         f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
@@ -465,7 +470,7 @@ async def delegate_core_task(
         kind=spec.kind,
         model=effective_model,
         effort=worker_effort,
-        executable=str(Path(worker_exe).resolve()),
+        executable=resolved_worker_exe,
         prompt=prompt,
         prefix=f"worker-{spec.kind}",
         query_dir=query_dir,
@@ -579,6 +584,7 @@ async def launch_core_workflow(
     parent: str | None = None,
     allow_standalone: bool = False,
     executable: str = "hc",
+    harness_executable: str | None = None,
     timeout: float = 10.0,
     query_dir: str | Path | None = None,
     frozen_run: dict[str, Any] | None = None,
@@ -723,9 +729,13 @@ async def launch_core_workflow(
             "or allow_standalone=True"
         )
 
-    harness_exe = shutil.which(spec.kind)
-    if not harness_exe:
-        raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+    if harness_executable:
+        resolved_harness_exe = str(harness_executable).strip()
+    else:
+        harness_exe = shutil.which(spec.kind)
+        if not harness_exe:
+            raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
+        resolved_harness_exe = str(Path(harness_exe).resolve())
 
     prompt = _build_core_workflow_prompt(
         skill=skill_key,
@@ -739,7 +749,7 @@ async def launch_core_workflow(
         kind=spec.kind,
         model=effective_model,
         effort=resolved_effort,
-        executable=str(Path(harness_exe).resolve()),
+        executable=resolved_harness_exe,
         prompt=prompt,
         prefix=f"workflow-{skill_key}-{spec.kind}",
         query_dir=query_dir,

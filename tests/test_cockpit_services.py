@@ -842,3 +842,54 @@ def test_aihead_status_exposes_harness_models_from_herdr_fallback(tmp_path, monk
     assert status["harness_models"]["claude"] == ["sonnet", "opus"]
     assert status["harness_models"]["agy"] == ["gemini-4-neon-medium"]
     assert "codex" not in status["harness_models"]
+
+
+def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
+    calls = []
+
+    async def exec_probe(argv, *, timeout=15.0):
+        calls.append(argv)
+        script = argv[-1]
+        if "__AIHEAD_PROBE_START__" in script:
+            return {
+                "exit_code": 0,
+                "text": (
+                    "__AIHEAD_PROBE_START__\n"
+                    "HOME=/home/hostuser\n"
+                    "HOST=dev-box\n"
+                    "HARNESS:agy=/home/hostuser/.local/bin/agy\n"
+                    "HARNESS:pi=/home/hostuser/.pi/agent/bin/pi\n"
+                    "__AIHEAD_PROBE_END__\n"
+                ),
+            }
+        assert "base64 -d | tar -xzf - -C \"$HOME\"" in script
+        return {"exit_code": 0, "text": "__AIHEAD_SYNC_OK__\n"}
+
+    bridge = SimpleNamespace(
+        socket_path=tmp_path / "core.sock",
+        exec_probe=exec_probe,
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+
+    caps = asyncio.run(service.discover_host_capabilities())
+    assert caps["hostname"] == "dev-box"
+    assert caps["home"] == "/home/hostuser"
+    assert caps["harnesses"] == {
+        "agy": "/home/hostuser/.local/bin/agy",
+        "pi": "/home/hostuser/.pi/agent/bin/pi",
+    }
+    assert caps["detected_count"] == 2
+    assert len(calls) == 1
+
+    # Cached call should not re-probe unless refresh=True
+    cached = asyncio.run(service.discover_host_capabilities())
+    assert cached["hostname"] == "dev-box"
+    assert len(calls) == 1
+
+    sync = asyncio.run(service.install_skills_to_host())
+    assert sync["ok"] is True
+    assert sync["hostname"] == "dev-box"
+    assert set(sync["harnesses"]) == {"agy", "pi"}
+    assert sync["count"] > 0
+    assert any(p.endswith("SKILL.md") for p in sync["installed_paths"])
+    assert len(calls) == 3  # 1 initial probe + 1 refresh probe + 1 tar extract

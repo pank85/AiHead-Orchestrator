@@ -77,7 +77,7 @@ def write_private_core_query_file(
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
-    executable="hc", timeout=5.0, query_dir=None,
+    executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -172,15 +172,18 @@ async def ensure_core_aihead(
                 f"model '{effective_model}' is not permitted by the Core allowlist for "
                 f"harness '{spec.kind}'"
             )
-    exe = which(spec.kind)
-    if not exe:
-        raise CoreAiHeadError(f"{spec.kind} executable not found")
+    if harness_executable:
+        resolved_exe = str(harness_executable).strip()
+    else:
+        exe = which(spec.kind)
+        if not exe:
+            raise CoreAiHeadError(f"{spec.kind} executable not found")
+        resolved_exe = str(Path(exe).resolve())
     prompt = build_core_aihead_prompt(
         head_config=head, initial_task=task, origin_cwd=str(project),
         automode=head.automode if automode is None else automode,
         available=config.models.available,
     )
-    resolved_exe = str(Path(exe).resolve())
     try:
         if spec.core.prompt_delivery == "query_file":
             query_path = write_private_core_query_file(
