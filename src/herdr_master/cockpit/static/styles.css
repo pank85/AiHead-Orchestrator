@@ -306,6 +306,23 @@ aside > :not(.fleet-list) {
   font-size: 1.25rem;
   margin: 0.15rem 0 0.6rem;
 }
+.fleet-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.fleet-title-row h1 {
+  margin: 0.15rem 0 0.5rem;
+}
+.fleet-title-row .help-icon-button {
+  margin-bottom: 0.35rem;
+}
+.fleet-help-panel {
+  margin: 0 0 0.7rem;
+}
+.fleet-help-panel p {
+  margin: 0;
+}
 .fleet-heading h1 span {
   font: normal 0.75rem monospace;
   color: var(--text-muted);
@@ -532,6 +549,9 @@ pre.reader {
   gap: 3px;
 }
 .tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   border-radius: 5px 5px 0 0;
   background: #111b2a;
   white-space: nowrap;
@@ -539,6 +559,38 @@ pre.reader {
 .tabs button[aria-selected="true"] {
   border-bottom-color: var(--accent);
   color: var(--accent);
+}
+.tab-pane-tag {
+  font: 700 0.6rem monospace;
+  padding: 0.05rem 0.28rem;
+  border-radius: 3px;
+  border: 1px solid #33425a;
+  color: #93a3bc;
+}
+.tab-move {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.05rem 0.3rem;
+  border-radius: 3px;
+  border: 1px solid #33425a;
+  background: #162336;
+  color: #cbd5e1;
+  font: 700 0.72rem monospace;
+  line-height: 1.1;
+}
+.tab-move:hover {
+  border-color: var(--accent);
+  color: #fff;
+  background: #1c324c;
+}
+.tab-close {
+  opacity: 0.75;
+  padding: 0 0.15rem;
+}
+.tab-close:hover {
+  opacity: 1;
+  color: #ff9c9c;
 }
 .panes {
   display: grid;
@@ -550,6 +602,29 @@ pre.reader {
 }
 .panes.split {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.split-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.split-column .pane-tabs {
+  flex-shrink: 0;
+  min-height: 36px;
+}
+.split-column .terminal-pane,
+.split-column .empty {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.split-column.focused .terminal-pane {
+  border-color: #2f5b7c;
+}
+.split-column.focused .pane-tabs {
+  border-bottom-color: #2f5b7c;
 }
 .terminal-pane {
   display: flex;
@@ -865,28 +940,8 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 }
 .terminal-help-panel { margin: 0; }
 .terminal-help-panel p { margin: 0; }
-.terminal-actions { position: relative; flex-shrink: 0; }
-.terminal-actions-toggle { display: none; }
 @media (max-width: 959px) {
   #view-terminals .page-heading h2 { font-size: clamp(1.15rem, 4.5vw, 1.5rem); }
-  .terminal-actions-toggle { display: inline-flex; align-items: center; justify-content: center; }
-  .terminal-actions-menu { display: none; }
-  .terminal-actions.open .terminal-actions-menu {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    z-index: 6;
-    min-width: 150px;
-    padding: 6px;
-    background: #141e2d;
-    border: 1px solid #33425a;
-    border-radius: 6px;
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
-  }
-  .terminal-actions.open .terminal-actions-menu button { width: 100%; text-align: left; }
 }
 #terminal-controls { flex-shrink: 0; margin: 0; padding: 6px; }
 #terminal-controls .composer, #terminal-controls .control-row { gap: 4px; margin: 0; }
