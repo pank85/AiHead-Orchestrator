@@ -282,16 +282,33 @@ class CoreBridge:
         return await self._rpc("machine.list")
 
     async def run_terminal(
-        self, argv, *, cwd=None, name=None, labels=None, parent=None, no_parent=False, keep=False
+        self,
+        argv=None,
+        *,
+        line=None,
+        cwd=None,
+        name=None,
+        labels=None,
+        parent=None,
+        no_parent=False,
+        keep=False,
     ):
-        params = {"argv": argv, "no_parent": no_parent, "keep": keep}
-        params.update(
-            {
-                k: v
-                for k, v in {"cwd": cwd, "name": name, "labels": labels, "parent": parent}.items()
-                if v is not None
-            }
-        )
+        params: dict[str, Any] = {"no_parent": no_parent, "keep": keep}
+        if argv is not None:
+            params["argv"] = argv
+        if line is not None:
+            params["line"] = line
+        effective_labels = dict(labels) if isinstance(labels, dict) else {}
+        if isinstance(name, str) and name.strip():
+            # Keep user-facing display names in aihead.name so herdr-core's strict
+            # unique lowercase terminal name rules never reject mixed-case or repeated names.
+            effective_labels.setdefault("aihead.name", name.strip())
+        if cwd is not None:
+            params["cwd"] = str(Path(cwd).expanduser())
+        if effective_labels:
+            params["labels"] = effective_labels
+        if parent is not None:
+            params["parent"] = parent
         return await self._rpc("terminal.run", params)
 
     def _publish(self, event):

@@ -607,3 +607,40 @@ def test_persona_dispatch(tmp_path):
         assert status == 200 and not persona["is_custom"]
 
     asyncio.run(run())
+
+
+async def test_terminals_accepts_plain_shell_and_line_and_workflow_errors_are_400(server):
+    from herdr_master.herdr.core_delegation import CoreDelegationError
+
+    for payload in ({"argv": []}, {"line": "python -m http.server"}):
+        response = await request(
+            server,
+            "/api/terminals",
+            method="POST",
+            body=json.dumps(payload).encode(),
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"201 Created" in response
+
+    bad = await request(
+        server,
+        "/api/terminals",
+        method="POST",
+        body=json.dumps({"line": "   "}).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in bad
+
+    async def fail_workflow(**_kwargs):
+        raise CoreDelegationError("missing model for harness")
+
+    server.services.launch_workflow = fail_workflow
+    failed = await request(
+        server,
+        "/api/workflows/launch",
+        method="POST",
+        body=json.dumps({"skill": "ergo", "intent": "test"}).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in failed
+    assert b"missing model for harness" in failed

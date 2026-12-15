@@ -15,6 +15,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from herdr_master.herdr.core_aihead import CoreAiHeadError
+from herdr_master.herdr.core_delegation import CoreDelegationError
+
 from .auth import AuthError, CockpitAuthStore, RateLimitError
 
 
@@ -566,7 +569,7 @@ class CockpitServer:
                     return await s.decide_plan(
                         parts[0], data.get("decision"), data.get("note", "")
                     ), 200
-        except (TypeError, KeyError, ValueError) as exc:
+        except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
             raise HTTPError(400, str(exc)) from exc
 
         if method == "GET":
@@ -644,9 +647,16 @@ class CockpitServer:
         try:
             if method == "POST":
                 if path == "/api/terminals":
-                    argv = required("argv", list)
-                    if not argv or not all(isinstance(arg, str) for arg in argv):
-                        raise HTTPError(400, "argv must be a non-empty list of strings")
+                    argv = data.get("argv")
+                    line = data.get("line")
+                    if argv is None and line is None:
+                        raise HTTPError(400, "argv or line is required")
+                    if argv is not None and (
+                        not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv)
+                    ):
+                        raise HTTPError(400, "argv must be a list of strings")
+                    if line is not None and (not isinstance(line, str) or not line.strip()):
+                        raise HTTPError(400, "line must be a non-empty string")
                     return await b.run_terminal(**data), 201
                 if path == "/api/aihead/ensure":
                     return await s.ensure_aihead(**data), 200
@@ -665,7 +675,7 @@ class CockpitServer:
                     return s.validate_route_plan(data), 200
             if method == "PATCH" and path == "/api/aihead/settings":
                 return await s.update_aihead_settings(**data), 200
-        except (TypeError, KeyError, ValueError) as exc:
+        except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
             raise HTTPError(400, str(exc)) from exc
         raise HTTPError(404, "Not found", "not_found")
 

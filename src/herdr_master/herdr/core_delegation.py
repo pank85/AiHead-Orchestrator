@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -755,7 +756,7 @@ async def launch_core_workflow(
     return await delegate_core_child(
         argv,
         cwd=project,
-        name=f"aihead-{skill_key}-{digest[:12]}",
+        name=f"aihead-{skill_key}-{digest[:6]}-{uuid.uuid4().hex[:4]}",
         labels=labels,
         parent=resolved_parent or None,
         allow_standalone=allow_standalone,

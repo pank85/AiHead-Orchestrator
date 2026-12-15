@@ -162,11 +162,117 @@ async function loadFolders() {
     button.onclick=()=>{form.elements.cwd.value=folder;suggestSessionName();}; chips.append(button);
   }
 }
-async function loadLauncherData() { const [skills,head]=await Promise.all([api('/api/skills'),api('/api/aihead')]); state.skills=skills.skills||[]; state.models=head.available_models?.core||{}; state.aihead=head; }
-function updateLauncherModels() { const form=$('#spawn-form'), models=state.models[form.elements.harness.value]||[]; const list=$('#spawn-model-options'); list.replaceChildren(); for(const item of Array.isArray(models)?models:Object.keys(models)) { const model=typeof item==='string'?item:item.model||item.id; if(model) list.append(new Option(model,model)); } }
-function updateLauncher() { const form=$('#spawn-form'), skill=form.elements.skill.value, binding=state.skills.find(s=>s.name===skill)?.default_binding||{}; $('#spawn-shell').hidden=!!skill; $('#spawn-skill').hidden=!skill; $('#spawn-automode').hidden=skill!=='aihead'; $('#spawn-standalone').hidden=!skill||skill==='aihead'; form.elements.argv.required=!skill; form.elements.intent.required=!!skill&&skill!=='aihead'; form.elements.harness.value=binding.harness||''; form.elements.model.value=binding.model||''; form.elements.effort.value=binding.effort||''; $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`; updateLauncherModels(); suggestSessionName(); }
-$('#spawn-form').elements.skill.onchange=updateLauncher; $('#spawn-form').elements.harness.onchange=updateLauncherModels; $('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName); $('#spawn-form').elements.cwd.addEventListener('change', suggestSessionName); $('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.currentTarget.value.trim().length>0;});
-$('#spawn-form').onsubmit=action(async e=>{e.preventDefault();const form=e.currentTarget, skill=form.elements.skill.value; let result; if(!skill) { const data={argv:form.elements.argv.value.split('\n').map(s=>s.trim()).filter(Boolean),keep:form.elements.keep.checked}; for(const key of ['cwd','name']) if(form.elements[key].value) data[key]=form.elements[key].value; result=await api('/api/terminals','POST',data); } else { const data={}; for(const key of ['cwd','name','harness','model','effort']) if(form.elements[key].value) data[key]=form.elements[key].value; if(skill==='aihead') {data.kind=data.harness;delete data.harness;if(form.elements.intent.value) data.task=form.elements.intent.value;data.automode=form.elements.automode.checked;result=await api('/api/aihead/ensure','POST',data);} else {data.skill=skill;data.intent=form.elements.intent.value;data.allow_standalone=form.elements.allow_standalone.checked;result=await api('/api/workflows/launch','POST',data);} } $('#spawn-dialog').close();await refreshFleet();if(result.address||result.terminal?.address) openTerminal(result.address||result.terminal.address);else notice(result.reason||result.state||'Launch did not return a terminal address'); });
+async function loadLauncherData() {
+  const [skills,head]=await Promise.all([api('/api/skills'),api('/api/aihead')]);
+  state.skills=skills.skills||[];
+  state.models=head.harness_models||head.available_models?.core||head.available_models?.herdr||{};
+  state.aihead=head;
+}
+function setSpawnError(message='') {
+  const el=$('#spawn-error');
+  el.textContent=message;
+  el.hidden=!message;
+}
+function effectiveLauncherHarness(form, skill) {
+  return form.elements.harness.value || state.skills.find(s=>s.name===skill)?.default_binding?.harness || state.aihead?.binding?.kind || '';
+}
+function syncCustomModelInput() {
+  const form=$('#spawn-form');
+  const isCustom=form.elements.model_select.value==='__custom__';
+  $('#spawn-model-custom-wrap').hidden=!isCustom;
+  if (isCustom) form.elements.model_custom.focus();
+}
+function updateLauncherModels({preferredModel=''}={}) {
+  const form=$('#spawn-form'), skill=form.elements.skill.value;
+  const harness=effectiveLauncherHarness(form, skill);
+  const raw=state.models[harness]||[];
+  const models=(Array.isArray(raw)?raw:Object.keys(raw)).map(item=>typeof item==='string'?item:(item.model||item.id)).filter(Boolean);
+  const select=form.elements.model_select;
+  select.replaceChildren(new Option(models.length ? 'Default / Auto' : 'Default / Auto (no configured models)', ''));
+  const seen=new Set();
+  for(const model of models) {
+    if(seen.has(model)) continue;
+    seen.add(model);
+    select.add(new Option(model, model));
+  }
+  if(preferredModel && !seen.has(preferredModel)) {
+    select.add(new Option(`${preferredModel} (default)`, preferredModel));
+    seen.add(preferredModel);
+  }
+  select.add(new Option('Custom model...', '__custom__'));
+  if(preferredModel && seen.has(preferredModel)) select.value=preferredModel;
+  else if(skill && skill!=='aihead' && models.length) select.value=models[0];
+  else select.value='';
+  form.elements.model_custom.value='';
+  $('#spawn-model-custom-wrap').hidden=true;
+}
+function updateLauncher() {
+  const form=$('#spawn-form'), skill=form.elements.skill.value, binding=state.skills.find(s=>s.name===skill)?.default_binding||{};
+  setSpawnError('');
+  $('#spawn-shell').hidden=!!skill;
+  $('#spawn-skill').hidden=!skill;
+  $('#spawn-automode').hidden=skill!=='aihead';
+  $('#spawn-standalone').hidden=!skill||skill==='aihead';
+  form.elements.argv.required=false;
+  form.elements.intent.required=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
+  form.elements.harness.value=binding.harness||'';
+  form.elements.effort.value=binding.effort||'';
+  $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`;
+  updateLauncherModels({preferredModel:binding.model||''});
+  suggestSessionName();
+}
+$('#spawn-form').elements.skill.onchange=updateLauncher;
+$('#spawn-form').elements.harness.onchange=()=>{setSpawnError('');updateLauncherModels({preferredModel:''});};
+$('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();};
+$('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName);
+$('#spawn-form').elements.cwd.addEventListener('change', suggestSessionName);
+$('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.currentTarget.value.trim().length>0;});
+$('#spawn-form').onsubmit=async e=>{
+  e.preventDefault();
+  const form=e.currentTarget, skill=form.elements.skill.value, submit=$('#spawn-submit');
+  setSpawnError('');
+  submit.disabled=true;
+  const prevLabel=submit.textContent;
+  submit.textContent='Launching...';
+  try {
+    let result;
+    if(!skill) {
+      const raw=form.elements.argv.value.trim();
+      const lines=raw?raw.split('\n').map(s=>s.trim()).filter(Boolean):[];
+      const data={keep:form.elements.keep.checked};
+      if(lines.length===1 && /\s/.test(lines[0])) data.line=lines[0];
+      else data.argv=lines;
+      for(const key of ['cwd','name']) if(form.elements[key].value) data[key]=form.elements[key].value;
+      result=await api('/api/terminals','POST',data);
+    } else {
+      const data={};
+      for(const key of ['cwd','name','harness','effort']) if(form.elements[key].value) data[key]=form.elements[key].value;
+      const selectedModel=form.elements.model_select.value==='__custom__'?form.elements.model_custom.value.trim():form.elements.model_select.value;
+      if(selectedModel) data.model=selectedModel;
+      if(skill==='aihead') {
+        data.kind=data.harness;delete data.harness;
+        if(form.elements.intent.value) data.task=form.elements.intent.value;
+        data.automode=form.elements.automode.checked;
+        result=await api('/api/aihead/ensure','POST',data);
+      } else {
+        data.skill=skill;
+        data.intent=form.elements.intent.value;
+        data.allow_standalone=form.elements.allow_standalone.checked;
+        result=await api('/api/workflows/launch','POST',data);
+      }
+    }
+    $('#spawn-dialog').close();
+    await refreshFleet();
+    if(result.address||result.terminal?.address) openTerminal(result.address||result.terminal.address);
+    else notice(result.reason||result.state||'Launch did not return a terminal address');
+  } catch(error) {
+    setSpawnError(error.message);
+    notice(error.message);
+  } finally {
+    submit.disabled=false;
+    submit.textContent=prevLabel;
+  }
+};
 async function templates() { try {const data=await api('/api/templates');const entries=data.templates||[];for(const t of Array.isArray(entries)?entries:Object.values(entries)) {const name=typeof t==='string'?t:t.name;if(!name)continue;const option=new Option(name,name);option.dataset.argv=JSON.stringify(t.argv||[]);$('#spawn-form').elements.template.add(option);}} catch {} }
 $('#spawn-form').elements.template.onchange=e=>{try {const argv=JSON.parse(e.target.selectedOptions[0].dataset.argv||'[]');if(argv.length) e.target.form.elements.argv.value=argv.join('\n');} catch {}};
 
@@ -189,7 +295,7 @@ $('#auth-logout').onclick=action(async()=>{await api('/api/auth/logout','POST',{
 
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
-function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.available_models?.core||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
+function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
 async function populateHarnesses() { const catalog=await api('/api/catalog'); const names=Object.keys(catalog.core_capabilities?.harnesses||{}); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
 async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;$('#open-aihead').textContent=data.running?'Open AiHead':'+ AiHead';const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
