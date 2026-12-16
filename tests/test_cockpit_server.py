@@ -346,6 +346,8 @@ async def test_terminal_launcher_markup_is_served(server):
     assert b'<option value="shell">Shell</option>' in kinds
     assert b'<option value="agent">Agent</option>' in kinds
     assert b'<fieldset id="spawn-agent" hidden disabled>' in dialog
+    assert b'id="spawn-merge-requests" class="check" hidden' in dialog
+    assert b'name="use_merge_requests" type="checkbox" checked> Use Merge Requests' in dialog
     assert b'<option value="">No skill</option>' in dialog
     assert b'name="cwd" list="folder-options"' in dialog
     assert b'aria-label="Favorite and recent folders"' in dialog
@@ -390,6 +392,7 @@ CASES = [
     ("GET", "/api/templates", None, 200, "list_templates"),
     ("GET", "/api/aihead", None, 200, "get_aihead_status"),
     ("POST", "/api/aihead/ensure", {"kind": "pi"}, 200, "ensure_aihead"),
+    ("POST", "/api/aihead/ensure", {"use_merge_requests": False}, 200, "ensure_aihead"),
     ("POST", "/api/agents/launch", {"harness": "pi"}, 201, "launch_agent"),
     ("POST", "/api/aihead/send", {"text": "work"}, 200, "send_aihead_objective"),
     ("PATCH", "/api/aihead/settings", {"automode": True}, 200, "update_aihead_settings"),

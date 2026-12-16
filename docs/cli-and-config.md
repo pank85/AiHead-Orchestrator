@@ -63,6 +63,7 @@ See the [Docker quick start](../README.md#install-with-docker).
 aihead                                    # Attach to or launch interactive AiHead
 aihead --task "<objective>"               # Launch AiHead with an initial objective
 aihead --automode / --no-automode         # Launch-time override of ai_head.automode
+aihead --merge-requests / --no-merge-requests  # Launch-time override of ai_head.use_merge_requests
 aihead --setup                            # Unified interactive TUI settings & model evaluator
 aihead --menu                             # Curses command-pane menu inside Herdr
 aihead triage --task "<req>" [--profile balanced|quality|fast|frugal] [--dry-run] [--json]
@@ -114,6 +115,7 @@ disallow_hard_reset = true
 [ai_head]
 enabled = true
 automode = true                         # Enable autonomous triage & rated squad composition
+use_merge_requests = true               # Default: MR/PR only; false permits an authorized, reviewed merge
 routing_profile = "balanced"            # balanced | quality | fast | frugal
 autonomy = "routine"                    # routine (autonomous) | ask (confirm before dispatch)
 brief_before_action = true

@@ -137,6 +137,7 @@ def test_ensure_core_aihead_launches_all_8_harnesses_safely(
             model=model,
             effort=effort,
             dangerously_skip_permissions=True,  # Must still omit bypass flags!
+            use_merge_requests=False,
             query_dir=qdir,
         )
     )
@@ -161,6 +162,9 @@ def test_ensure_core_aihead_launches_all_8_harnesses_safely(
         assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
         assert "You are AiHead" in qpath.read_text(encoding="utf-8")
+        assert "use_merge_requests = false" in qpath.read_text(encoding="utf-8")
+    else:
+        assert "use_merge_requests = false" in "\n".join(argv)
 
 
 def test_ensure_core_aihead_reuses_and_never_retries_ambiguous_spawn(
@@ -1020,6 +1024,20 @@ def test_launch_core_workflow_orchestration_fails_closed_for_non_native_harnesse
                 allow_standalone=True,
             )
         )
+
+
+@pytest.mark.parametrize("builder", [
+    build_ai_head_system_prompt, build_interactive_ai_head_prompt, build_core_aihead_prompt,
+])
+def test_aihead_prompt_resolves_merge_request_policy(builder):
+    saved = HerdrMasterConfig(ai_head={"use_merge_requests": False}).ai_head
+    assert "use_merge_requests = true" in builder()
+    assert "never merge it yourself" in builder()
+    for prompt in (builder(saved), builder(use_merge_requests=False)):
+        assert "use_merge_requests = false" in prompt
+        assert "may land the reviewed commit directly when authorized" in prompt
+        assert "never merge it yourself" not in prompt
+    assert "use_merge_requests = true" in builder(saved, use_merge_requests=True)
 
 
 def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:

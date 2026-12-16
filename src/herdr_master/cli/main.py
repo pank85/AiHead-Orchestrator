@@ -1047,6 +1047,11 @@ def run_aihead(
         "--automode/--no-automode",
         help="Override saved ai_head.automode for this launch. Omitted uses saved config.",
     ),
+    use_merge_requests: Optional[bool] = typer.Option(
+        None,
+        "--merge-requests/--no-merge-requests",
+        help="Override saved ai_head.use_merge_requests for this launch. Omitted uses saved config.",
+    ),
     secondary: bool = typer.Option(
         False,
         "--secondary",
@@ -1151,6 +1156,7 @@ def run_aihead(
             cwd=str(cwd.resolve()) if cwd else None,
             config_path=config,
             automode=automode,
+            use_merge_requests=use_merge_requests,
             frozen_run=carried,
         )
 
@@ -1900,6 +1906,7 @@ async def _dispatch_standalone_aihead(
     effective_cwd: Path,
     config_path: Optional[Path],
     automode: Optional[bool] = None,
+    use_merge_requests: Optional[bool] = None,
     default_launch: bool = False,
     frozen_run: Any = None,
 ) -> Any:
@@ -1968,6 +1975,7 @@ async def _dispatch_standalone_aihead(
             cwd=str(effective_cwd),
             config_path=config_path,
             automode=automode,
+            use_merge_requests=use_merge_requests,
             frozen_run=frozen_run,
         )
 
@@ -2194,6 +2202,11 @@ def launch_standalone_aihead(
         None,
         "--automode/--no-automode",
         help="Override saved ai_head.automode for this launch. Omitted uses saved config.",
+    ),
+    use_merge_requests: Optional[bool] = typer.Option(
+        None,
+        "--merge-requests/--no-merge-requests",
+        help="Override saved ai_head.use_merge_requests for this launch. Omitted uses saved config.",
     ),
     secondary: bool = typer.Option(
         False,
@@ -2438,6 +2451,7 @@ def launch_standalone_aihead(
                     dangerously_skip_permissions=eff_skip,
                     task=task,
                     automode=automode,
+                    use_merge_requests=use_merge_requests,
                 )
             )
         except Exception as err:
@@ -2479,6 +2493,7 @@ def launch_standalone_aihead(
                 effective_cwd=effective_cwd,
                 config_path=config_path,
                 automode=automode,
+                use_merge_requests=use_merge_requests,
                 default_launch=default_launch,
                 frozen_run=_carried_frozen_run(frozen_run_reference),
             )

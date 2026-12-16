@@ -972,6 +972,7 @@ class AiHeadConfig(BaseModel):
     close_foreign_tabs: bool = False
     dangerously_skip_permissions: bool = True
     automode: bool = False
+    use_merge_requests: bool = True
     routing_profile: str = "balanced"
 
     @field_validator("routing_profile", mode="before")
@@ -1050,7 +1051,7 @@ class AiHeadConfig(BaseModel):
                 "label": "ai-head",
                 "description": base.description,
             }
-        for key in ("split", "automode"):
+        for key in ("split", "automode", "use_merge_requests"):
             if key not in d:
                 continue
             val = d[key]
@@ -1093,6 +1094,11 @@ class AiHeadConfig(BaseModel):
     @classmethod
     def _validate_automode(cls, v: Any) -> bool:
         return _coerce_config_bool(v, "automode")
+
+    @field_validator("use_merge_requests", mode="before")
+    @classmethod
+    def _validate_use_merge_requests(cls, v: Any) -> bool:
+        return _coerce_config_bool(v, "use_merge_requests")
 
     @field_validator("mode")
     @classmethod
