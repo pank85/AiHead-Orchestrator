@@ -165,7 +165,7 @@ function suggestSessionName() {
   const prefix=skill || 'shell';
   form.elements.name.value=folder ? `${prefix}-${folder}` : prefix;
 }
-async function openLauncher(skill='') { spawnNameManual=false; await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]); const form=$('#spawn-form'); form.elements.name.value=''; form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
+async function openLauncher(skill='') { spawnNameManual=false; await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders(skill)]); const form=$('#spawn-form'); form.elements.name.value=''; form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
 $('#spawn-open').onclick=action(()=>openLauncher());
 $('#skill-launch').onclick=action(()=>openLauncher(state.skill));
 
@@ -429,13 +429,22 @@ $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.select
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
 $('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{await terminalAction('kill');$('#kill-dialog').close();});
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
-async function loadFolders() {
+async function loadFolders(skill) {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
-  form.elements.cwd.value=data.default_folder||''; chips.replaceChildren(); options.replaceChildren();
+  const cwd=form.elements.cwd, defaultFolder=data.default_folder||'';
+  const prefill=skill=>skill ? defaultFolder : data.shell_default_folder ?? defaultFolder;
+  let cwdEdited=false;
+  cwd.value=prefill(skill);
+  cwd.oninput=()=>{cwdEdited=true;};
+  form.elements.skill.onchange=()=>{
+    if(!cwdEdited) cwd.value=prefill(form.elements.skill.value);
+    updateLauncher();
+  };
+  chips.replaceChildren(); options.replaceChildren();
   for(const folder of new Set([...(data.favorites||[]),...(data.recent||[])])) {
     options.append(new Option(folder,folder));
     const button=text('button',folder,'folder-chip'); button.type='button'; button.title=folder;
-    button.onclick=()=>{form.elements.cwd.value=folder;suggestSessionName();}; chips.append(button);
+    button.onclick=()=>{cwdEdited=true;cwd.value=folder;suggestSessionName();}; chips.append(button);
   }
 }
 async function loadLauncherData() {
@@ -497,7 +506,6 @@ function updateLauncher() {
   updateLauncherModels({preferredModel:binding.model||''});
   suggestSessionName();
 }
-$('#spawn-form').elements.skill.onchange=updateLauncher;
 $('#spawn-form').elements.harness.onchange=()=>{setSpawnError('');updateLauncherModels({preferredModel:''});};
 $('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();};
 $('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName);

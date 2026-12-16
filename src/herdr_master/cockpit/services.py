@@ -172,16 +172,22 @@ class CockpitServices:
 
     async def list_folders(self) -> dict[str, Any]:
         cfg = load_effective_project_config(self.project_root)
-        default = cfg.projects.default_folder
+        configured_default = cfg.projects.default_folder
+        default = (
+            str(Path(configured_default).expanduser())
+            if configured_default
+            else str(self.project_root)
+        )
+        # The container's project root is not necessarily a path on the Core host.
+        shell_default = "" if not configured_default and Path("/.dockerenv").is_file() else default
         favorites = list(
             dict.fromkeys(str(Path(f.path).expanduser()) for f in cfg.projects.favorites)
         )
         listing = await self.bridge.list_terminals(all_terminals=False)
         recent = list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
         return {
-            "default_folder": (
-                str(Path(default).expanduser()) if default else str(self.project_root)
-            ),
+            "default_folder": default,
+            "shell_default_folder": shell_default,
             "favorites": favorites,
             "recent": recent,
         }
