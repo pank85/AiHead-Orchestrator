@@ -276,6 +276,20 @@ async def test_vendored_terminal_assets(server):
     )
 
 
+async def test_terminal_font_controls_are_served(server):
+    headers = {"X-Cockpit-Token": "secret"}
+    page = await request(server, "/", headers=headers)
+    assert b"200 OK" in page
+    for action in ("Decrease", "Increase"):
+        control = (
+            f'<button id="terminal-font-{action.lower()}" type="button" '
+            f'aria-label="{action} terminal font size"'
+        )
+        assert control.encode() in page
+    for name in ("app.js", "terminal.js", "styles.css"):
+        assert b"200 OK" in await request(server, f"/static/{name}", headers=headers)
+
+
 async def test_static_containment(server, tmp_path, monkeypatch):
     static = tmp_path / "static"
     static.mkdir()

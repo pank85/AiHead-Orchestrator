@@ -919,7 +919,11 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #view-terminals > :not(#terminal-panes) { flex-shrink: 0; }
 #terminal-panes { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; height: auto; overflow: hidden; margin: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { flex: 1; min-height: 0; overflow-y: auto; }
-#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; gap: 0.5rem; }
+#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.terminal-header-actions { align-items: center; max-width: 100%; }
+.terminal-font-controls { display: flex; flex: none; gap: 0.35rem; }
+.terminal-font-controls button { min-width: 32px; min-height: 32px; padding: 0.15rem 0.35rem; }
+.terminal-font-controls button[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
 #view-terminals .page-heading h2 { margin: 0; }
 .terminal-title-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .help-icon-button {
