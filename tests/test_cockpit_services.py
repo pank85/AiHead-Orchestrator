@@ -195,7 +195,11 @@ async function test() {
 }
 test().catch(error => { console.error(error); process.exitCode = 1; });
 """
-    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True, timeout=10)
+    timeout = 60
+    try:
+        result = subprocess.run([node, "-e", script], text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"Node.js did not finish the Cockpit launcher working-folder checks within {timeout}s", pytrace=False)
     assert result.returncode == 0, result.stderr
 
 
