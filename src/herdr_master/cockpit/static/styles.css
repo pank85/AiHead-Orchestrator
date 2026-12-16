@@ -725,6 +725,20 @@ dialog::backdrop {
 dialog h2 {
   margin-top: 0;
 }
+#spawn-agent {
+  min-width: 0;
+  margin: 0.75rem 0 0;
+  border: 1px solid #40516a;
+  border-radius: 6px;
+  padding: 0.6rem 0.75rem 0.75rem;
+}
+#spawn-agent legend { padding: 0 0.35rem; }
+.spawn-agent-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: 0 0.6rem;
+}
+#spawn-effort-hint { color: var(--text-muted); font-size: 0.77rem; }
 dialog .button-row {
   justify-content: flex-end;
   margin-top: 1rem;

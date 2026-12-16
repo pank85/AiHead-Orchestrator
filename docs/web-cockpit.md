@@ -128,10 +128,12 @@ For **Docker Nginx Proxy Manager (NPM)**, bind the cockpit to the Docker proxy b
 
 ## Daily use
 
-- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+ New** for the working-folder field and auto-filled per-skill defaults. Switch between Focus and Split views and use Quick Controls for common actions. Paste images with `Ctrl+V`; drag and drop files or images, or use **Attach**, to upload via `hc put` (the herdr-core limit is approximately 8 MB). Use `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy and paste terminal text.
+- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+** (**New terminal**) to open a shell or agent. Switch between Focus and Split views and use Quick Controls for common actions. Paste images with `Ctrl+V`; drag and drop files or images, or use **Attach**, to upload via `hc put` (the herdr-core limit is approximately 8 MB). Use `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy and paste terminal text.
 - **Inbox:** Review questions, blockers, and updates from AiHeads and Herdr-Masters. Reply inline, delete individual entries, or clear non-pending entries.
 - **Plans:** Switch among Plan, AiHead Summary & Decisions, Spec, and Original Prompt. Filter by Pending, Approved by AI, or Approved; approve, request revision, delete, or clear non-pending plans.
 - **Skills:** Open the embedded workflows and launch work using their defaults.
+
+**New terminal** starts with no type selected. Choose **Shell** to open a plain shell; its only setting is **Working folder**. Choose **Agent** to optionally select a skill, harness, model, and effort. With **No skill**, the cockpit starts the harness interactively in the chosen folder. The default harness is the configured AiHead harness, but the launch does not start AiHead; the default model comes from the harness itself. Effort is available for skill-free launches when the harness supports a direct effort flag. Selecting a skill fills in its defaults and reveals its task and launch options. The **Skills** page can still open the same dialog with a skill preselected. Use **Run a command** (`>_` beside **+**) for raw commands, templates, or **Keep after exit**.
 
 In the terminal or skill launcher, choose **Browse** next to **Working folder**. Open a subfolder, go **Up to parent**, or switch to **Browse roots**. **Use this folder** fills the working-folder field without launching anything. You can still type a path or use the favorite and recent suggestions.
 

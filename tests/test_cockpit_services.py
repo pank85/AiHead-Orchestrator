@@ -155,45 +155,82 @@ def test_launcher_working_folder_prefill():
     load_folders = app.read_text().split("async function loadFolders(", 1)[1].split("\n}\n", 1)[0]
     script = "async function loadFolders(" + load_folders + "\n}\n" + """
 const assert = require('node:assert/strict');
-const cwd = {value: ''}, skill = {value: ''}, buttons = [];
+const cwd = {value: ''}, skill = {value: ''}, terminal_type = {value: ''};
+const buttons = [], options = [];
 const dom = {
-  '#spawn-form': {elements: {cwd, skill}},
+  '#spawn-form': {elements: {cwd, skill, terminal_type}},
   '#folder-chips': {replaceChildren: () => {buttons.length = 0;}, append: b => buttons.push(b)},
-  '#folder-options': {replaceChildren() {}, append() {}},
+  '#folder-options': {replaceChildren: () => {options.length = 0;}, append: o => options.push(o)},
 };
 const $ = selector => dom[selector];
 const text = () => ({}), suggestSessionName = () => {}, updateLauncher = () => {};
-const Option = class {};
-let data = {default_folder: '', shell_default_folder: '', favorites: ['/host/fav']};
+const Option = class {constructor(label, value) {this.value = value;}};
+let data = {default_folder: '', shell_default_folder: ''};
 const api = async () => data;
+function choose(type) {terminal_type.value = type; terminal_type.onchange();}
 async function test() {
-  await loadFolders('');
+  await loadFolders();
   assert.equal(cwd.value, '');
+  choose('agent');
+  assert.equal(cwd.value, '');
+  data = {
+    default_folder: '/host/agent', shell_default_folder: '/host/shell',
+    favorites: ['/host/fav'], recent: ['/host/recent', '/host/fav'],
+  };
+  await loadFolders();
+  assert.equal(cwd.value, '/host/agent');
+  choose('shell');
+  assert.equal(cwd.value, '/host/shell');
+  assert.deepEqual(options.map(x => x.value), ['/host/fav', '/host/recent']);
+  buttons[1].onclick();
+  choose('agent');
   skill.value = 'aihead';
   skill.onchange();
-  assert.equal(cwd.value, '');
-  skill.value = '';
-  skill.onchange();
-  assert.equal(cwd.value, '');
-  buttons[0].onclick();
-  skill.value = 'aihead';
-  skill.onchange();
-  assert.equal(cwd.value, '/host/fav');
-  await loadFolders('aihead');
-  assert.equal(cwd.value, '');
+  assert.equal(cwd.value, '/host/recent');
+  await loadFolders();
   cwd.value = '/host/typed';
   cwd.oninput();
-  skill.value = '';
-  skill.onchange();
+  choose('shell');
   assert.equal(cwd.value, '/host/typed');
-  data = {default_folder: '/host/configured', shell_default_folder: '/host/configured'};
-  await loadFolders('');
-  assert.equal(cwd.value, '/host/configured');
 }
 test().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, "-"], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+async def test_launch_agent_uses_core_argv_without_a_skill(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        'herdr_master.cockpit.services.load_effective_project_config',
+        lambda _: SimpleNamespace(ai_head=SimpleNamespace(binding=SimpleNamespace(kind='pi'))),
+    )
+    bridge = SimpleNamespace(run_terminal=AsyncMock(return_value={'address': 't1'}))
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    host_executable = AsyncMock(return_value='/home/operator/.local/bin/pi')
+    monkeypatch.setattr(service, '_resolve_host_harness_executable', host_executable)
+
+    result = await service.launch_agent(cwd='/host/project', name='agent-project')
+    assert result == {'address': 't1'}
+    host_executable.assert_awaited_once_with('pi')
+    bridge.run_terminal.assert_awaited_once_with(
+        argv=['/home/operator/.local/bin/pi'], cwd='/host/project', name='agent-project'
+    )
+
+    await service.launch_agent(harness='pi', model='provider/model', effort='high')
+    bridge.run_terminal.assert_awaited_with(
+        argv=['/home/operator/.local/bin/pi', '--provider', 'provider', '--model', 'model',
+              '--thinking', 'high'],
+        cwd=None,
+        name=None,
+    )
+    with pytest.raises(ValueError, match='does not support effort without a skill'):
+        await service.launch_agent(harness='claude', effort='high')
+    with pytest.raises(ValueError, match='permission-bypass'):
+        await service.launch_agent(harness='pi', model='--yolo')
+    with pytest.raises(ValueError, match='model must be a string'):
+        await service.launch_agent(harness='pi', model=['not', 'a', 'string'])
+    assert bridge.run_terminal.await_count == 2
 
 
 @pytest.fixture
