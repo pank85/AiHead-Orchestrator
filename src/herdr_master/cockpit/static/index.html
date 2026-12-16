@@ -20,7 +20,7 @@
     <button id="tab-plans" role="tab" aria-controls="view-plans" data-view="plans">Plans <span id="plans-badge" class="count-badge" hidden></span></button>
     <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings and Persona" title="Skills, Settings &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
   </nav>
-  <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-open" class="icon-button" aria-label="Spawn terminal">+</button></div></div>
+  <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command">&gt;_</button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal">+</button></div></div>
   <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health">Connecting to Core...</div>
   <label class="search-label" for="fleet-search">FILTER <kbd>/</kbd></label><input id="fleet-search" type="search" placeholder="Name, status, path...">
   <label class="check"><input id="show-finished" type="checkbox"> Show finished <span id="hidden-count"></span></label>
@@ -76,7 +76,48 @@
   </div>
 </section>
 </main></div>
-<dialog id="spawn-dialog" aria-labelledby="spawn-title"><form id="spawn-form"><h2 id="spawn-title">New terminal or skill</h2><details class="help"><summary>? Launcher help</summary><p>Choose a shell or skill. Skill defaults and available models per harness are filled automatically and can be overridden. Leave Command empty to open a plain shell. A task is required for /ergo, /council, and /orchestration, but optional for /aihead and /herdr-master.</p></details><label>Launch type / skill<select name="skill"><option value="">Plain Shell / Command</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="herdr-master">/herdr-master — Parallel Multi-Job Coordinator</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label><div class="folder-field"><label>Working folder<input name="cwd" list="folder-options" autocomplete="off"></label><button type="button" id="folder-browse" aria-haspopup="dialog">Browse</button></div><label>Session name<input name="name" placeholder="e.g. aihead-myproject" autocomplete="off"></label><datalist id="folder-options"></datalist><div id="folder-chips" class="folder-chips" aria-label="Favorite and recent folders"></div><div id="spawn-shell"><label>Template<select name="template"><option value="">Custom command</option></select></label><label>Command (optional — leave empty for default shell)<textarea name="argv" placeholder="Leave empty for default shell, or enter a command (e.g. python -m http.server)"></textarea></label><label class="check"><input name="keep" type="checkbox"> Keep after exit</label></div><div id="spawn-skill" hidden><p id="spawn-defaults" class="chip"></p><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<select name="model_select" id="spawn-model-select"><option value="">Default / Auto</option></select></label><label id="spawn-model-custom-wrap" hidden>Custom model<input name="model_custom" placeholder="e.g. provider/model-id" autocomplete="off"></label><label>Effort<select name="effort"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Task / Objective / Intent<textarea name="intent"></textarea></label><label id="spawn-automode" class="check"><input name="automode" type="checkbox"> Automode</label><label id="spawn-standalone" class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label></div><p id="spawn-error" class="warning" role="alert" hidden></p><div class="button-row"><button type="button" data-close>Cancel</button><button id="spawn-submit" class="primary">Launch</button></div></form></dialog>
+<dialog id="spawn-dialog" aria-labelledby="spawn-title">
+  <form id="spawn-form" aria-labelledby="spawn-title">
+    <h2 id="spawn-title">New terminal</h2>
+    <label id="spawn-type-field">Terminal type (required)
+      <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent">
+        <option value="" disabled selected>Choose terminal type</option>
+        <option value="shell">Shell</option>
+        <option value="agent">Agent</option>
+      </select>
+    </label>
+    <div id="spawn-folder" hidden>
+      <div class="folder-field"><label>Working folder<input name="cwd" list="folder-options" autocomplete="off"></label><button type="button" id="folder-browse" aria-haspopup="dialog">Browse</button></div>
+      <datalist id="folder-options"></datalist>
+      <div id="folder-chips" class="folder-chips" role="group" aria-label="Favorite and recent folders"></div>
+    </div>
+    <label id="spawn-name" hidden>Session name<input name="name" placeholder="e.g. aihead-myproject" autocomplete="off"></label>
+    <div id="spawn-command" hidden>
+      <label>Template<select name="template"><option value="">Custom command</option></select></label>
+      <label>Command (optional)<textarea name="argv" placeholder="Leave empty for the default shell, or enter a command"></textarea></label>
+      <label class="check"><input name="keep" type="checkbox"> Keep after exit</label>
+    </div>
+    <fieldset id="spawn-agent" hidden disabled>
+      <legend>Agent options</legend>
+      <label>Skill (optional)<select name="skill" aria-label="Skill (optional)" aria-controls="spawn-skill"><option value="">No skill</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="herdr-master">/herdr-master — Parallel Multi-Job Coordinator</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label>
+      <p id="spawn-defaults" class="chip" hidden></p>
+      <div class="spawn-agent-options">
+        <label>Harness<select name="harness" class="harness-options" aria-label="Harness"><option value="">Default</option></select></label>
+        <label>Model<select name="model_select" id="spawn-model-select" aria-label="Model" aria-controls="spawn-model-custom-wrap"><option value="">Default / Auto</option></select></label>
+        <label>Effort<select name="effort" aria-label="Effort" aria-describedby="spawn-effort-hint"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label>
+      </div>
+      <p id="spawn-effort-hint" hidden>This harness does not support effort without a skill.</p>
+      <label id="spawn-model-custom-wrap" hidden>Custom model<input name="model_custom" placeholder="e.g. provider/model-id" autocomplete="off"></label>
+      <div id="spawn-skill" hidden>
+        <label><span id="spawn-intent-label">Task / Objective / Intent</span><textarea name="intent"></textarea></label>
+        <label id="spawn-automode" class="check"><input name="automode" type="checkbox"> Automode</label>
+        <label id="spawn-standalone" class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label>
+      </div>
+    </fieldset>
+    <p id="spawn-error" class="warning" role="alert" hidden></p>
+    <div class="button-row"><button type="button" data-close>Cancel</button><button type="submit" id="spawn-submit" class="primary" disabled>Launch</button></div>
+  </form>
+</dialog>
 <dialog id="folder-dialog" aria-labelledby="folder-title">
   <h2 id="folder-title">Browse folders</h2>
   <div class="folder-navigation">

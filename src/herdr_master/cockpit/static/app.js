@@ -160,14 +160,31 @@ let spawnNameManual = false;
 function suggestSessionName() {
   const form=$('#spawn-form');
   if (spawnNameManual) return;
-  const skill=form.elements.skill.value;
-  const folder=String(form.elements.cwd.value || '').replace(/\/+$/, '').split('/').pop();
-  const prefix=skill || 'shell';
-  form.elements.name.value=folder ? `${prefix}-${folder}` : prefix;
+  const {terminal_type, skill, cwd, name}=form.elements;
+  const prefix=terminal_type.value==='agent' ? skill.value || 'agent' : 'shell';
+  name.value=launcherSessionName(prefix, cwd.value);
 }
-async function openLauncher(skill='') { spawnNameManual=false; await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders(skill)]); const form=$('#spawn-form'); form.elements.name.value=''; form.elements.skill.value=skill; updateLauncher(); openDialog('#spawn-dialog'); }
+function launcherSessionName(prefix, cwd) {
+  const folder=String(cwd || '').replace(/\/+$/, '').split('/').pop();
+  return folder ? `${prefix}-${folder}` : prefix;
+}
+async function openLauncher({skill='', command=false}={}) {
+  const form=$('#spawn-form');
+  const type=form.elements.terminal_type;
+  form.reset();
+  spawnNameManual=false;
+  type.value=skill ? 'agent' : '';
+  type.disabled=command;
+  form.elements.skill.value=skill;
+  await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]);
+  $('#spawn-title').textContent=command ? 'Run a command' : 'New terminal';
+  updateLauncher();
+  openDialog('#spawn-dialog');
+  (command ? form.elements.cwd : type).focus();
+}
 $('#spawn-open').onclick=action(()=>openLauncher());
-$('#skill-launch').onclick=action(()=>openLauncher(state.skill));
+$('#spawn-command-open').onclick=action(()=>openLauncher({command:true}));
+$('#skill-launch').onclick=action(()=>openLauncher({skill:state.skill}));
 
 function renderFleet() {
   const container=$('#fleet-list'); container.replaceChildren(); const query=$('#fleet-search').value.toLowerCase();
@@ -429,17 +446,18 @@ $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.select
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
 $('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{await terminalAction('kill');$('#kill-dialog').close();});
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
-async function loadFolders(skill) {
+async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
-  const cwd=form.elements.cwd, defaultFolder=data.default_folder||'';
-  const prefill=skill=>skill ? defaultFolder : data.shell_default_folder ?? defaultFolder;
+  const {cwd, terminal_type, skill}=form.elements;
+  const defaultFolder=data.default_folder||'';
   let cwdEdited=false;
-  cwd.value=prefill(skill);
-  cwd.oninput=()=>{cwdEdited=true;};
-  form.elements.skill.onchange=()=>{
-    if(!cwdEdited) cwd.value=prefill(form.elements.skill.value);
-    updateLauncher();
+  const prefill=()=>{
+    if(!cwdEdited) cwd.value=terminal_type.value==='agent' ? defaultFolder : data.shell_default_folder ?? defaultFolder;
   };
+  prefill();
+  cwd.oninput=()=>{cwdEdited=true;};
+  terminal_type.onchange=()=>{prefill();updateLauncher();};
+  skill.onchange=updateLauncher;
   chips.replaceChildren(); options.replaceChildren();
   for(const folder of new Set([...(data.favorites||[]),...(data.recent||[])])) {
     options.append(new Option(folder,folder));
@@ -493,8 +511,9 @@ $('#folder-browse').onclick=()=>{
 folderRoots.onclick=()=>browseFolders(null);
 folderUse.onclick=()=>{
   if(!selectedFolder) return;
-  $('#spawn-form').elements.cwd.value=selectedFolder;
-  suggestSessionName();
+  const cwd=$('#spawn-form').elements.cwd;
+  cwd.value=selectedFolder;
+  cwd.dispatchEvent(new Event('input'));
   folderDialog.close();
 };
 async function loadLauncherData() {
@@ -515,7 +534,7 @@ function syncCustomModelInput() {
   const form=$('#spawn-form');
   const isCustom=form.elements.model_select.value==='__custom__';
   $('#spawn-model-custom-wrap').hidden=!isCustom;
-  if (isCustom) form.elements.model_custom.focus();
+  form.elements.model_custom.disabled=!isCustom;
 }
 function updateLauncherModels({preferredModel=''}={}) {
   const form=$('#spawn-form'), skill=form.elements.skill.value;
@@ -539,51 +558,80 @@ function updateLauncherModels({preferredModel=''}={}) {
   else if(skill && skill!=='aihead' && models.length) select.value=models[0];
   else select.value='';
   form.elements.model_custom.value='';
-  $('#spawn-model-custom-wrap').hidden=true;
+  syncCustomModelInput();
+}
+function updateLauncherEffort(form, skill) {
+  const supported=!!skill || !!state.harnesses?.[effectiveLauncherHarness(form, skill)]?.effort_flag;
+  form.elements.effort.disabled=!supported;
+  $('#spawn-effort-hint').hidden=supported;
+  if(!supported) form.elements.effort.value='';
 }
 function updateLauncher() {
-  const form=$('#spawn-form'), skill=form.elements.skill.value, binding=state.skills.find(s=>s.name===skill)?.default_binding||{};
+  const form=$('#spawn-form'), type=form.elements.terminal_type;
+  const command=type.disabled, agent=type.value==='agent' && !command;
+  const skill=agent ? form.elements.skill.value : '';
+  const binding=state.skills.find(s=>s.name===skill)?.default_binding||{};
   setSpawnError('');
-  $('#spawn-shell').hidden=!!skill;
+  $('#spawn-type-field').hidden=command;
+  $('#spawn-folder').hidden=!command&&!type.value;
+  $('#spawn-name').hidden=!agent&&!command;
+  $('#spawn-command').hidden=!command;
+  $('#spawn-agent').hidden=$('#spawn-agent').disabled=!agent;
+  $('#spawn-submit').disabled=!command&&!type.value;
   $('#spawn-skill').hidden=!skill;
+  $('#spawn-defaults').hidden=!skill;
   $('#spawn-automode').hidden=skill!=='aihead';
   $('#spawn-standalone').hidden=!skill||skill==='aihead';
-  form.elements.argv.required=false;
-  form.elements.intent.required=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
+  const needsTask=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
+  form.elements.intent.required=needsTask;
+  $('#spawn-intent-label').textContent=`Task / Objective / Intent (${needsTask ? 'required' : 'optional'})`;
   form.elements.harness.value=binding.harness||'';
   form.elements.effort.value=binding.effort||'';
   $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`;
+  updateLauncherEffort(form, skill);
   updateLauncherModels({preferredModel:binding.model||''});
   suggestSessionName();
 }
-$('#spawn-form').elements.harness.onchange=()=>{setSpawnError('');updateLauncherModels({preferredModel:''});};
+$('#spawn-form').elements.harness.onchange=e=>{
+  const form=e.target.form;
+  setSpawnError('');
+  updateLauncherEffort(form, form.elements.skill.value);
+  updateLauncherModels();
+};
 $('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();};
 $('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName);
 $('#spawn-form').elements.cwd.addEventListener('change', suggestSessionName);
 $('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.currentTarget.value.trim().length>0;});
 $('#spawn-form').onsubmit=async e=>{
   e.preventDefault();
-  const form=e.currentTarget, skill=form.elements.skill.value, submit=$('#spawn-submit');
+  const form=e.currentTarget, type=form.elements.terminal_type, submit=$('#spawn-submit');
+  const command=type.disabled, agent=type.value==='agent'&&!command;
+  if((!command&&!type.value) || submit.disabled) return;
+  const skill=agent ? form.elements.skill.value : '';
   setSpawnError('');
   submit.disabled=true;
   const prevLabel=submit.textContent;
   submit.textContent='Launching...';
   try {
     let result;
-    if(!skill) {
-      const raw=form.elements.argv.value.trim();
+    if(!agent) {
+      const raw=command ? form.elements.argv.value.trim() : '';
       const lines=raw?raw.split('\n').map(s=>s.trim()).filter(Boolean):[];
-      const data={keep:form.elements.keep.checked};
+      const data={keep:command && form.elements.keep.checked};
       if(lines.length===1 && /\s/.test(lines[0])) data.line=lines[0];
       else data.argv=lines;
-      for(const key of ['cwd','name']) if(form.elements[key].value) data[key]=form.elements[key].value;
+      if(form.elements.cwd.value) data.cwd=form.elements.cwd.value;
+      const name=command ? form.elements.name.value : launcherSessionName('shell', data.cwd);
+      if(name) data.name=name;
       result=await api('/api/terminals','POST',data);
     } else {
       const data={};
-      for(const key of ['cwd','name','harness','effort']) if(form.elements[key].value) data[key]=form.elements[key].value;
+      for(const key of ['cwd','name','harness','effort']) if(!form.elements[key].disabled && form.elements[key].value) data[key]=form.elements[key].value;
       const selectedModel=form.elements.model_select.value==='__custom__'?form.elements.model_custom.value.trim():form.elements.model_select.value;
       if(selectedModel) data.model=selectedModel;
-      if(skill==='aihead') {
+      if(!skill) {
+        result=await api('/api/agents/launch','POST',data);
+      } else if(skill==='aihead') {
         data.kind=data.harness;delete data.harness;
         if(form.elements.intent.value) data.task=form.elements.intent.value;
         data.automode=form.elements.automode.checked;
@@ -630,7 +678,7 @@ $('#auth-logout').onclick=action(async()=>{await api('/api/auth/logout','POST',{
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
 function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
-async function populateHarnesses() { const catalog=await api('/api/catalog'); const names=Object.keys(catalog.core_capabilities?.harnesses||{}); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
+async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
 async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});

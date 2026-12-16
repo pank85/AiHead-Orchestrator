@@ -92,6 +92,7 @@ class Services:
         if name in {
             "get_aihead_status",
             "ensure_aihead",
+            "launch_agent",
             "send_aihead_objective",
             "update_aihead_settings",
             "launch_workflow",
@@ -333,6 +334,24 @@ async def test_terminal_font_controls_are_served(server):
         assert b"200 OK" in await request(server, f"/static/{name}", headers=headers)
 
 
+async def test_terminal_launcher_markup_is_served(server):
+    page = await request(server, "/", headers={"X-Cockpit-Token": "secret"})
+    assert b"200 OK" in page
+    dialog = page.split(b'<dialog id="spawn-dialog" aria-labelledby="spawn-title">')[1]
+    dialog = dialog.split(b"</dialog>")[0]
+    kinds = dialog.split(b'<select name="terminal_type" required autofocus')[1]
+    kinds = kinds.split(b"</select>")[0]
+    assert kinds.count(b"<option ") == 3
+    assert b'<option value="" disabled selected>' in kinds
+    assert b'<option value="shell">Shell</option>' in kinds
+    assert b'<option value="agent">Agent</option>' in kinds
+    assert b'<fieldset id="spawn-agent" hidden disabled>' in dialog
+    assert b'<option value="">No skill</option>' in dialog
+    assert b'name="cwd" list="folder-options"' in dialog
+    assert b'aria-label="Favorite and recent folders"' in dialog
+    assert b'aria-label="Run a command"' in page
+
+
 async def test_static_containment(server, tmp_path, monkeypatch):
     static = tmp_path / "static"
     static.mkdir()
@@ -371,6 +390,7 @@ CASES = [
     ("GET", "/api/templates", None, 200, "list_templates"),
     ("GET", "/api/aihead", None, 200, "get_aihead_status"),
     ("POST", "/api/aihead/ensure", {"kind": "pi"}, 200, "ensure_aihead"),
+    ("POST", "/api/agents/launch", {"harness": "pi"}, 201, "launch_agent"),
     ("POST", "/api/aihead/send", {"text": "work"}, 200, "send_aihead_objective"),
     ("PATCH", "/api/aihead/settings", {"automode": True}, 200, "update_aihead_settings"),
     ("GET", "/api/skills", None, 200, "list_skills"),
