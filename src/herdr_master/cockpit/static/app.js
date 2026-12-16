@@ -447,6 +447,56 @@ async function loadFolders(skill) {
     button.onclick=()=>{cwdEdited=true;cwd.value=folder;suggestSessionName();}; chips.append(button);
   }
 }
+const folderDialog=$('#folder-dialog'), folderEntries=$('#folder-entries');
+const folderRoots=$('#folder-roots'), folderParent=$('#folder-parent'), folderUse=$('#folder-use');
+let folderRequest=0, selectedFolder=null;
+async function browseFolders(path) {
+  const request=++folderRequest;
+  const status=$('#folder-status'), location=$('#folder-path');
+  if(folderEntries.contains(document.activeElement) || document.activeElement===folderParent) {
+    folderRoots.focus();
+  }
+  selectedFolder=null;
+  folderParent.disabled=folderUse.disabled=true;
+  folderEntries.replaceChildren();
+  location.textContent=path || 'Allowed browse roots';
+  status.textContent='Loading folders…';
+  try {
+    const query=new URLSearchParams(path ? {path} : {});
+    const data=await api('/api/folders/browse?' + query);
+    if(!folderDialog.open || request!==folderRequest) return;
+    selectedFolder=data.path;
+    location.textContent=data.path || 'Allowed browse roots';
+    folderUse.disabled=!data.path;
+    folderParent.disabled=!data.parent;
+    folderParent.onclick=()=>browseFolders(data.parent);
+    for(const entry of data.directories) {
+      const row=document.createElement('li'), button=text('button',entry.name);
+      button.type='button';
+      button.onclick=()=>browseFolders(entry.path);
+      row.append(button);
+      folderEntries.append(row);
+    }
+    status.textContent=data.truncated ? 'Only some folders are shown. You can also type a path in the launcher.' :
+      data.directories.length ? '' : data.path ? 'No visible subfolders.' : 'No browse roots available.';
+  } catch(error) {
+    if(folderDialog.open && request===folderRequest) {
+      status.textContent=error.message + ' Choose Browse roots to try another location.';
+    }
+  }
+}
+$('#folder-browse').onclick=()=>{
+  const cwd=$('#spawn-form').elements.cwd;
+  folderDialog.showModal();
+  browseFolders(cwd.value);
+};
+folderRoots.onclick=()=>browseFolders(null);
+folderUse.onclick=()=>{
+  if(!selectedFolder) return;
+  $('#spawn-form').elements.cwd.value=selectedFolder;
+  suggestSessionName();
+  folderDialog.close();
+};
 async function loadLauncherData() {
   const [skills,head]=await Promise.all([api('/api/skills'),api('/api/aihead')]);
   state.skills=skills.skills||[];

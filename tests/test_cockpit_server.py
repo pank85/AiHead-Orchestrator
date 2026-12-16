@@ -2,11 +2,14 @@ import asyncio
 import base64
 import json
 import struct
+from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 
 from herdr_master.cockpit import server as server_module
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer, validate_bind_config
+from herdr_master.cockpit.services import CockpitServices
 
 
 class PtyAttachUnavailableError(Exception):
@@ -130,6 +133,45 @@ async def request(server, path, *, method="GET", headers=None, body=b""):
     writer.close()
     await writer.wait_closed()
     return data
+
+
+@pytest.mark.asyncio
+async def test_folder_browse_auth_and_results(server, tmp_path, monkeypatch):
+    cfg = SimpleNamespace(projects=SimpleNamespace(default_folder=None, favorites=[]))
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    server.services = CockpitServices(project_root=tmp_path, bridge=server.bridge)
+    child = tmp_path / "sub + folder"
+    child.mkdir()
+    endpoint = "/api/folders/browse"
+    assert b"401 Unauthorized" in await request(server, endpoint)
+
+    async def get(query):
+        response = await request(server, endpoint + query, headers={"X-Cockpit-Token": "secret"})
+        head, body = response.split(b"\r\n\r\n", 1)
+        return head.split(b" ")[1], json.loads(body)
+
+    status, payload = await get("?path=")
+    assert status == b"200"
+    assert payload["directories"] == [{"name": str(tmp_path), "path": str(tmp_path)}]
+
+    status, payload = await get("?" + urlencode({"path": str(tmp_path)}))
+    assert status == b"200"
+    assert payload["directories"] == [{"name": child.name, "path": str(child)}]
+
+    status, payload = await get("?" + urlencode({"path": str(child)}))
+    assert status == b"200"
+    assert payload["parent"] == str(tmp_path)
+
+    status, payload = await get("?" + urlencode({"path": str(tmp_path.parent)}))
+    assert status == b"403"
+    assert payload["error"]["code"] == "folder_forbidden"
+
+    status, payload = await get("?" + urlencode({"path": str(tmp_path / "not-mounted")}))
+    assert status == b"404"
+    assert payload["error"]["code"] == "folder_unavailable"
+    assert "not available from the Cockpit" in payload["error"]["message"]
 
 
 @pytest.mark.asyncio
