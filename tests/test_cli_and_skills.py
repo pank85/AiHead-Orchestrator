@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from typer.testing import CliRunner
 
 from herdr_master.cli.main import aihead_app
@@ -13,6 +16,31 @@ from herdr_master.core.config import HerdrMasterConfig, load_project_config, sav
 from herdr_master.core.model_ratings import ModelRating
 from herdr_master.core.models import Squad
 from herdr_master.core.skill_resources import load_skill_body, render_skill_for_harness
+
+
+@pytest.mark.parametrize("flag,expected", [("--merge-requests", True), ("--no-merge-requests", False)])
+@pytest.mark.parametrize("route", ["head", "legacy", "core"])
+def test_cli_forwards_merge_request_override(monkeypatch, flag, expected, route):
+    from herdr_master.cli import main
+    from herdr_master.herdr import core_aihead
+
+    launch = AsyncMock(return_value={})
+    ensure = AsyncMock(return_value=SimpleNamespace(state="live", created=True, address="core:head"))
+    monkeypatch.setattr(main, "launch_ai_head", launch)
+    monkeypatch.setattr(core_aihead, "ensure_core_aihead", ensure)
+    monkeypatch.setattr(main, "HerdrClient", lambda **kwargs: object())
+    monkeypatch.setattr(main, "resolve_launch_context", lambda _: SimpleNamespace(
+        session_name="test", socket_path="/tmp/test.sock", is_inside_herdr=True,
+    ))
+    monkeypatch.setattr(main, "_probe_selected_session", AsyncMock(return_value=(True, "workspace")))
+    if route == "head":
+        args = ["--backend", "legacy", "head", flag]
+    else:
+        args = ["--backend", route, "--no-attach", flag]
+    result = CliRunner().invoke(aihead_app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    target = ensure if route == "core" else launch
+    assert target.await_args.kwargs["use_merge_requests"] is expected
 
 
 def test_cli_help_and_core_backend_guard(monkeypatch) -> None:

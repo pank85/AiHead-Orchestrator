@@ -26,5 +26,6 @@ routing; launch flags override them without writing the file.
 | close_foreign_tabs | false | never closes other owners' tabs when false |
 | dangerously_skip_permissions | true | permission behavior for the AiHead pane |
 | automode | false | enable automatic routing |
+| use_merge_requests | true | require MR/PR delivery; false permits a reviewed, authorized direct merge |
 | routing_profile | "balanced" | `balanced`, `quality`, `fast`, or `frugal` |
 | soul | - | persona text (long default; documented, not pinned) |

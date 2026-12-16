@@ -483,6 +483,7 @@ class CockpitServices:
             "running": workspace["aihead_terminal"] is not None,
             "terminal": workspace["aihead_terminal"],
             "automode": cfg.ai_head.automode,
+            "use_merge_requests": cfg.ai_head.use_merge_requests,
             "autonomy": cfg.ai_head.autonomy,
             "routing_profile": cfg.ai_head.routing_profile,
             "binding": cfg.ai_head.binding.model_dump(mode="json"),
@@ -680,6 +681,7 @@ class CockpitServices:
 
     async def ensure_aihead(
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
+        use_merge_requests=None,
         cwd: str | None = None, name: str | None = None,
     ):
         if name is not None and not isinstance(name, str):
@@ -700,6 +702,7 @@ class CockpitServices:
             effort=effort,
             task=task,
             automode=automode,
+            use_merge_requests=use_merge_requests,
             executable=self.executable,
             harness_executable=host_exe,
         )

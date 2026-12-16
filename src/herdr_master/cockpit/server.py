@@ -668,6 +668,8 @@ class CockpitServer:
                 if path == "/api/agents/launch":
                     return await s.launch_agent(**data), 201
                 if path == "/api/aihead/ensure":
+                    if "use_merge_requests" in data:
+                        required("use_merge_requests", bool)
                     return await s.ensure_aihead(**data), 200
                 if path == "/api/aihead/send":
                     required("text", str)

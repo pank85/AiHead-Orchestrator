@@ -25,6 +25,18 @@ from herdr_master.core.models import EffortLevel, HarnessKind
 from herdr_master.core.slug import InvalidBindingSlugError, format_binding, parse_binding
 
 
+@pytest.mark.parametrize(('value', 'expected'), [('" off "', False), ('"YES"', True), ('0', False), ('2', True)])
+def test_use_merge_requests_config_round_trip(tmp_path, value, expected):
+    assert HerdrMasterConfig().ai_head.use_merge_requests is True
+    source = tmp_path / 'source.toml'
+    source.write_text(f'[ai_head]\nuse_merge_requests = {value}\n', encoding='utf-8')
+    config = load_project_config(source)
+    assert config.ai_head.use_merge_requests is expected
+    saved = tmp_path / 'saved.toml'
+    save_project_config(config, saved)
+    assert load_project_config(saved).ai_head.use_merge_requests is expected
+
+
 def test_effective_config_inherits_home_values_without_masking_project_overrides(
     isolated_home: Path,
 ) -> None:
@@ -34,6 +46,7 @@ def test_effective_config_inherits_home_values_without_masking_project_overrides
         """
 [ai_head]
 automode = true
+use_merge_requests = false
 routing_profile = "frugal"
 
 [orchestration]
@@ -66,6 +79,7 @@ routing_profile = "quality"
 
     effective = load_effective_project_config(project_cfg)
     assert effective.ai_head.automode is True
+    assert effective.ai_head.use_merge_requests is False
     assert effective.ai_head.routing_profile == "quality"
     assert effective.orchestration.agy_mode == "swarm"
     assert effective.orchestration.worker_mode == "fast"

@@ -7,7 +7,7 @@ from typing import Optional
 
 from herdr_master.core.available_models import AvailableModels, format_available_models_block
 from herdr_master.core.config import DEFAULT_AI_HEAD_SOUL, AiHeadConfig
-from herdr_master.pipeline.ai_head import _load_ai_head_lessons
+from herdr_master.pipeline.ai_head import _format_delivery_policy, _load_ai_head_lessons
 
 
 def build_core_aihead_prompt(
@@ -16,6 +16,8 @@ def build_core_aihead_prompt(
     origin_cwd: Optional[str] = None,
     automode: bool = False,
     available: Optional[AvailableModels] = None,
+    *,
+    use_merge_requests: Optional[bool] = None,
 ) -> str:
     """Build a Core-specific interactive prompt using the effective launch settings."""
     cfg = head_config if head_config is not None else AiHeadConfig()
@@ -94,6 +96,7 @@ def build_core_aihead_prompt(
         "ambiguity, security-sensitive or destructive actions, and missing permissions. "
         "Do not commit, merge, delete worktrees or branches, or bypass safety controls "
         "without appropriate user authorization.",
+        "REVIEWED DELIVERY POLICY:\n" + _format_delivery_policy(cfg, use_merge_requests),
         "OPERATING PREFERENCES:\n"
         f"autonomy = {cfg.autonomy}\n"
         + ("Resolve routine choices within scope; escalate non-routine decisions.\n"
