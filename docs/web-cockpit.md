@@ -137,7 +137,7 @@ In the terminal or skill launcher, choose **Browse** next to **Working folder**.
 
 The browser stays within the configured default folder, favorites, and the Cockpit project root (`--project` / `AIHEAD_COCKPIT_PROJECT`). It lists folders only, skips symbolic links in listings, hides dot-prefixed directories and sensitive system trees (`/dev`, `/etc`, `/proc`, `/run`, `/sys`), and shows at most 200 entries per listing. An explicitly entered symlink must resolve within an allowed root and outside those hidden paths. Recent folders do not grant browse access.
 
-In Docker, Browse sees only the Cockpit container filesystem, not the Herdr Core host filesystem. If a folder is missing, unmounted, or unreadable, the picker reports that it is not available from the Cockpit.
+In Docker, Browse uses `hc exec` over the connected Herdr Core socket to resolve and list folders on the **Core host**, not in the container. It uses the mounted `hc` binary and does not need any project directory mounts. Configure `[projects].default_folder` and `[[projects.favorites]]` with absolute host paths (or `~/` paths, expanded against the Core host home). The default container project root `/data/home` is not offered as a browse root, and the launcher leaves its working folder blank unless a host default is configured. If a folder is missing or unreadable, or the host `hc` connection is unavailable, the picker reports that the folder is unavailable. A native Cockpit browses its local filesystem.
 - **Settings:** Configure Automode, Routing Profile, Models & Ratings, Squad Preview, and eight-harness capabilities; inspect connected devices.
 - **Persona:** Edit the `persona-human-architect` prompt and `decisions.md`.
 
