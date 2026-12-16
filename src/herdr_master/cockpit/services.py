@@ -27,10 +27,12 @@ from herdr_master.core import skill_resources
 from herdr_master.core.catalog import (
     CANONICAL_SKILLS,
     HarnessKind,
+    build_core_argv,
     catalog_document,
     core_capability_matrix,
     default_squad_data,
     get_harness,
+    normalize_effort,
 )
 from herdr_master.core.config import (
     ProjectsConfig,
@@ -913,6 +915,30 @@ class CockpitServices:
         payload = {**asdict(result), "skill": skill}
         await self._label_custom_name(payload.get("address"), name)
         return payload
+
+    async def launch_agent(self, *, cwd=None, name=None, harness=None, model=None, effort=None):
+        """Start an interactive harness without a skill, worker parent, or task."""
+        fields = {"harness": harness, "model": model, "effort": effort, "cwd": cwd, "name": name}
+        for field, value in fields.items():
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{field} must be a string")
+        if not harness:
+            harness = load_effective_project_config(self.project_root).ai_head.binding.kind
+        spec = get_harness(harness)
+        if not spec.supports_core or spec.core is None:
+            raise ValueError(f"Harness '{spec.kind}' cannot launch in Core.")
+        effort = normalize_effort(effort)
+        if effort and not spec.core.effort_flag:
+            raise ValueError(f"Harness '{spec.kind}' does not support effort without a skill.")
+        exe = await self._resolve_host_harness_executable(spec.kind) or spec.kind
+        if model:
+            argv = build_core_argv(spec.kind, model, effort, executable=exe)
+        else:
+            # Without an explicit model, let the harness use its own defaults.
+            argv = [exe, "chat"] if spec.core.prompt_delivery == "query_file" else [exe]
+            if effort:
+                argv.extend([spec.core.effort_flag, effort])
+        return await self.bridge.run_terminal(argv=argv, cwd=cwd, name=name)
 
     async def launch_worker(
         self, *, objective, harness="pi", model=None, effort=None, name=None, parent

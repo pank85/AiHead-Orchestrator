@@ -665,6 +665,8 @@ class CockpitServer:
                     if line is not None and (not isinstance(line, str) or not line.strip()):
                         raise HTTPError(400, "line must be a non-empty string")
                     return await b.run_terminal(**data), 201
+                if path == "/api/agents/launch":
+                    return await s.launch_agent(**data), 201
                 if path == "/api/aihead/ensure":
                     return await s.ensure_aihead(**data), 200
                 if path == "/api/aihead/send":
