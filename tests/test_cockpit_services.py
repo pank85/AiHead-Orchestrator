@@ -316,144 +316,117 @@ def docker_browser(monkeypatch, hc_exec):
             socket_path=Path("/core.sock"), list_terminals=AsyncMock(return_value={"terminals": []}),
         ), executable="/usr/local/bin/hc",
     )
-    return service, hc_exec, cfg.projects
+    return service, hc_exec
 
 
 def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
-    service, run, _ = docker_browser
+    service, run = docker_browser
     monkeypatch.setattr(os, "scandir", Mock(side_effect=AssertionError("Container scan")))
     run.side_effect = [
-        _hc_reply("/srv/work", "/other/favorite", "/srv/work/child"),
+        _hc_reply("/home/alias"), _hc_reply("/home/pank"),
+        _hc_reply("/home/pank/work/child"),
         _hc_reply("Zulu", "alpha\nnew line", ".secret", "../escape", "/etc"),
     ]
-    assert asyncio.run(service.browse_folders("/host/work/child")) == {
-        "path": "/srv/work/child", "parent": "/srv/work",
+    assert asyncio.run(service.browse_folders("~/work/child")) == {
+        "path": "/home/pank/work/child", "parent": "/home/pank/work",
         "directories": [
-            {"name": name, "path": f"/srv/work/child/{name}"}
+            {"name": name, "path": f"/home/pank/work/child/{name}"}
             for name in ("alpha\nnew line", "Zulu")
         ],
         "truncated": False,
     }
-    resolve, listing = run.call_args_list
-    assert resolve.args[0] == [
+    home, resolve_base, resolve_child, listing = run.call_args_list
+    assert home.args[0] == [
         "/usr/local/bin/hc", "exec", "--json", "--cwd", "/", "--timeout", "5",
-        "realpath", "-mz", "--", "/host/work", "/other/favorite", "/host/work/child",
+        "sh", "-c", r'printf "%s\0" "$HOME"',
     ]
+    assert resolve_base.args[0][7:] == ["realpath", "-mz", "--", "/home/alias"]
+    assert resolve_child.args[0][7:] == ["realpath", "-mz", "--", "/home/alias/work/child"]
     assert listing.args[0][3:5] == ["--cwd", "/"]
     assert "find -P ." in listing.args[0][9]
-    assert listing.args[0][-2:] == ["/srv/work/child", str(MAX_BROWSE_ENTRIES + 1)]
+    assert listing.args[0][-2:] == ["/home/pank/work/child", str(MAX_BROWSE_ENTRIES + 1)]
     assert listing.kwargs["env"]["HC_SOCKET"] == "/core.sock"
     assert "HC_SESSION" not in listing.kwargs["env"]
 
 
-def test_docker_browse_roots_and_entry_cap(docker_browser):
-    service, run, _ = docker_browser
+def test_docker_browse_home_and_entry_cap(docker_browser, monkeypatch):
+    service, run = docker_browser
+    monkeypatch.setenv("HOME", "/data/home")
+    service.bridge.list_terminals.side_effect = AssertionError("No terminal inventory needed")
     run.side_effect = [
-        _hc_reply("/srv/work", "/etc/private"),
-        _hc_reply("/srv/work", "/etc/private", "/srv/work"),
+        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
         _hc_reply(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
     ]
-    assert asyncio.run(service.browse_folders(None))["directories"] == [
-        {"name": "/host/work", "path": "/host/work"},
-    ]
-    result = asyncio.run(service.browse_folders("/host/work"))
+    result = asyncio.run(service.browse_folders(None))
+    assert result["path"] == "/home/pank"
     assert result["parent"] is None
     assert result["truncated"] is True
     assert len(result["directories"]) == MAX_BROWSE_ENTRIES
 
 
-def test_docker_browse_uses_live_recent_cwds(docker_browser):
-    service, run, projects = docker_browser
-    projects.default_folder = None
-    projects.favorites = []
-    first, second = "/host/projects/team/one", "/host/projects/two"
-    service.bridge.list_terminals.return_value = {
-        "terminals": [{"cwd": cwd} for cwd in (first, second, first, "", None)] + [{}],
-    }
-    result = asyncio.run(service.list_folders())
-    assert result["default_folder"] == ""
-    assert result["recent"] == [first, second]
-    run.return_value = _hc_reply(first, second)
-    assert asyncio.run(service.browse_folders(None))["directories"] == [
-        {"name": first, "path": first}, {"name": second, "path": second},
-    ]
-    assert run.call_args.args[0][-2:] == [first, second]
-    service.bridge.list_terminals.assert_awaited_with(all_terminals=False)
-
-    for path, parent, names, branches in (
-        (first, "/host/projects/team", ("child",), []),
-        ("/host/projects/team", "/host/projects", ("one", "unrelated"), ["one"]),
-        ("/host/projects", None, ("team", "two", "unrelated"), ["team", "two"]),
-    ):
-        run.side_effect = [_hc_reply(first, second, path), _hc_reply(*names)]
-        result = asyncio.run(service.browse_folders(path))
-        assert result["path"] == path
-        assert result["parent"] == parent
-        assert result["directories"] == [
-            {"name": name, "path": f"{path}/{name}"} for name in (branches or names)
-        ]
-        assert run.call_args.args[0][11:] == [path, str(MAX_BROWSE_ENTRIES + 1), *branches]
-
-    for path in ("/host", "/host/projects/unrelated"):
-        run.reset_mock()
-        run.side_effect = [_hc_reply(first, second, path)]
-        with pytest.raises(CockpitError) as exc:
-            asyncio.run(service.browse_folders(path))
-        assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-        run.assert_called_once()
-
-
-def test_docker_browse_excludes_container_paths(docker_browser):
-    service, run, projects = docker_browser
-    projects.default_folder = "/data/home/configured"
-    projects.favorites = [SimpleNamespace(path="/app/skills"), SimpleNamespace(path="/alias")]
-    service.bridge.list_terminals.return_value = {"terminals": [
-        {"cwd": "/data/home"}, {"cwd": "/app"}, {"cwd": "/data"},
-    ]}
+def test_docker_browse_navigates_beyond_recent_folders(docker_browser):
+    service, run = docker_browser
+    service.bridge.list_terminals.return_value = {"terminals": [{"cwd": "/home/pank/work"}]}
     run.side_effect = [
-        _hc_reply("/data/home", "/data"),
-        _hc_reply("/data/home", "/data", "/data"), _hc_reply("home", "host-projects"),
+        _hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply("work", "elsewhere"),
+        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
+        _hc_reply("/home/pank/elsewhere"), _hc_reply("nested"),
+        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
+        _hc_reply("/home/pank/elsewhere/nested"), _hc_reply(),
     ]
-    assert asyncio.run(service.browse_folders(None))["directories"] == [
-        {"name": "/data", "path": "/data"},
-    ]
-    assert run.call_args.args[0][-2:] == ["/alias", "/data"]
-    assert asyncio.run(service.browse_folders("/data"))["directories"] == [
-        {"name": "host-projects", "path": "/data/host-projects"},
-    ]
-    run.reset_mock()
-    for path in ("/data/home", "/app/skills"):
-        with pytest.raises(CockpitError) as exc:
-            asyncio.run(service.browse_folders(path))
-        assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+    base = asyncio.run(service.browse_folders(None))
+    assert base["parent"] is None
+    elsewhere = asyncio.run(service.browse_folders(base["directories"][0]["path"]))
+    assert elsewhere["path"] == "/home/pank/elsewhere"
+    assert elsewhere["parent"] == base["path"]
+    nested = asyncio.run(service.browse_folders(elsewhere["directories"][0]["path"]))
+    assert nested["path"] == "/home/pank/elsewhere/nested"
+    assert nested["parent"] == elsewhere["path"]
+    service.bridge.list_terminals.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", [
+    "/data/home", "/app/skills", "/home/pank/../pank", "/home/pank/.hidden", "/etc",
+    "//data/home", "relative", "/home/pank/with\0nul",
+])
+def test_docker_browse_rejects_private_or_invalid_paths_without_host_io(docker_browser, path):
+    service, run = docker_browser
+    with pytest.raises(CockpitError) as exc:
+        asyncio.run(service.browse_folders(path))
+    assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
     run.assert_not_called()
 
 
-@pytest.mark.parametrize(("requested", "canonical"), [
-    ("/host/work/link", "/srv/work-sibling"),
-    ("/host/work/../escape", "/host/escape"),
-    ("/host/work/link", "/srv/work/.hidden"),
-    ("/host/work/link", "/etc/private"),
-])
-def test_docker_browse_rejects_host_realpath_escape(docker_browser, requested, canonical):
-    service, run, _ = docker_browser
-    run.return_value = _hc_reply("/srv/work", "/other/favorite", canonical)
+@pytest.mark.parametrize("path", ["/", "/home", "/home/pank-sibling", "~/../pank"])
+def test_docker_browse_rejects_paths_outside_base(docker_browser, path):
+    service, run = docker_browser
+    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank")]
     with pytest.raises(CockpitError) as exc:
-        asyncio.run(service.browse_folders(requested))
+        asyncio.run(service.browse_folders(path))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.call_count == 1  # Do not list the rejected path.
+    assert run.call_count == 2  # Resolve the base, not the rejected path.
 
 
-def test_docker_browse_terminal_inventory_unavailable(docker_browser):
-    service, run, _ = docker_browser
-    service.bridge.list_terminals.side_effect = CockpitError(
-        "private error details", status_code=503, code="core_unavailable",
-    )
+@pytest.mark.parametrize("canonical", [
+    "/home/pank-sibling", "/home/pank/.hidden", "/etc/private", "/data/home", "/app",
+])
+def test_docker_browse_rejects_host_realpath_escape(docker_browser, canonical):
+    service, run = docker_browser
+    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply(canonical)]
+    with pytest.raises(CockpitError) as exc:
+        asyncio.run(service.browse_folders("/home/pank/link"))
+    assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+    assert run.call_count == 3  # Do not list the rejected path.
+
+
+@pytest.mark.parametrize("canonical", ["/", "/data/home", "/app", "/etc"])
+def test_docker_browse_rejects_unsafe_base(docker_browser, canonical):
+    service, run = docker_browser
+    run.side_effect = [_hc_reply("/home/pank"), _hc_reply(canonical)]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(None))
-    assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")
-    assert "private error details" not in str(exc.value)
-    run.assert_not_called()
+    assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+    assert run.call_count == 2
 
 
 @pytest.mark.parametrize(("name", "failure"), [
@@ -464,9 +437,9 @@ def test_docker_browse_terminal_inventory_unavailable(docker_browser):
     ("truncated", _hc_reply("partial", truncated=True)),
 ])
 def test_docker_browse_unavailable(docker_browser, name, failure):
-    service, run, _ = docker_browser
-    requested = f"/host/work/{name}"
-    run.side_effect = [_hc_reply("/host/work", "/other/favorite", requested), failure]
+    service, run = docker_browser
+    requested = f"/home/pank/{name}"
+    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply(requested), failure]
     with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
         asyncio.run(service.browse_folders(requested))
     assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")

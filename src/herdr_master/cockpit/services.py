@@ -64,19 +64,7 @@ _HOST_BROWSE_LIST = r'''
 cd -P -- "$1" || exit 1
 actual=$(pwd -P && printf .) || exit 1
 [[ "$actual" = "$1"$'\n.' ]] || exit 1
-limit=$2
-shift 2
-if (( $# )); then
-    # An ancestor lists only the next step toward each allowed root.
-    for name; do
-        if [[ ! -L "$name" && -d "$name" ]]; then
-            printf '%s\0' "$name"
-            (( --limit )) || break
-        fi
-    done
-    exit 0
-fi
-find -P . -maxdepth 1 -mindepth 1 -type d ! -name '.*' -printf '%f\0' | head -z -n "$limit"
+find -P . -maxdepth 1 -mindepth 1 -type d ! -name '.*' -printf '%f\0' | head -z -n "$2"
 statuses=("${PIPESTATUS[@]}")
 (( (statuses[0] == 0 || statuses[0] == 141) && statuses[1] == 0 ))
 '''
@@ -241,10 +229,8 @@ class CockpitServices:
         return list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
 
     @staticmethod
-    def _browse_visible(path: Path, *, allow_parent: bool = False) -> bool:
-        return not any(
-            part.startswith(".") and not (allow_parent and part == "..") for part in path.parts
-        ) and not any(
+    def _browse_visible(path: Path) -> bool:
+        return not any(part.startswith(".") for part in path.parts) and not any(
             path.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
         )
 
@@ -290,22 +276,17 @@ class CockpitServices:
 
     async def browse_folders(self, path: str | None) -> dict[str, Any]:
         """List folders on the Core host in Docker and on the local filesystem otherwise."""
-        cfg = await asyncio.to_thread(load_effective_project_config, self.project_root)
         if not _in_docker():
+            cfg = await asyncio.to_thread(load_effective_project_config, self.project_root)
             return await asyncio.to_thread(self._browse_local_folders, path, cfg.projects)
         try:
-            recent = await self._recent_terminal_cwds()
-            return await asyncio.to_thread(self._browse_host_folders, path, cfg.projects, recent)
-        except CockpitError as exc:
-            if exc.code != "core_unavailable":
-                raise
+            return await asyncio.to_thread(self._browse_host_folders, path)
         except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        raise CockpitError(
-            "This folder is not available from the Cockpit. It may be missing, "
-            "unreadable, or the host hc connection may be unavailable.",
-            status_code=404, code="folder_unavailable",
-        )
+            raise CockpitError(
+                "This folder is not available from the Cockpit. It may be missing, "
+                "unreadable, or the host hc connection may be unavailable.",
+                status_code=404, code="folder_unavailable",
+            ) from None
 
     def _browse_local_folders(self, path: str | None, projects: ProjectsConfig) -> dict[str, Any]:
         configured = [
@@ -399,82 +380,56 @@ class CockpitServices:
             "truncated": truncated,
         }
 
-    def _browse_host_folders(
-        self, path: str | None, projects: ProjectsConfig, recent: list[str],
-    ) -> dict[str, Any]:
-        sources = [
-            str(self.project_root), projects.default_folder,
-            *(f.path for f in projects.favorites), *recent,
-        ]
-
-        def visible(candidate: Path, *, allow_parent: bool = False) -> bool:
-            return self._browse_visible(candidate, allow_parent=allow_parent) and not any(
+    def _browse_host_folders(self, path: str | None) -> dict[str, Any]:
+        def visible(candidate: Path) -> bool:
+            return candidate.anchor == "/" and self._browse_visible(candidate) and not any(
                 candidate.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES
             )
 
-        has_request = bool(path and path.strip())
-        home = self._host_home() if self._needs_host_home([*sources, path]) else None
-        requested = self._host_path(path, home) if has_request else None
         forbidden = CockpitError(
             "This folder is not available from the Cockpit: private path or outside "
-            "the allowed browse roots.", status_code=403, code="folder_forbidden",
+            "the host home folder.", status_code=403, code="folder_forbidden",
         )
-        if has_request and (
-            requested is None or not visible(requested, allow_parent=True)
-        ):
-            raise forbidden
-        roots = list(dict.fromkeys(
-            folder for raw in sources
-            if (folder := self._host_path(raw, home)) is not None and visible(folder)
-        ))
-        paths = [*roots, requested] if requested is not None else roots
-        # / always exists on the host; -m allows classification of missing paths.
-        resolved = (
-            self._host_browse_exec(Path("/"), "realpath", "-mz", "--", *map(str, paths))
-            if paths else []
-        )
-        if len(resolved) != len(paths) or any(
-            not Path(raw).is_absolute() or ".." in Path(raw).parts for raw in resolved
-        ):
-            raise ValueError("Invalid host realpath response")
-        canonical_roots = {
-            root: Path(canonical)
-            for root, canonical in zip(roots, resolved[: len(roots)], strict=True)
-            if visible(Path(canonical))
-        }
-        if requested is None:
-            return {
-                "path": None, "parent": None,
-                "directories": [{"name": str(root), "path": str(root)}
-                                for root in list(canonical_roots)[:MAX_BROWSE_ENTRIES]],
-                "truncated": len(canonical_roots) > MAX_BROWSE_ENTRIES,
-            }
+        tilde_path = self._needs_host_home([path])
+        requested = None
+        if path and path.strip() and not tilde_path:
+            requested = self._host_path(path, None)
+            if requested is None or not visible(requested):
+                raise forbidden
 
-        if not canonical_roots:
-            raise forbidden
-        root_paths = set(canonical_roots.values())
-        common = Path(os.path.commonpath(root_paths))
+        def resolve(folder: Path) -> Path:
+            raw, = self._host_browse_exec(Path("/"), "realpath", "-mz", "--", str(folder))
+            return Path(raw)
 
-        def within_root(candidate: Path) -> bool:
-            return any(candidate.is_relative_to(root) for root in root_paths)
+        home = self._host_home()
+        if home == Path("/") or not visible(home):
+            raise forbidden
+        base = resolve(home)
+        if base == Path("/") or not visible(base):
+            raise forbidden
+
+        if tilde_path:
+            requested = self._host_path(path, home)
+            if requested is None:
+                raise forbidden
+        current = base
+        if requested is not None:
+            if not visible(requested) or not (
+                requested.is_relative_to(home) or requested.is_relative_to(base)
+            ):
+                raise forbidden
+            if requested not in (home, base):
+                # -m lets us reject escaping symlinks even when their targets are missing.
+                current = resolve(requested)
 
         def allowed(candidate: Path) -> bool:
-            return visible(candidate) and candidate.is_relative_to(common) and (
-                within_root(candidate) or any(root.is_relative_to(candidate) for root in root_paths)
-            )
+            return visible(candidate) and candidate.is_relative_to(base)
 
-        current = Path(resolved[-1])
         if not allowed(current):
             raise forbidden
-        branches = []
-        if not within_root(current):
-            branches = sorted({
-                root.relative_to(current).parts[0]
-                for root in root_paths if root.is_relative_to(current)
-            }, key=lambda name: (name.casefold(), name))
         names = self._host_browse_exec(
             Path("/"), "bash", "-c", _HOST_BROWSE_LIST, "cockpit-browse", str(current),
-            str(MAX_BROWSE_ENTRIES + 1), *branches,
+            str(MAX_BROWSE_ENTRIES + 1),
         )
         directories = []
         for name in names:
