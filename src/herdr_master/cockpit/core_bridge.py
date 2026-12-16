@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import fcntl
 import json
 import os
@@ -357,6 +358,72 @@ class CoreBridge:
                 await self.remove_terminal(address)
             except Exception:
                 pass
+
+    async def exec_with_stdin(
+        self, argv: list[str], payload: bytes, *, timeout: int = 20
+    ) -> dict[str, Any]:
+        """Run a command on the Core host without putting its input in argv."""
+        env = os.environ.copy()
+        for key in ("HC_SESSION", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"):
+            env.pop(key, None)
+        env["HC_SOCKET"] = str(self.socket_path)
+        try:
+            if pin_endpoint(self.socket_path) != self.endpoint:
+                raise CoreClientError("pinned core socket was replaced")
+            process = await asyncio.create_subprocess_exec(
+                _resolve_executable(self.executable),
+                "exec", "--json", "--stdin", "--cwd", "/", "--timeout", str(timeout),
+                "--", *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except (CoreClientError, OSError) as exc:
+            raise CockpitError(str(exc), status_code=503, code="core_unavailable") from exc
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(payload), timeout + 5)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise CockpitError(
+                "Host command timed out", status_code=504, code="probe_timeout"
+            ) from exc
+
+        try:
+            reply = json.loads(stdout)
+            if not isinstance(reply, dict):
+                raise ValueError("expected a JSON object")
+            error = reply.get("error")
+            if isinstance(error, dict):
+                unavailable = error.get("kind") == "unavailable"
+                raise CockpitError(
+                    error.get("message") or "hc exec failed",
+                    status_code=503 if unavailable else 502,
+                    code="core_unavailable" if unavailable else "core_rpc_error",
+                )
+            if process.returncode or "code" not in reply:
+                raise ValueError("hc exec failed")
+            if reply.get("timed_out"):
+                raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
+            output = b"\n".join(
+                base64.b64decode(reply[key], validate=True) for key in ("stdout", "stderr")
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CockpitError(
+                stderr.decode(errors="replace").strip() or f"Invalid hc exec response: {exc}",
+                status_code=502,
+                code="core_rpc_error",
+            ) from exc
+        return {
+            "exit_code": reply["code"] if reply["code"] is not None else -1,
+            "text": output.decode(errors="replace"),
+        }
 
     def _publish(self, event):
         self._events.append(event)

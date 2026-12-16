@@ -606,7 +606,7 @@ class CockpitServices:
         all_harnesses: bool = False,
     ) -> dict[str, Any]:
         """Bundle canonical rendered skills and extract them into $HOME on the hc host."""
-        if not hasattr(self.bridge, "exec_probe"):
+        if not all(hasattr(self.bridge, method) for method in ("exec_probe", "exec_with_stdin")):
             raise CockpitError("Host skill sync is unavailable on this bridge", status_code=501)
         caps = await self.discover_host_capabilities(refresh=True)
         known_kinds = {kind.value for kind in HarnessKind}
@@ -657,12 +657,8 @@ class CockpitServices:
         if not installed_paths:
             raise CockpitError("No skill install targets matched", code="bad_request")
 
-        b64_payload = base64.b64encode(buf.getvalue()).decode("ascii")
-        script = (
-            f"printf '%s' '{b64_payload}' | base64 -d | tar -xzf - -C \"$HOME\" "
-            "&& printf '__AIHEAD_SYNC_OK__\\n'"
-        )
-        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=20.0)
+        script = 'tar -xzf - -C "$HOME" && printf "__AIHEAD_SYNC_OK__\\n"'
+        result = await self.bridge.exec_with_stdin(["sh", "-c", script], buf.getvalue(), timeout=20)
         text = str(result.get("text") or "")
         exit_code = result.get("exit_code", 0)
         if exit_code not in (0, None) or "__AIHEAD_SYNC_OK__" not in text:
