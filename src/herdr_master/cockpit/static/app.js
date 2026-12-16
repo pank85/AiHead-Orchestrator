@@ -1,4 +1,4 @@
-import {TerminalPane} from './terminal.js';
+import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize} from './terminal.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -132,6 +132,24 @@ if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
   fleetSettingsToggle.addEventListener('click',e=>{ e.stopPropagation(); const open=fleetSettingsWrap.classList.toggle('open'); fleetSettingsToggle.setAttribute('aria-expanded',String(open)); });
   document.addEventListener('click',e=>{ if(fleetSettingsWrap.classList.contains('open') && !fleetSettingsWrap.contains(e.target)) closeFleetSettings(); });
 }
+let fontSize = loadTerminalFontSize();
+const decreaseFont = $('#terminal-font-decrease'), increaseFont = $('#terminal-font-increase');
+function updateFontControls() {
+  decreaseFont.setAttribute('aria-disabled', String(fontSize <= terminalFontSize.min));
+  increaseFont.setAttribute('aria-disabled', String(fontSize >= terminalFontSize.max));
+}
+function changeTerminalFontSize(delta) {
+  const next = clampTerminalFontSize(fontSize + delta);
+  if (next === fontSize) return;
+  fontSize = next;
+  saveTerminalFontSize(fontSize);
+  for (const view of state.views.values()) view.setFontSize(fontSize);
+  updateFontControls();
+}
+decreaseFont.addEventListener('click', () => changeTerminalFontSize(-1));
+increaseFont.addEventListener('click', () => changeTerminalFontSize(1));
+updateFontControls();
+
 const terminalHelpToggle=$('#terminal-help-toggle'), terminalHelpPanel=$('#terminal-help-panel');
 if(terminalHelpToggle && terminalHelpPanel) terminalHelpToggle.addEventListener('click',()=>{ const expanded=terminalHelpPanel.hidden; terminalHelpPanel.hidden=!expanded; terminalHelpToggle.setAttribute('aria-expanded',String(expanded)); fitTerminals(); });
 const fleetHelpToggle=$('#fleet-help-toggle'), fleetHelpPanel=$('#fleet-help-panel');
@@ -302,7 +320,7 @@ function ensureTerminalView(address, hostContainer) {
     head.append(name, mode);
     pane.append(head);
     hostContainer.append(pane);
-    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; });
+    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize);
     view.pane = pane;
     state.views.set(address, view);
   } else {
