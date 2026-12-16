@@ -2,6 +2,8 @@ import ast
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -95,7 +97,13 @@ async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
     assert result == {"path": expected_path, "filename": "foo.png", "size": 2}
 
 
-def test_list_folders(tmp_path, monkeypatch):
+@pytest.mark.parametrize("docker", [False, True])
+def test_list_folders(tmp_path, monkeypatch, docker):
+    is_file = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: docker if path == Path("/.dockerenv") else is_file(path)
+    )
+    project = Path("/data/home") if docker else tmp_path
     cfg = SimpleNamespace(
         projects=SimpleNamespace(
             default_folder="~/default",
@@ -117,16 +125,68 @@ def test_list_folders(tmp_path, monkeypatch):
             }
         )
     )
-    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    service = CockpitServices(project_root=project, bridge=bridge)
     result = asyncio.run(service.list_folders())
     assert result == {
         "default_folder": str(Path("~/default").expanduser()),
+        "shell_default_folder": str(Path("~/default").expanduser()),
         "favorites": [str(Path("~/favorite").expanduser())],
         "recent": ["/one", "/two"],
     }
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
     cfg.projects.default_folder = None
-    assert asyncio.run(service.list_folders())["default_folder"] == str(tmp_path.resolve())
+    result = asyncio.run(service.list_folders())
+    assert result["default_folder"] == str(project.resolve())
+    assert result["shell_default_folder"] == ("" if docker else str(project.resolve()))
+
+
+def test_launcher_working_folder_prefill():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit launcher JavaScript")
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    load_folders = app.read_text().split("async function loadFolders(", 1)[1].split("\n}\n", 1)[0]
+    script = "async function loadFolders(" + load_folders + "\n}\n" + """
+const assert = require('node:assert/strict');
+const cwd = {value: ''}, skill = {value: ''}, buttons = [];
+const dom = {
+  '#spawn-form': {elements: {cwd, skill}},
+  '#folder-chips': {replaceChildren: () => {buttons.length = 0;}, append: b => buttons.push(b)},
+  '#folder-options': {replaceChildren() {}, append() {}},
+};
+const $ = selector => dom[selector];
+const text = () => ({}), suggestSessionName = () => {}, updateLauncher = () => {};
+const Option = class {};
+let data = {default_folder: '/data/home', shell_default_folder: '', favorites: ['/host/fav']};
+const api = async () => data;
+async function test() {
+  await loadFolders('');
+  assert.equal(cwd.value, '');
+  skill.value = 'aihead';
+  skill.onchange();
+  assert.equal(cwd.value, '/data/home');
+  skill.value = '';
+  skill.onchange();
+  assert.equal(cwd.value, '');
+  buttons[0].onclick();
+  skill.value = 'aihead';
+  skill.onchange();
+  assert.equal(cwd.value, '/host/fav');
+  await loadFolders('aihead');
+  assert.equal(cwd.value, '/data/home');
+  cwd.value = '/host/typed';
+  cwd.oninput();
+  skill.value = '';
+  skill.onchange();
+  assert.equal(cwd.value, '/host/typed');
+  data = {default_folder: '/host/configured', shell_default_folder: '/host/configured'};
+  await loadFolders('');
+  assert.equal(cwd.value, '/host/configured');
+}
+test().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):
