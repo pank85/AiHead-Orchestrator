@@ -128,10 +128,16 @@ For **Docker Nginx Proxy Manager (NPM)**, bind the cockpit to the Docker proxy b
 
 ## Daily use
 
-- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+ New** for the folder picker and auto-filled per-skill defaults. Switch between Focus and Split views and use Quick Controls for common actions. Paste images with `Ctrl+V`; drag and drop files or images, or use **Attach**, to upload via `hc put` (the herdr-core limit is approximately 8 MB). Use `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy and paste terminal text.
+- **Terminals:** Fleet groups AiHead Sessions, parent → children, and standalone sessions. Resize or collapse the left sidebar; use **+ New** for the working-folder field and auto-filled per-skill defaults. Switch between Focus and Split views and use Quick Controls for common actions. Paste images with `Ctrl+V`; drag and drop files or images, or use **Attach**, to upload via `hc put` (the herdr-core limit is approximately 8 MB). Use `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy and paste terminal text.
 - **Inbox:** Review questions, blockers, and updates from AiHeads and Herdr-Masters. Reply inline, delete individual entries, or clear non-pending entries.
 - **Plans:** Switch among Plan, AiHead Summary & Decisions, Spec, and Original Prompt. Filter by Pending, Approved by AI, or Approved; approve, request revision, delete, or clear non-pending plans.
 - **Skills:** Open the embedded workflows and launch work using their defaults.
+
+In the terminal or skill launcher, choose **Browse** next to **Working folder**. Open a subfolder, go **Up to parent**, or switch to **Browse roots**. **Use this folder** fills the working-folder field without launching anything. You can still type a path or use the favorite and recent suggestions.
+
+The browser stays within the configured default folder, favorites, and the Cockpit project root (`--project` / `AIHEAD_COCKPIT_PROJECT`). It lists folders only, skips symbolic links in listings, hides dot-prefixed directories and sensitive system trees (`/dev`, `/etc`, `/proc`, `/run`, `/sys`), and shows at most 200 entries per listing. An explicitly entered symlink must resolve within an allowed root and outside those hidden paths. Recent folders do not grant browse access.
+
+In Docker, Browse sees only the Cockpit container filesystem, not the Herdr Core host filesystem. If a folder is missing, unmounted, or unreadable, the picker reports that it is not available from the Cockpit.
 - **Settings:** Configure Automode, Routing Profile, Models & Ratings, Squad Preview, and eight-harness capabilities; inspect connected devices.
 - **Persona:** Edit the `persona-human-architect` prompt and `decisions.md`.
 

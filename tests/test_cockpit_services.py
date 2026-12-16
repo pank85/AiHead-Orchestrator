@@ -14,7 +14,7 @@ from herdr_master.cockpit.core_bridge import (
     _resolve_executable,
     resolve_cockpit_socket,
 )
-from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, MAX_BROWSE_ENTRIES, CockpitServices
 
 
 def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypatch):
@@ -127,6 +127,96 @@ def test_list_folders(tmp_path, monkeypatch):
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
     cfg.projects.default_folder = None
     assert asyncio.run(service.list_folders())["default_folder"] == str(tmp_path.resolve())
+
+
+@pytest.fixture
+def folder_browser(tmp_path, monkeypatch):
+    project, default, favorite = (tmp_path / name for name in ("project", "default", "favorite"))
+    for folder in (project, default, favorite):
+        folder.mkdir()
+    cfg = SimpleNamespace(
+        projects=SimpleNamespace(
+            default_folder=str(default), favorites=[SimpleNamespace(path=str(favorite))],
+        )
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    return CockpitServices(project_root=project, bridge=object()), project, default, favorite
+
+
+def test_browse_folders_lists_visible_directories_and_parent(folder_browser):
+    service, project, _, _ = folder_browser
+    child = project / "child"
+    child.mkdir()
+    for name in ("Zulu", "alpha", ".ssh"):
+        (child / name).mkdir()
+    (child / "not-a-folder").touch()
+    (child / "alias").symlink_to(child / "alpha", target_is_directory=True)
+    assert service.browse_folders(str(child)) == {
+        "path": str(child),
+        "parent": str(project),
+        "directories": [{"name": name, "path": str(child / name)} for name in ("alpha", "Zulu")],
+        "truncated": False,
+    }
+
+
+@pytest.mark.parametrize("path", [None, "", "  "])
+def test_browse_folders_empty_path_lists_only_configured_roots(folder_browser, path):
+    service, *roots = folder_browser
+    assert service.browse_folders(path) == {
+        "path": None,
+        "parent": None,
+        "directories": [{"name": str(root), "path": str(root)} for root in roots],
+        "truncated": False,
+    }
+    for root in roots:
+        assert service.browse_folders(str(root))["parent"] is None
+
+
+def test_browse_folders_rejects_escape_and_private_paths(folder_browser):
+    service, project, _, _ = folder_browser
+    outside = project.with_name("project-sibling")
+    outside.mkdir()
+    (project / "escape").symlink_to(outside, target_is_directory=True)
+    (project / ".ssh").mkdir()
+    (project / "private-alias").symlink_to(project / ".ssh", target_is_directory=True)
+    assert service.browse_folders(str(project))["directories"] == []
+    for path in (
+        outside, project / ".." / outside.name, project / "escape", project / ".ssh",
+        project / "private-alias",
+    ):
+        with pytest.raises(CockpitError) as exc:
+            service.browse_folders(str(path))
+        assert exc.value.status_code == 403
+        assert exc.value.code == "folder_forbidden"
+
+
+def test_browse_folders_missing_or_unreadable(folder_browser, monkeypatch):
+    service, project, _, _ = folder_browser
+    child = project / "unreadable"
+    child.mkdir()
+    (project / "file").touch()
+
+    def unreadable(_):
+        raise PermissionError("private error details")
+
+    monkeypatch.setattr(os, "scandir", unreadable)
+    for path in (child, project / "not-mounted", project / "file"):
+        with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
+            service.browse_folders(str(path))
+        assert exc.value.status_code == 404
+        assert exc.value.code == "folder_unavailable"
+        assert "private error details" not in str(exc.value)
+
+
+def test_browse_folders_caps_entries(folder_browser):
+    service, project, _, _ = folder_browser
+    for n in range(MAX_BROWSE_ENTRIES + 1):
+        (project / f"folder-{n:03}").mkdir()
+    result = service.browse_folders(str(project))
+    assert result["truncated"] is True
+    assert len(result["directories"]) == MAX_BROWSE_ENTRIES
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):

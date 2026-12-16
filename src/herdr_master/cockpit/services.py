@@ -52,6 +52,8 @@ from herdr_master.pipeline.triage import RoutingPlan, validate_route
 from .core_bridge import CockpitError, CoreBridge
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
+MAX_BROWSE_ENTRIES = 200
+_BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
 _SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
 
 
@@ -184,6 +186,106 @@ class CockpitServices:
             ),
             "favorites": favorites,
             "recent": recent,
+        }
+
+    @staticmethod
+    def _browse_visible(path: Path) -> bool:
+        return not any(part.startswith(".") for part in path.parts) and not any(
+            path.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
+        )
+
+    def browse_folders(self, path: str | None) -> dict[str, Any]:
+        """List folders on the Cockpit filesystem, never via the Core host."""
+        projects = load_effective_project_config(self.project_root).projects
+        configured = [
+            self.project_root, projects.default_folder, *(f.path for f in projects.favorites)
+        ]
+        roots: dict[Path, Path] = {}
+        for raw in configured:
+            if not raw:
+                continue
+            try:
+                folder = Path(raw).expanduser().absolute()
+                resolved = folder.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if self._browse_visible(folder) and self._browse_visible(resolved):
+                roots[folder] = resolved
+
+        if path is None or not path.strip():
+            return {
+                "path": None,
+                "parent": None,
+                "directories": [
+                    {"name": str(root), "path": str(root)}
+                    for root in list(roots)[:MAX_BROWSE_ENTRIES]
+                ],
+                "truncated": len(roots) > MAX_BROWSE_ENTRIES,
+            }
+
+        def allowed(candidate: Path) -> bool:
+            return self._browse_visible(candidate) and any(
+                candidate.is_relative_to(root) for root in roots.values()
+            )
+
+        not_available = (
+            "This folder is not available from the Cockpit. It may be missing, unreadable, "
+            "or not mounted inside the Cockpit container."
+        )
+        try:
+            requested = Path(path).expanduser().absolute()
+            if not self._browse_visible(requested):
+                raise CockpitError(
+                    "This folder is not available from the Cockpit: private path.",
+                    status_code=403,
+                    code="folder_forbidden",
+                )
+            current = requested.resolve()
+            if not allowed(current):
+                raise CockpitError(
+                    "This folder is not available from the Cockpit: "
+                    "outside the allowed browse roots.",
+                    status_code=403,
+                    code="folder_forbidden",
+                )
+
+            # Open the canonical path one component at a time without following links,
+            # so replacing a directory after resolution cannot redirect the listing.
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW
+            traverse = getattr(os, "O_PATH", os.O_RDONLY)
+            parts = current.parts[1:]
+            fd = os.open(current.anchor, flags | (traverse if parts else os.O_RDONLY))
+            try:
+                for index, part in enumerate(parts, start=1):
+                    mode = traverse if index < len(parts) else os.O_RDONLY
+                    child = os.open(part, flags | mode, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                directories = []
+                truncated = False
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        child_path = current / entry.name
+                        if not self._browse_visible(child_path) or not entry.is_dir(
+                            follow_symlinks=False
+                        ):
+                            continue
+                        if len(directories) == MAX_BROWSE_ENTRIES:
+                            truncated = True
+                            break
+                        directories.append({"name": entry.name, "path": str(child_path)})
+            finally:
+                os.close(fd)
+        except (OSError, RuntimeError, ValueError):
+            raise CockpitError(not_available, status_code=404, code="folder_unavailable") from None
+
+        parent = current.parent
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        return {
+            "path": str(current),
+            "parent": str(parent) if parent != current and allowed(parent) else None,
+            "directories": directories,
+            "truncated": truncated,
         }
 
     def _launch_cwd(self, cwd: str | None) -> Path:
