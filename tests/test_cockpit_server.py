@@ -137,6 +137,7 @@ async def request(server, path, *, method="GET", headers=None, body=b""):
 
 @pytest.mark.asyncio
 async def test_folder_browse_auth_and_results(server, tmp_path, monkeypatch):
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
     cfg = SimpleNamespace(projects=SimpleNamespace(default_folder=None, favorites=[]))
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg

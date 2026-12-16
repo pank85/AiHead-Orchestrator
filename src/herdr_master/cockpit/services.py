@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -10,6 +11,7 @@ import os
 import shlex
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -31,6 +33,7 @@ from herdr_master.core.catalog import (
     get_harness,
 )
 from herdr_master.core.config import (
+    ProjectsConfig,
     load_effective_models_state,
     load_effective_project_config,
     load_project_config,
@@ -49,11 +52,25 @@ from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
 from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
-from .core_bridge import CockpitError, CoreBridge
+from .core_bridge import CockpitError, CoreBridge, _resolve_executable
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
 _BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
+# Verify the physical cwd before listing it. Use NUL records and retain one
+# extra visible entry to report truncation without overflowing hc's output cap.
+_HOST_BROWSE_LIST = r'''
+cd -P -- "$1" || exit 1
+actual=$(pwd -P && printf .) || exit 1
+[[ "$actual" = "$1"$'\n.' ]] || exit 1
+find -P . -maxdepth 1 -mindepth 1 -type d ! -name '.*' -printf '%f\0' | head -z -n "$2"
+statuses=("${PIPESTATUS[@]}")
+(( (statuses[0] == 0 || statuses[0] == 141) && statuses[1] == 0 ))
+'''
+
+
+def _in_docker() -> bool:
+    return Path("/.dockerenv").is_file()
 _SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
 
 
@@ -175,34 +192,99 @@ class CockpitServices:
     async def list_folders(self) -> dict[str, Any]:
         cfg = load_effective_project_config(self.project_root)
         configured_default = cfg.projects.default_folder
-        default = (
-            str(Path(configured_default).expanduser())
-            if configured_default
-            else str(self.project_root)
-        )
-        # The container's project root is not necessarily a path on the Core host.
-        shell_default = "" if not configured_default and Path("/.dockerenv").is_file() else default
-        favorites = list(
-            dict.fromkeys(str(Path(f.path).expanduser()) for f in cfg.projects.favorites)
-        )
+        docker = _in_docker()
+        configured_favorites = [f.path for f in cfg.projects.favorites]
+        if docker:
+            # Never expand a host home path using the container's HOME.
+            raw_paths = [configured_default, *configured_favorites]
+            host_home = None
+            if self._needs_host_home(raw_paths):
+                try:
+                    host_home = await asyncio.to_thread(self._host_home)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # Absolute suggestions still work if host HOME is unavailable.
+            default_path = self._host_path(configured_default, host_home)
+            default = str(default_path) if default_path else ""
+            favorites = list(dict.fromkeys(
+                str(folder) for raw in configured_favorites
+                if (folder := self._host_path(raw, host_home)) is not None
+            ))
+        else:
+            default = str(Path(configured_default).expanduser()) if configured_default else str(
+                self.project_root
+            )
+            favorites = list(dict.fromkeys(
+                str(Path(raw).expanduser()) for raw in configured_favorites
+            ))
         listing = await self.bridge.list_terminals(all_terminals=False)
         recent = list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
         return {
             "default_folder": default,
-            "shell_default_folder": shell_default,
+            "shell_default_folder": default,
             "favorites": favorites,
             "recent": recent,
         }
 
     @staticmethod
-    def _browse_visible(path: Path) -> bool:
-        return not any(part.startswith(".") for part in path.parts) and not any(
+    def _browse_visible(path: Path, *, allow_parent: bool = False) -> bool:
+        return not any(
+            part.startswith(".") and not (allow_parent and part == "..") for part in path.parts
+        ) and not any(
             path.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
         )
 
+    def _host_browse_exec(self, cwd: Path, *argv: str) -> list[str]:
+        env = os.environ.copy()
+        env.pop("HC_SESSION", None)
+        env["HC_SOCKET"] = str(self.bridge.socket_path)
+        result = subprocess.run(
+            [_resolve_executable(self.executable), "exec", "--json", "--cwd", str(cwd),
+             "--timeout", "5", *argv],
+            env=env, capture_output=True, check=True, timeout=7,
+        )
+        reply = json.loads(result.stdout)
+        if (not isinstance(reply, dict) or reply.get("code") != 0
+                or reply.get("timed_out") or reply.get("truncated")
+                or not isinstance(reply.get("stdout"), str)):
+            raise ValueError("Host command did not complete successfully")
+        output = base64.b64decode(reply["stdout"], validate=True)
+        if not output:
+            return []
+        if not output.endswith(b"\0"):
+            raise ValueError("Incomplete host folder response")
+        return [os.fsdecode(record) for record in output[:-1].split(b"\0")]
+
+    @staticmethod
+    def _needs_host_home(paths: list[str | None]) -> bool:
+        return any(raw and (raw == "~" or raw.startswith("~/")) for raw in paths)
+
+    def _host_home(self) -> Path:
+        home, = self._host_browse_exec(Path("/"), "sh", "-c", r'printf "%s\0" "$HOME"')
+        if not Path(home).is_absolute():
+            raise ValueError("Host home is not absolute")
+        return Path(home)
+
+    @staticmethod
+    def _host_path(raw: str | None, home: Path | None) -> Path | None:
+        if not raw or "\0" in raw:
+            return None
+        if raw == "~" or raw.startswith("~/"):
+            return home.joinpath(*Path(raw).parts[1:]) if home else None
+        path = Path(raw)
+        return path if path.is_absolute() else None
+
     def browse_folders(self, path: str | None) -> dict[str, Any]:
-        """List folders on the Cockpit filesystem, never via the Core host."""
+        """List folders on the Core host in Docker and on the local filesystem otherwise."""
         projects = load_effective_project_config(self.project_root).projects
+        if _in_docker():
+            try:
+                return self._browse_host_folders(path, projects)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise CockpitError(
+                    "This folder is not available from the Cockpit. It may be missing, "
+                    "unreadable, or the host hc connection may be unavailable.",
+                    status_code=404, code="folder_unavailable",
+                ) from None
         configured = [
             self.project_root, projects.default_folder, *(f.path for f in projects.favorites)
         ]
@@ -236,7 +318,7 @@ class CockpitServices:
 
         not_available = (
             "This folder is not available from the Cockpit. It may be missing, unreadable, "
-            "or not mounted inside the Cockpit container."
+            "or not a directory."
         )
         try:
             requested = Path(path).expanduser().absolute()
@@ -287,6 +369,75 @@ class CockpitServices:
 
         parent = current.parent
         directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        return {
+            "path": str(current),
+            "parent": str(parent) if parent != current and allowed(parent) else None,
+            "directories": directories,
+            "truncated": truncated,
+        }
+
+    def _browse_host_folders(self, path: str | None, projects: ProjectsConfig) -> dict[str, Any]:
+        configured = [projects.default_folder, *(f.path for f in projects.favorites)]
+        if self.project_root != Path("/data/home"):
+            configured.insert(0, str(self.project_root))
+        has_request = bool(path and path.strip())
+        home = self._host_home() if self._needs_host_home([*configured, path]) else None
+        requested = self._host_path(path, home) if has_request else None
+        forbidden = CockpitError(
+            "This folder is not available from the Cockpit: private path or outside "
+            "the allowed browse roots.", status_code=403, code="folder_forbidden",
+        )
+        if has_request and (
+            requested is None or not self._browse_visible(requested, allow_parent=True)
+        ):
+            raise forbidden
+        roots = list(dict.fromkeys(
+            folder for raw in configured
+            if (folder := self._host_path(raw, home)) is not None and self._browse_visible(folder)
+        ))
+        paths = [*roots, requested] if requested is not None else roots
+        # / always exists on the host; -m allows classification of missing paths.
+        resolved = (
+            self._host_browse_exec(Path("/"), "realpath", "-mz", "--", *map(str, paths))
+            if paths else []
+        )
+        if len(resolved) != len(paths) or any(
+            not Path(raw).is_absolute() or ".." in Path(raw).parts for raw in resolved
+        ):
+            raise ValueError("Invalid host realpath response")
+        canonical_roots = {
+            root: Path(canonical)
+            for root, canonical in zip(roots, resolved[: len(roots)], strict=True)
+            if self._browse_visible(Path(canonical))
+        }
+        if requested is None:
+            return {
+                "path": None, "parent": None,
+                "directories": [{"name": str(root), "path": str(root)}
+                                for root in list(canonical_roots)[:MAX_BROWSE_ENTRIES]],
+                "truncated": len(canonical_roots) > MAX_BROWSE_ENTRIES,
+            }
+
+        def allowed(candidate: Path) -> bool:
+            return self._browse_visible(candidate) and any(
+                candidate.is_relative_to(root) for root in canonical_roots.values()
+            )
+
+        current = Path(resolved[-1])
+        if not allowed(current):
+            raise forbidden
+        names = self._host_browse_exec(
+            Path("/"), "bash", "-c", _HOST_BROWSE_LIST, "cockpit-browse", str(current),
+            str(MAX_BROWSE_ENTRIES + 1),
+        )
+        directories = []
+        for name in names:
+            if name and not name.startswith(".") and "/" not in name and allowed(current / name):
+                directories.append({"name": name, "path": str(current / name)})
+        truncated = len(directories) > MAX_BROWSE_ENTRIES
+        directories = directories[:MAX_BROWSE_ENTRIES]
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        parent = current.parent
         return {
             "path": str(current),
             "parent": str(parent) if parent != current and allowed(parent) else None,
