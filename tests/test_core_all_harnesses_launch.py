@@ -1280,11 +1280,14 @@ def test_cli_core_backend_inherited_by_triage_and_validate_route(
 def test_core_support_claims_stay_simulated() -> None:
     """Review F3: docs must not claim live Core verification for unstarted harnesses."""
     repo_root = Path(__file__).resolve().parents[1]
-    readme = (repo_root / "README.md").read_text(encoding="utf-8")
-    prefix = "- **Herdr Core (`--backend core`)**"
-    core_bullet = next(line for line in readme.splitlines() if line.startswith(prefix))
-    assert "simulated-verified" in core_bullet
-    assert "route_verified=false" in core_bullet
+    core_docs = (repo_root / "docs/harnesses-and-core.md").read_text(encoding="utf-8")
+    for kind, *_ in ALL_HARNESSES:
+        prefix = f"| `{kind}` |"
+        row = next((line for line in core_docs.splitlines() if line.startswith(prefix)), "")
+        assert row, f"Missing Core verification matrix row for {kind}"
+        simulated, live = row.strip("|").rsplit("|", 2)[-2:]
+        assert "`FakeCore` + fake exe" in simulated, kind
+        assert "Pending (`route_verified=false`)" in live, kind
 
     todo = (repo_root / "todos/herdr-core-all-harnesses.md").read_text(encoding="utf-8")
     extended = next(line for line in todo.splitlines() if "Extend AiHead, Ergo, Council" in line)

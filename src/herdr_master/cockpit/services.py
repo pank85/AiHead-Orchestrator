@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import tarfile
@@ -51,6 +52,8 @@ from herdr_master.pipeline.triage import RoutingPlan, validate_route
 from .core_bridge import CockpitError, CoreBridge
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
+MAX_BROWSE_ENTRIES = 200
+_BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
 _SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
 
 
@@ -171,18 +174,124 @@ class CockpitServices:
 
     async def list_folders(self) -> dict[str, Any]:
         cfg = load_effective_project_config(self.project_root)
-        default = cfg.projects.default_folder
+        configured_default = cfg.projects.default_folder
+        default = (
+            str(Path(configured_default).expanduser())
+            if configured_default
+            else str(self.project_root)
+        )
+        # The container's project root is not necessarily a path on the Core host.
+        shell_default = "" if not configured_default and Path("/.dockerenv").is_file() else default
         favorites = list(
             dict.fromkeys(str(Path(f.path).expanduser()) for f in cfg.projects.favorites)
         )
         listing = await self.bridge.list_terminals(all_terminals=False)
         recent = list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
         return {
-            "default_folder": (
-                str(Path(default).expanduser()) if default else str(self.project_root)
-            ),
+            "default_folder": default,
+            "shell_default_folder": shell_default,
             "favorites": favorites,
             "recent": recent,
+        }
+
+    @staticmethod
+    def _browse_visible(path: Path) -> bool:
+        return not any(part.startswith(".") for part in path.parts) and not any(
+            path.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
+        )
+
+    def browse_folders(self, path: str | None) -> dict[str, Any]:
+        """List folders on the Cockpit filesystem, never via the Core host."""
+        projects = load_effective_project_config(self.project_root).projects
+        configured = [
+            self.project_root, projects.default_folder, *(f.path for f in projects.favorites)
+        ]
+        roots: dict[Path, Path] = {}
+        for raw in configured:
+            if not raw:
+                continue
+            try:
+                folder = Path(raw).expanduser().absolute()
+                resolved = folder.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if self._browse_visible(folder) and self._browse_visible(resolved):
+                roots[folder] = resolved
+
+        if path is None or not path.strip():
+            return {
+                "path": None,
+                "parent": None,
+                "directories": [
+                    {"name": str(root), "path": str(root)}
+                    for root in list(roots)[:MAX_BROWSE_ENTRIES]
+                ],
+                "truncated": len(roots) > MAX_BROWSE_ENTRIES,
+            }
+
+        def allowed(candidate: Path) -> bool:
+            return self._browse_visible(candidate) and any(
+                candidate.is_relative_to(root) for root in roots.values()
+            )
+
+        not_available = (
+            "This folder is not available from the Cockpit. It may be missing, unreadable, "
+            "or not mounted inside the Cockpit container."
+        )
+        try:
+            requested = Path(path).expanduser().absolute()
+            if not self._browse_visible(requested):
+                raise CockpitError(
+                    "This folder is not available from the Cockpit: private path.",
+                    status_code=403,
+                    code="folder_forbidden",
+                )
+            current = requested.resolve()
+            if not allowed(current):
+                raise CockpitError(
+                    "This folder is not available from the Cockpit: "
+                    "outside the allowed browse roots.",
+                    status_code=403,
+                    code="folder_forbidden",
+                )
+
+            # Open the canonical path one component at a time without following links,
+            # so replacing a directory after resolution cannot redirect the listing.
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW
+            traverse = getattr(os, "O_PATH", os.O_RDONLY)
+            parts = current.parts[1:]
+            fd = os.open(current.anchor, flags | (traverse if parts else os.O_RDONLY))
+            try:
+                for index, part in enumerate(parts, start=1):
+                    mode = traverse if index < len(parts) else os.O_RDONLY
+                    child = os.open(part, flags | mode, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                directories = []
+                truncated = False
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        child_path = current / entry.name
+                        if not self._browse_visible(child_path) or not entry.is_dir(
+                            follow_symlinks=False
+                        ):
+                            continue
+                        if len(directories) == MAX_BROWSE_ENTRIES:
+                            truncated = True
+                            break
+                        directories.append({"name": entry.name, "path": str(child_path)})
+            finally:
+                os.close(fd)
+        except (OSError, RuntimeError, ValueError):
+            raise CockpitError(not_available, status_code=404, code="folder_unavailable") from None
+
+        parent = current.parent
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        return {
+            "path": str(current),
+            "parent": str(parent) if parent != current and allowed(parent) else None,
+            "directories": directories,
+            "truncated": truncated,
         }
 
     def _launch_cwd(self, cwd: str | None) -> Path:
@@ -248,6 +357,21 @@ class CockpitServices:
         if not hasattr(self.bridge, "exec_probe"):
             raise CockpitError("Host discovery is unavailable on this bridge", status_code=501)
         harness_list = " ".join(kind.value for kind in HarnessKind)
+        skill_checks = []
+        for kind in HarnessKind:
+            targets = get_harness(kind.value).install_targets
+            for skill in CANONICAL_SKILLS:
+                checks = []
+                for target in targets:
+                    relative = target.path_template.format(home="", skill=skill).lstrip("/")
+                    checks.append(f'[ -s "$HOME"/{shlex.quote(relative)} ]')
+                if checks:
+                    skill_checks.append(
+                        f'if command -v {shlex.quote(kind.value)} >/dev/null 2>&1 '
+                        f'&& ! {{ {" || ".join(checks)}; }}; then '
+                        f"printf 'MISSING_SKILL:%s=%s\\n' {shlex.quote(kind.value)} "
+                        f'{shlex.quote(skill)}; fi; '
+                    )
         script = (
             "printf '__AIHEAD_PROBE_START__\\n'; "
             "printf 'HOME=%s\\n' \"$HOME\"; "
@@ -256,20 +380,24 @@ class CockpitServices:
             "p=$(command -v \"$h\" 2>/dev/null || true); "
             "[ -n \"$p\" ] && printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
             "done; "
-            "printf '__AIHEAD_PROBE_END__\\n'"
+            + "".join(skill_checks)
+            + "printf '__AIHEAD_PROBE_END__\\n'"
         )
         result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
         text = str(result.get("text") or "")
         home = ""
         hostname = ""
         harnesses: dict[str, str] = {}
+        missing_skills: dict[str, list[str]] = {}
+        complete = False
         in_block = False
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if line == "__AIHEAD_PROBE_START__":
                 in_block = True
                 continue
-            if line == "__AIHEAD_PROBE_END__":
+            if in_block and line == "__AIHEAD_PROBE_END__":
+                complete = True
                 break
             if not in_block:
                 continue
@@ -283,11 +411,16 @@ class CockpitServices:
                 path_val = path_val.strip()
                 if kind in {k.value for k in HarnessKind} and path_val:
                     harnesses[kind] = path_val
+            elif home and line.startswith("MISSING_SKILL:") and "=" in line:
+                kind, skill = line.removeprefix("MISSING_SKILL:").split("=", 1)
+                if kind in harnesses and skill in CANONICAL_SKILLS:
+                    missing_skills.setdefault(kind, []).append(skill)
         payload = {
             "hostname": hostname or "unknown",
             "home": home,
             "harnesses": harnesses,
             "detected_count": len(harnesses),
+            "missing_skills": missing_skills if complete and home else None,
             "discovered_at": int(time.time()),
         }
         self._host_capabilities = payload
@@ -384,6 +517,7 @@ class CockpitServices:
                 status_code=502,
                 code="host_sync_failed",
             )
+        self._host_capabilities = None
         return {
             "ok": True,
             "hostname": caps.get("hostname") or "unknown",

@@ -919,7 +919,11 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #view-terminals > :not(#terminal-panes) { flex-shrink: 0; }
 #terminal-panes { display: grid; grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; height: auto; overflow: hidden; margin: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { flex: 1; min-height: 0; overflow-y: auto; }
-#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; gap: 0.5rem; }
+#view-terminals .page-heading { margin: 0; padding: 0; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.terminal-header-actions { align-items: center; max-width: 100%; }
+.terminal-font-controls { display: flex; flex: none; gap: 0.35rem; }
+.terminal-font-controls button { min-width: 32px; min-height: 32px; padding: 0.15rem 0.35rem; }
+.terminal-font-controls button[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
 #view-terminals .page-heading h2 { margin: 0; }
 .terminal-title-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .help-icon-button {
@@ -951,6 +955,24 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #workspace { padding: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { padding: 24px clamp(18px, 3vw, 48px); }
 
+.folder-field { display: flex; align-items: flex-end; gap: 8px; }
+.folder-field label { flex: 1; min-width: 0; }
+#folder-browse { margin-bottom: 0.65rem; }
+#folder-dialog { overscroll-behavior: contain; }
+#folder-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+.folder-navigation { display: flex; flex-wrap: wrap; gap: 8px; }
+#folder-path { color: var(--text-muted); overflow-wrap: anywhere; }
+#folder-status:empty { margin: 0; }
+#folder-entries {
+  list-style: none;
+  padding: 3px;
+  max-block-size: min(45vh, 20rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#folder-entries:empty { display: none; }
+#folder-entries li + li { margin-top: 4px; }
+#folder-entries button { width: 100%; text-align: left; overflow-wrap: anywhere; white-space: pre-wrap; }
 .folder-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
 .folder-chip { max-width: 100%; overflow-wrap: anywhere; font-size: .8rem; padding: 4px 9px; border-radius: 999px; }
 .device-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #40516a; }

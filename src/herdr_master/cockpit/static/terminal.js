@@ -1,11 +1,30 @@
+export const terminalFontSize = {min: 9, max: 28, default: 13};
+const fontSizeKey = 'cockpit.terminalFontSize';
+
+export function clampTerminalFontSize(size) {
+  return Math.min(terminalFontSize.max, Math.max(terminalFontSize.min, Math.round(size)));
+}
+
+export function loadTerminalFontSize() {
+  try {
+    const saved = localStorage.getItem(fontSizeKey);
+    if (saved?.trim() && Number.isFinite(Number(saved))) return clampTerminalFontSize(Number(saved));
+  } catch { /* Storage may be unavailable. */ }
+  return terminalFontSize.default;
+}
+
+export function saveTerminalFontSize(size) {
+  try { localStorage.setItem(fontSizeKey, String(size)); } catch { /* Keep the live setting. */ }
+}
+
 export class TerminalPane {
-  constructor(container, address, onMode = () => {}) {
+  constructor(container, address, onMode = () => {}, fontSize = terminalFontSize.default) {
     this.container = container; this.address = address; this.onMode = onMode; this.closed = false;
     this.lastCols = null; this.lastRows = null; this.connected = false;
     this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.screen = document.createElement('div'); this.screen.className = 'terminal-screen';
     this.screen.setAttribute('aria-label', `Terminal ${address}`); container.append(this.screen);
-    this.term = new window.Terminal({cursorBlink:true, fontFamily:'ui-monospace, Consolas, monospace', fontSize:13, lineHeight:1.0, letterSpacing:0, scrollback:5000, convertEol:false, theme:{background:'#080e17', foreground:'#d9e3ef', cursor:'#38bdf8'}});
+    this.term = new window.Terminal({cursorBlink:true, fontFamily:'ui-monospace, Consolas, monospace', fontSize, lineHeight:1.0, letterSpacing:0, scrollback:5000, convertEol:false, theme:{background:'#080e17', foreground:'#d9e3ef', cursor:'#38bdf8'}});
     this.fitAddon = new window.FitAddon.FitAddon(); this.term.loadAddon(this.fitAddon);
     this.host = document.createElement('div'); this.host.className = 'terminal-host'; this.screen.append(this.host);
     this.term.open(this.host);
@@ -25,6 +44,10 @@ export class TerminalPane {
     this.observer.observe(this.host);
     if (this.host.clientWidth && this.host.clientHeight) this.mountAndConnect();
     else requestAnimationFrame(() => this.mountAndConnect());
+  }
+  setFontSize(size) {
+    this.term.options.fontSize = size;
+    this.resize();
   }
   async attach(file) {
     try {

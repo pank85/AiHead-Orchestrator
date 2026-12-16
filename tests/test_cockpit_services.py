@@ -2,6 +2,8 @@ import ast
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +16,7 @@ from herdr_master.cockpit.core_bridge import (
     _resolve_executable,
     resolve_cockpit_socket,
 )
-from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, CockpitServices
+from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, MAX_BROWSE_ENTRIES, CockpitServices
 
 
 def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypatch):
@@ -95,7 +97,13 @@ async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
     assert result == {"path": expected_path, "filename": "foo.png", "size": 2}
 
 
-def test_list_folders(tmp_path, monkeypatch):
+@pytest.mark.parametrize("docker", [False, True])
+def test_list_folders(tmp_path, monkeypatch, docker):
+    is_file = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: docker if path == Path("/.dockerenv") else is_file(path)
+    )
+    project = Path("/data/home") if docker else tmp_path
     cfg = SimpleNamespace(
         projects=SimpleNamespace(
             default_folder="~/default",
@@ -117,16 +125,158 @@ def test_list_folders(tmp_path, monkeypatch):
             }
         )
     )
-    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    service = CockpitServices(project_root=project, bridge=bridge)
     result = asyncio.run(service.list_folders())
     assert result == {
         "default_folder": str(Path("~/default").expanduser()),
+        "shell_default_folder": str(Path("~/default").expanduser()),
         "favorites": [str(Path("~/favorite").expanduser())],
         "recent": ["/one", "/two"],
     }
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
     cfg.projects.default_folder = None
-    assert asyncio.run(service.list_folders())["default_folder"] == str(tmp_path.resolve())
+    result = asyncio.run(service.list_folders())
+    assert result["default_folder"] == str(project.resolve())
+    assert result["shell_default_folder"] == ("" if docker else str(project.resolve()))
+
+
+def test_launcher_working_folder_prefill():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit launcher JavaScript")
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    load_folders = app.read_text().split("async function loadFolders(", 1)[1].split("\n}\n", 1)[0]
+    script = "async function loadFolders(" + load_folders + "\n}\n" + """
+const assert = require('node:assert/strict');
+const cwd = {value: ''}, skill = {value: ''}, buttons = [];
+const dom = {
+  '#spawn-form': {elements: {cwd, skill}},
+  '#folder-chips': {replaceChildren: () => {buttons.length = 0;}, append: b => buttons.push(b)},
+  '#folder-options': {replaceChildren() {}, append() {}},
+};
+const $ = selector => dom[selector];
+const text = () => ({}), suggestSessionName = () => {}, updateLauncher = () => {};
+const Option = class {};
+let data = {default_folder: '/data/home', shell_default_folder: '', favorites: ['/host/fav']};
+const api = async () => data;
+async function test() {
+  await loadFolders('');
+  assert.equal(cwd.value, '');
+  skill.value = 'aihead';
+  skill.onchange();
+  assert.equal(cwd.value, '/data/home');
+  skill.value = '';
+  skill.onchange();
+  assert.equal(cwd.value, '');
+  buttons[0].onclick();
+  skill.value = 'aihead';
+  skill.onchange();
+  assert.equal(cwd.value, '/host/fav');
+  await loadFolders('aihead');
+  assert.equal(cwd.value, '/data/home');
+  cwd.value = '/host/typed';
+  cwd.oninput();
+  skill.value = '';
+  skill.onchange();
+  assert.equal(cwd.value, '/host/typed');
+  data = {default_folder: '/host/configured', shell_default_folder: '/host/configured'};
+  await loadFolders('');
+  assert.equal(cwd.value, '/host/configured');
+}
+test().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def folder_browser(tmp_path, monkeypatch):
+    project, default, favorite = (tmp_path / name for name in ("project", "default", "favorite"))
+    for folder in (project, default, favorite):
+        folder.mkdir()
+    cfg = SimpleNamespace(
+        projects=SimpleNamespace(
+            default_folder=str(default), favorites=[SimpleNamespace(path=str(favorite))],
+        )
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    return CockpitServices(project_root=project, bridge=object()), project, default, favorite
+
+
+def test_browse_folders_lists_visible_directories_and_parent(folder_browser):
+    service, project, _, _ = folder_browser
+    child = project / "child"
+    child.mkdir()
+    for name in ("Zulu", "alpha", ".ssh"):
+        (child / name).mkdir()
+    (child / "not-a-folder").touch()
+    (child / "alias").symlink_to(child / "alpha", target_is_directory=True)
+    assert service.browse_folders(str(child)) == {
+        "path": str(child),
+        "parent": str(project),
+        "directories": [{"name": name, "path": str(child / name)} for name in ("alpha", "Zulu")],
+        "truncated": False,
+    }
+
+
+@pytest.mark.parametrize("path", [None, "", "  "])
+def test_browse_folders_empty_path_lists_only_configured_roots(folder_browser, path):
+    service, *roots = folder_browser
+    assert service.browse_folders(path) == {
+        "path": None,
+        "parent": None,
+        "directories": [{"name": str(root), "path": str(root)} for root in roots],
+        "truncated": False,
+    }
+    for root in roots:
+        assert service.browse_folders(str(root))["parent"] is None
+
+
+def test_browse_folders_rejects_escape_and_private_paths(folder_browser):
+    service, project, _, _ = folder_browser
+    outside = project.with_name("project-sibling")
+    outside.mkdir()
+    (project / "escape").symlink_to(outside, target_is_directory=True)
+    (project / ".ssh").mkdir()
+    (project / "private-alias").symlink_to(project / ".ssh", target_is_directory=True)
+    assert service.browse_folders(str(project))["directories"] == []
+    for path in (
+        outside, project / ".." / outside.name, project / "escape", project / ".ssh",
+        project / "private-alias",
+    ):
+        with pytest.raises(CockpitError) as exc:
+            service.browse_folders(str(path))
+        assert exc.value.status_code == 403
+        assert exc.value.code == "folder_forbidden"
+
+
+def test_browse_folders_missing_or_unreadable(folder_browser, monkeypatch):
+    service, project, _, _ = folder_browser
+    child = project / "unreadable"
+    child.mkdir()
+    (project / "file").touch()
+
+    def unreadable(_):
+        raise PermissionError("private error details")
+
+    monkeypatch.setattr(os, "scandir", unreadable)
+    for path in (child, project / "not-mounted", project / "file"):
+        with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
+            service.browse_folders(str(path))
+        assert exc.value.status_code == 404
+        assert exc.value.code == "folder_unavailable"
+        assert "private error details" not in str(exc.value)
+
+
+def test_browse_folders_caps_entries(folder_browser):
+    service, project, _, _ = folder_browser
+    for n in range(MAX_BROWSE_ENTRIES + 1):
+        (project / f"folder-{n:03}").mkdir()
+    result = service.browse_folders(str(project))
+    assert result["truncated"] is True
+    assert len(result["directories"]) == MAX_BROWSE_ENTRIES
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):
@@ -859,6 +1009,7 @@ def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
                     "HOST=dev-box\n"
                     "HARNESS:agy=/home/hostuser/.local/bin/agy\n"
                     "HARNESS:pi=/home/hostuser/.pi/agent/bin/pi\n"
+                    "MISSING_SKILL:pi=aihead\n"
                     "__AIHEAD_PROBE_END__\n"
                 ),
             }
@@ -879,6 +1030,7 @@ def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
         "pi": "/home/hostuser/.pi/agent/bin/pi",
     }
     assert caps["detected_count"] == 2
+    assert caps["missing_skills"] == {"pi": ["aihead"]}
     assert len(calls) == 1
 
     # Cached call should not re-probe unless refresh=True
