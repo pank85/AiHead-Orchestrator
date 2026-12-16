@@ -859,6 +859,7 @@ def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
                     "HOST=dev-box\n"
                     "HARNESS:agy=/home/hostuser/.local/bin/agy\n"
                     "HARNESS:pi=/home/hostuser/.pi/agent/bin/pi\n"
+                    "MISSING_SKILL:pi=aihead\n"
                     "__AIHEAD_PROBE_END__\n"
                 ),
             }
@@ -879,6 +880,7 @@ def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
         "pi": "/home/hostuser/.pi/agent/bin/pi",
     }
     assert caps["detected_count"] == 2
+    assert caps["missing_skills"] == {"pi": ["aihead"]}
     assert len(calls) == 1
 
     # Cached call should not re-probe unless refresh=True

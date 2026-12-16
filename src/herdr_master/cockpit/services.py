@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import tarfile
@@ -248,6 +249,21 @@ class CockpitServices:
         if not hasattr(self.bridge, "exec_probe"):
             raise CockpitError("Host discovery is unavailable on this bridge", status_code=501)
         harness_list = " ".join(kind.value for kind in HarnessKind)
+        skill_checks = []
+        for kind in HarnessKind:
+            targets = get_harness(kind.value).install_targets
+            for skill in CANONICAL_SKILLS:
+                checks = []
+                for target in targets:
+                    relative = target.path_template.format(home="", skill=skill).lstrip("/")
+                    checks.append(f'[ -s "$HOME"/{shlex.quote(relative)} ]')
+                if checks:
+                    skill_checks.append(
+                        f'if command -v {shlex.quote(kind.value)} >/dev/null 2>&1 '
+                        f'&& ! {{ {" || ".join(checks)}; }}; then '
+                        f"printf 'MISSING_SKILL:%s=%s\\n' {shlex.quote(kind.value)} "
+                        f'{shlex.quote(skill)}; fi; '
+                    )
         script = (
             "printf '__AIHEAD_PROBE_START__\\n'; "
             "printf 'HOME=%s\\n' \"$HOME\"; "
@@ -256,20 +272,24 @@ class CockpitServices:
             "p=$(command -v \"$h\" 2>/dev/null || true); "
             "[ -n \"$p\" ] && printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
             "done; "
-            "printf '__AIHEAD_PROBE_END__\\n'"
+            + "".join(skill_checks)
+            + "printf '__AIHEAD_PROBE_END__\\n'"
         )
         result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
         text = str(result.get("text") or "")
         home = ""
         hostname = ""
         harnesses: dict[str, str] = {}
+        missing_skills: dict[str, list[str]] = {}
+        complete = False
         in_block = False
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if line == "__AIHEAD_PROBE_START__":
                 in_block = True
                 continue
-            if line == "__AIHEAD_PROBE_END__":
+            if in_block and line == "__AIHEAD_PROBE_END__":
+                complete = True
                 break
             if not in_block:
                 continue
@@ -283,11 +303,16 @@ class CockpitServices:
                 path_val = path_val.strip()
                 if kind in {k.value for k in HarnessKind} and path_val:
                     harnesses[kind] = path_val
+            elif home and line.startswith("MISSING_SKILL:") and "=" in line:
+                kind, skill = line.removeprefix("MISSING_SKILL:").split("=", 1)
+                if kind in harnesses and skill in CANONICAL_SKILLS:
+                    missing_skills.setdefault(kind, []).append(skill)
         payload = {
             "hostname": hostname or "unknown",
             "home": home,
             "harnesses": harnesses,
             "detected_count": len(harnesses),
+            "missing_skills": missing_skills if complete and home else None,
             "discovered_at": int(time.time()),
         }
         self._host_capabilities = payload
@@ -384,6 +409,7 @@ class CockpitServices:
                 status_code=502,
                 code="host_sync_failed",
             )
+        self._host_capabilities = None
         return {
             "ok": True,
             "hostname": caps.get("hostname") or "unknown",

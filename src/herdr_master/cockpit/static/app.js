@@ -106,7 +106,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') requestAnimationFrame(()=>state.views.forEach(view=>view.resize())); if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -565,6 +565,26 @@ $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path(
 
 function renderSquad(data) { const node=$('#squad');node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
 async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');tbody.replaceChildren();const select=$('#skill-harness');const previous=select.value;select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {select.add(new Option(name,name));const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);}select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
+function renderTerminalSkillWarning(data) {
+  const harnesses = Object.keys(data?.missing_skills || {});
+  $('#terminal-skills-message').textContent = harnesses.length
+    ? `AiHead skills are missing on the host for ${harnesses.join(', ')}.` : '';
+  $('#terminal-skills-warning').hidden = !harnesses.length;
+  requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));
+}
+let terminalSkillCheck;
+function refreshTerminalSkillWarning() {
+  terminalSkillCheck ??= api('/api/host/capabilities?refresh=true')
+    .then(renderTerminalSkillWarning)
+    .catch(()=>renderTerminalSkillWarning(null))
+    .finally(()=>{ terminalSkillCheck = null; });
+}
+$('#terminal-skills-install').onclick = () => {
+  switchView('skills');
+  const button = $('#host-sync-skills');
+  button.scrollIntoView({block: 'center'});
+  button.focus({preventScroll: true});
+};
 function renderHostCapabilities(data) {
   const box = $('#host-capabilities'); if (!box) return;
   box.replaceChildren();
@@ -582,6 +602,7 @@ async function loadHostCapabilities(refresh = false) {
   if (statusEl) statusEl.textContent = 'Probing host via hc...';
   const data = await api(`/api/host/capabilities?refresh=${refresh ? 'true' : 'false'}`);
   renderHostCapabilities(data);
+  renderTerminalSkillWarning(data);
   if (statusEl) statusEl.textContent = `Detected ${data.detected_count ?? Object.keys(data.harnesses || {}).length} harness(es) on ${data.hostname || 'host'}.`;
 }
 $('#host-detect')?.addEventListener('click', action(() => loadHostCapabilities(true)));
@@ -593,7 +614,8 @@ $('#host-sync-skills')?.addEventListener('click', action(async () => {
     const res = await api('/api/host/skills/install', 'POST', {all_harnesses: !!$('#host-sync-all')?.checked});
     if (statusEl) statusEl.textContent = `Installed ${res.count} skill file(s) for ${(res.harnesses || []).join(', ')} on ${res.hostname || 'host'}.`;
     notice(`Synced ${res.count} skill files to ${res.hostname || 'host'}.`);
-    await loadHostCapabilities(false);
+    await terminalSkillCheck;
+    await loadHostCapabilities(true);
   } finally { btn.disabled = false; }
 }));
 async function loadSkillDetail() {try {const harness=$('#skill-harness').value;state.skillDetail=await api(`/api/skills/${encodeURIComponent(state.skill)}${harness?`?harness=${encodeURIComponent(harness)}`:''}`);renderSkill();}catch(e){notice(e.message);}}
