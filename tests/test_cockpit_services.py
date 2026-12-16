@@ -1,12 +1,13 @@
 import ast
 import asyncio
+import base64
 import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -98,7 +99,7 @@ async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("docker", [False, True])
-def test_list_folders(tmp_path, monkeypatch, docker):
+def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
     is_file = Path.is_file
     monkeypatch.setattr(
         Path, "is_file", lambda path: docker if path == Path("/.dockerenv") else is_file(path)
@@ -125,19 +126,25 @@ def test_list_folders(tmp_path, monkeypatch, docker):
             }
         )
     )
+    bridge.socket_path = Path("/core.sock")
+    hc_exec.side_effect = [_hc_reply("/host/home")]
+    home = Path("/host/home") if docker else Path.home()
     service = CockpitServices(project_root=project, bridge=bridge)
     result = asyncio.run(service.list_folders())
     assert result == {
-        "default_folder": str(Path("~/default").expanduser()),
-        "shell_default_folder": str(Path("~/default").expanduser()),
-        "favorites": [str(Path("~/favorite").expanduser())],
+        "default_folder": str(home / "default"),
+        "shell_default_folder": str(home / "default"),
+        "favorites": [str(home / "favorite")],
         "recent": ["/one", "/two"],
     }
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
+    assert hc_exec.call_count == int(docker)
     cfg.projects.default_folder = None
+    cfg.projects.favorites = []
     result = asyncio.run(service.list_folders())
-    assert result["default_folder"] == str(project.resolve())
-    assert result["shell_default_folder"] == ("" if docker else str(project.resolve()))
+    assert result["default_folder"] == ("" if docker else str(project.resolve()))
+    assert result["shell_default_folder"] == result["default_folder"]
+    assert hc_exec.call_count == int(docker)
 
 
 def test_launcher_working_folder_prefill():
@@ -157,14 +164,14 @@ const dom = {
 const $ = selector => dom[selector];
 const text = () => ({}), suggestSessionName = () => {}, updateLauncher = () => {};
 const Option = class {};
-let data = {default_folder: '/data/home', shell_default_folder: '', favorites: ['/host/fav']};
+let data = {default_folder: '', shell_default_folder: '', favorites: ['/host/fav']};
 const api = async () => data;
 async function test() {
   await loadFolders('');
   assert.equal(cwd.value, '');
   skill.value = 'aihead';
   skill.onchange();
-  assert.equal(cwd.value, '/data/home');
+  assert.equal(cwd.value, '');
   skill.value = '';
   skill.onchange();
   assert.equal(cwd.value, '');
@@ -173,7 +180,7 @@ async function test() {
   skill.onchange();
   assert.equal(cwd.value, '/host/fav');
   await loadFolders('aihead');
-  assert.equal(cwd.value, '/data/home');
+  assert.equal(cwd.value, '');
   cwd.value = '/host/typed';
   cwd.oninput();
   skill.value = '';
@@ -190,7 +197,9 @@ test().catch(error => { console.error(error); process.exitCode = 1; });
 
 
 @pytest.fixture
-def folder_browser(tmp_path, monkeypatch):
+def folder_browser(tmp_path, monkeypatch, hc_exec):
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    hc_exec.side_effect = AssertionError("Native browsing must not call hc")
     project, default, favorite = (tmp_path / name for name in ("project", "default", "favorite"))
     for folder in (project, default, favorite):
         folder.mkdir()
@@ -277,6 +286,111 @@ def test_browse_folders_caps_entries(folder_browser):
     result = service.browse_folders(str(project))
     assert result["truncated"] is True
     assert len(result["directories"]) == MAX_BROWSE_ENTRIES
+
+
+def _hc_reply(*records, **overrides):
+    output = b"".join(os.fsencode(record) + b"\0" for record in records)
+    reply = {"code": 0, "stdout": base64.b64encode(output).decode(), **overrides}
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(reply).encode())
+
+
+@pytest.fixture
+def hc_exec(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run)
+    return run
+
+
+@pytest.fixture
+def docker_browser(monkeypatch, hc_exec):
+    cfg = SimpleNamespace(projects=SimpleNamespace(
+        default_folder="/host/work", favorites=[SimpleNamespace(path="/other/favorite")],
+    ))
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
+    monkeypatch.setenv("HC_SESSION", "other-session")
+    service = CockpitServices(
+        project_root=Path("/data/home"), bridge=SimpleNamespace(socket_path=Path("/core.sock")),
+        executable="/usr/local/bin/hc",
+    )
+    return service, hc_exec
+
+
+def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
+    service, run = docker_browser
+    monkeypatch.setattr(os, "scandir", Mock(side_effect=AssertionError("Container scan")))
+    run.side_effect = [
+        _hc_reply("/srv/work", "/other/favorite", "/srv/work/child"),
+        _hc_reply("Zulu", "alpha\nnew line", ".secret", "../escape", "/etc"),
+    ]
+    assert service.browse_folders("/host/work/child") == {
+        "path": "/srv/work/child", "parent": "/srv/work",
+        "directories": [
+            {"name": name, "path": f"/srv/work/child/{name}"}
+            for name in ("alpha\nnew line", "Zulu")
+        ],
+        "truncated": False,
+    }
+    resolve, listing = run.call_args_list
+    assert resolve.args[0] == [
+        "/usr/local/bin/hc", "exec", "--json", "--cwd", "/", "--timeout", "5",
+        "realpath", "-mz", "--", "/host/work", "/other/favorite", "/host/work/child",
+    ]
+    assert listing.args[0][3:5] == ["--cwd", "/"]
+    assert "find -P ." in listing.args[0][9]
+    assert listing.args[0][-2:] == ["/srv/work/child", str(MAX_BROWSE_ENTRIES + 1)]
+    assert listing.kwargs["env"]["HC_SOCKET"] == "/core.sock"
+    assert "HC_SESSION" not in listing.kwargs["env"]
+
+
+def test_docker_browse_roots_and_entry_cap(docker_browser):
+    service, run = docker_browser
+    run.side_effect = [
+        _hc_reply("/srv/work", "/etc/private"),
+        _hc_reply("/srv/work", "/etc/private", "/srv/work"),
+        _hc_reply(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
+    ]
+    assert service.browse_folders(None)["directories"] == [
+        {"name": "/host/work", "path": "/host/work"},
+    ]
+    result = service.browse_folders("/host/work")
+    assert result["parent"] is None
+    assert result["truncated"] is True
+    assert len(result["directories"]) == MAX_BROWSE_ENTRIES
+
+
+@pytest.mark.parametrize(("requested", "canonical"), [
+    ("/host/work/link", "/srv/work-sibling"),
+    ("/host/work/../escape", "/host/escape"),
+    ("/host/work/link", "/srv/work/.hidden"),
+    ("/host/work/link", "/etc/private"),
+])
+def test_docker_browse_rejects_host_realpath_escape(docker_browser, requested, canonical):
+    service, run = docker_browser
+    run.return_value = _hc_reply("/srv/work", "/other/favorite", canonical)
+    with pytest.raises(CockpitError) as exc:
+        service.browse_folders(requested)
+    assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+    assert run.call_count == 1  # Do not list the rejected path.
+
+
+@pytest.mark.parametrize(("name", "failure"), [
+    ("missing", _hc_reply(code=1, stderr="private error details: missing")),
+    ("unreadable", _hc_reply(code=1, stderr="private error details")),
+    ("no-hc", FileNotFoundError("private error details")),
+    ("timeout", subprocess.TimeoutExpired("hc", 7)),
+    ("truncated", _hc_reply("partial", truncated=True)),
+])
+def test_docker_browse_unavailable(docker_browser, name, failure):
+    service, run = docker_browser
+    requested = f"/host/work/{name}"
+    run.side_effect = [_hc_reply("/host/work", "/other/favorite", requested), failure]
+    with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
+        service.browse_folders(requested)
+    assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")
+    assert "private error details" not in str(exc.value)
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):
