@@ -1872,6 +1872,7 @@ async def launch_ai_head(
     focus: bool = True,
     dangerously_skip_permissions: Optional[bool] = None,
     automode: Optional[bool] = None,
+    use_merge_requests: Optional[bool] = None,
     parent_pane_id: Optional[str] = None,
     delegated: bool = False,
     frozen_run: FrozenRunReference | None = None,
@@ -2145,6 +2146,7 @@ async def launch_ai_head(
         initial_task=initial_task,
         origin_cwd=target_cwd,
         automode=effective_automode,
+        use_merge_requests=use_merge_requests,
         available=available_models,
     )
     carried = attach_frozen_run({}, frozen_run)

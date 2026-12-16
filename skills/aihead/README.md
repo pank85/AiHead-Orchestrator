@@ -54,7 +54,7 @@ Upon receiving an objective, problem statement, or feature request, AiHead immed
 | **4. `/council`** | Complex, ambiguous, or high-stakes architectural planning requiring multi-agent consensus before code is written. | Multi-member deliberation coordinated by `aihead council-state`. | Impartial Coordinator + Scout + $\ge$2 Council Members. Max 5 cycles. Produces `RUN_DIR/final_plan.md` only (no code/commits). |
 | **5. `/herdr-master`** | Multi-job coordination managing concurrent workstreams across parallel isolated worktrees. | Root multi-job orchestrator with async watchers. | Workspace-per-job delegation, native async watchers (`herdr agent wait`), serial squash-merge into `develop` only for a standalone invocation; AiHead-directed runs are branch-only (§6). |
 
-Standalone workflows keep their own documented landing behavior when invoked directly. AiHead-directed implementation always uses the MR/PR delivery policy in `SKILL.md` §6: branch-only delegation, then MR/PR; AiHead never auto-merges.
+Standalone workflows keep their own documented landing behavior when invoked directly. AiHead-directed implementation is branch-only. AiHead delivers under the policy in `SKILL.md` §6: MR/PR by default, or an authorized direct merge after review if `use_merge_requests` is disabled.
 
 ---
 

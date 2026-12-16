@@ -150,6 +150,58 @@ def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
     assert hc_exec.call_count == int(docker)
 
 
+def test_launcher_merge_request_checkbox_visibility_and_payload():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit launcher JavaScript")
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    update = source[source.index("function updateLauncher() {"):source.index("$('#spawn-form').elements.harness.onchange=")]
+    submit = source[source.index("$('#spawn-form').onsubmit=async e=>{"):].split("\n};", 1)[0] + "\n};\n"
+    script = """
+const assert = require('node:assert/strict');
+const dom = {};
+const $ = key => dom[key] ??= {};
+const form = $('#spawn-form');
+form.elements = Object.fromEntries(
+  'terminal_type skill cwd name harness effort model_select intent automode use_merge_requests allow_standalone'.split(' ')
+    .map(key => [key, {value: ''}])
+);
+$('#spawn-dialog').close = () => {};
+const state = {skills: []}, setSpawnError = message => {if (message) throw Error(message);};
+const updateLauncherEffort = () => {}, updateLauncherModels = () => {}, suggestSessionName = () => {};
+const notice = () => {}, refreshFleet = async () => {};
+const calls = [], api = async (path, method, data) => {calls.push({path, method, data}); return {};};
+""" + update + submit + """
+(async () => {
+  form.elements.terminal_type.value = 'agent';
+  form.elements.skill.value = 'aihead';
+  updateLauncher();
+  assert.equal($('#spawn-merge-requests').hidden, false);
+  for (const checked of [true, false]) {
+    form.elements.use_merge_requests.checked = checked;
+    await form.onsubmit({currentTarget: form, preventDefault() {}});
+    assert.equal(calls.at(-1).path, '/api/aihead/ensure');
+    assert.equal(calls.at(-1).data.use_merge_requests, checked);
+  }
+  for (const skill of ['ergo', '']) {
+    form.elements.skill.value = skill;
+    updateLauncher();
+    assert.equal($('#spawn-merge-requests').hidden, true);
+    await form.onsubmit({currentTarget: form, preventDefault() {}});
+    assert.equal(calls.at(-1).path, skill ? '/api/workflows/launch' : '/api/agents/launch');
+    assert.equal(Object.hasOwn(calls.at(-1).data, 'use_merge_requests'), false);
+  }
+  form.elements.terminal_type.value = 'shell';
+  form.elements.skill.value = 'aihead';
+  updateLauncher();
+  assert.equal($('#spawn-merge-requests').hidden, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", script], text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
 def test_launcher_working_folder_prefill():
     node = shutil.which("node")
     if node is None:
@@ -504,7 +556,8 @@ def test_launch_cwd_validation(tmp_path, monkeypatch):
     service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
     folder = tmp_path / "project"
     folder.mkdir()
-    asyncio.run(service.ensure_aihead(cwd=str(folder / ".." / "project")))
+    asyncio.run(service.ensure_aihead(cwd=str(folder / ".." / "project"), use_merge_requests=False))
+    assert head.await_args.kwargs["use_merge_requests"] is False
     asyncio.run(service.launch_workflow(skill="ergo", intent="task", cwd=str(folder)))
     assert head.await_args.kwargs["cwd"] == folder.resolve()
     assert workflow.await_args.kwargs["cwd"] == folder.resolve()

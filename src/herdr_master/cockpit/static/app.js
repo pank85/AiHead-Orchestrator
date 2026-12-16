@@ -177,6 +177,7 @@ async function openLauncher({skill='', command=false}={}) {
   type.disabled=command;
   form.elements.skill.value=skill;
   await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]);
+  form.elements.use_merge_requests.checked=state.aihead?.use_merge_requests ?? true;
   $('#spawn-title').textContent=command ? 'Run a command' : 'New terminal';
   updateLauncher();
   openDialog('#spawn-dialog');
@@ -580,7 +581,7 @@ function updateLauncher() {
   $('#spawn-submit').disabled=!command&&!type.value;
   $('#spawn-skill').hidden=!skill;
   $('#spawn-defaults').hidden=!skill;
-  $('#spawn-automode').hidden=skill!=='aihead';
+  $('#spawn-automode').hidden=$('#spawn-merge-requests').hidden=skill!=='aihead';
   $('#spawn-standalone').hidden=!skill||skill==='aihead';
   const needsTask=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
   form.elements.intent.required=needsTask;
@@ -635,6 +636,7 @@ $('#spawn-form').onsubmit=async e=>{
         data.kind=data.harness;delete data.harness;
         if(form.elements.intent.value) data.task=form.elements.intent.value;
         data.automode=form.elements.automode.checked;
+        data.use_merge_requests=form.elements.use_merge_requests.checked;
         result=await api('/api/aihead/ensure','POST',data);
       } else {
         data.skill=skill;

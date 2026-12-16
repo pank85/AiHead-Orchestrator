@@ -153,33 +153,30 @@ approval gates and user pins. A plan-only request does not authorize edits.
 
 On recoverable failure, the direct parent validates a permitted replacement,
 resumes only unfinished work and verifies the replacement without duplicating
-workers. After independent checks, a delegate delivers the reviewed source
-branch as an MR/PR targeting `develop` (or the explicit base); the MR/PR body
-carries the spec summary or link and the handoff (what, why, decisions, user
-impact, checks). AiHead checks the actual target and MR/PR before reporting
-success; failed gates preserve the work. The final update links the spec and
-a concise `handoff.md` in durable storage outside cleanup scope and reports
-actual verification and the MR/PR URL/head commit or blocker.
+workers. After independent checks, AiHead owns delivery under the policy below and
+verifies the actual target and reviewed commit before reporting success.
+Failed gates preserve the work. The final update links the spec and a concise
+`handoff.md` in durable storage outside cleanup scope and reports actual
+verification and the delivery outcome, commit, or blocker.
 
 evidence: "Automode Delivery Contract & Architectural Alignment Gate"
 evidence: "Confirm delivery before cleanup"
 
-### AIHEAD-18 Never auto-merge: MR/PR delivery
+### AIHEAD-18 Reviewed delivery policy
 
-AiHead never auto-merges, including squash-merges, into `develop` or any base
-branch. Reviewed changes are delivered as an MR/PR targeting `develop` or the
-explicit base, with the spec summary/link and handoff in the body. The source
-branch is preserved until merged; only owned temporary handoffs are deleted
-after verifying they are in the MR/PR, and owned local worktrees and agents are
-cleaned up after delivery. A workflow whose documented behavior lands work when
-invoked standalone is dispatched branch-only or not at all; AiHead never
-dispatches a route with merge authority.
+With `use_merge_requests = true` (the default), AiHead never auto-merges,
+including squash-merges. Reviewed work is delivered via MR/PR to `develop` or
+the explicit base, with a spec summary/link and handoff. Preserve the source
+branch until the MR/PR is merged. With `use_merge_requests = false`, AiHead
+may deliver by merging directly after independent review and verification
+if authorized to land on that base. Implementation jobs remain branch-only
+in either mode; clean up owned worktrees and agents after verified delivery.
 
 evidence: "Never auto-merge (including squash)"
 evidence: "Deliver via MR/PR"
 evidence: "Preserve the source branch until merged"
 evidence: "Delete only your own temporary handoff after verifying it is in the MR/PR"
-evidence: "AiHead never dispatches a route with merge authority"
+evidence: "AiHead never dispatches an implementation route with merge authority"
 
 ### AIHEAD-17 Startup settings contract
 
@@ -198,7 +195,7 @@ evidence: "Never expose secrets or mutate config"
 
 ## Non-goals
 
-- AiHead does not edit files, run tests, or merge branches itself; it
-  delivers reviewed work as an MR/PR.
+- AiHead does not implement changes or run tests itself; it owns reviewed
+  delivery and delegates implementation and verification.
 - AiHead is not a security boundary: the shared-session reporting model does
   not authenticate senders.

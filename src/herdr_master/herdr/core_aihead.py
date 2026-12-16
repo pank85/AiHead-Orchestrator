@@ -20,7 +20,7 @@ from herdr_master.core.catalog import (
     get_harness,
     supported_harnesses,
 )
-from herdr_master.core.config import load_project_config
+from herdr_master.core.config import load_effective_project_config, load_project_config
 from herdr_master.herdr import core_client
 from herdr_master.herdr.core_delegation import core_allowlist_for_harness
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
@@ -77,6 +77,7 @@ def write_private_core_query_file(
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
+    use_merge_requests=None,
     executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
@@ -179,9 +180,14 @@ async def ensure_core_aihead(
         if not exe:
             raise CoreAiHeadError(f"{spec.kind} executable not found")
         resolved_exe = str(Path(exe).resolve())
+    if use_merge_requests is None:
+        use_merge_requests = load_effective_project_config(
+            config_path or project
+        ).ai_head.use_merge_requests
     prompt = build_core_aihead_prompt(
         head_config=head, initial_task=task, origin_cwd=str(project),
         automode=head.automode if automode is None else automode,
+        use_merge_requests=use_merge_requests,
         available=config.models.available,
     )
     try:
