@@ -1,10 +1,13 @@
 import ast
 import asyncio
 import base64
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1202,32 +1205,53 @@ def test_aihead_status_exposes_harness_models_from_herdr_fallback(tmp_path, monk
     assert "codex" not in status["harness_models"]
 
 
-def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
-    calls = []
+def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, monkeypatch):
+    socket_path = tmp_path / "core.sock"
+    endpoint = SimpleNamespace(socket_path=socket_path)
+    monkeypatch.setattr("herdr_master.cockpit.core_bridge.pin_endpoint", lambda path: endpoint)
+    monkeypatch.setenv("HC_SESSION", "unwanted")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", "/tmp/unwanted.sock")
+    bridge = CoreBridge(socket_path=socket_path, executable="test-hc")
+    exec_probe = AsyncMock(return_value={
+        "exit_code": 0,
+        "text": (
+            "__AIHEAD_PROBE_START__\n"
+            "HOME=/home/hostuser\n"
+            "HOST=dev-box\n"
+            "HARNESS:agy=/home/hostuser/.local/bin/agy\n"
+            "HARNESS:pi=/home/hostuser/.pi/agent/bin/pi\n"
+            "MISSING_SKILL:pi=aihead\n"
+            "__AIHEAD_PROBE_END__\n"
+        ),
+    })
+    monkeypatch.setattr(bridge, "exec_probe", exec_probe)
 
-    async def exec_probe(argv, *, timeout=15.0):
-        calls.append(argv)
-        script = argv[-1]
-        if "__AIHEAD_PROBE_START__" in script:
-            return {
-                "exit_code": 0,
-                "text": (
-                    "__AIHEAD_PROBE_START__\n"
-                    "HOME=/home/hostuser\n"
-                    "HOST=dev-box\n"
-                    "HARNESS:agy=/home/hostuser/.local/bin/agy\n"
-                    "HARNESS:pi=/home/hostuser/.pi/agent/bin/pi\n"
-                    "MISSING_SKILL:pi=aihead\n"
-                    "__AIHEAD_PROBE_END__\n"
-                ),
-            }
-        assert "base64 -d | tar -xzf - -C \"$HOME\"" in script
-        return {"exit_code": 0, "text": "__AIHEAD_SYNC_OK__\n"}
+    rng = random.Random(0)
+    rendered = {}
 
-    bridge = SimpleNamespace(
-        socket_path=tmp_path / "core.sock",
-        exec_probe=exec_probe,
+    def render(skill, harness):
+        # Distinct text keeps the compressed archive above Linux's 128 KiB per-arg limit.
+        content = f"# {skill} ({harness})\n" + base64.b64encode(rng.randbytes(64 * 1024)).decode()
+        rendered[(skill, harness)] = content.encode()
+        return content
+
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.skill_resources.render_skill_for_harness", render
     )
+    archive_contents = {}
+
+    async def communicate(payload):
+        assert len(payload) > 128 * 1024
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+            for member in archive:
+                assert member.isfile()
+                archive_contents[member.name] = archive.extractfile(member).read()
+        return json.dumps({
+            "code": 0, "stdout": base64.b64encode(b"__AIHEAD_SYNC_OK__\n").decode(), "stderr": "",
+        }).encode(), b""
+
+    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0, communicate=communicate))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     service = CockpitServices(project_root=tmp_path, bridge=bridge)
 
     caps = asyncio.run(service.discover_host_capabilities())
@@ -1239,17 +1263,63 @@ def test_discover_host_capabilities_and_install_skills_to_host(tmp_path):
     }
     assert caps["detected_count"] == 2
     assert caps["missing_skills"] == {"pi": ["aihead"]}
-    assert len(calls) == 1
+    assert exec_probe.await_count == 1
+    assert "__AIHEAD_PROBE_START__" in exec_probe.call_args.args[0][-1]
 
-    # Cached call should not re-probe unless refresh=True
+    # Cached call should not re-probe unless refresh=True.
     cached = asyncio.run(service.discover_host_capabilities())
     assert cached["hostname"] == "dev-box"
-    assert len(calls) == 1
+    assert exec_probe.await_count == 1
 
     sync = asyncio.run(service.install_skills_to_host())
     assert sync["ok"] is True
     assert sync["hostname"] == "dev-box"
+    assert sync["home"] == "/home/hostuser"
     assert set(sync["harnesses"]) == {"agy", "pi"}
-    assert sync["count"] > 0
-    assert any(p.endswith("SKILL.md") for p in sync["installed_paths"])
-    assert len(calls) == 3  # 1 initial probe + 1 refresh probe + 1 tar extract
+    assert sync["count"] == len(archive_contents) > 0
+    assert set(sync["installed_paths"]) == archive_contents.keys()
+    assert set(archive_contents.values()) == set(rendered.values())
+    assert all(not Path(p).is_absolute() and p.endswith("SKILL.md") for p in archive_contents)
+    assert exec_probe.await_count == 2  # Initial capability probe and install refresh only.
+
+    spawn.assert_awaited_once()
+    argv, kwargs = spawn.call_args
+    assert argv[:-1] == (
+        "test-hc", "exec", "--json", "--stdin", "--cwd", "/", "--timeout", "20", "--", "sh", "-c",
+    )
+    assert argv[-1] == 'tar -xzf - -C "$HOME" && printf "__AIHEAD_SYNC_OK__\\n"'
+    assert kwargs["stdin"] == asyncio.subprocess.PIPE
+    assert kwargs["env"]["HC_SOCKET"] == str(socket_path)
+    assert "HC_SESSION" not in kwargs["env"]
+    assert "HC_TERMINAL_SOCKET" not in kwargs["env"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "returncode", "status", "code", "message"),
+    [
+        ({"code": 2, "stdout": "", "stderr": base64.b64encode(b"tar failed\n").decode()},
+         0, 502, "host_sync_failed", "tar failed"),
+        ({"code": None, "timed_out": True}, 0, 504, "probe_timeout", "timed out"),
+        ({"error": {"kind": "unavailable", "message": "socket unavailable"}},
+         5, 503, "core_unavailable", "socket unavailable"),
+        ({"error": {"kind": "spawn_failed", "message": "cannot start sh"}},
+         1, 502, "core_rpc_error", "cannot start sh"),
+    ],
+)
+async def test_install_skills_to_host_errors(
+    tmp_path, monkeypatch, reply, returncode, status, code, message
+):
+    endpoint = SimpleNamespace(socket_path=tmp_path / "core.sock")
+    monkeypatch.setattr("herdr_master.cockpit.core_bridge.pin_endpoint", lambda path: endpoint)
+    bridge = CoreBridge(socket_path=endpoint.socket_path)
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    monkeypatch.setattr(service, "discover_host_capabilities", AsyncMock(return_value={}))
+    process = SimpleNamespace(
+        returncode=returncode,
+        communicate=AsyncMock(return_value=(json.dumps(reply).encode(), b"")),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+
+    with pytest.raises(CockpitError, match=message) as error:
+        await service.install_skills_to_host(harnesses=["pi"], skills=["aihead"])
+    assert (error.value.status_code, error.value.code) == (status, code)
