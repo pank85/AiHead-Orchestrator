@@ -222,7 +222,7 @@ def test_browse_folders_lists_visible_directories_and_parent(folder_browser):
         (child / name).mkdir()
     (child / "not-a-folder").touch()
     (child / "alias").symlink_to(child / "alpha", target_is_directory=True)
-    assert service.browse_folders(str(child)) == {
+    assert asyncio.run(service.browse_folders(str(child))) == {
         "path": str(child),
         "parent": str(project),
         "directories": [{"name": name, "path": str(child / name)} for name in ("alpha", "Zulu")],
@@ -233,14 +233,14 @@ def test_browse_folders_lists_visible_directories_and_parent(folder_browser):
 @pytest.mark.parametrize("path", [None, "", "  "])
 def test_browse_folders_empty_path_lists_only_configured_roots(folder_browser, path):
     service, *roots = folder_browser
-    assert service.browse_folders(path) == {
+    assert asyncio.run(service.browse_folders(path)) == {
         "path": None,
         "parent": None,
         "directories": [{"name": str(root), "path": str(root)} for root in roots],
         "truncated": False,
     }
     for root in roots:
-        assert service.browse_folders(str(root))["parent"] is None
+        assert asyncio.run(service.browse_folders(str(root)))["parent"] is None
 
 
 def test_browse_folders_rejects_escape_and_private_paths(folder_browser):
@@ -250,13 +250,13 @@ def test_browse_folders_rejects_escape_and_private_paths(folder_browser):
     (project / "escape").symlink_to(outside, target_is_directory=True)
     (project / ".ssh").mkdir()
     (project / "private-alias").symlink_to(project / ".ssh", target_is_directory=True)
-    assert service.browse_folders(str(project))["directories"] == []
+    assert asyncio.run(service.browse_folders(str(project)))["directories"] == []
     for path in (
         outside, project / ".." / outside.name, project / "escape", project / ".ssh",
         project / "private-alias",
     ):
         with pytest.raises(CockpitError) as exc:
-            service.browse_folders(str(path))
+            asyncio.run(service.browse_folders(str(path)))
         assert exc.value.status_code == 403
         assert exc.value.code == "folder_forbidden"
 
@@ -273,7 +273,7 @@ def test_browse_folders_missing_or_unreadable(folder_browser, monkeypatch):
     monkeypatch.setattr(os, "scandir", unreadable)
     for path in (child, project / "not-mounted", project / "file"):
         with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
-            service.browse_folders(str(path))
+            asyncio.run(service.browse_folders(str(path)))
         assert exc.value.status_code == 404
         assert exc.value.code == "folder_unavailable"
         assert "private error details" not in str(exc.value)
@@ -283,7 +283,7 @@ def test_browse_folders_caps_entries(folder_browser):
     service, project, _, _ = folder_browser
     for n in range(MAX_BROWSE_ENTRIES + 1):
         (project / f"folder-{n:03}").mkdir()
-    result = service.browse_folders(str(project))
+    result = asyncio.run(service.browse_folders(str(project)))
     assert result["truncated"] is True
     assert len(result["directories"]) == MAX_BROWSE_ENTRIES
 
@@ -312,20 +312,21 @@ def docker_browser(monkeypatch, hc_exec):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
     monkeypatch.setenv("HC_SESSION", "other-session")
     service = CockpitServices(
-        project_root=Path("/data/home"), bridge=SimpleNamespace(socket_path=Path("/core.sock")),
-        executable="/usr/local/bin/hc",
+        project_root=Path("/data/home"), bridge=SimpleNamespace(
+            socket_path=Path("/core.sock"), list_terminals=AsyncMock(return_value={"terminals": []}),
+        ), executable="/usr/local/bin/hc",
     )
-    return service, hc_exec
+    return service, hc_exec, cfg.projects
 
 
 def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
-    service, run = docker_browser
+    service, run, _ = docker_browser
     monkeypatch.setattr(os, "scandir", Mock(side_effect=AssertionError("Container scan")))
     run.side_effect = [
         _hc_reply("/srv/work", "/other/favorite", "/srv/work/child"),
         _hc_reply("Zulu", "alpha\nnew line", ".secret", "../escape", "/etc"),
     ]
-    assert service.browse_folders("/host/work/child") == {
+    assert asyncio.run(service.browse_folders("/host/work/child")) == {
         "path": "/srv/work/child", "parent": "/srv/work",
         "directories": [
             {"name": name, "path": f"/srv/work/child/{name}"}
@@ -346,19 +347,86 @@ def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
 
 
 def test_docker_browse_roots_and_entry_cap(docker_browser):
-    service, run = docker_browser
+    service, run, _ = docker_browser
     run.side_effect = [
         _hc_reply("/srv/work", "/etc/private"),
         _hc_reply("/srv/work", "/etc/private", "/srv/work"),
         _hc_reply(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
     ]
-    assert service.browse_folders(None)["directories"] == [
+    assert asyncio.run(service.browse_folders(None))["directories"] == [
         {"name": "/host/work", "path": "/host/work"},
     ]
-    result = service.browse_folders("/host/work")
+    result = asyncio.run(service.browse_folders("/host/work"))
     assert result["parent"] is None
     assert result["truncated"] is True
     assert len(result["directories"]) == MAX_BROWSE_ENTRIES
+
+
+def test_docker_browse_uses_live_recent_cwds(docker_browser):
+    service, run, projects = docker_browser
+    projects.default_folder = None
+    projects.favorites = []
+    first, second = "/host/projects/team/one", "/host/projects/two"
+    service.bridge.list_terminals.return_value = {
+        "terminals": [{"cwd": cwd} for cwd in (first, second, first, "", None)] + [{}],
+    }
+    result = asyncio.run(service.list_folders())
+    assert result["default_folder"] == ""
+    assert result["recent"] == [first, second]
+    run.return_value = _hc_reply(first, second)
+    assert asyncio.run(service.browse_folders(None))["directories"] == [
+        {"name": first, "path": first}, {"name": second, "path": second},
+    ]
+    assert run.call_args.args[0][-2:] == [first, second]
+    service.bridge.list_terminals.assert_awaited_with(all_terminals=False)
+
+    for path, parent, names, branches in (
+        (first, "/host/projects/team", ("child",), []),
+        ("/host/projects/team", "/host/projects", ("one", "unrelated"), ["one"]),
+        ("/host/projects", None, ("team", "two", "unrelated"), ["team", "two"]),
+    ):
+        run.side_effect = [_hc_reply(first, second, path), _hc_reply(*names)]
+        result = asyncio.run(service.browse_folders(path))
+        assert result["path"] == path
+        assert result["parent"] == parent
+        assert result["directories"] == [
+            {"name": name, "path": f"{path}/{name}"} for name in (branches or names)
+        ]
+        assert run.call_args.args[0][11:] == [path, str(MAX_BROWSE_ENTRIES + 1), *branches]
+
+    for path in ("/host", "/host/projects/unrelated"):
+        run.reset_mock()
+        run.side_effect = [_hc_reply(first, second, path)]
+        with pytest.raises(CockpitError) as exc:
+            asyncio.run(service.browse_folders(path))
+        assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+        run.assert_called_once()
+
+
+def test_docker_browse_excludes_container_paths(docker_browser):
+    service, run, projects = docker_browser
+    projects.default_folder = "/data/home/configured"
+    projects.favorites = [SimpleNamespace(path="/app/skills"), SimpleNamespace(path="/alias")]
+    service.bridge.list_terminals.return_value = {"terminals": [
+        {"cwd": "/data/home"}, {"cwd": "/app"}, {"cwd": "/data"},
+    ]}
+    run.side_effect = [
+        _hc_reply("/data/home", "/data"),
+        _hc_reply("/data/home", "/data", "/data"), _hc_reply("home", "host-projects"),
+    ]
+    assert asyncio.run(service.browse_folders(None))["directories"] == [
+        {"name": "/data", "path": "/data"},
+    ]
+    assert run.call_args.args[0][-2:] == ["/alias", "/data"]
+    assert asyncio.run(service.browse_folders("/data"))["directories"] == [
+        {"name": "host-projects", "path": "/data/host-projects"},
+    ]
+    run.reset_mock()
+    for path in ("/data/home", "/app/skills"):
+        with pytest.raises(CockpitError) as exc:
+            asyncio.run(service.browse_folders(path))
+        assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize(("requested", "canonical"), [
@@ -368,12 +436,24 @@ def test_docker_browse_roots_and_entry_cap(docker_browser):
     ("/host/work/link", "/etc/private"),
 ])
 def test_docker_browse_rejects_host_realpath_escape(docker_browser, requested, canonical):
-    service, run = docker_browser
+    service, run, _ = docker_browser
     run.return_value = _hc_reply("/srv/work", "/other/favorite", canonical)
     with pytest.raises(CockpitError) as exc:
-        service.browse_folders(requested)
+        asyncio.run(service.browse_folders(requested))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
     assert run.call_count == 1  # Do not list the rejected path.
+
+
+def test_docker_browse_terminal_inventory_unavailable(docker_browser):
+    service, run, _ = docker_browser
+    service.bridge.list_terminals.side_effect = CockpitError(
+        "private error details", status_code=503, code="core_unavailable",
+    )
+    with pytest.raises(CockpitError) as exc:
+        asyncio.run(service.browse_folders(None))
+    assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")
+    assert "private error details" not in str(exc.value)
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize(("name", "failure"), [
@@ -384,11 +464,11 @@ def test_docker_browse_rejects_host_realpath_escape(docker_browser, requested, c
     ("truncated", _hc_reply("partial", truncated=True)),
 ])
 def test_docker_browse_unavailable(docker_browser, name, failure):
-    service, run = docker_browser
+    service, run, _ = docker_browser
     requested = f"/host/work/{name}"
     run.side_effect = [_hc_reply("/host/work", "/other/favorite", requested), failure]
     with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
-        service.browse_folders(requested)
+        asyncio.run(service.browse_folders(requested))
     assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")
     assert "private error details" not in str(exc.value)
 

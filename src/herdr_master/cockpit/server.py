@@ -534,7 +534,7 @@ class CockpitServer:
         if path == "/api/folders" and method == "GET":
             return await s.list_folders(), 200
         if path == "/api/folders/browse" and method == "GET":
-            return await asyncio.to_thread(s.browse_folders, q("path")), 200
+            return await s.browse_folders(q("path")), 200
 
         try:
             if path == "/api/inbox":
