@@ -570,6 +570,24 @@ def _build_core_workflow_prompt(
     return "\n\n".join(lines)
 
 
+def _resolve_core_workflow_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+    """Resolve or validate the Core workflow project directory."""
+    if verify_cwd:
+        project = Path(cwd).expanduser().resolve()
+        if not project.is_dir():
+            raise CoreDelegationError(f"project directory does not exist: {project}")
+        return project
+    if not isinstance(cwd, (str, Path)):
+        raise CoreDelegationError("project directory must be a non-empty absolute path")
+    raw = str(cwd).strip()
+    if not raw or "\x00" in raw:
+        raise CoreDelegationError("project directory must be a non-empty absolute path")
+    project = Path(raw)
+    if not project.is_absolute() or ".." in project.parts:
+        raise CoreDelegationError(f"project directory must be an absolute path without '..': {raw}")
+    return project
+
+
 async def launch_core_workflow(
     skill: str,
     intent: str,
@@ -583,6 +601,7 @@ async def launch_core_workflow(
     worker_mode: str | None = None,
     parent: str | None = None,
     allow_standalone: bool = False,
+    verify_cwd: bool = True,
     executable: str = "hc",
     harness_executable: str | None = None,
     timeout: float = 10.0,
@@ -613,9 +632,7 @@ async def launch_core_workflow(
     if skill_key != "herdr-master" and (not isinstance(intent, str) or not intent.strip()):
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
-    project = Path(cwd).expanduser().resolve()
-    if not project.is_dir():
-        raise CoreDelegationError(f"project directory does not exist: {project}")
+    project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)
 
     effective_cfg_path = config_path or find_project_config_path(project)
     try:

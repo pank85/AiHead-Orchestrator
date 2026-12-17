@@ -165,7 +165,7 @@ function suggestSessionName() {
   name.value=launcherSessionName(prefix, cwd.value);
 }
 function launcherSessionName(prefix, cwd) {
-  const folder=String(cwd || '').replace(/\/+$/, '').split('/').pop();
+  const folder=String(cwd || '').trim().replace(/\/+$/, '').split('/').pop();
   return folder ? `${prefix}-${folder}` : prefix;
 }
 async function openLauncher({skill='', command=false}={}) {
@@ -507,7 +507,7 @@ async function browseFolders(path) {
 $('#folder-browse').onclick=()=>{
   const cwd=$('#spawn-form').elements.cwd;
   folderDialog.showModal();
-  browseFolders(cwd.value);
+  browseFolders(cwd.value.trim());
 };
 folderRoots.onclick=()=>browseFolders(null);
 folderUse.onclick=()=>{
@@ -621,13 +621,17 @@ $('#spawn-form').onsubmit=async e=>{
       const data={keep:command && form.elements.keep.checked};
       if(lines.length===1 && /\s/.test(lines[0])) data.line=lines[0];
       else data.argv=lines;
-      if(form.elements.cwd.value) data.cwd=form.elements.cwd.value;
+      const cwd=form.elements.cwd.value.trim();
+      if(cwd) data.cwd=cwd;
       const name=command ? form.elements.name.value : launcherSessionName('shell', data.cwd);
       if(name) data.name=name;
       result=await api('/api/terminals','POST',data);
     } else {
       const data={};
-      for(const key of ['cwd','name','harness','effort']) if(!form.elements[key].disabled && form.elements[key].value) data[key]=form.elements[key].value;
+      for(const key of ['cwd','name','harness','effort']) {
+        const value=key==='cwd'?form.elements[key].value.trim():form.elements[key].value;
+        if(!form.elements[key].disabled && value) data[key]=value;
+      }
       const selectedModel=form.elements.model_select.value==='__custom__'?form.elements.model_custom.value.trim():form.elements.model_select.value;
       if(selectedModel) data.model=selectedModel;
       if(!skill) {

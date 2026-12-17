@@ -6,12 +6,12 @@ metadata. A successful spawn does not establish that the harness processed the
 prompt.
 """
 
+import os
+import uuid
 from dataclasses import dataclass
 from hashlib import sha256
-import os
 from pathlib import Path
 from shutil import which
-import uuid
 
 from herdr_master.core.catalog import (
     CatalogError,
@@ -74,10 +74,28 @@ def write_private_core_query_file(
     return query_path
 
 
+def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+    """Resolve or validate the Core AiHead project directory."""
+    if verify_cwd:
+        project = Path(cwd or Path.cwd()).expanduser().resolve()
+        if not project.is_dir():
+            raise CoreAiHeadError(f"project directory does not exist: {project}")
+        return project
+    if not isinstance(cwd, (str, Path)):
+        raise CoreAiHeadError("project directory must be a non-empty absolute path")
+    raw = str(cwd).strip()
+    if not raw or "\x00" in raw:
+        raise CoreAiHeadError("project directory must be a non-empty absolute path")
+    project = Path(raw)
+    if not project.is_absolute() or ".." in project.parts:
+        raise CoreAiHeadError(f"project directory must be an absolute path without '..': {raw}")
+    return project
+
+
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
-    use_merge_requests=None,
+    use_merge_requests=None, verify_cwd: bool = True,
     executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
@@ -90,9 +108,7 @@ async def ensure_core_aihead(
     del dangerously_skip_permissions  # Ordinary Core launches never emit bypass flags.
     if backend != "core":
         raise CoreAiHeadError("Core lifecycle requires backend='core'")
-    project = Path(cwd or Path.cwd()).expanduser().resolve()
-    if not project.is_dir():
-        raise CoreAiHeadError(f"project directory does not exist: {project}")
+    project = _resolve_core_project_dir(cwd, verify_cwd=verify_cwd)
     config = load_project_config(config_path or project)
     head = config.ai_head
     binding = head.binding

@@ -22,6 +22,7 @@ export class TerminalPane {
     this.container = container; this.address = address; this.onMode = onMode; this.closed = false;
     this.lastCols = null; this.lastRows = null; this.connected = false;
     this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
+    this.suppressSelectionCopy = false; this.isSelecting = false; this.pendingSelectionCopy = false;
     this.screen = document.createElement('div'); this.screen.className = 'terminal-screen';
     this.screen.setAttribute('aria-label', `Terminal ${address}`); container.append(this.screen);
     this.term = new window.Terminal({cursorBlink:true, fontFamily:'ui-monospace, Consolas, monospace', fontSize, lineHeight:1.0, letterSpacing:0, scrollback:5000, convertEol:false, theme:{background:'#080e17', foreground:'#d9e3ef', cursor:'#38bdf8'}});
@@ -29,7 +30,30 @@ export class TerminalPane {
     this.host = document.createElement('div'); this.host.className = 'terminal-host'; this.screen.append(this.host);
     this.term.open(this.host);
     this.term.onData(data => this.send({type:'input', data}));
+    this.selectionDisposable = this.term.onSelectionChange(() => this.handleSelectionChange());
     this.term.attachCustomKeyEventHandler(event => this.handleKey(event));
+    this.onPointerDown = event => {
+      if (event?.button !== undefined && event.button !== 0) return;
+      this.isSelecting = true;
+      this.pendingSelectionCopy = false;
+    };
+    this.onPointerUp = () => {
+      if (!this.isSelecting) return;
+      const shouldCopy = this.pendingSelectionCopy;
+      this.isSelecting = false;
+      this.pendingSelectionCopy = false;
+      if (shouldCopy) this.copyCurrentSelection();
+    };
+    this.onSelectionCancel = () => {
+      this.isSelecting = false;
+      this.pendingSelectionCopy = false;
+    };
+    this.screen.addEventListener('pointerdown', this.onPointerDown);
+    this.screen.addEventListener('mousedown', this.onPointerDown);
+    window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('mouseup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onSelectionCancel);
+    window.addEventListener('blur', this.onSelectionCancel);
     this.screen.addEventListener('click', () => this.term.focus());
     this.screen.addEventListener('paste', event => {
       const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
@@ -73,11 +97,90 @@ export class TerminalPane {
     if (event.type !== 'keydown') return false;
     event.preventDefault();
     if (event.key.toLowerCase() === 'c') {
-      const selection = this.term.getSelection(); if (selection) navigator.clipboard.writeText(selection).catch(error => this.notice(`Copy failed: ${error.message}`));
+      const selection = this.term.getSelection();
+      if (selection) this.copyText(selection);
     } else {
       this.readClipboard();
     }
     return false;
+  }
+  handleSelectionChange() {
+    if (this.closed || this.suppressSelectionCopy) return;
+    if (this.isSelecting) {
+      this.pendingSelectionCopy = true;
+      return;
+    }
+    this.copyCurrentSelection();
+  }
+  copyCurrentSelection() {
+    if (this.closed || this.suppressSelectionCopy) return;
+    if (this.term.hasSelection && !this.term.hasSelection()) return;
+    const selection = this.term.getSelection();
+    if (!selection) return;
+    this.copyText(selection, {notifyOnError: false});
+  }
+  async copyText(text, {notifyOnError = true} = {}) {
+    if (!text || this.closed) return false;
+    let clipboardError = null;
+    if (typeof navigator !== 'undefined' && typeof navigator?.clipboard?.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (error) {
+        clipboardError = error;
+        if (this.closed) return false;
+      }
+    }
+    const copied = this.copyWithExecCommand(text);
+    if (!copied && notifyOnError && !this.closed) {
+      const reason = clipboardError?.message || 'Clipboard unavailable';
+      this.notice(`Copy failed: ${reason}`);
+    }
+    return copied;
+  }
+  copyWithExecCommand(text) {
+    if (!text || this.closed || typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') {
+      return false;
+    }
+    const activeElement = document.activeElement;
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    const savedRanges = [];
+    if (selection && selection.rangeCount > 0) {
+      for (let i = 0; i < selection.rangeCount; i += 1) {
+        const range = selection.getRangeAt(i);
+        savedRanges.push(typeof range?.cloneRange === 'function' ? range.cloneRange() : range);
+      }
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    textarea.style.opacity = '0';
+    document.body.append(textarea);
+    try {
+      textarea.focus({preventScroll: true});
+      textarea.select();
+      textarea.setSelectionRange?.(0, text.length);
+      return Boolean(document.execCommand('copy'));
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+      if (selection) {
+        try {
+          selection.removeAllRanges?.();
+          for (const range of savedRanges) selection.addRange?.(range);
+        } catch { /* Selection may no longer be restorable. */ }
+      }
+      if (activeElement && activeElement !== textarea && typeof activeElement.focus === 'function') {
+        try {
+          activeElement.focus({preventScroll: true});
+        } catch { /* Element may have been detached. */ }
+      }
+    }
   }
   async readClipboard() {
     try {
@@ -156,6 +259,31 @@ export class TerminalPane {
     }
   }
   send(data) { if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(data)); }
-  replace(text) { this.term.reset(); this.term.write(text.replace(/\r?\n/g, '\r\n')); }
-  destroy() { this.closed=true; clearInterval(this.poller); clearTimeout(this.resizeTimer); clearTimeout(this.statusTimer); clearTimeout(this.reconnectTimer); window.removeEventListener('resize', this.onWindowResize); this.observer.disconnect(); this.socket?.close(); this.term.dispose(); }
+  replace(text) {
+    this.suppressSelectionCopy = true;
+    try {
+      this.term.reset();
+      this.term.write(text.replace(/\r?\n/g, '\r\n'));
+    } finally {
+      this.suppressSelectionCopy = false;
+    }
+  }
+  destroy() {
+    this.closed = true;
+    clearInterval(this.poller);
+    clearTimeout(this.resizeTimer);
+    clearTimeout(this.statusTimer);
+    clearTimeout(this.reconnectTimer);
+    this.selectionDisposable?.dispose?.();
+    this.screen.removeEventListener('pointerdown', this.onPointerDown);
+    this.screen.removeEventListener('mousedown', this.onPointerDown);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('mouseup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onSelectionCancel);
+    window.removeEventListener('blur', this.onSelectionCancel);
+    window.removeEventListener('resize', this.onWindowResize);
+    this.observer.disconnect();
+    this.socket?.close();
+    this.term.dispose();
+  }
 }
