@@ -670,6 +670,8 @@ class CockpitServer:
                 if path == "/api/aihead/ensure":
                     if "use_merge_requests" in data:
                         required("use_merge_requests", bool)
+                    if data.get("run_config") is not None:
+                        required("run_config", dict)
                     return await s.ensure_aihead(**data), 200
                 if path == "/api/aihead/send":
                     required("text", str)

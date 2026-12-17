@@ -739,6 +739,31 @@ dialog h2 {
   gap: 0 0.6rem;
 }
 #spawn-effort-hint { color: var(--text-muted); font-size: 0.77rem; }
+#spawn-dialog { max-width: min(580px, 92vw); }
+.spawn-tabs { display: flex; gap: 0.4rem; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0.85rem; padding-bottom: 0.4rem; }
+.spawn-tabs [role="tab"] { background: transparent; border-color: transparent; padding: 0.4rem 0.75rem; font-size: 0.9rem; }
+.spawn-tabs [role="tab"][aria-selected="true"] { background: var(--bg-elevated); border-color: var(--accent); color: #fff; }
+.spawn-tab-badge { display: inline-block; margin-left: 0.35rem; padding: 0.05rem 0.4rem; border: 1px solid var(--accent); border-radius: 999px; font-size: 0.7rem; color: var(--accent); vertical-align: middle; }
+.run-config-header { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.6rem; }
+.run-config-note { margin: 0; font-size: 0.8rem; color: var(--text-muted); }
+.run-config-reset { font-size: 0.78rem; padding: 0.25rem 0.55rem; white-space: nowrap; }
+.run-config-section { min-width: 0; margin: 0.65rem 0 0; border: 1px solid #40516a; border-radius: 6px; padding: 0.55rem 0.75rem 0.65rem; }
+.run-config-section legend { padding: 0 0.35rem; font-size: 0.88rem; }
+.run-config-checks { display: flex; flex-wrap: wrap; gap: 0.35rem 0.85rem; }
+.run-config-checks .check { margin: 0; font-size: 0.86rem; }
+.run-config-hint { margin: 0.35rem 0 0; font-size: 0.78rem; color: #f5c27e; }
+.run-config-models { display: flex; flex-direction: column; gap: 0.6rem; max-height: 240px; overflow-y: auto; padding-right: 0.2rem; }
+.run-config-harness-card { border: 1px solid var(--border-subtle); border-radius: 6px; padding: 0.5rem 0.65rem; background: rgba(17, 24, 39, 0.55); }
+.run-config-harness-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
+.run-config-harness-head strong { font-size: 0.88rem; text-transform: capitalize; }
+.run-config-harness-head .check { margin: 0; font-size: 0.82rem; }
+.run-config-model-list { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-bottom: 0.4rem; }
+.run-config-model-list .check { margin: 0; font-size: 0.82rem; }
+.run-config-model-list.is-unrestricted { opacity: 0.55; }
+.run-config-empty { margin: 0 0 0.35rem; font-size: 0.78rem; color: var(--text-muted); }
+.run-config-custom-row { display: flex; gap: 0.4rem; align-items: center; }
+.run-config-custom-row input { flex: 1; min-width: 0; padding: 0.3rem 0.5rem; font-size: 0.84rem; }
+.run-config-custom-row button { padding: 0.3rem 0.6rem; font-size: 0.82rem; white-space: nowrap; }
 dialog .button-row {
   justify-content: flex-end;
   margin-top: 1rem;

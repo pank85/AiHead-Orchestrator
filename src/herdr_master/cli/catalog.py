@@ -24,6 +24,8 @@ from herdr_master.core.catalog import (
     validate_mode,
 )
 from herdr_master.core.config import (
+    EffectiveModelsState,
+    ModelEvaluationConfig,
     find_project_config_path,
     load_effective_models_state,
     load_effective_project_config,
@@ -41,6 +43,10 @@ from herdr_master.core.model_ratings import (
     lookup_rating,
     merge_ratings,
     utc_now_iso,
+)
+from herdr_master.core.run_config import (
+    apply_run_config_to_models_state,
+    load_active_run_config,
 )
 from herdr_master.core.skill_resources import SkillResourceError
 from herdr_master.core.slug import InvalidBindingSlugError, parse_binding
@@ -329,8 +335,24 @@ def available_cmd(
         if resolved_path is not None:
             cfg = load_effective_project_config(resolved_path)
 
+        active_run = load_active_run_config()
         if resolved_path is not None:
             effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+            available_obj = effective.available
+            effective_ratings = effective.ratings
+            disabled_harnesses = effective.disabled_harnesses
+        elif active_run is not None:
+            effective = apply_run_config_to_models_state(
+                EffectiveModelsState(
+                    available=None,
+                    ratings={},
+                    evaluation=ModelEvaluationConfig(),
+                    config_path=None,
+                    inherited_paths=(),
+                    harnesses={},
+                ),
+                active_run,
+            )
             available_obj = effective.available
             effective_ratings = effective.ratings
             disabled_harnesses = effective.disabled_harnesses
@@ -635,7 +657,9 @@ def rate_cmd(
             if resolved_path and resolved_path.is_file()
             else load_effective_project_config()
         )
-        effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        effective = load_effective_models_state(
+            resolved_path, project_cfg=cfg, apply_run_config=False
+        )
         existing = lookup_rating(effective.ratings, harness_key, model_id)
 
         def pick(new_val: Optional[int], attr: str, default: int = 75) -> int:
@@ -807,6 +831,7 @@ def triage_models_cmd(
             agy_mode=cfg.orchestration.agy_mode,
             routing_profile=active_profile,
             catalog=catalog,
+            disabled_harnesses=effective.disabled_harnesses,
         )
         if json_output:
             _emit(sel.model_dump())
@@ -850,6 +875,7 @@ def validate_route_cmd(
             else load_effective_project_config()
         )
         effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        active_run = load_active_run_config()
         from herdr_master.pipeline.squad import inherited_routing_profile
 
         target = str(getattr(plan, "target_mode", "") or "").strip().lower()
@@ -873,6 +899,7 @@ def validate_route_cmd(
             disabled_harnesses=effective.disabled_harnesses,
             effective_profile=profile,
             project_path=profile_path,
+            allowed_skills=active_run.skills if active_run is not None else None,
         )
         if json_output:
             payload = res.model_dump()
@@ -1367,6 +1394,7 @@ def proposal_cmd(
             else load_effective_project_config()
         )
         effective = load_effective_models_state(resolved_path, project_cfg=cfg)
+        active_run = load_active_run_config()
         payload = build_proposal(
             request,
             project_path=resolved_path,
@@ -1376,6 +1404,7 @@ def proposal_cmd(
             agy_mode=cfg.orchestration.agy_mode,
             backend=effective_backend,
             disabled_harnesses=effective.disabled_harnesses,
+            allowed_skills=active_run.skills if active_run is not None else None,
         )
         gating = payload.get("gating") or {}
         valid = bool(gating.get("valid"))
