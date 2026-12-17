@@ -1899,7 +1899,7 @@ async def launch_ai_head(
     Returns dict with keys: session, socket, workspace_id, pane_id, tab_id, agent_name, split,\
  secondary_pane_id (if split).
     """
-    initial_cwd = str(Path(cwd or os.getcwd()).resolve())
+    initial_cwd = str(Path(cwd or os.getcwd()).expanduser().resolve())
 
     head_config = None
     project_cfg = None
@@ -1911,7 +1911,7 @@ async def launch_ai_head(
         project_cfg = None
 
     effective_cwd = cwd or (head_config.cwd if head_config and head_config.cwd else None)
-    target_cwd = str(Path(effective_cwd or initial_cwd).resolve())
+    target_cwd = str(Path(effective_cwd or initial_cwd).expanduser().resolve())
 
     eff_harness = (
         harness

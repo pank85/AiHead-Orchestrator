@@ -1070,7 +1070,7 @@ class AiHeadConfig(BaseModel):
             val = d["cwd"]
             if isinstance(val, (str, Path)):
                 s = str(val).strip()
-                d["cwd"] = str(Path(os.path.expanduser(s))) if s else None
+                d["cwd"] = s if s else None
             elif val is None:
                 d["cwd"] = None
         return d
@@ -1082,7 +1082,7 @@ class AiHeadConfig(BaseModel):
             return None
         if isinstance(v, (str, Path)):
             s = str(v).strip()
-            return str(Path(os.path.expanduser(s))) if s else None
+            return s if s else None
         return str(v)
 
     @field_validator("split", mode="before")

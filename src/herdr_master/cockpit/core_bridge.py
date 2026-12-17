@@ -158,6 +158,7 @@ class CoreBridge:
         self._events: deque[dict[str, Any]] = deque(maxlen=100)
         self._subscribers: set[asyncio.Queue] = set()
         self._snapshot = None
+        self._host_home: Path | None = None
 
     async def _open(self):
         return await open_pinned_endpoint(self.endpoint, timeout=self.rpc_timeout)
@@ -282,6 +283,28 @@ class CoreBridge:
     async def list_machines(self):
         return await self._rpc("machine.list")
 
+    async def _resolve_host_home(self) -> Path:
+        cached = getattr(self, "_host_home", None)
+        if cached is not None:
+            return cached
+        result = await self.exec_probe(["sh", "-c", 'printf "%s\\n" "$HOME"'], timeout=5.0)
+        text = str(result.get("text") or "").strip()
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        raw_home = lines[-1] if lines else ""
+        if (
+            result.get("exit_code") not in (0, None)
+            or not raw_home
+            or not Path(raw_home).is_absolute()
+        ):
+            raise CockpitError(
+                "Failed to resolve host home directory",
+                status_code=502,
+                code="core_rpc_error",
+            )
+        home = Path(raw_home)
+        self._host_home = home
+        return home
+
     async def run_terminal(
         self,
         argv=None,
@@ -305,7 +328,22 @@ class CoreBridge:
             # unique lowercase terminal name rules never reject mixed-case or repeated names.
             effective_labels.setdefault("aihead.name", name.strip())
         if cwd is not None:
-            params["cwd"] = str(Path(cwd).expanduser())
+            if not isinstance(cwd, str):
+                raise CockpitError("cwd must be a string", status_code=400, code="bad_request")
+            cleaned_cwd = cwd.strip()
+            if "\0" in cleaned_cwd:
+                raise CockpitError(
+                    "Invalid working directory", status_code=400, code="bad_request"
+                )
+            if cleaned_cwd:
+                if Path("/.dockerenv").is_file():
+                    if cleaned_cwd == "~" or cleaned_cwd.startswith("~/"):
+                        host_home = await self._resolve_host_home()
+                        params["cwd"] = str(host_home.joinpath(*Path(cleaned_cwd).parts[1:]))
+                    else:
+                        params["cwd"] = cleaned_cwd
+                else:
+                    params["cwd"] = str(Path(cleaned_cwd).expanduser())
         if effective_labels:
             params["labels"] = effective_labels
         if parent is not None:
