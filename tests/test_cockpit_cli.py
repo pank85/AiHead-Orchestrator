@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from typer.testing import CliRunner
 
 from herdr_master.cli import cockpit
@@ -71,6 +72,9 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
             "Need input: deploy?",
             "--body",
             "Should we proceed?",
+            "--option", "Yes",
+            "-o", "No",
+            "--recommended", "Yes",
             "--name",
             "aihead-demo",
             "--dropbox-dir",
@@ -84,6 +88,8 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
     assert written.parent == dropbox / "inbox"
     assert written.stat().st_mode & 0o777 == 0o600
     assert written.parent.stat().st_mode & 0o777 == 0o700
+    bad = runner.invoke(aihead_app, ["cockpit", "inbox-post", "--title", "X", "--body", "Y", "-o", "Yes", "--recommended", "No", "--dropbox-dir", str(dropbox)])
+    assert bad.exit_code != 0
 
     body_file = tmp_path / "update.md"
     body_file.write_text("Build succeeded.\n", encoding="utf-8")
@@ -113,6 +119,24 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
     service = CockpitServices(project_root=tmp_path, bridge=Bridge(), dropbox_dir=dropbox)
     inbox = asyncio.run(service.list_inbox())
     assert inbox["unread_count"] == 2
+    question = next(item for item in inbox["items"] if item["title"] == "Need input: deploy?")
+    assert question["options"] == ["Yes", "No"]
+    assert question["recommended"] == "Yes"
+    (dropbox / "inbox" / "structured.md").write_text('---\ntitle: Structured\noptions: [{"label":"Approve","value":"yes"}]\nrecommended: yes\n---\n\nChoose\n')
+    inbox = asyncio.run(service.list_inbox())
+    structured = next(item for item in inbox["items"] if item["title"] == "Structured")
+    assert structured["options"] == [{"label": "Approve", "value": "yes"}]
+    assert structured["recommended"] == "yes"
+    created = service.create_inbox({"kind": "question", "title": "Pick", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "yes"})
+    assert created["options"] == [{"label": "Approve", "value": "yes"}]
+    (dropbox / "inbox" / "structured-bad.md").write_text('---\ntitle: Bad recommendation\noptions: [{"label":"Approve","value":"yes"}]\nrecommended: no\n---\n\nChoose\n')
+    inbox = asyncio.run(service.list_inbox())
+    assert next(item for item in inbox["items"] if item["title"] == "Bad recommendation")["recommended"] is None
+    with pytest.raises(ValueError):
+        service.create_inbox({"kind": "question", "title": "Bad", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "no"})
+    assert service.create_inbox({"kind": "question", "title": "By label", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "Approve"})["recommended"] == "Approve"
+    inbox = asyncio.run(service.list_inbox())
+    assert next(item for item in inbox["items"] if item["id"] == created["id"])["recommended"] == "yes"
     by_title = {item["title"]: item for item in inbox["items"]}
     assert by_title["Need input: deploy?"]["source_terminal"] == "t78"
     assert by_title["Need input: deploy?"]["body"].strip() == "Should we proceed?"

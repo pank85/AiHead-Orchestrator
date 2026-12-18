@@ -1384,6 +1384,7 @@ class CockpitServices:
             if kind not in {"question", "update", "blocker"}:
                 kind = "update"
             meta_status = meta.get("status") or "pending"
+            options = self._inbox_options(meta.get("options"))
             items.append(
                 {
                     "id": item_id,
@@ -1391,6 +1392,8 @@ class CockpitServices:
                     "status": state.get("status", meta_status),
                     "title": meta.get("title") or stem,
                     "body": body,
+                    "options": options,
+                    "recommended": self._match_recommended(meta.get("recommended"), options),
                     "source_terminal": meta.get("source_terminal") or None,
                     "source_role": meta.get("source_role") or "aihead",
                     "source_name": meta.get("source_name") or "",
@@ -1520,6 +1523,32 @@ class CockpitServices:
                 item.pop("_turn", None)
         return {"unread_count": sum(i["status"] == "pending" for i in items), "items": items}
 
+    @staticmethod
+    def _inbox_options(value):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return []
+        if not isinstance(value, list):
+            return []
+        return [v for v in value if (isinstance(v, str) and v.strip()) or
+                (isinstance(v, dict) and isinstance(v.get("label"), str) and
+                 isinstance(v.get("value"), str) and v["label"].strip() and v["value"].strip())]
+
+    @staticmethod
+    def _match_recommended(value, options):
+        """Return value only when it matches an option label or value."""
+        if not isinstance(value, str) or not value:
+            return None
+        for option in options:
+            if isinstance(option, str):
+                if value == option:
+                    return value
+            elif isinstance(option, dict) and value in (option.get("label"), option.get("value")):
+                return value
+        return None
+
     def create_inbox(self, data):
         if data.get("kind") not in {"question", "update", "blocker"}:
             raise ValueError("Invalid inbox kind")
@@ -1527,12 +1556,18 @@ class CockpitServices:
             raise ValueError("title and body are required")
         if data.get("source_role", "aihead") not in {"aihead", "herdr-master", "worker"}:
             raise ValueError("Invalid source role")
+        options = self._inbox_options(data.get("options"))
+        recommended = data.get("recommended") if isinstance(data.get("recommended"), str) else None
+        if recommended and self._match_recommended(recommended, options) is None:
+            raise ValueError("recommended must match an option")
         item = {
             "id": str(uuid.uuid4()),
             "kind": data["kind"],
             "status": "pending",
             "title": data["title"],
             "body": data["body"],
+            "options": options,
+            "recommended": recommended,
             "source_role": data.get("source_role", "aihead"),
             "source_terminal": data.get("source_terminal"),
             "source_name": data.get("source_name", ""),
