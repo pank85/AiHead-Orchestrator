@@ -529,6 +529,13 @@ pre.reader {
   border-radius: 5px;
   padding: 1rem;
   min-height: 150px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+.reader.raw-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 0.75rem/1.6 ui-monospace, monospace;
 }
 .form-grid {
   display: grid;

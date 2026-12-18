@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from typer.testing import CliRunner
 
 from herdr_master.cli import cockpit
@@ -128,6 +129,12 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
     assert structured["recommended"] == "yes"
     created = service.create_inbox({"kind": "question", "title": "Pick", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "yes"})
     assert created["options"] == [{"label": "Approve", "value": "yes"}]
+    (dropbox / "inbox" / "structured-bad.md").write_text('---\ntitle: Bad recommendation\noptions: [{"label":"Approve","value":"yes"}]\nrecommended: no\n---\n\nChoose\n')
+    inbox = asyncio.run(service.list_inbox())
+    assert next(item for item in inbox["items"] if item["title"] == "Bad recommendation")["recommended"] is None
+    with pytest.raises(ValueError):
+        service.create_inbox({"kind": "question", "title": "Bad", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "no"})
+    assert service.create_inbox({"kind": "question", "title": "By label", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "Approve"})["recommended"] == "Approve"
     inbox = asyncio.run(service.list_inbox())
     assert next(item for item in inbox["items"] if item["id"] == created["id"])["recommended"] == "yes"
     by_title = {item["title"]: item for item in inbox["items"]}
