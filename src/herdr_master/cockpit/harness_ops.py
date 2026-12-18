@@ -493,10 +493,16 @@ class HarnessJobManager:
                     if job.status == "running":
                         if final_tail is not None:
                             job.log_tail = final_tail
-                        job.exit_code = exit_code if exit_code is not None else 0
-                        job.status = "succeeded" if job.exit_code == 0 else "failed"
-                        if job.status == "failed":
-                            job.error = f"Command exited with status {job.exit_code}"
+                        job.exit_code = exit_code
+                        if exit_code == 0:
+                            job.status = "succeeded"
+                        else:
+                            job.status = "failed"
+                            job.error = (
+                                f"Command exited with status {exit_code}"
+                                if exit_code is not None
+                                else "Command finished without an exit code"
+                            )
                         job.finished_ms = self._now_ms()
         except asyncio.CancelledError:
             cancelled = True
@@ -576,8 +582,22 @@ class HarnessJobManager:
             tasks = list(self._tasks.values())
             self._tasks.clear()
             self._active_by_harness.clear()
+            running_jobs = [job for job in self._jobs.values() if job.status == "running"]
+            now_ms = self._now_ms()
+            for job in running_jobs:
+                job.status = "cancelled"
+                job.error = "Cancelled during server shutdown"
+                job.finished_ms = now_ms
         for task in tasks:
             if not task.done():
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if hasattr(self.bridge, "kill_terminal"):
+            for job in running_jobs:
+                if not job.terminal_address:
+                    continue
+                try:
+                    await self.bridge.kill_terminal(job.terminal_address)
+                except Exception:
+                    pass

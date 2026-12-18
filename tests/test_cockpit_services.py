@@ -8,6 +8,7 @@ import random
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1556,3 +1557,63 @@ async def test_host_harnesses_discovery_versions_tools_and_cache_invalidation(tm
         assert refreshed_by_kind["codex"]["version"] == "codex 1.0.0"
     finally:
         await service.aclose()
+
+
+async def test_discover_host_capabilities_parallel_version_probe_handles_hanging_binaries(
+    tmp_path,
+):
+    if shutil.which("timeout") is None:
+        pytest.skip("timeout(1) is required to verify bounded parallel version probing")
+
+    fake_home = tmp_path / "home"
+    fake_bin = fake_home / ".local" / "bin"
+    fake_bin.mkdir(parents=True)
+    probe_tmp = tmp_path / "probe-tmp"
+    probe_tmp.mkdir()
+
+    def write_bin(name: str, body: str) -> None:
+        path = fake_bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    write_bin("claude", 'echo "claude 2.1.0"')
+    write_bin("pi", 'echo "pi 1.10.0"')
+    # Three binaries that hang: serial timeout=2s would take >=6s; parallel takes ~2s.
+    write_bin("codex", "exec sleep 10")
+    write_bin("gemini", "exec sleep 10")
+    write_bin("kilo", "exec sleep 10")
+
+    class SubprocessBridge:
+        async def exec_probe(self, argv, *, timeout=15.0):
+            env = {
+                "HOME": str(fake_home),
+                "TMPDIR": str(probe_tmp),
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+            }
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return {
+                "exit_code": proc.returncode,
+                "text": stdout.decode("utf-8", errors="replace"),
+            }
+
+    service = CockpitServices(project_root=tmp_path, bridge=SubprocessBridge())
+    started = time.monotonic()
+    caps = await service.discover_host_capabilities(refresh=True)
+    elapsed = time.monotonic() - started
+
+    # Parallel 2s timeout across 3 hanging binaries completes well under serial 6s.
+    assert elapsed < 4.5, f"Version probes appear serial ({elapsed:.2f}s)"
+    assert set(caps["harnesses"]) >= {"claude", "pi", "codex", "gemini", "kilo"}
+    assert caps["versions"]["claude"] == "claude 2.1.0"
+    assert caps["versions"]["pi"] == "pi 1.10.0"
+    assert "codex" not in caps["versions"]
+    assert "gemini" not in caps["versions"]
+    assert "kilo" not in caps["versions"]
+    # Temp directory must be cleaned up by the probe script.
+    assert list(probe_tmp.iterdir()) == []

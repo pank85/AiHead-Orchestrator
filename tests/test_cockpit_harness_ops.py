@@ -238,3 +238,65 @@ async def test_job_manager_cancel_and_timeout():
         assert timeout_completed == ["timed_out"]
     finally:
         await timeout_mgr.aclose()
+
+
+async def test_job_manager_finished_without_exit_code_marks_failed():
+    bridge = FakeHarnessBridge()
+    completed: list[tuple[str, str]] = []
+    mgr = HarnessJobManager(
+        bridge=bridge,
+        on_complete=lambda job: completed.append((job.harness, job.status)),
+        timeout_seconds=10.0,
+        poll_interval=0.01,
+    )
+    try:
+        started = await mgr.start_operation("claude", "update")
+        addr = started["terminal_address"]
+        # Simulate terminal finishing via signal / unknown status without an exit code
+        bridge.terminals[addr]["state"] = "finished"
+        bridge.terminals[addr]["exit_code"] = None
+        await asyncio.sleep(0.05)
+
+        done = await mgr.get_job(started["job_id"])
+        assert done["status"] == "failed"
+        assert done["exit_code"] is None
+        assert "without an exit code" in (done["error"] or "")
+        assert completed == [("claude", "failed")]
+    finally:
+        await mgr.aclose()
+
+
+async def test_job_manager_aclose_kills_running_terminals_best_effort():
+    bridge = FakeHarnessBridge()
+    mgr = HarnessJobManager(bridge=bridge, max_concurrent=3, poll_interval=0.02)
+
+    # First job finishes normally; aclose must not kill it.
+    done_job = await mgr.start_operation("opencode", "update")
+    bridge.finish(done_job["terminal_address"], exit_code=0)
+    await asyncio.sleep(0.05)
+
+    # Two running jobs remain active at shutdown.
+    j1 = await mgr.start_operation("codex", "install")
+    j2 = await mgr.start_operation("gemini", "install")
+
+    original_kill = bridge.kill_terminal
+
+    async def flaky_kill(address: str):
+        bridge.kill_calls.append(address)
+        if address == j1["terminal_address"]:
+            raise CockpitError("transient kill error", status_code=503)
+        bridge.terminals[address]["state"] = "finished"
+        bridge.terminals[address]["exit_code"] = -9
+        return {"killed": address}
+
+    bridge.kill_terminal = flaky_kill  # type: ignore[method-assign]
+    try:
+        await mgr.aclose()
+    finally:
+        bridge.kill_terminal = original_kill  # type: ignore[method-assign]
+
+    assert done_job["terminal_address"] not in bridge.kill_calls
+    assert j1["terminal_address"] in bridge.kill_calls
+    assert j2["terminal_address"] in bridge.kill_calls
+    assert (await mgr.get_job(j1["job_id"], refresh_log=False))["status"] == "cancelled"
+    assert (await mgr.get_job(j2["job_id"], refresh_log=False))["status"] == "cancelled"

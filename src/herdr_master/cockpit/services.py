@@ -671,6 +671,8 @@ class CockpitServices:
                     )
         script = (
             f"{HOST_PATH_PREFIX}; "
+            'vdir=$(mktemp -d "${TMPDIR:-/tmp}/aihead-ver-XXXXXX" 2>/dev/null || true); '
+            '[ -n "$vdir" ] && trap \'rm -rf "$vdir"\' EXIT; '
             "printf '__AIHEAD_PROBE_START__\\n'; "
             "printf 'HOME=%s\\n' \"$HOME\"; "
             "printf 'HOST=%s\\n' \"$(hostname 2>/dev/null || echo unknown)\"; "
@@ -678,22 +680,29 @@ class CockpitServices:
             "if command -v \"$t\" >/dev/null 2>&1; then printf 'TOOL:%s=1\\n' \"$t\"; "
             "else printf 'TOOL:%s=0\\n' \"$t\"; fi; "
             "done; "
+            "has_timeout=0; command -v timeout >/dev/null 2>&1 && has_timeout=1; "
             f"for h in {harness_list}; do "
             "p=$(command -v \"$h\" 2>/dev/null || true); "
             "if [ -n \"$p\" ]; then "
             "printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
-            "if command -v timeout >/dev/null 2>&1; then "
-            "v=$(timeout 3 \"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
+            "if [ -n \"$vdir\" ]; then "
+            "(if [ \"$has_timeout\" = 1 ]; then "
+            "v=$(timeout 2 \"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
             "else "
             "v=$(\"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
             "fi; "
-            "[ -n \"$v\" ] && printf 'VERSION:%s=%s\\n' \"$h\" \"$v\"; "
+            "[ -n \"$v\" ] && printf 'VERSION:%s=%s\\n' \"$h\" \"$v\" > \"$vdir/$h\") & "
+            "fi; "
             "fi; "
             "done; "
+            "wait; "
+            f"if [ -n \"$vdir\" ]; then for h in {harness_list}; do "
+            "[ -f \"$vdir/$h\" ] && cat \"$vdir/$h\"; "
+            "done; rm -rf \"$vdir\"; fi; "
             + "".join(skill_checks)
             + "printf '__AIHEAD_PROBE_END__\\n'"
         )
-        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=20.0)
+        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
         text = str(result.get("text") or "")
         home = ""
         hostname = ""
