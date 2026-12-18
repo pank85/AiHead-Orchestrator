@@ -23,36 +23,79 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from herdr_master.cli.setup_catalog import discover_model_catalog
+from herdr_master.cli.setup_catalog import (
+    ModelCatalog,
+    discover_harness_models,
+    discover_model_catalog,
+)
 from herdr_master.core import skill_resources
+from herdr_master.core.available_models import (
+    AvailableModels,
+    coder_model_ids,
+    resolve_effective_coder_scope,
+)
 from herdr_master.core.catalog import (
+    _FLASH_BASE,
     CANONICAL_SKILLS,
+    CatalogError,
     HarnessKind,
+    _allowed_efforts,
     build_core_argv,
     catalog_document,
     core_capability_matrix,
     default_squad_data,
     get_harness,
     normalize_effort,
+    supported_harnesses,
 )
 from herdr_master.core.config import (
+    DEFAULT_ORCHESTRATION_MODELS,
+    ROUTING_PROFILES,
+    WORKER_MODES,
+    CouncilMember,
+    HerdrMasterConfig,
     ProjectsConfig,
     find_project_config_path,
+    is_harness_enabled,
     load_effective_models_state,
     load_effective_project_config,
     load_project_config,
     save_project_config,
+    squad_from_project_config,
     validate_routing_profile,
+    validate_worker_mode,
 )
-from herdr_master.core.model_ratings import find_unrated_models
+from herdr_master.core.model_ratings import (
+    BILLING_TIERS,
+    ModelEvaluationConfig,
+    ModelRating,
+    default_worker_tier_for_model,
+    effective_worker_tier,
+    find_unrated_models,
+    format_context_window,
+    lookup_rating,
+    merge_ratings,
+    validate_ratings_map,
+)
 from herdr_master.core.models import HarnessBinding
 from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS, parse_run_config
+from herdr_master.core.setup_state import (
+    ENCODED_EFFORT_SUFFIXES,
+    WORKER_TIER_LABELS,
+    SetupValidationError,
+    build_worker_tier_rating,
+    effort_enum,
+    effort_str,
+    validate_and_build_setup_config,
+)
+from herdr_master.core.slug import InvalidBindingSlugError
 from herdr_master.herdr.core_aihead import ensure_core_aihead
 from herdr_master.herdr.core_delegation import (
     core_allowlist_for_harness,
     delegate_core_task,
     launch_core_workflow,
 )
+from herdr_master.pipeline.model_evaluator import evaluate_available_models
 from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
 from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
@@ -114,6 +157,7 @@ class CockpitServices:
             else (Path.home() / ".herdr-master" / "cockpit")
         )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
+        self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
         self._harness_jobs = HarnessJobManager(
             bridge=self.bridge,
@@ -613,10 +657,871 @@ class CockpitServices:
             result[harness] = models
         return result
 
+    def _settings_config_path(self) -> Path:
+        """Resolve the editable .herdr-master.toml target, matching `aihead --setup`."""
+        if self._explicit_config_path or self.config_path.is_file():
+            return self.config_path
+        return find_project_config_path(self.project_root) or self.config_path
+
+    @staticmethod
+    def _config_revision(path: Path) -> str:
+        if not path.is_file():
+            return ""
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    @staticmethod
+    def _binding_dict(binding: HarnessBinding) -> dict[str, Any]:
+        return {
+            "kind": binding.kind.value,
+            "model": binding.model,
+            "effort": effort_str(binding),
+        }
+
+    @staticmethod
+    def _serialize_rating(rating: ModelRating) -> dict[str, Any]:
+        data = rating.model_dump(mode="json")
+        data["effective_worker_tier"] = effective_worker_tier(rating)
+        data["context_window_formatted"] = format_context_window(rating.context_window)
+        return data
+
+    @staticmethod
+    def _serialize_model_options(options: list[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for opt in options:
+            val = str(opt.value)
+            out.append(
+                {
+                    "value": val,
+                    "label": str(opt.label),
+                    "detail": str(opt.detail or ""),
+                    "default_worker_tier": default_worker_tier_for_model(val),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _parse_binding_input(
+        raw: Any,
+        *,
+        field_key: str,
+        label: str | None = None,
+        allow_empty_model: bool = False,
+    ) -> HarnessBinding:
+        if not isinstance(raw, dict):
+            raise SetupValidationError(
+                f"Invalid binding payload for {field_key}.",
+                field_errors={field_key: "Expected a binding object with kind and model."},
+            )
+        raw_kind = str(raw.get("kind") or "").strip().lower()
+        try:
+            kind = HarnessKind(raw_kind)
+        except ValueError as exc:
+            raise SetupValidationError(
+                f"Unsupported harness '{raw_kind}' for {field_key}.",
+                field_errors={field_key: f"Unsupported harness '{raw_kind}'."},
+            ) from exc
+        raw_model = raw.get("model")
+        model = str(raw_model).strip() if raw_model is not None else ""
+        if not model and not allow_empty_model:
+            raise SetupValidationError(
+                f"Model is required for {field_key}.",
+                field_errors={field_key: "Model must not be empty."},
+            )
+        raw_effort = raw.get("effort")
+        eff_text = str(raw_effort).strip().lower() if raw_effort is not None else ""
+        if eff_text in ("", "none", "default"):
+            effort = None
+        else:
+            try:
+                effort = effort_enum(eff_text)
+            except ValueError as exc:
+                raise SetupValidationError(
+                    f"Unsupported effort '{raw_effort}' for {field_key}.",
+                    field_errors={field_key: f"Unsupported effort '{raw_effort}'."},
+                ) from exc
+        return HarnessBinding(kind=kind, model=model, effort=effort, label=label)
+
+    @staticmethod
+    def _reconcile_orchestration(cfg: HerdrMasterConfig, catalog: ModelCatalog) -> None:
+        orch = cfg.orchestration
+        host = orch.harness.value
+        model_mode = "herdr" if (host == "agy" and orch.agy_mode == "swarm") else "native"
+        models = catalog.models(host, mode=model_mode, current=None)
+        valid_values = {str(opt.value) for opt in models}
+        defaults = DEFAULT_ORCHESTRATION_MODELS.get(host, {})
+        for role in ("scout", "architect", "reviewer"):
+            cur_model = getattr(orch, f"{role}_model")
+            if not cur_model or (valid_values and cur_model not in valid_values):
+                default_for_role = defaults.get(role)
+                if default_for_role and valid_values and default_for_role not in valid_values:
+                    default_for_role = None
+                fallback = default_for_role or (str(models[0].value) if models else "")
+                setattr(orch, f"{role}_model", fallback)
+            eff_options = catalog.efforts(
+                host, getattr(orch, f"{role}_model") or "", mode=model_mode, allow_none=True
+            )
+            allowed_effs = [opt.value for opt in eff_options]
+            if getattr(orch, f"{role}_effort") not in allowed_effs:
+                setattr(orch, f"{role}_effort", None)
+
+    def get_settings(self) -> dict[str, Any]:
+        """Return full editable configuration parity payload for the Web Cockpit Settings view."""
+        target = self._settings_config_path()
+        cfg = load_project_config(target)
+        squad = squad_from_project_config(cfg)
+        effective = load_effective_models_state(
+            target,
+            project_cfg=cfg,
+            inherit_ancestors=True,
+            apply_run_config=False,
+        )
+        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+
+        available_source = "none"
+        if cfg.models.available is not None:
+            available_source = "project file"
+        elif effective.available is not None:
+            available_source = "inherited"
+            for anc_path in reversed(effective.inherited_paths):
+                try:
+                    anc_cfg = load_project_config(anc_path)
+                except Exception:
+                    continue
+                if anc_cfg.models.available is not None:
+                    available_source = f"inherited from {anc_path}"
+                    break
+
+        host_detected = (self._host_capabilities or {}).get("harnesses") or {}
+
+        def _is_installed(kind: str) -> bool:
+            if host_detected:
+                return bool(host_detected.get(kind))
+            return shutil.which(kind) is not None
+
+        herdr_harnesses = [
+            {
+                "value": str(opt.value),
+                "label": str(opt.detail or opt.label),
+                "installed": _is_installed(str(opt.value)),
+            }
+            for opt in catalog.harnesses(mode="herdr")
+        ]
+        native_harnesses = [
+            {"value": str(opt.value), "label": str(opt.detail or opt.label)}
+            for opt in catalog.harnesses(mode="native")
+        ]
+
+        herdr_models: dict[str, list[dict[str, Any]]] = {}
+        efforts_by_harness: dict[str, dict[str, list[str]]] = {}
+        for kind in supported_harnesses(mode="herdr"):
+            herdr_models[kind] = self._serialize_model_options(
+                catalog.models(kind, mode="herdr", current=None)
+            )
+            efforts_by_harness[kind] = {
+                "herdr": list(_allowed_efforts(kind, "", mode="herdr")),
+                "native": list(_allowed_efforts(kind, "", mode="native")),
+                "flash_base": list(_allowed_efforts(kind, _FLASH_BASE, mode="herdr"))
+                if kind == "agy"
+                else [],
+            }
+        native_models: dict[str, list[dict[str, Any]]] = {}
+        for kind in supported_harnesses(mode="native"):
+            native_models[kind] = self._serialize_model_options(
+                catalog.models(kind, mode="native", current=None)
+            )
+
+        orch = cfg.orchestration
+        orch_profiles: dict[str, dict[str, Any]] = {}
+        for h_kind in supported_harnesses(mode="native"):
+            settings = orch.for_harness(h_kind)
+            orch_profiles[h_kind] = {
+                "scout_model": settings.scout_model or "",
+                "scout_effort": settings.scout_effort,
+                "architect_model": settings.architect_model or "",
+                "architect_effort": settings.architect_effort,
+                "reviewer_model": settings.reviewer_model or "",
+                "reviewer_effort": settings.reviewer_effort,
+            }
+
+        ergo_custom = bool(cfg.ergo and cfg.ergo.coordinator)
+        ergo_coord = (
+            cfg.ergo.coordinator
+            if ergo_custom and cfg.ergo and cfg.ergo.coordinator
+            else squad.scout
+        )
+        ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
+
+        master_custom = cfg.master_coordinator is not None
+        master_coord = (
+            cfg.master_coordinator if master_custom and cfg.master_coordinator else squad.scout
+        )
+
+        council_members = [
+            {
+                "label": m.label or f"council-{idx + 1}",
+                "description": m.description or "",
+                "kind": m.kind.value,
+                "model": m.model,
+                "effort": effort_str(m),
+                "enabled": bool(m.enabled),
+                "order": m.order,
+            }
+            for idx, m in enumerate(cfg.council.members)
+        ]
+
+        harnesses_map = {
+            kind: is_harness_enabled(cfg.models.harnesses, kind)
+            for kind in supported_harnesses(mode="herdr")
+        }
+        effective_harnesses_map = {
+            kind: is_harness_enabled(effective.harnesses, kind)
+            for kind in supported_harnesses(mode="herdr")
+        }
+
+        effective_ratings_json: dict[str, dict[str, Any]] = {}
+        for h_key, h_ratings in effective.ratings.items():
+            effective_ratings_json[h_key] = {
+                mid: self._serialize_rating(rating) for mid, rating in h_ratings.items()
+            }
+
+        local_billing = dict(cfg.models.evaluation.billing) if cfg.models.evaluation else {}
+        effective_billing = {
+            kind: effective.evaluation.billing_for(kind)
+            for kind in supported_harnesses(mode="herdr")
+        }
+
+        return {
+            "config_path": str(target),
+            "config_exists": target.is_file(),
+            "inherited_paths": [str(p) for p in effective.inherited_paths],
+            "revision": self._config_revision(target),
+            "values": {
+                "aihead": {
+                    "binding": self._binding_dict(cfg.ai_head.binding),
+                    "enabled": bool(cfg.ai_head.enabled),
+                    "mode": cfg.ai_head.mode,
+                    "split": bool(cfg.ai_head.split),
+                    "autonomy": cfg.ai_head.autonomy,
+                    "brief_before_action": bool(cfg.ai_head.brief_before_action),
+                    "close_foreign_tabs": bool(cfg.ai_head.close_foreign_tabs),
+                    "dangerously_skip_permissions": bool(cfg.ai_head.dangerously_skip_permissions),
+                    "automode": bool(cfg.ai_head.automode),
+                    "use_merge_requests": bool(cfg.ai_head.use_merge_requests),
+                    "routing_profile": cfg.ai_head.routing_profile,
+                },
+                "delegation": self._binding_dict(cfg.delegation),
+                "ergo": {
+                    "custom_coordinator": ergo_custom,
+                    "coordinator": self._binding_dict(ergo_coord),
+                    "scout": self._binding_dict(squad.scout),
+                    "architect": self._binding_dict(squad.architect),
+                    "reviewer": self._binding_dict(squad.reviewer),
+                    "worker_mode": ergo_worker_mode,
+                },
+                "orchestration": {
+                    "harness": orch.harness.value,
+                    "agy_mode": orch.agy_mode,
+                    "worker_mode": orch.worker_mode,
+                    "profiles": orch_profiles,
+                },
+                "council": {
+                    "coordinator": self._binding_dict(cfg.council.coordinator),
+                    "scout": self._binding_dict(cfg.council.scout),
+                    "members": council_members,
+                },
+                "herdr_master": {
+                    "custom_coordinator": master_custom,
+                    "coordinator": self._binding_dict(master_coord),
+                },
+                "available": {
+                    "local": (
+                        cfg.models.available.model_dump(mode="json", exclude_none=True)
+                        if cfg.models.available is not None
+                        else None
+                    ),
+                    "effective": (
+                        effective.available.model_dump(mode="json", exclude_none=True)
+                        if effective.available is not None
+                        else None
+                    ),
+                    "source": available_source,
+                },
+                "evaluation": {
+                    "billing": local_billing,
+                    "effective_billing": effective_billing,
+                },
+                "ratings": {
+                    "effective": effective_ratings_json,
+                },
+                "harnesses": harnesses_map,
+                "effective_harnesses": effective_harnesses_map,
+            },
+            "catalog": {
+                "herdr_harnesses": herdr_harnesses,
+                "native_harnesses": native_harnesses,
+                "herdr_models": herdr_models,
+                "native_models": native_models,
+                "efforts_by_harness": efforts_by_harness,
+                "flash_base": _FLASH_BASE,
+                "encoded_effort_suffixes": list(ENCODED_EFFORT_SUFFIXES),
+                "default_orchestration_models": DEFAULT_ORCHESTRATION_MODELS,
+                "worker_tier_labels": {str(k): v for k, v in WORKER_TIER_LABELS.items()},
+                "billing_tiers": list(BILLING_TIERS),
+                "routing_profiles": list(ROUTING_PROFILES),
+                "worker_modes": list(WORKER_MODES),
+            },
+        }
+
+    async def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate and atomically persist full Cockpit settings to .herdr-master.toml."""
+        if not isinstance(payload, dict):
+            raise CockpitError("Expected a JSON object.", status_code=400, code="bad_request")
+        values = payload.get("values") if "values" in payload else payload
+        if not isinstance(values, dict):
+            raise CockpitError("values must be a JSON object.", status_code=400, code="bad_request")
+
+        expected_revision = payload.get("expected_revision")
+        if expected_revision is not None and not isinstance(expected_revision, str):
+            raise CockpitError(
+                "expected_revision must be a string.", status_code=400, code="bad_request"
+            )
+
+        async with self._config_lock:
+            target = self._settings_config_path()
+            current_rev = self._config_revision(target)
+            if expected_revision is not None and expected_revision != current_rev:
+                raise CockpitError(
+                    "Configuration file changed on disk since it was loaded. "
+                    "Reload settings and try again.",
+                    status_code=409,
+                    code="conflict",
+                )
+
+            cfg = load_project_config(target)
+            squad = squad_from_project_config(cfg)
+
+            ergo_custom = bool(cfg.ergo and cfg.ergo.coordinator)
+            ergo_coord = (
+                cfg.ergo.coordinator.model_copy(deep=True)
+                if ergo_custom and cfg.ergo and cfg.ergo.coordinator
+                else squad.scout.model_copy(update={"label": "ergo-coordinator"})
+            )
+            ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
+
+            master_custom = cfg.master_coordinator is not None
+            master_coord = (
+                cfg.master_coordinator.model_copy(deep=True)
+                if master_custom and cfg.master_coordinator
+                else squad.scout.model_copy(update={"label": "master-coordinator"})
+            )
+
+            try:
+                # 1. AiHead
+                if "aihead" in values:
+                    ah_in = values["aihead"]
+                    if not isinstance(ah_in, dict):
+                        raise SetupValidationError(
+                            "aihead must be an object.", field_errors={"aihead": "Invalid object."}
+                        )
+                    if "binding" in ah_in:
+                        cfg.ai_head.binding = self._parse_binding_input(
+                            ah_in["binding"], field_key="aihead.binding", label="ai-head"
+                        )
+                    for bool_key in (
+                        "enabled",
+                        "split",
+                        "brief_before_action",
+                        "close_foreign_tabs",
+                        "dangerously_skip_permissions",
+                        "automode",
+                        "use_merge_requests",
+                    ):
+                        if bool_key in ah_in:
+                            if not isinstance(ah_in[bool_key], bool):
+                                raise SetupValidationError(
+                                    f"aihead.{bool_key} must be a boolean.",
+                                    field_errors={f"aihead.{bool_key}": "Must be true or false."},
+                                )
+                            setattr(cfg.ai_head, bool_key, ah_in[bool_key])
+                    if "mode" in ah_in:
+                        raw_mode = ah_in["mode"]
+                        if raw_mode in (None, "", "auto"):
+                            cfg.ai_head.mode = None
+                        else:
+                            mode_str = str(raw_mode).strip().lower()
+                            if mode_str not in ("herdr", "cli"):
+                                raise SetupValidationError(
+                                    f"Unsupported execution mode '{raw_mode}'.",
+                                    field_errors={"aihead.mode": "Expected auto, herdr, or cli."},
+                                )
+                            cfg.ai_head.mode = mode_str
+                    if "autonomy" in ah_in:
+                        autonomy = str(ah_in["autonomy"]).strip().lower()
+                        if autonomy not in ("routine", "ask"):
+                            raise SetupValidationError(
+                                f"Unsupported autonomy '{ah_in['autonomy']}'.",
+                                field_errors={"aihead.autonomy": "Expected routine or ask."},
+                            )
+                        cfg.ai_head.autonomy = autonomy
+                    if "routing_profile" in ah_in:
+                        try:
+                            cfg.ai_head.routing_profile = validate_routing_profile(
+                                ah_in["routing_profile"]
+                            )
+                        except ValueError as exc:
+                            raise SetupValidationError(
+                                str(exc), field_errors={"aihead.routing_profile": str(exc)}
+                            ) from exc
+
+                # 1b. Delegation
+                if "delegation" in values:
+                    cfg.delegation = self._parse_binding_input(
+                        values["delegation"],
+                        field_key="delegation",
+                        allow_empty_model=True,
+                    )
+
+                # 2. Ergo & Squad Roles
+                if "ergo" in values:
+                    ergo_in = values["ergo"]
+                    if not isinstance(ergo_in, dict):
+                        raise SetupValidationError(
+                            "ergo must be an object.", field_errors={"ergo": "Invalid object."}
+                        )
+                    if "custom_coordinator" in ergo_in:
+                        ergo_custom = bool(ergo_in["custom_coordinator"])
+                    if "coordinator" in ergo_in and ergo_custom:
+                        ergo_coord = self._parse_binding_input(
+                            ergo_in["coordinator"],
+                            field_key="ergo.coordinator",
+                            label="ergo-coordinator",
+                        )
+                    for role in ("scout", "architect", "reviewer"):
+                        if role in ergo_in:
+                            setattr(
+                                squad,
+                                role,
+                                self._parse_binding_input(
+                                    ergo_in[role], field_key=f"ergo.{role}", label=role
+                                ),
+                            )
+                    if "worker_mode" in ergo_in:
+                        try:
+                            ergo_worker_mode = validate_worker_mode(ergo_in["worker_mode"])
+                        except ValueError as exc:
+                            raise SetupValidationError(
+                                str(exc), field_errors={"ergo.worker_mode": str(exc)}
+                            ) from exc
+
+                # 3. Orchestration
+                if "orchestration" in values:
+                    orch_in = values["orchestration"]
+                    if not isinstance(orch_in, dict):
+                        raise SetupValidationError(
+                            "orchestration must be an object.",
+                            field_errors={"orchestration": "Invalid object."},
+                        )
+                    if "harness" in orch_in:
+                        new_h = str(orch_in["harness"]).strip().lower()
+                        if new_h not in supported_harnesses(mode="native"):
+                            raise SetupValidationError(
+                                f"Orchestration harness '{new_h}' does not support native mode.",
+                                field_errors={
+                                    "orchestration.harness": (
+                                        "Select a native-capable harness "
+                                        "(agy, pi, claude, opencode)."
+                                    )
+                                },
+                            )
+                        if new_h != cfg.orchestration.harness.value:
+                            cfg.orchestration.switch_harness(new_h, set_as_default=True)
+                    if "agy_mode" in orch_in:
+                        agy_mode = str(orch_in["agy_mode"]).strip().lower()
+                        if agy_mode not in ("subagents", "swarm"):
+                            raise SetupValidationError(
+                                f"Unsupported agy_mode '{orch_in['agy_mode']}'.",
+                                field_errors={
+                                    "orchestration.agy_mode": "Expected subagents or swarm."
+                                },
+                            )
+                        cfg.orchestration.agy_mode = agy_mode
+                    if "worker_mode" in orch_in:
+                        try:
+                            cfg.orchestration.worker_mode = validate_worker_mode(
+                                orch_in["worker_mode"]
+                            )
+                        except ValueError as exc:
+                            raise SetupValidationError(
+                                str(exc), field_errors={"orchestration.worker_mode": str(exc)}
+                            ) from exc
+
+                # 4. Council
+                if "council" in values:
+                    c_in = values["council"]
+                    if not isinstance(c_in, dict):
+                        raise SetupValidationError(
+                            "council must be an object.",
+                            field_errors={"council": "Invalid object."},
+                        )
+                    if "coordinator" in c_in:
+                        cfg.council.coordinator = self._parse_binding_input(
+                            c_in["coordinator"],
+                            field_key="council.coordinator",
+                            label="coordinator",
+                        )
+                    if "scout" in c_in:
+                        cfg.council.scout = self._parse_binding_input(
+                            c_in["scout"], field_key="council.scout", label="scout"
+                        )
+                    if "members" in c_in:
+                        raw_members = c_in["members"]
+                        if not isinstance(raw_members, list):
+                            raise SetupValidationError(
+                                "council.members must be a list.",
+                                field_errors={"council.members": "Expected a list of members."},
+                            )
+                        members: list[CouncilMember] = []
+                        for idx, raw_m in enumerate(raw_members):
+                            if not isinstance(raw_m, dict):
+                                raise SetupValidationError(
+                                    f"Council member #{idx + 1} must be an object.",
+                                    field_errors={f"council.members.{idx}": "Invalid member."},
+                                )
+                            label = str(raw_m.get("label") or f"council-{idx + 1}").strip()
+                            parsed = self._parse_binding_input(
+                                raw_m, field_key=f"council.members.{idx}", label=label
+                            )
+                            members.append(
+                                CouncilMember(
+                                    kind=parsed.kind,
+                                    model=parsed.model,
+                                    effort=parsed.effort,
+                                    label=label,
+                                    description=str(raw_m.get("description") or ""),
+                                    enabled=bool(raw_m.get("enabled", True)),
+                                    order=idx,
+                                )
+                            )
+                        cfg.council.members = members
+
+                # 5. Herdr-Master
+                if "herdr_master" in values:
+                    hm_in = values["herdr_master"]
+                    if not isinstance(hm_in, dict):
+                        raise SetupValidationError(
+                            "herdr_master must be an object.",
+                            field_errors={"herdr_master": "Invalid object."},
+                        )
+                    if "custom_coordinator" in hm_in:
+                        master_custom = bool(hm_in["custom_coordinator"])
+                    if "coordinator" in hm_in and master_custom:
+                        master_coord = self._parse_binding_input(
+                            hm_in["coordinator"],
+                            field_key="herdr_master.coordinator",
+                            label="master-coordinator",
+                        )
+
+                # 6. Available allowlists & coder scopes
+                if "available" in values:
+                    avail_in = values["available"]
+                    if avail_in is None:
+                        cfg.models.available = None
+                    elif isinstance(avail_in, dict):
+                        # Accept either raw AvailableModels dict or wrapper {"local": ...}
+                        raw_avail = avail_in["local"] if "local" in avail_in else avail_in
+                        if raw_avail is None:
+                            cfg.models.available = None
+                        else:
+                            cfg.models.available = AvailableModels.model_validate(raw_avail)
+                    else:
+                        raise SetupValidationError(
+                            "available must be an object or null.",
+                            field_errors={"available": "Invalid available allowlist payload."},
+                        )
+
+                # 6b. Evaluation billing tiers
+                if "evaluation" in values:
+                    eval_in = values["evaluation"]
+                    if not isinstance(eval_in, dict):
+                        raise SetupValidationError(
+                            "evaluation must be an object.",
+                            field_errors={"evaluation": "Invalid evaluation payload."},
+                        )
+                    billing_in = eval_in.get("billing")
+                    if billing_in is not None:
+                        if not isinstance(billing_in, dict):
+                            raise SetupValidationError(
+                                "evaluation.billing must be a mapping.",
+                                field_errors={"evaluation.billing": "Expected harness -> tier."},
+                            )
+                        if billing_in:
+                            if cfg.models.evaluation is None:
+                                cfg.models.evaluation = ModelEvaluationConfig()
+                            cleaned_billing: dict[str, Any] = {}
+                            valid_harnesses = set(supported_harnesses(mode="herdr"))
+                            for h_key, tier_val in billing_in.items():
+                                h_norm = str(h_key).strip().lower()
+                                t_norm = str(tier_val).strip().lower()
+                                if h_norm not in valid_harnesses:
+                                    raise SetupValidationError(
+                                        f"Unknown harness '{h_key}' in billing.",
+                                        field_errors={"evaluation.billing": f"Unknown '{h_key}'."},
+                                    )
+                                if t_norm not in BILLING_TIERS:
+                                    raise SetupValidationError(
+                                        f"Unsupported billing tier '{tier_val}'.",
+                                        field_errors={
+                                            "evaluation.billing": (
+                                                f"Expected one of {', '.join(BILLING_TIERS)}."
+                                            )
+                                        },
+                                    )
+                                cleaned_billing[h_norm] = t_norm
+                            cfg.models.evaluation.billing = cleaned_billing
+
+                # 6c. Ratings updates (e.g. from Evaluate Unrated)
+                if "ratings_updates" in values and values["ratings_updates"]:
+                    validated_updates = validate_ratings_map(values["ratings_updates"])
+                    cfg.models.ratings = merge_ratings(cfg.models.ratings, validated_updates)
+
+                # 6d. Worker tier overrides (applied via shared setup_state helper)
+                if "worker_tier_overrides" in values and values["worker_tier_overrides"]:
+                    overrides = values["worker_tier_overrides"]
+                    if not isinstance(overrides, list):
+                        raise SetupValidationError(
+                            "worker_tier_overrides must be a list.",
+                            field_errors={"available.tiers": "Expected a list of tier overrides."},
+                        )
+                    eff_state = load_effective_models_state(
+                        target,
+                        project_cfg=cfg,
+                        inherit_ancestors=True,
+                        apply_run_config=False,
+                    )
+                    for item in overrides:
+                        if not isinstance(item, dict):
+                            continue
+                        h_key = str(item.get("harness") or "").strip().lower()
+                        mid = str(item.get("model_id") or "").strip()
+                        tier_val = item.get("tier")
+                        mode_val = str(item.get("mode") or "herdr").strip().lower()
+                        if not h_key or not mid:
+                            continue
+                        existing = lookup_rating(eff_state.ratings, h_key, mid)
+                        if cfg.models.ratings and h_key in cfg.models.ratings:
+                            existing = cfg.models.ratings[h_key].get(mid, existing)
+                        updated_rating, _ = build_worker_tier_rating(
+                            existing,
+                            h_key,
+                            mid,
+                            tier_val,
+                            billing_tier=eff_state.evaluation.billing_for(h_key),
+                            mode=mode_val,
+                        )
+                        if cfg.models.ratings is None:
+                            cfg.models.ratings = {}
+                        cfg.models.ratings.setdefault(h_key, {})[mid] = updated_rating
+
+                # 7. Harnesses On/Off
+                if "harnesses" in values:
+                    h_in = values["harnesses"]
+                    if not isinstance(h_in, dict):
+                        raise SetupValidationError(
+                            "harnesses must be a mapping.",
+                            field_errors={"harnesses": "Expected harness -> bool mapping."},
+                        )
+                    valid_harnesses = set(supported_harnesses(mode="herdr"))
+                    for h_key, enabled_val in h_in.items():
+                        h_norm = str(h_key).strip().lower()
+                        if h_norm not in valid_harnesses:
+                            raise SetupValidationError(
+                                f"Unknown harness '{h_key}'.",
+                                field_errors={"harnesses": f"Unknown harness '{h_key}'."},
+                            )
+                        cfg.models.harnesses[h_norm] = bool(enabled_val)
+
+                catalog = discover_model_catalog(cfg, squad, probe_live=False)
+                validated_cfg, _validated_squad = validate_and_build_setup_config(
+                    cfg=cfg,
+                    squad=squad,
+                    ergo_custom_coordinator=ergo_custom,
+                    ergo_coordinator=ergo_coord,
+                    ergo_worker_mode=ergo_worker_mode,
+                    master_custom_coordinator=master_custom,
+                    master_coordinator=master_coord,
+                    reconcile_orchestration_fn=lambda c: self._reconcile_orchestration(c, catalog),
+                )
+            except SetupValidationError as exc:
+                raise CockpitError(
+                    str(exc),
+                    status_code=400,
+                    code="validation_error",
+                    field_errors=exc.field_errors or None,
+                ) from exc
+            except (CatalogError, InvalidBindingSlugError, ValidationError, ValueError) as exc:
+                raise CockpitError(
+                    str(exc),
+                    status_code=400,
+                    code="validation_error",
+                ) from exc
+
+            save_project_config(validated_cfg, target)
+
+        return self.get_settings()
+
+    async def discover_settings_models(self, *, harness: str) -> dict[str, Any]:
+        """Run on-demand live CLI model discovery for one harness."""
+        kind_key = harness.strip().lower()
+        if kind_key not in supported_harnesses(mode="herdr"):
+            raise CockpitError(
+                f"Unknown harness '{harness}'.", status_code=400, code="bad_request"
+            )
+        target = self._settings_config_path()
+        cfg = load_project_config(target)
+        squad = squad_from_project_config(cfg)
+        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+        live = await asyncio.to_thread(discover_harness_models, kind_key)
+        if live:
+            catalog.merge_live_models(kind_key, live)
+        return {
+            "harness": kind_key,
+            "live_count": len(live),
+            "herdr_models": self._serialize_model_options(
+                catalog.models(kind_key, mode="herdr", current=None)
+            ),
+            "native_models": (
+                self._serialize_model_options(
+                    catalog.models(kind_key, mode="native", current=None)
+                )
+                if kind_key in supported_harnesses(mode="native")
+                else []
+            ),
+        }
+
+    async def evaluate_settings_models(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Evaluate unrated models in dry-run mode so the user can review and Save."""
+        data = payload if isinstance(payload, dict) else {}
+        target = self._settings_config_path()
+        cfg = load_project_config(target)
+        squad = squad_from_project_config(cfg)
+
+        try:
+            if "available" in data:
+                raw_avail = data["available"]
+                if isinstance(raw_avail, dict) and "local" in raw_avail:
+                    raw_avail = raw_avail["local"]
+                cfg.models.available = (
+                    AvailableModels.model_validate(raw_avail) if raw_avail is not None else None
+                )
+            if isinstance(data.get("evaluation"), dict) and isinstance(
+                data["evaluation"].get("billing"), dict
+            ):
+                if cfg.models.evaluation is None:
+                    cfg.models.evaluation = ModelEvaluationConfig()
+                cfg.models.evaluation.billing.update(data["evaluation"]["billing"])
+            if isinstance(data.get("ratings_updates"), dict) and data["ratings_updates"]:
+                cfg.models.ratings = merge_ratings(
+                    cfg.models.ratings, validate_ratings_map(data["ratings_updates"])
+                )
+        except (ValidationError, ValueError) as exc:
+            raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
+
+        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+        res = await asyncio.to_thread(
+            evaluate_available_models,
+            project_path=target,
+            cfg=cfg,
+            catalog=catalog,
+            dry_run=True,
+            probe_live_catalog=False,
+            inherit_ancestors=True,
+        )
+        evaluated_json: dict[str, dict[str, Any]] = {}
+        for h_key, h_ratings in res.evaluated.items():
+            evaluated_json[h_key] = {
+                mid: self._serialize_rating(rating) for mid, rating in h_ratings.items()
+            }
+        return {
+            "evaluated": evaluated_json,
+            "evaluated_count": res.evaluated_count,
+            "skipped_count": res.skipped_count,
+            "unresolved_count": res.unresolved_count,
+            "warnings": list(res.warnings),
+        }
+
+    def preview_coder_scope(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Compute effective coder scope and advisories for the Available Models tab."""
+        if not isinstance(payload, dict):
+            raise CockpitError("Expected a JSON object.", status_code=400, code="bad_request")
+        mode = str(payload.get("mode") or "herdr").strip().lower()
+        if mode not in ("herdr", "native", "core"):
+            raise CockpitError(
+                f"Unsupported mode '{mode}'.", status_code=400, code="bad_request"
+            )
+        harness = str(payload.get("harness") or "").strip().lower()
+        if harness not in supported_harnesses(mode="herdr"):
+            raise CockpitError(
+                f"Unknown harness '{harness}'.", status_code=400, code="bad_request"
+            )
+        target = self._settings_config_path()
+        cfg = load_project_config(target)
+        effective = load_effective_models_state(
+            target, project_cfg=cfg, inherit_ancestors=True, apply_run_config=False
+        )
+        avail: AvailableModels | None = effective.available
+        if "available" in payload:
+            raw_avail = payload["available"]
+            if raw_avail is None:
+                avail = effective.available
+            else:
+                try:
+                    avail = AvailableModels.model_validate(raw_avail)
+                except (ValidationError, ValueError) as exc:
+                    raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
+
+        disabled = set(effective.disabled_harnesses)
+        if isinstance(payload.get("harnesses"), dict):
+            disabled = {
+                str(k).strip().lower()
+                for k, enabled in payload["harnesses"].items()
+                if not enabled
+            }
+        agy_mode = str(payload.get("agy_mode") or cfg.orchestration.agy_mode or "subagents")
+
+        saved_key = coder_model_ids(avail, mode, harness)
+        resolved = resolve_effective_coder_scope(
+            avail,
+            mode=mode,
+            harness=harness,
+            agy_mode=agy_mode,
+            disabled_harnesses=disabled,
+        )
+        aggregate = resolve_effective_coder_scope(
+            avail,
+            mode=mode,
+            agy_mode=agy_mode,
+            native_harness=harness,
+            disabled_harnesses=disabled,
+        )
+        return {
+            "mode": mode,
+            "harness": harness,
+            "saved_key": saved_key,
+            "effective": list(resolved.ids) if resolved.ids is not None else None,
+            "base_mode": resolved.base_mode,
+            "source_mode": resolved.source_mode,
+            "advisories": list(resolved.advisories),
+            "blocks_implementation": bool(resolved.blocks_implementation),
+            "aggregate_blocks_implementation": bool(aggregate.blocks_implementation),
+        }
+
     async def get_aihead_status(self):
         workspace = await self.workspace_summary()
-        cfg = load_effective_project_config(self.project_root)
-        state = load_effective_models_state(self.project_root)
+        target = self._settings_config_path()
+        cfg = load_effective_project_config(target)
+        state = load_effective_models_state(target)
         available = state.available.model_dump(mode="json") if state.available else None
         harness_models = self._effective_harness_models(state)
         return {
@@ -966,12 +1871,14 @@ class CockpitServices:
             )
         except ValueError as exc:
             raise CockpitError(str(exc), code="bad_request") from exc
-        cfg = load_project_config(self.config_path)
-        if automode is not None:
-            cfg.ai_head.automode = automode
-        if profile is not None:
-            cfg.ai_head.routing_profile = profile
-        save_project_config(cfg, self.config_path)
+        async with self._config_lock:
+            target = self._settings_config_path()
+            cfg = load_project_config(target)
+            if automode is not None:
+                cfg.ai_head.automode = automode
+            if profile is not None:
+                cfg.ai_head.routing_profile = profile
+            save_project_config(cfg, target)
         return await self.get_aihead_status()
 
     def list_skills(self):

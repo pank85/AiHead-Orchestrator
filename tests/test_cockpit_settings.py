@@ -1,0 +1,655 @@
+"""Tests for full `aihead --setup` parity in the Web Cockpit Settings API and UI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+from herdr_master.cli.setup_catalog import ChoiceOption
+from herdr_master.cockpit.core_bridge import CockpitError
+from herdr_master.cockpit.server import CockpitConfig, CockpitServer
+from herdr_master.cockpit.services import CockpitServices
+from herdr_master.core.config import load_project_config
+from herdr_master.core.model_ratings import ModelRating
+from herdr_master.pipeline.model_evaluator import EvaluationResult
+
+
+class _FakeBridge:
+    socket_path = Path("/tmp/test-core.sock")
+
+    async def start(self):
+        return None
+
+    async def stop(self):
+        return None
+
+    async def list_terminals(self, *, all_terminals=False):
+        return {"terminals": []}
+
+
+async def _http_request(server, path, *, method="GET", body=b"", headers=None):
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    hdrs = {
+        "Host": f"127.0.0.1:{server.port}",
+        "Content-Length": str(len(body)),
+        **(headers or {}),
+    }
+    raw = (
+        f"{method} {path} HTTP/1.1\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+        + "\r\n"
+    ).encode() + body
+    writer.write(raw)
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ")[1])
+    resp_headers = {
+        k.lower(): v.strip() for line in lines[1:] if ":" in line for k, v in [line.split(":", 1)]
+    }
+    resp_body = await reader.readexactly(int(resp_headers.get("content-length", "0")))
+    writer.close()
+    await writer.wait_closed()
+    return status, resp_headers, resp_body
+
+
+def _make_services(project_root: Path, *, config_path: Path | None = None) -> CockpitServices:
+    return CockpitServices(
+        project_root=project_root,
+        bridge=_FakeBridge(),
+        config_path=config_path,
+        persona_dir=project_root / ".persona",
+        dropbox_dir=project_root / ".dropbox",
+    )
+
+
+async def test_settings_resolves_ancestor_config_like_setup(tmp_path: Path):
+    ancestor_cfg = tmp_path / ".herdr-master.toml"
+    ancestor_cfg.write_text(
+        '[ai_head]\nautomode = true\nrouting_profile = "fast"\n',
+        encoding="utf-8",
+    )
+    project = tmp_path / "workspace" / "repo"
+    project.mkdir(parents=True)
+
+    services = _make_services(project)
+    snap = services.get_settings()
+
+    assert Path(snap["config_path"]) == ancestor_cfg.resolve()
+    assert snap["config_exists"] is True
+    assert snap["values"]["aihead"]["automode"] is True
+    assert snap["values"]["aihead"]["routing_profile"] == "fast"
+    assert snap["revision"]
+
+
+async def test_settings_full_roundtrip_and_unrelated_key_preservation(tmp_path: Path):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text(
+        """
+custom_top_flag = "keep-me"
+
+[general]
+default_session = "my-custom-session"
+target_integration_branch = "staging"
+
+[worktree]
+base_directory = ".custom-wt"
+
+[tui]
+theme = "light"
+
+[projects]
+default_folder = "/srv/repos"
+
+[[projects.favorites]]
+name = "demo"
+path = "/srv/repos/demo"
+
+[ai_head]
+soul = "Custom Soul Text"
+cwd = "/srv/repos/demo"
+lesson_paths = ["~/custom-lessons"]
+automode = false
+routing_profile = "balanced"
+""",
+        encoding="utf-8",
+    )
+
+    services = _make_services(tmp_path, config_path=cfg_path)
+    initial = services.get_settings()
+
+    payload = {
+        "expected_revision": initial["revision"],
+        "values": {
+            "aihead": {
+                "binding": {"kind": "claude", "model": "claude-sonnet-4-6", "effort": "high"},
+                "enabled": True,
+                "mode": "cli",
+                "split": False,
+                "autonomy": "ask",
+                "brief_before_action": False,
+                "close_foreign_tabs": True,
+                "dangerously_skip_permissions": False,
+                "automode": True,
+                "use_merge_requests": False,
+                "routing_profile": "quality",
+            },
+            "delegation": {
+                "kind": "pi",
+                "model": "anthropic/claude-3-5-sonnet",
+                "effort": "medium",
+            },
+            "ergo": {
+                "custom_coordinator": True,
+                "coordinator": {"kind": "claude", "model": "claude-opus-4-6", "effort": "high"},
+                "scout": {"kind": "opencode", "model": "opencode/beam-free", "effort": "low"},
+                "architect": {"kind": "claude", "model": "claude-opus-4-6", "effort": "high"},
+                "reviewer": {"kind": "claude", "model": "claude-sonnet-4-6", "effort": "medium"},
+                "worker_mode": "frugal",
+            },
+            "orchestration": {
+                "harness": "claude",
+                "agy_mode": "subagents",
+                "worker_mode": "fast",
+            },
+            "council": {
+                "coordinator": {"kind": "claude", "model": "claude-opus-4-6", "effort": "high"},
+                "scout": {"kind": "opencode", "model": "opencode/beam-free", "effort": "medium"},
+                "members": [
+                    {
+                        "label": "alpha",
+                        "kind": "claude",
+                        "model": "claude-opus-4-6",
+                        "effort": "high",
+                        "enabled": True,
+                    },
+                    {
+                        "label": "beta",
+                        "kind": "pi",
+                        "model": "openai-codex/gpt-6.1-sol",
+                        "effort": "medium",
+                        "enabled": True,
+                    },
+                    {
+                        "label": "gamma",
+                        "kind": "opencode",
+                        "model": "opencode/beam-free",
+                        "effort": "low",
+                        "enabled": False,
+                    },
+                ],
+            },
+            "herdr_master": {
+                "custom_coordinator": True,
+                "coordinator": {
+                    "kind": "pi",
+                    "model": "openai-codex/gpt-6.1-sol",
+                    "effort": "high",
+                },
+            },
+            "available": {
+                "herdr": {"claude": ["claude-opus-4-6", "claude-sonnet-4-6"]},
+                "coders": {"herdr": {"claude": ["claude-sonnet-4-6"]}},
+            },
+            "evaluation": {"billing": {"claude": "subscription", "opencode": "free"}},
+            "worker_tier_overrides": [
+                {
+                    "harness": "claude",
+                    "model_id": "claude-sonnet-4-6",
+                    "tier": 2,
+                    "mode": "herdr",
+                }
+            ],
+            "harnesses": {"codex": False, "claude": True},
+        },
+    }
+
+    updated = await services.save_settings(payload)
+    assert updated["revision"] != initial["revision"]
+
+    # Verify persisted TOML contents directly and via load_project_config
+    raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    assert raw["custom_top_flag"] == "keep-me"
+    assert raw["general"]["default_session"] == "my-custom-session"
+    assert raw["general"]["target_integration_branch"] == "staging"
+    assert raw["worktree"]["base_directory"] == ".custom-wt"
+    assert raw["tui"]["theme"] == "light"
+    assert raw["projects"]["default_folder"] == "/srv/repos"
+    assert raw["projects"]["favorites"][0]["name"] == "demo"
+    assert raw["ai_head"]["soul"] == "Custom Soul Text"
+    assert raw["ai_head"]["cwd"] == "/srv/repos/demo"
+    assert raw["ai_head"]["lesson_paths"] == ["~/custom-lessons"]
+
+    loaded = load_project_config(cfg_path)
+    assert loaded.ai_head.enabled is True
+    assert loaded.ai_head.mode == "cli"
+    assert loaded.ai_head.split is False
+    assert loaded.ai_head.autonomy == "ask"
+    assert loaded.ai_head.brief_before_action is False
+    assert loaded.ai_head.close_foreign_tabs is True
+    assert loaded.ai_head.dangerously_skip_permissions is False
+    assert loaded.ai_head.automode is True
+    assert loaded.ai_head.use_merge_requests is False
+    assert loaded.ai_head.routing_profile == "quality"
+    assert loaded.delegation.model == "anthropic/claude-3-5-sonnet"
+    assert loaded.ergo is not None and loaded.ergo.worker_mode == "frugal"
+    assert loaded.ergo.coordinator is not None
+    assert loaded.ergo.coordinator.model == "claude-opus-4-6"
+    assert loaded.orchestration.harness.value == "claude"
+    assert loaded.orchestration.worker_mode == "fast"
+    assert loaded.orchestration.worker_models == []
+    assert len(loaded.council.members) == 3
+    assert loaded.council.members[2].enabled is False
+    assert loaded.master_coordinator is not None
+    assert loaded.master_coordinator.model == "openai-codex/gpt-6.1-sol"
+    assert loaded.models.worker_pool is None
+    assert loaded.models.available is not None
+    assert loaded.models.available.herdr == {"claude": ["claude-opus-4-6", "claude-sonnet-4-6"]}
+    assert loaded.models.available.coders is not None
+    assert loaded.models.available.coders.herdr == {"claude": ["claude-sonnet-4-6"]}
+    assert loaded.models.evaluation is not None
+    assert loaded.models.evaluation.billing["claude"] == "subscription"
+    assert loaded.models.harnesses["codex"] is False
+    assert loaded.models.ratings is not None
+    assert loaded.models.ratings["claude"]["claude-sonnet-4-6"].worker_tier == 2
+    assert loaded.models.ratings["claude"]["claude-sonnet-4-6"].worker_tier_override is True
+
+
+async def test_settings_ancestor_isolation_does_not_copy_available_when_untouched(tmp_path: Path):
+    ancestor_cfg = tmp_path / ".herdr-master.toml"
+    ancestor_cfg.write_text(
+        '[models.available.herdr]\npi = ["openai-codex/gpt-6.1-sol"]\n',
+        encoding="utf-8",
+    )
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_cfg = child_dir / ".herdr-master.toml"
+    child_cfg.write_text('[ai_head]\nautomode = false\n', encoding="utf-8")
+
+    services = _make_services(child_dir, config_path=child_cfg)
+    snap = services.get_settings()
+    assert snap["values"]["available"]["local"] is None
+    assert snap["values"]["available"]["effective"]["herdr"]["pi"] == ["openai-codex/gpt-6.1-sol"]
+    assert "inherited from" in snap["values"]["available"]["source"]
+
+    # Save without "available" key -> child file must NOT copy ancestor available
+    await services.save_settings(
+        {"expected_revision": snap["revision"], "values": {"aihead": {"automode": True}}}
+    )
+    reloaded = load_project_config(child_cfg)
+    assert reloaded.ai_head.automode is True
+    assert reloaded.models.available is None
+
+
+async def test_settings_revision_conflict_returns_409(tmp_path: Path):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text('[ai_head]\nautomode = false\n', encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+    snap = services.get_settings()
+
+    # Simulate external modification (e.g. CLI aihead --setup)
+    cfg_path.write_text('[ai_head]\nautomode = true\n', encoding="utf-8")
+
+    with pytest.raises(CockpitError) as exc_info:
+        await services.save_settings(
+            {"expected_revision": snap["revision"], "values": {"aihead": {"automode": False}}}
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.code == "conflict"
+    assert load_project_config(cfg_path).ai_head.automode is True
+
+
+async def test_settings_validation_rejects_bad_council_and_preserves_file(tmp_path: Path):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    original_text = '[ai_head]\nautomode = false\n'
+    cfg_path.write_text(original_text, encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+
+    with pytest.raises(CockpitError) as exc_info:
+        await services.save_settings(
+            {
+                "values": {
+                    "council": {
+                        "members": [
+                            {
+                                "label": "only-one",
+                                "kind": "claude",
+                                "model": "claude-opus-4-6",
+                                "effort": "high",
+                                "enabled": True,
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "validation_error"
+    assert exc_info.value.field_errors and "council.members" in exc_info.value.field_errors
+    assert cfg_path.read_text(encoding="utf-8") == original_text
+
+
+async def test_settings_discover_evaluate_and_coder_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text('[ai_head]\nautomode = false\n', encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.discover_harness_models",
+        lambda kind: [ChoiceOption("custom/live-1", "custom/live-1", "live")],
+    )
+    disc = await services.discover_settings_models(harness="pi")
+    assert disc["harness"] == "pi"
+    assert disc["live_count"] == 1
+    assert any(m["value"] == "custom/live-1" for m in disc["herdr_models"])
+
+    sample_rating = ModelRating(
+        intelligence=88,
+        coding=90,
+        agentic=85,
+        speed=78,
+        cost_efficiency=80,
+        context_handling=84,
+        family="claude",
+        billing_tier="api",
+        worker_tier=2,
+        source="benchmark",
+        confidence="high",
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.evaluate_available_models",
+        lambda **kwargs: EvaluationResult(
+            evaluated={"pi": {"custom/live-1": sample_rating}},
+        ),
+    )
+    ev = await services.evaluate_settings_models({})
+    assert ev["evaluated_count"] == 1
+    assert ev["evaluated"]["pi"]["custom/live-1"]["effective_worker_tier"] == 2
+
+    preview = services.preview_coder_scope(
+        {
+            "mode": "herdr",
+            "harness": "pi",
+            "available": {"coders": {"herdr": {"pi": []}}},
+            "harnesses": {"pi": True},
+        }
+    )
+    assert preview["saved_key"] == []
+    assert preview["effective"] == []
+    assert preview["blocks_implementation"] is True
+    assert preview["advisories"]
+
+
+async def test_patch_aihead_settings_backward_compatible(tmp_path: Path):
+    ancestor_cfg = tmp_path / ".herdr-master.toml"
+    ancestor_cfg.write_text('[general]\ndefault_session = "keep"\n', encoding="utf-8")
+    project = tmp_path / "subproject"
+    project.mkdir()
+
+    services = _make_services(project)
+    status = await services.update_aihead_settings(automode=True, routing_profile="frugal")
+    assert status["automode"] is True
+    assert status["routing_profile"] == "frugal"
+    # Wrote to resolved ancestor config and preserved [general]
+    assert not (project / ".herdr-master.toml").exists()
+    loaded = load_project_config(ancestor_cfg)
+    assert loaded.general.default_session == "keep"
+    assert loaded.ai_head.automode is True
+    assert loaded.ai_head.routing_profile == "frugal"
+
+
+async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Path):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text('[ai_head]\nautomode = false\n', encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", project_root=tmp_path),
+        bridge=_FakeBridge(),
+        services=services,
+    )
+    await server.start()
+    try:
+        # 1. Auth required
+        unauth = await _http_request(server, "/api/settings")
+        assert unauth[0] == 401
+
+        # 2. Cross-origin CSRF blocked on PUT /api/settings and POST /api/settings/discover-models
+        csrf_put = await _http_request(
+            server,
+            "/api/settings",
+            method="PUT",
+            body=b'{"values":{}}',
+            headers={"X-Cockpit-Token": "secret", "Origin": "https://evil.example"},
+        )
+        assert csrf_put[0] == 403
+
+        csrf_post = await _http_request(
+            server,
+            "/api/settings/discover-models",
+            method="POST",
+            body=b'{"harness":"pi"}',
+            headers={"X-Cockpit-Token": "secret", "Origin": "https://evil.example"},
+        )
+        assert csrf_post[0] == 403
+
+        # 3. Authenticated GET + validation error includes field_errors
+        ok_get = await _http_request(
+            server, "/api/settings", headers={"X-Cockpit-Token": "secret"}
+        )
+        assert ok_get[0] == 200
+        get_data = json.loads(ok_get[2])
+        assert get_data["config_path"] == str(cfg_path.resolve())
+
+        bad_put = await _http_request(
+            server,
+            "/api/settings",
+            method="PUT",
+            body=json.dumps(
+                {
+                    "expected_revision": get_data["revision"],
+                    "values": {"orchestration": {"harness": "codex"}},
+                }
+            ).encode(),
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert bad_put[0] == 400
+        err = json.loads(bad_put[2])["error"]
+        assert err["code"] == "validation_error"
+        assert "orchestration.harness" in err["field_errors"]
+
+        # 4. Static assets include new settings.js and expected DOM IDs
+        html_resp = await _http_request(server, "/", headers={"X-Cockpit-Token": "secret"})
+        assert html_resp[0] == 200
+        for marker in (
+            b'id="settings-tabs"',
+            b'id="settings-save-bar"',
+            b'id="rating-inspector-dialog"',
+            b'id="host-harnesses-card"',
+            b'id="devices-card"',
+        ):
+            assert marker in html_resp[2]
+
+        js_resp = await _http_request(
+            server, "/static/settings.js", headers={"X-Cockpit-Token": "secret"}
+        )
+        assert js_resp[0] == 200
+        assert b"createSettingsController" in js_resp[2]
+    finally:
+        await server.stop()
+
+
+def test_settings_js_helpers_and_controller_state_machine():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to test settings.js")
+
+    settings_js = (
+        Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/settings.js"
+    )
+    script = f"""
+import assert from 'node:assert/strict';
+import {{
+  splitEffortSuffix,
+  herdrEffortSeparate,
+  allowedEffortsFor,
+  groupAvailableModels,
+  createSettingsController,
+}} from {json.dumps(settings_js.as_uri())};
+
+// 1. Effort & grouping helpers
+assert.deepEqual(
+  splitEffortSuffix('gemini-3.8-flash-high'),
+  {{base: 'gemini-3.8-flash', effort: 'high'}},
+);
+assert.deepEqual(splitEffortSuffix('claude-opus-4-6'), {{base: 'claude-opus-4-6', effort: null}});
+
+const catalog = {{
+  flash_base: 'gemini-3-flash',
+  encoded_effort_suffixes: ['-low', '-medium', '-high', '-max', '-xhigh'],
+  efforts_by_harness: {{
+    agy: {{herdr: ['low', 'medium', 'high'], flash_base: ['low', 'medium', 'high']}},
+    claude: {{herdr: ['low', 'medium', 'high', 'max']}},
+  }},
+}};
+assert.equal(herdrEffortSeparate('agy', 'gemini-3.8-flash-high', catalog), false);
+assert.equal(herdrEffortSeparate('agy', 'gemini-3-flash', catalog), true);
+assert.equal(herdrEffortSeparate('claude', 'claude-opus-4-6', catalog), true);
+assert.deepEqual(allowedEffortsFor('agy', 'gemini-3-flash', catalog), ['low', 'medium', 'high']);
+
+const grouped = groupAvailableModels(
+  [
+    {{value: 'gemini-3.8-flash-low', label: 'gemini-3.8-flash-low'}},
+    {{value: 'gemini-3.8-flash-high', label: 'gemini-3.8-flash-high'}},
+    {{value: 'claude-opus-5-5-medium', label: 'claude-opus-5-5-medium'}},
+  ],
+  'agy',
+  'herdr',
+  catalog,
+);
+assert.equal(grouped.length, 2);
+assert.equal(grouped[0].label, 'gemini-3.8-flash');
+assert.deepEqual(grouped[0].ids, ['gemini-3.8-flash-low', 'gemini-3.8-flash-high']);
+
+// 2. Controller load -> harness toggle -> dirty -> save
+const calls = [];
+globalThis.document = {{
+  querySelector: () => null,
+  addEventListener: () => {{}},
+}};
+
+const sampleSnap = {{
+  config_path: '/tmp/.herdr-master.toml',
+  config_exists: true,
+  inherited_paths: [],
+  revision: 'rev-1',
+  values: {{
+    aihead: {{
+      binding: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      enabled: false, mode: null, split: true, autonomy: 'routine',
+      brief_before_action: true, close_foreign_tabs: false,
+      dangerously_skip_permissions: true, automode: false,
+      use_merge_requests: true, routing_profile: 'balanced',
+    }},
+    delegation: {{kind: 'pi', model: '', effort: null}},
+    ergo: {{
+      custom_coordinator: false,
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      scout: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      architect: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      reviewer: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      worker_mode: 'inherit',
+    }},
+    orchestration: {{
+      harness: 'agy', agy_mode: 'subagents', worker_mode: 'inherit', profiles: {{}},
+    }},
+    council: {{
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      scout: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      members: [
+        {{
+          label: 'council-1', kind: 'pi', model: 'openai/gpt-6.1-sol',
+          effort: 'high', enabled: true, order: 0,
+        }},
+        {{
+          label: 'council-2', kind: 'pi', model: 'openai/gpt-6.1-sol',
+          effort: 'medium', enabled: true, order: 1,
+        }},
+      ],
+    }},
+    herdr_master: {{
+      custom_coordinator: false,
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+    }},
+    available: {{local: null, effective: null, source: 'none'}},
+    evaluation: {{billing: {{}}, effective_billing: {{pi: 'api'}}}},
+    ratings: {{effective: {{}}}},
+    harnesses: {{pi: true, codex: true}},
+  }},
+  catalog: {{
+    ...catalog,
+    herdr_harnesses: [{{value: 'pi', label: 'Pi'}}, {{value: 'codex', label: 'Codex'}}],
+    native_harnesses: [{{value: 'agy', label: 'Antigravity'}}],
+    herdr_models: {{pi: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}]}},
+    native_models: {{agy: [{{value: 'flash', label: 'flash'}}]}},
+    default_orchestration_models: {{}},
+    worker_tier_labels: {{'1': 'T1 Cheap/Fast'}},
+    billing_tiers: ['api', 'subscription', 'free'],
+    routing_profiles: ['balanced', 'quality', 'fast', 'frugal'],
+    worker_modes: ['inherit', 'balanced', 'quality', 'fast', 'frugal'],
+  }},
+}};
+
+const ctrl = createSettingsController({{
+  api: async (url, method = 'GET', body = undefined) => {{
+    calls.push({{url, method, body}});
+    if (method === 'PUT') {{
+      return {{
+        ...sampleSnap,
+        revision: 'rev-2',
+        values: {{...sampleSnap.values, harnesses: body.values.harnesses}},
+      }};
+    }}
+    return sampleSnap;
+  }},
+  notice: () => {{}},
+}});
+
+await ctrl.load();
+assert.equal(ctrl.isDirty(), false);
+assert.equal(ctrl.isHarnessEnabled('codex'), true);
+
+ctrl.setHarnessEnabled('codex', false);
+assert.equal(ctrl.isDirty(), true);
+assert.equal(ctrl.isHarnessEnabled('codex'), false);
+
+const saved = await ctrl.save();
+assert.equal(saved, true);
+assert.equal(ctrl.isDirty(), false);
+assert.equal(calls.length, 2);
+assert.equal(calls[1].method, 'PUT');
+assert.equal(calls[1].body.expected_revision, 'rev-1');
+assert.equal(calls[1].body.values.harnesses.codex, false);
+assert.equal('available' in calls[1].body.values, false);
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

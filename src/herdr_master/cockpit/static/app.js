@@ -1,4 +1,5 @@
 import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize} from './terminal.js';
+import {createSettingsController} from './settings.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -99,14 +100,14 @@ function notice(message) {
 async function api(url, method='GET', body) {
   const options={method, headers:{}}; if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
-  if(!response.ok) throw new Error(result.error?.message || `${response.status} ${response.statusText}`); return result;
+  if(!response.ok) { const err=new Error(result.error?.message || `${response.status} ${response.statusText}`); err.code=result.error?.code; err.field_errors=result.error?.field_errors; throw err; } return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
 $('#attach-file').addEventListener('click', () => $('#attachment-input').click());
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -1137,6 +1138,7 @@ $('#host-sync-skills')?.addEventListener('click', action(async () => {
 }));
 $('#skills-manage-harnesses')?.addEventListener('click', () => {
   switchView('settings');
+  settingsController.switchTab('harnesses');
   const card = $('#host-harnesses-card');
   card?.scrollIntoView({block: 'start'});
   $('#host-harnesses-refresh')?.focus({preventScroll: true});
@@ -1277,7 +1279,7 @@ function renderHostHarnesses() {
   if (!items.length) {
     const row = document.createElement('tr');
     const td = text('td', 'No catalog harnesses available.');
-    td.colSpan = 4;
+    td.colSpan = 5;
     row.append(td);
     tbody.append(row);
     return;
@@ -1287,6 +1289,14 @@ function renderHostHarnesses() {
     const activeJob = item.active_job ? (hostHarnessesState.jobs.get(item.active_job.job_id) || item.active_job) : null;
     const lastJob = item.last_job ? (hostHarnessesState.jobs.get(item.last_job.job_id) || item.last_job) : null;
     const isRunning = activeJob && activeJob.status === 'running';
+
+    const enabledTd = document.createElement('td');
+    const enabledInput = document.createElement('input');
+    enabledInput.type = 'checkbox';
+    enabledInput.checked = settingsController.isHarnessEnabled(item.kind);
+    enabledInput.setAttribute('aria-label', `Enable ${item.label || item.kind} in config`);
+    enabledInput.onchange = () => settingsController.setHarnessEnabled(item.kind, enabledInput.checked);
+    enabledTd.append(enabledInput);
 
     const nameTd = document.createElement('td');
     const nameRow = document.createElement('div');
@@ -1401,7 +1411,7 @@ function renderHostHarnesses() {
       actions.append(logsBtn);
     }
     actionsTd.append(actions);
-    tr.append(nameTd, statusTd, versionTd, actionsTd);
+    tr.append(enabledTd, nameTd, statusTd, versionTd, actionsTd);
     tbody.append(tr);
   }
   renderHostHarnessLogs();
@@ -1550,17 +1560,29 @@ $('#worker-form').onsubmit=action(async e=>{e.preventDefault();const result=awai
 async function readArtifact(relative) { const result=await api(`/api/runs/artifact?path=${encodeURIComponent(relative)}`);$('#artifact-title').textContent=result.path;$('#artifact-content').textContent=result.content;switchView('skills');$('#reports').open=true; }
 async function loadRuns() {try {const data=await api('/api/runs');const list=$('#runs-list'), inspector=$('#inspector-artifacts');list.replaceChildren();inspector.replaceChildren();for(const run of data.runs||[]) {const details=document.createElement('details');const summary=text('summary',run.run_id);details.append(summary);for(const file of run.files||[]) {const name=typeof file==='string'?file:(file.path||file.name);if(!name)continue;const relative=name.startsWith(`${run.run_id}/`)?name:`${run.run_id}/${name}`;const b=text('button',name);b.onclick=action(()=>readArtifact(relative));details.append(b);if(/(?:^|\/)(?:plan|scout_report|final_plan|review_report)\.md$/.test(name)){const link=text('button',`${run.run_id} / ${name}`);link.onclick=action(()=>readArtifact(relative));inspector.append(link);}}list.append(details);}if(!(data.runs||[]).length)list.append(text('p','No runs found.'));}catch(e){notice(e.message);}}
 $('#runs-refresh').onclick=loadRuns;
+const settingsController = createSettingsController({
+  api,
+  notice,
+  onSaved: async () => {
+    await Promise.all([loadAihead(), loadSkills()]);
+    renderHostHarnesses();
+  },
+  onHarnessesChanged: () => renderHostHarnesses(),
+});
+
 function setupViews() {
   const grid=$('#settings-grid');
   function card(title,...nodes) {const article=document.createElement('article');article.className='card';article.append(text('h3',title),...nodes);grid.append(article);}
-  card('AiHead Settings',$('#aihead-status'),$('#settings-form'));
-  card('Models & Ratings',$('#models'));
+  const aiheadSlot=$('#settings-aihead-status-slot');
+  if(aiheadSlot) aiheadSlot.append(text('h3','AiHead Runtime Status'),$('#aihead-status'));
+  card('Models & Ratings Summary',$('#models'));
   card('Squad Preview',$('#squad'));
   grid.append($('#capabilities').closest('article'));
   const advanced=$('#proposal-result').closest('details.advanced'); advanced.querySelector('summary').textContent='Advanced: Proposal & Route Validator';grid.append(advanced);
   const link=text('button','Open Saved Reports');link.type='button';link.onclick=()=>{switchView('skills');$('#reports').open=true;};advanced.append(link);
   const reports=document.createElement('details');reports.id='reports';reports.className='card wide';reports.append(text('summary','Saved Reports (.orchestration/)'));const old=$('#legacy-runs');reports.append($('#runs-refresh'),old.querySelector('.archive'));$('#view-skills .grid').append(reports);
   $('#workflow-form').closest('article').hidden=true;
+  settingsController.init();
 }
 function stream() {
   const connection=$('#connection'); let source=null, delay=1000, retry=null;

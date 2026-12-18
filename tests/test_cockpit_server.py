@@ -104,6 +104,9 @@ class Services:
             "list_harness_jobs",
             "get_harness_job",
             "cancel_harness_job",
+            "save_settings",
+            "discover_settings_models",
+            "evaluate_settings_models",
         }:
 
             async def async_call(*args, **kwargs):
@@ -401,6 +404,17 @@ CASES = [
     ("POST", "/api/agents/launch", {"harness": "pi"}, 201, "launch_agent"),
     ("POST", "/api/aihead/send", {"text": "work"}, 200, "send_aihead_objective"),
     ("PATCH", "/api/aihead/settings", {"automode": True}, 200, "update_aihead_settings"),
+    ("GET", "/api/settings", None, 200, "get_settings"),
+    ("PUT", "/api/settings", {"values": {"harnesses": {"pi": True}}}, 200, "save_settings"),
+    ("POST", "/api/settings/discover-models", {"harness": "pi"}, 200, "discover_settings_models"),
+    ("POST", "/api/settings/evaluate-models", {}, 200, "evaluate_settings_models"),
+    (
+        "POST",
+        "/api/settings/coder-scope-preview",
+        {"mode": "herdr", "harness": "pi"},
+        200,
+        "preview_coder_scope",
+    ),
     ("GET", "/api/skills", None, 200, "list_skills"),
     ("GET", "/api/skills/ergo?harness=pi", None, 200, "get_skill_detail"),
     ("GET", "/api/host/capabilities?refresh=true", None, 200, "discover_host_capabilities"),

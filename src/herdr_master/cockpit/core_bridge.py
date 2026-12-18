@@ -42,11 +42,17 @@ def _resolve_executable(executable: str) -> str:
 
 class CockpitError(Exception):
     def __init__(
-        self, message: str, *, status_code: int = 400, code: str = "cockpit_error"
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        code: str = "cockpit_error",
+        field_errors: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.field_errors = dict(field_errors) if field_errors else None
 
 
 class PtyAttachUnavailableError(CockpitError):
