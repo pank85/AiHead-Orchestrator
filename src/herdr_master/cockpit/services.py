@@ -1391,6 +1391,8 @@ class CockpitServices:
                     "status": state.get("status", meta_status),
                     "title": meta.get("title") or stem,
                     "body": body,
+                    "options": self._inbox_options(meta.get("options")),
+                    "recommended": meta.get("recommended") or None,
                     "source_terminal": meta.get("source_terminal") or None,
                     "source_role": meta.get("source_role") or "aihead",
                     "source_name": meta.get("source_name") or "",
@@ -1520,6 +1522,19 @@ class CockpitServices:
                 item.pop("_turn", None)
         return {"unread_count": sum(i["status"] == "pending" for i in items), "items": items}
 
+    @staticmethod
+    def _inbox_options(value):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return []
+        if not isinstance(value, list):
+            return []
+        return [v for v in value if (isinstance(v, str) and v.strip()) or
+                (isinstance(v, dict) and isinstance(v.get("label"), str) and
+                 isinstance(v.get("value"), str) and v["label"].strip() and v["value"].strip())]
+
     def create_inbox(self, data):
         if data.get("kind") not in {"question", "update", "blocker"}:
             raise ValueError("Invalid inbox kind")
@@ -1533,6 +1548,8 @@ class CockpitServices:
             "status": "pending",
             "title": data["title"],
             "body": data["body"],
+            "options": self._inbox_options(data.get("options")),
+            "recommended": data.get("recommended") if isinstance(data.get("recommended"), str) else None,
             "source_role": data.get("source_role", "aihead"),
             "source_terminal": data.get("source_terminal"),
             "source_name": data.get("source_name", ""),

@@ -893,7 +893,16 @@ dialog .button-row {
 .filters { margin: 1rem 0; flex-wrap: wrap; }
 .filters [aria-pressed="true"], .plan-tabs [aria-selected="true"] { border-color: #e8a451; color: #f5c27e; }
 .inbox-list { display: grid; gap: .75rem; }
-.inbox-card h3 { margin: .65rem 0 .35rem; }
+.center-summary { cursor: pointer; line-height: 1.5; overflow-wrap: anywhere; }
+.center-summary > strong { margin-inline-start: .35rem; }
+.center-summary .center-meta { margin: .4rem 0 0 1.2rem; }
+.center-hint { display: block; margin: .25rem 0 0 1.2rem; color: var(--text-muted); }
+.center-summary:focus-visible, .center-choices button:focus-visible, .plan-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.center-markdown { line-height: 1.65; overflow-wrap: anywhere; }
+.center-markdown p, .center-markdown ul, .center-markdown ol { margin: .7rem 0; }
+.center-markdown pre { overflow-x: auto; padding: .8rem; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 6px; white-space: pre; }
+.center-markdown a { color: var(--accent); }
+.center-choices { margin: .8rem 0; flex-wrap: wrap; }
 .center-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .75rem; }
 .center-pill { border: 1px solid #53677d; border-radius: 999px; padding: .15rem .5rem; color: #c1e0ee; }
 .center-pill.status-pending, .center-pill.status-changes_requested { border-color: #b9853e; background: #44331e; color: #ffd393; }
@@ -911,7 +920,7 @@ dialog .button-row {
 .inbox-followup[open] > summary { margin-bottom: .4rem; }
 .plan-layout { display: grid; grid-template-columns: minmax(13rem, 1fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
 .plan-row { display: grid; gap: .5rem; width: 100%; text-align: left; margin: .5rem 0; }
-.plan-row[aria-pressed="true"] { border-color: #e8a451; }
+.plan-row[aria-expanded="true"] { border-color: var(--accent); }
 .plan-row small { line-height: 1.5; }
 .decision-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; align-items: flex-end; }
 .decision-actions input,
