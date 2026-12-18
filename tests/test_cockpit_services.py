@@ -8,6 +8,7 @@ import random
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1469,3 +1470,150 @@ def test_ensure_aihead_validates_and_forwards_run_config_without_mutating_toml(
         asyncio.run(service.ensure_aihead(kind="pi", run_config={"skills": ["not-a-skill"]}))
 
     assert toml_path.read_text(encoding="utf-8") == original_toml
+
+
+async def test_host_harnesses_discovery_versions_tools_and_cache_invalidation(tmp_path):
+    probe_calls = 0
+
+    class FakeBridge:
+        def __init__(self):
+            self.terminals = {}
+
+        async def exec_probe(self, argv, *, timeout=15.0):
+            nonlocal probe_calls
+            probe_calls += 1
+            assert "VERSION:" in argv[-1]
+            assert "TOOL:" in argv[-1]
+            extra = (
+                "HARNESS:codex=/home/host/.local/bin/codex\nVERSION:codex=codex 1.0.0\n"
+                if probe_calls >= 2
+                else ""
+            )
+            return {
+                "exit_code": 0,
+                "text": (
+                    "__AIHEAD_PROBE_START__\n"
+                    "HOME=/home/host\n"
+                    "HOST=workstation\n"
+                    "TOOL:npm=1\n"
+                    "TOOL:curl=1\n"
+                    "TOOL:git=0\n"
+                    "HARNESS:agy=/home/host/.local/bin/agy\n"
+                    "VERSION:agy=\x1b[36m1.6.0\x1b[0m\n"
+                    "HARNESS:claude=/home/host/.local/bin/claude\n"
+                    "VERSION:claude=2.1.348 (Claude Code)\n"
+                    "MISSING_SKILL:claude=aihead\n"
+                    + extra
+                    + "__AIHEAD_PROBE_END__\n"
+                ),
+            }
+
+        async def run_terminal(self, *, argv=None, no_parent=False, keep=False, labels=None):
+            self.terminals["t9"] = {"address": "t9", "state": "finished", "exit_code": 0}
+            return {"address": "t9"}
+
+        async def get_terminal(self, address):
+            return {"terminal": self.terminals[address]}
+
+        async def read_terminal(self, address, *, lines=120):
+            return {"text": "codex installed\n"}
+
+        async def kill_terminal(self, address):
+            return {"killed": address}
+
+    bridge = FakeBridge()
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    service._harness_jobs.poll_interval = 0.01
+    try:
+        listing = await service.list_host_harnesses(refresh=True)
+        assert listing["hostname"] == "workstation"
+        assert listing["tools"] == {"npm": True, "curl": True, "git": False}
+        by_kind = {item["kind"]: item for item in listing["harnesses"]}
+        assert len(by_kind) == 8
+        assert by_kind["agy"]["installed"] is True
+        assert by_kind["agy"]["version"] == "1.6.0"
+        assert by_kind["agy"]["manual_only_install"] is True
+        assert by_kind["claude"]["missing_skills"] == ["aihead"]
+        assert by_kind["hermes"]["missing_install_prerequisites"] == ["git"]
+        assert by_kind["codex"]["installed"] is False
+        assert probe_calls == 1
+
+        # Cached read does not re-probe
+        await service.list_host_harnesses(refresh=False)
+        assert probe_calls == 1
+
+        # Running a harness install job invalidates _host_capabilities upon completion
+        job = await service.start_harness_op("codex", "install")
+        assert job["status"] == "running"
+        await asyncio.sleep(0.05)
+        done = await service.get_harness_job(job["job_id"])
+        assert done["status"] == "succeeded"
+        assert service._host_capabilities is None
+
+        refreshed = await service.list_host_harnesses(refresh=False)
+        assert probe_calls == 2
+        refreshed_by_kind = {item["kind"]: item for item in refreshed["harnesses"]}
+        assert refreshed_by_kind["codex"]["installed"] is True
+        assert refreshed_by_kind["codex"]["version"] == "codex 1.0.0"
+    finally:
+        await service.aclose()
+
+
+async def test_discover_host_capabilities_parallel_version_probe_handles_hanging_binaries(
+    tmp_path,
+):
+    if shutil.which("timeout") is None:
+        pytest.skip("timeout(1) is required to verify bounded parallel version probing")
+
+    fake_home = tmp_path / "home"
+    fake_bin = fake_home / ".local" / "bin"
+    fake_bin.mkdir(parents=True)
+    probe_tmp = tmp_path / "probe-tmp"
+    probe_tmp.mkdir()
+
+    def write_bin(name: str, body: str) -> None:
+        path = fake_bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    write_bin("claude", 'echo "claude 2.1.0"')
+    write_bin("pi", 'echo "pi 1.10.0"')
+    # Three binaries that hang: serial timeout=2s would take >=6s; parallel takes ~2s.
+    write_bin("codex", "exec sleep 10")
+    write_bin("gemini", "exec sleep 10")
+    write_bin("kilo", "exec sleep 10")
+
+    class SubprocessBridge:
+        async def exec_probe(self, argv, *, timeout=15.0):
+            env = {
+                "HOME": str(fake_home),
+                "TMPDIR": str(probe_tmp),
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+            }
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return {
+                "exit_code": proc.returncode,
+                "text": stdout.decode("utf-8", errors="replace"),
+            }
+
+    service = CockpitServices(project_root=tmp_path, bridge=SubprocessBridge())
+    started = time.monotonic()
+    caps = await service.discover_host_capabilities(refresh=True)
+    elapsed = time.monotonic() - started
+
+    # Parallel 2s timeout across 3 hanging binaries completes well under serial 6s.
+    assert elapsed < 4.5, f"Version probes appear serial ({elapsed:.2f}s)"
+    assert set(caps["harnesses"]) >= {"claude", "pi", "codex", "gemini", "kilo"}
+    assert caps["versions"]["claude"] == "claude 2.1.0"
+    assert caps["versions"]["pi"] == "pi 1.10.0"
+    assert "codex" not in caps["versions"]
+    assert "gemini" not in caps["versions"]
+    assert "kilo" not in caps["versions"]
+    # Temp directory must be cleaned up by the probe script.
+    assert list(probe_tmp.iterdir()) == []

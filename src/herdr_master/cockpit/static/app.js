@@ -106,7 +106,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -1134,6 +1134,413 @@ $('#host-sync-skills')?.addEventListener('click', action(async () => {
     await terminalSkillCheck;
     await loadHostCapabilities(true);
   } finally { btn.disabled = false; }
+}));
+$('#skills-manage-harnesses')?.addEventListener('click', () => {
+  switchView('settings');
+  const card = $('#host-harnesses-card');
+  card?.scrollIntoView({block: 'start'});
+  $('#host-harnesses-refresh')?.focus({preventScroll: true});
+});
+
+const hostHarnessesState = {
+  data: null,
+  jobs: new Map(),
+  prevStatus: new Map(),
+  syncTarget: null,
+  pollTimer: null,
+  polling: false,
+};
+
+function safeExternalUrl(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function confirmHarnessOperation(item, op) {
+  const dialog = $('#harness-op-dialog');
+  if (!dialog) return Promise.resolve(false);
+  const verb = op === 'install' ? 'Install' : 'Update';
+  const cmd = op === 'install' ? item.install_command : item.update_command;
+  $('#harness-op-title').textContent = `${verb} ${item.label || item.kind} on host?`;
+  $('#harness-op-desc').textContent = op === 'install'
+    ? `This installs ${item.label || item.kind} (${item.kind}) onto the connected host machine.`
+    : `This updates ${item.label || item.kind} (${item.kind}) on the connected host machine.`;
+  $('#harness-op-command').textContent = cmd || '';
+  const confirmBtn = $('#harness-op-confirm');
+  if (confirmBtn) confirmBtn.textContent = `Confirm ${verb}`;
+  dialog.returnValue = 'cancel';
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once: true});
+    dialog.showModal();
+  });
+}
+
+function showHarnessSyncBanner(kind, labelName, hostname) {
+  hostHarnessesState.syncTarget = {kind, label: labelName || kind, hostname: hostname || 'host'};
+  const banner = $('#host-harness-sync-banner');
+  const msg = $('#host-harness-sync-text');
+  if (!banner || !msg) return;
+  msg.textContent = `Installed ${hostHarnessesState.syncTarget.label} on ${hostHarnessesState.syncTarget.hostname}. Sync AiHead skills for ${kind} so slash workflows are ready.`;
+  banner.hidden = false;
+}
+
+function hideHarnessSyncBanner() {
+  hostHarnessesState.syncTarget = null;
+  const banner = $('#host-harness-sync-banner');
+  if (banner) banner.hidden = true;
+}
+
+function harnessJobStatusChip(job) {
+  const statusMap = {
+    running: [job.action === 'install' ? 'Installing...' : 'Updating...', 'chip working'],
+    succeeded: ['Succeeded', 'chip good'],
+    failed: ['Failed', 'chip danger-chip'],
+    timed_out: ['Timed out', 'chip danger-chip'],
+    cancelled: ['Cancelled', 'chip muted'],
+  };
+  const [labelText, cls] = statusMap[job.status] || [String(job.status || 'unknown'), 'chip muted'];
+  return text('span', labelText, cls);
+}
+
+function renderHostHarnessLogs() {
+  const details = $('#host-harness-logs');
+  const list = $('#host-harness-logs-list');
+  const summary = $('#host-harness-logs-summary');
+  if (!details || !list || !summary) return;
+  const jobs = [...hostHarnessesState.jobs.values()].sort((a, b) => (b.started_ms || 0) - (a.started_ms || 0));
+  if (!jobs.length) {
+    details.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  const runningCount = jobs.filter(j => j.status === 'running').length;
+  summary.textContent = runningCount
+    ? `Operation logs (${runningCount} running · ${jobs.length} total)`
+    : `Operation logs (${jobs.length} recent)`;
+  details.hidden = false;
+  list.replaceChildren();
+  for (const job of jobs.slice(0, 8)) {
+    const entry = document.createElement('div');
+    entry.className = 'harness-job-entry';
+    const head = document.createElement('div');
+    head.className = 'harness-job-head';
+    const meta = document.createElement('div');
+    meta.className = 'harness-job-meta';
+    meta.append(
+      harnessIcon(job.harness),
+      text('strong', `${job.action === 'install' ? 'Install' : 'Update'} ${HARNESS_NAMES[job.harness] || job.harness}`),
+      harnessJobStatusChip(job),
+    );
+    if (job.exit_code != null) meta.append(text('small', `exit ${job.exit_code}`));
+    if (job.error) meta.append(text('small', job.error, 'warning'));
+    const btns = document.createElement('div');
+    btns.className = 'harness-actions';
+    if (job.terminal_address) {
+      const openBtn = text('button', 'Open live terminal');
+      openBtn.type = 'button';
+      openBtn.onclick = () => openTerminal(job.terminal_address);
+      btns.append(openBtn);
+    }
+    if (job.status === 'running') {
+      const cancelBtn = text('button', 'Cancel', 'danger');
+      cancelBtn.type = 'button';
+      cancelBtn.onclick = action(() => cancelHostHarnessJob(job.job_id));
+      btns.append(cancelBtn);
+    }
+    head.append(meta, btns);
+    entry.append(head);
+    const pre = text('pre', job.log_tail || (job.status === 'running' ? 'Waiting for output...' : '(no output captured)'), 'reader harness-log-pre');
+    entry.append(pre);
+    list.append(entry);
+  }
+}
+
+function renderHostHarnesses() {
+  const tbody = $('#host-harnesses-body');
+  const metaEl = $('#host-harnesses-meta');
+  const data = hostHarnessesState.data;
+  if (!tbody || !data) return;
+  if (metaEl) {
+    const toolEntries = Object.entries(data.tools || {});
+    const toolText = toolEntries.length
+      ? ' · Tools: ' + toolEntries.map(([name, ok]) => `${name} ${ok ? '✓' : '✗'}`).join(', ')
+      : '';
+    metaEl.textContent = `Host: ${data.hostname || 'unknown'} · HOME: ${data.home || '—'}${toolText}`;
+  }
+  tbody.replaceChildren();
+  const items = data.harnesses || [];
+  if (!items.length) {
+    const row = document.createElement('tr');
+    const td = text('td', 'No catalog harnesses available.');
+    td.colSpan = 4;
+    row.append(td);
+    tbody.append(row);
+    return;
+  }
+  for (const item of items) {
+    const tr = document.createElement('tr');
+    const activeJob = item.active_job ? (hostHarnessesState.jobs.get(item.active_job.job_id) || item.active_job) : null;
+    const lastJob = item.last_job ? (hostHarnessesState.jobs.get(item.last_job.job_id) || item.last_job) : null;
+    const isRunning = activeJob && activeJob.status === 'running';
+
+    const nameTd = document.createElement('td');
+    const nameRow = document.createElement('div');
+    nameRow.className = 'harness-name-cell';
+    nameRow.append(harnessIcon(item.kind), text('strong', item.label || item.kind), text('code', item.kind));
+    nameTd.append(nameRow);
+    if (item.notes) nameTd.append(text('small', item.notes, 'harness-note'));
+
+    const statusTd = document.createElement('td');
+    if (isRunning) {
+      statusTd.append(harnessJobStatusChip(activeJob));
+    } else if (item.installed) {
+      statusTd.append(text('span', 'Installed', 'chip good'));
+    } else {
+      statusTd.append(text('span', 'Not installed', 'chip muted'));
+    }
+    if (!isRunning && lastJob && ['failed', 'timed_out', 'cancelled'].includes(lastJob.status)) {
+      statusTd.append(harnessJobStatusChip(lastJob));
+    }
+    if (item.installed && Array.isArray(item.missing_skills) && item.missing_skills.length) {
+      const missChip = text('span', `${item.missing_skills.length} skill(s) missing`, 'chip');
+      missChip.title = `Missing skills: ${item.missing_skills.join(', ')}`;
+      statusTd.append(missChip);
+    }
+
+    const versionTd = document.createElement('td');
+    const verEl = text('span', item.version || (item.installed ? 'Installed (version unknown)' : '—'), 'harness-version');
+    if (item.path) verEl.title = item.path;
+    versionTd.append(verEl);
+    if (item.path) {
+      const pathEl = text('small', item.path, 'harness-path');
+      pathEl.title = item.path;
+      versionTd.append(pathEl);
+    }
+
+    const actionsTd = document.createElement('td');
+    const actions = document.createElement('div');
+    actions.className = 'harness-actions';
+    if (isRunning) {
+      if (activeJob.terminal_address) {
+        const openBtn = text('button', 'Open live terminal', 'primary');
+        openBtn.type = 'button';
+        openBtn.setAttribute('aria-label', `Open live terminal for ${item.label || item.kind}`);
+        openBtn.onclick = () => openTerminal(activeJob.terminal_address);
+        actions.append(openBtn);
+      }
+      const cancelBtn = text('button', 'Cancel', 'danger');
+      cancelBtn.type = 'button';
+      cancelBtn.setAttribute('aria-label', `Cancel ${activeJob.action} for ${item.label || item.kind}`);
+      cancelBtn.onclick = action(() => cancelHostHarnessJob(activeJob.job_id));
+      actions.append(cancelBtn);
+    } else if (item.installed) {
+      const updateBtn = text('button', 'Update');
+      updateBtn.type = 'button';
+      updateBtn.setAttribute('aria-label', `Update ${item.label || item.kind}`);
+      const missingPrereqs = item.missing_update_prerequisites || [];
+      if (!item.can_update) {
+        updateBtn.disabled = true;
+        updateBtn.title = 'Automated update is not available for this harness.';
+      } else if (missingPrereqs.length) {
+        updateBtn.disabled = true;
+        updateBtn.title = `Missing host prerequisite(s): ${missingPrereqs.join(', ')}`;
+      } else {
+        updateBtn.title = item.update_command || 'Update harness on host';
+        updateBtn.onclick = action(() => runHostHarnessOperation(item, 'update'));
+      }
+      actions.append(updateBtn);
+    } else if (item.manual_only_install || !item.can_install) {
+      const manual = document.createElement('span');
+      manual.className = 'harness-manual';
+      manual.append(document.createTextNode('Manual install only'));
+      const href = safeExternalUrl(item.manual_url);
+      if (href) {
+        const link = document.createElement('a');
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = 'Docs';
+        manual.append(link);
+      }
+      actions.append(manual);
+    } else {
+      const installBtn = text('button', 'Install', 'primary');
+      installBtn.type = 'button';
+      installBtn.setAttribute('aria-label', `Install ${item.label || item.kind}`);
+      const missingPrereqs = item.missing_install_prerequisites || [];
+      if (missingPrereqs.length) {
+        installBtn.disabled = true;
+        installBtn.title = `Missing host prerequisite(s): ${missingPrereqs.join(', ')}`;
+      } else {
+        installBtn.title = item.install_command || 'Install harness on host';
+        installBtn.onclick = action(() => runHostHarnessOperation(item, 'install'));
+      }
+      actions.append(installBtn);
+    }
+    const refJob = activeJob || lastJob;
+    if (refJob) {
+      const logsBtn = text('button', 'Logs');
+      logsBtn.type = 'button';
+      logsBtn.setAttribute('aria-label', `Show logs for ${item.label || item.kind}`);
+      logsBtn.onclick = action(async () => {
+        const fresh = await api(`/api/host/harnesses/jobs/${encodeURIComponent(refJob.job_id)}`);
+        hostHarnessesState.jobs.set(fresh.job_id, fresh);
+        renderHostHarnessLogs();
+        const details = $('#host-harness-logs');
+        if (details) {
+          details.hidden = false;
+          details.open = true;
+          details.scrollIntoView({block: 'nearest'});
+        }
+      });
+      actions.append(logsBtn);
+    }
+    actionsTd.append(actions);
+    tr.append(nameTd, statusTd, versionTd, actionsTd);
+    tbody.append(tr);
+  }
+  renderHostHarnessLogs();
+}
+
+function scheduleHostHarnessPoll() {
+  const hasRunning = [...hostHarnessesState.jobs.values()].some(j => j.status === 'running');
+  if (!hasRunning) {
+    if (hostHarnessesState.pollTimer) {
+      clearTimeout(hostHarnessesState.pollTimer);
+      hostHarnessesState.pollTimer = null;
+    }
+    return;
+  }
+  if (hostHarnessesState.pollTimer) return;
+  hostHarnessesState.pollTimer = setTimeout(() => {
+    hostHarnessesState.pollTimer = null;
+    pollRunningHarnessJobs().catch(() => {});
+  }, 1500);
+}
+
+async function pollRunningHarnessJobs() {
+  if (hostHarnessesState.polling) return;
+  hostHarnessesState.polling = true;
+  let anyCompleted = false;
+  const newlyInstalled = [];
+  try {
+    const running = [...hostHarnessesState.jobs.values()].filter(j => j.status === 'running');
+    for (const job of running) {
+      try {
+        const fresh = await api(`/api/host/harnesses/jobs/${encodeURIComponent(job.job_id)}`);
+        const prev = hostHarnessesState.prevStatus.get(fresh.job_id);
+        hostHarnessesState.jobs.set(fresh.job_id, fresh);
+        hostHarnessesState.prevStatus.set(fresh.job_id, fresh.status);
+        if (fresh.status !== 'running') {
+          anyCompleted = true;
+          if (prev === 'running' && fresh.action === 'install' && fresh.status === 'succeeded') {
+            newlyInstalled.push(fresh);
+          }
+          if (fresh.status === 'succeeded') {
+            notice(`${fresh.action === 'install' ? 'Installed' : 'Updated'} ${fresh.harness} on host.`);
+          } else {
+            notice(`${fresh.harness} ${fresh.action} ${fresh.status}${fresh.error ? `: ${fresh.error}` : ''}.`);
+          }
+        }
+      } catch { /* Keep polling next cycle on transient read error. */ }
+    }
+    renderHostHarnesses();
+    if (anyCompleted) {
+      await loadHostHarnesses(true);
+      await refreshFleet().catch(() => {});
+      for (const installedJob of newlyInstalled) {
+        const entry = (hostHarnessesState.data?.harnesses || []).find(h => h.kind === installedJob.harness);
+        showHarnessSyncBanner(installedJob.harness, entry?.label || installedJob.harness, hostHarnessesState.data?.hostname);
+      }
+    }
+  } finally {
+    hostHarnessesState.polling = false;
+    scheduleHostHarnessPoll();
+  }
+}
+
+async function loadHostHarnesses(refresh = false) {
+  const statusEl = $('#host-harnesses-status');
+  if (statusEl && refresh) statusEl.textContent = 'Refreshing host harnesses...';
+  const data = await api(`/api/host/harnesses?refresh=${refresh ? 'true' : 'false'}`);
+  hostHarnessesState.data = data;
+  for (const job of data.jobs || []) {
+    const existing = hostHarnessesState.jobs.get(job.job_id);
+    hostHarnessesState.jobs.set(job.job_id, {...(existing || {}), ...job});
+    if (!hostHarnessesState.prevStatus.has(job.job_id)) {
+      hostHarnessesState.prevStatus.set(job.job_id, job.status);
+    }
+  }
+  for (const item of data.harnesses || []) {
+    for (const ref of [item.active_job, item.last_job]) {
+      if (ref && ref.job_id) {
+        hostHarnessesState.jobs.set(ref.job_id, ref);
+        if (!hostHarnessesState.prevStatus.has(ref.job_id)) {
+          hostHarnessesState.prevStatus.set(ref.job_id, ref.status);
+        }
+      }
+    }
+  }
+  renderHostHarnesses();
+  if (statusEl) {
+    statusEl.textContent = `Detected ${data.detected_count ?? 0} of ${(data.harnesses || []).length} harnesses on ${data.hostname || 'host'}.`;
+  }
+  scheduleHostHarnessPoll();
+}
+
+async function runHostHarnessOperation(item, op) {
+  const confirmed = await confirmHarnessOperation(item, op);
+  if (!confirmed) return;
+  const statusEl = $('#host-harnesses-status');
+  if (statusEl) statusEl.textContent = `Starting ${op} for ${item.label || item.kind} on host...`;
+  const job = await api(`/api/host/harnesses/${encodeURIComponent(item.kind)}/${encodeURIComponent(op)}`, 'POST', {});
+  hostHarnessesState.jobs.set(job.job_id, job);
+  hostHarnessesState.prevStatus.set(job.job_id, job.status);
+  if (statusEl) statusEl.textContent = `${op === 'install' ? 'Installing' : 'Updating'} ${item.label || item.kind} in terminal ${job.terminal_address}...`;
+  notice(`Started ${op} for ${item.kind} (terminal ${job.terminal_address}).`);
+  const details = $('#host-harness-logs');
+  if (details) {
+    details.hidden = false;
+    details.open = true;
+  }
+  await loadHostHarnesses(false);
+  await refreshFleet().catch(() => {});
+  scheduleHostHarnessPoll();
+}
+
+async function cancelHostHarnessJob(jobId) {
+  const updated = await api(`/api/host/harnesses/jobs/${encodeURIComponent(jobId)}/cancel`, 'POST', {});
+  hostHarnessesState.jobs.set(updated.job_id, updated);
+  hostHarnessesState.prevStatus.set(updated.job_id, updated.status);
+  notice(`Cancelled ${updated.action} for ${updated.harness}.`);
+  await loadHostHarnesses(true);
+  await refreshFleet().catch(() => {});
+}
+
+$('#host-harnesses-refresh')?.addEventListener('click', action(() => loadHostHarnesses(true)));
+$('#host-harness-sync-dismiss')?.addEventListener('click', hideHarnessSyncBanner);
+$('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
+  const target = hostHarnessesState.syncTarget;
+  if (!target) return;
+  const btn = $('#host-harness-sync-btn');
+  const statusEl = $('#host-harnesses-status');
+  btn.disabled = true;
+  if (statusEl) statusEl.textContent = `Syncing canonical skills for ${target.kind} onto host...`;
+  try {
+    const res = await api('/api/host/skills/install', 'POST', {harnesses: [target.kind]});
+    notice(`Synced ${res.count} skill file(s) for ${target.kind} on ${res.hostname || 'host'}.`);
+    if (statusEl) statusEl.textContent = `Synced ${res.count} skill file(s) for ${target.kind}.`;
+    hideHarnessSyncBanner();
+    await loadHostHarnesses(true);
+    refreshTerminalSkillWarning();
+  } finally {
+    btn.disabled = false;
+  }
 }));
 async function loadSkillDetail() {try {const harness=$('#skill-harness').value;state.skillDetail=await api(`/api/skills/${encodeURIComponent(state.skill)}${harness?`?harness=${encodeURIComponent(harness)}`:''}`);renderSkill();}catch(e){notice(e.message);}}
 function renderSkill() {$('#skill-description').textContent=state.skills.find(s=>s.name===state.skill)?.description||'';$('#skill-launch').textContent=`Launch with /${state.skill}`;$('#skill-content').textContent=state.skillDetail?.[state.part]||'No content available.';}
