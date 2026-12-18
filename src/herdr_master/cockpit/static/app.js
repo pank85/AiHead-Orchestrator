@@ -173,6 +173,8 @@ async function openLauncher({skill='', command=false}={}) {
   const type=form.elements.terminal_type;
   form.reset();
   spawnNameManual=false;
+  spawnActiveTab='launch';
+  runConfigState=null;
   type.value=skill ? 'agent' : '';
   type.disabled=command;
   form.elements.skill.value=skill;
@@ -529,20 +531,41 @@ function setSpawnError(message='') {
   el.hidden=!message;
 }
 function effectiveLauncherHarness(form, skill) {
-  return form.elements.harness.value || state.skills.find(s=>s.name===skill)?.default_binding?.harness || state.aihead?.binding?.kind || '';
+  if (form.elements.harness.value) return form.elements.harness.value;
+  const fallback = state.skills.find(s=>s.name===skill)?.default_binding?.harness || state.aihead?.binding?.kind || '';
+  if (skill === 'aihead' && runConfigState && fallback && runConfigState.harnesses?.[fallback] === false) return '';
+  return fallback;
 }
 function syncCustomModelInput() {
   const form=$('#spawn-form');
   const isCustom=form.elements.model_select.value==='__custom__';
   $('#spawn-model-custom-wrap').hidden=!isCustom;
   form.elements.model_custom.disabled=!isCustom;
+  const rcWrap=$('#rc-host-model-custom-wrap'), rcInput=$('#rc-host-model-custom');
+  if (rcWrap) rcWrap.hidden=!isCustom;
+  if (rcInput) {
+    rcInput.disabled=!isCustom;
+    if (!isCustom) rcInput.value='';
+  }
 }
-function updateLauncherModels({preferredModel=''}={}) {
+function updateLauncherModels({preferredModel='', preserveSelection=false}={}) {
   const form=$('#spawn-form'), skill=form.elements.skill.value;
   const harness=effectiveLauncherHarness(form, skill);
-  const raw=state.models[harness]||[];
+  let raw=state.models[harness]||[];
+  let restrictedSet=null;
+  if (skill === 'aihead' && runConfigState && harness && runConfigState.models?.[harness]) {
+    const entry=runConfigState.models[harness];
+    if (entry.unrestricted) {
+      raw=typeof knownModelsForHarness==='function' ? knownModelsForHarness(harness) : raw;
+    } else {
+      restrictedSet=new Set(entry.selected);
+      raw=[...entry.selected];
+    }
+  }
   const models=(Array.isArray(raw)?raw:Object.keys(raw)).map(item=>typeof item==='string'?item:(item.model||item.id)).filter(Boolean);
   const select=form.elements.model_select;
+  const prevValue=preserveSelection ? select.value : '';
+  const prevCustom=preserveSelection ? (form.elements.model_custom?.value || '') : '';
   select.replaceChildren(new Option(models.length ? 'Default / Auto' : 'Default / Auto (no configured models)', ''));
   const seen=new Set();
   for(const model of models) {
@@ -550,22 +573,26 @@ function updateLauncherModels({preferredModel=''}={}) {
     seen.add(model);
     select.add(new Option(model, model));
   }
-  if(preferredModel && !seen.has(preferredModel)) {
+  const allowPreferred=preferredModel && !seen.has(preferredModel) && (!restrictedSet || restrictedSet.has(preferredModel));
+  if(allowPreferred) {
     select.add(new Option(`${preferredModel} (default)`, preferredModel));
     seen.add(preferredModel);
   }
   select.add(new Option('Custom model...', '__custom__'));
-  if(preferredModel && seen.has(preferredModel)) select.value=preferredModel;
+  if(preserveSelection && prevValue && (prevValue==='__custom__' || seen.has(prevValue))) select.value=prevValue;
+  else if(preferredModel && seen.has(preferredModel)) select.value=preferredModel;
   else if(skill && skill!=='aihead' && models.length) select.value=models[0];
   else select.value='';
-  form.elements.model_custom.value='';
+  if (form.elements.model_custom) form.elements.model_custom.value=select.value==='__custom__' ? prevCustom : '';
   syncCustomModelInput();
+  if (typeof syncHostBindingMirror === 'function') syncHostBindingMirror();
 }
 function updateLauncherEffort(form, skill) {
   const supported=!!skill || !!state.harnesses?.[effectiveLauncherHarness(form, skill)]?.effort_flag;
   form.elements.effort.disabled=!supported;
   $('#spawn-effort-hint').hidden=supported;
   if(!supported) form.elements.effort.value='';
+  if (typeof syncHostBindingMirror === 'function') syncHostBindingMirror();
 }
 function updateLauncher() {
   const form=$('#spawn-form'), type=form.elements.terminal_type;
@@ -586,12 +613,335 @@ function updateLauncher() {
   const needsTask=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
   form.elements.intent.required=needsTask;
   $('#spawn-intent-label').textContent=`Task / Objective / Intent (${needsTask ? 'required' : 'optional'})`;
-  form.elements.harness.value=binding.harness||'';
+  if (skill === 'aihead') {
+    ensureRunConfigState();
+    syncLauncherHarnessOptions(form, true);
+    const defaultHarness=binding.harness||'';
+    form.elements.harness.value=(defaultHarness && runConfigState?.harnesses?.[defaultHarness] !== false) ? defaultHarness : '';
+  } else {
+    spawnActiveTab='launch';
+    syncLauncherHarnessOptions(form, false);
+    form.elements.harness.value=binding.harness||'';
+  }
   form.elements.effort.value=binding.effort||'';
   $('#spawn-defaults').textContent=`Defaults for /${skill}: ${binding.harness||'auto'} · ${binding.model||'auto'} · ${binding.effort||'auto'} (you can override below)`;
   updateLauncherEffort(form, skill);
   updateLauncherModels({preferredModel:binding.model||''});
+  syncSpawnTabs(skill === 'aihead');
+  if (skill === 'aihead') renderRunConfig();
   suggestSessionName();
+}
+let spawnActiveTab = 'launch';
+let runConfigState = null;
+const DEFAULT_RUN_SKILLS = ['ergo', 'orchestration', 'council', 'herdr-master', 'direct'];
+function normalizeModelList(raw) {
+  const list = Array.isArray(raw) ? raw : Object.keys(raw || {});
+  return list.map(item => typeof item === 'string' ? item : (item?.model || item?.id || '')).map(s => s.trim()).filter(Boolean);
+}
+function knownModelsForHarness(harness) {
+  const head = state.aihead || {};
+  const baseMap = head.available_models?.core ?? head.available_models?.herdr ?? {};
+  const sources = [
+    head.known_harness_models?.[harness],
+    state.models?.[harness],
+    head.harness_models?.[harness],
+    baseMap?.[harness],
+    runConfigState?.models?.[harness]?.custom,
+  ];
+  const seen = new Set(), out = [];
+  for (const src of sources) {
+    for (const model of normalizeModelList(src)) {
+      if (!seen.has(model)) { seen.add(model); out.push(model); }
+    }
+  }
+  return out;
+}
+function ensureRunConfigState() {
+  if (runConfigState) return runConfigState;
+  const head = state.aihead || {};
+  const skillOrder = Array.isArray(head.available_skills) && head.available_skills.length
+    ? [...head.available_skills]
+    : [...DEFAULT_RUN_SKILLS];
+  const harnessSet = new Set([
+    ...Object.keys(state.harnesses || {}),
+    ...Object.keys(head.known_harness_models || {}),
+    ...Object.keys(state.models || {}),
+    ...(head.disabled_harnesses || []),
+  ]);
+  const harnessOrder = [...harnessSet];
+  const disabledSet = new Set(head.disabled_harnesses || []);
+  const harnesses = {}, defaultHarnesses = {};
+  for (const h of harnessOrder) {
+    const enabled = !disabledSet.has(h);
+    harnesses[h] = enabled;
+    defaultHarnesses[h] = enabled;
+  }
+  const baseMap = head.available_models?.core !== undefined && head.available_models?.core !== null
+    ? head.available_models.core
+    : (head.available_models?.herdr || null);
+  const models = {};
+  for (const h of harnessOrder) {
+    const hasConfigured = !!(baseMap && Object.hasOwn(baseMap, h) && Array.isArray(baseMap[h]));
+    const baseList = hasConfigured ? normalizeModelList(baseMap[h]) : [];
+    models[h] = {
+      unrestricted: !hasConfigured,
+      selected: new Set(baseList),
+      custom: [],
+      baseUnrestricted: !hasConfigured,
+      baseSelected: new Set(baseList),
+    };
+  }
+  runConfigState = {
+    skillOrder,
+    skills: new Set(skillOrder),
+    harnessOrder,
+    harnesses,
+    defaultHarnesses,
+    models,
+  };
+  return runConfigState;
+}
+function buildRunConfigPayload() {
+  if (!runConfigState) return null;
+  const payload = {};
+  const {skillOrder, skills, harnessOrder, harnesses, defaultHarnesses, models} = runConfigState;
+  const skillsCustomized = skills.size !== skillOrder.length || skillOrder.some(s => !skills.has(s));
+  if (skillsCustomized && skills.size > 0) {
+    payload.skills = skillOrder.filter(s => skills.has(s));
+  }
+  const harnessesCustomized = harnessOrder.some(h => harnesses[h] !== defaultHarnesses[h]);
+  if (harnessesCustomized && harnessOrder.some(h => harnesses[h])) {
+    payload.harnesses = Object.fromEntries(harnessOrder.map(h => [h, !!harnesses[h]]));
+  }
+  const customModels = {};
+  for (const h of harnessOrder) {
+    const entry = models[h];
+    if (!entry) continue;
+    const changed = entry.unrestricted !== entry.baseUnrestricted
+      || (!entry.unrestricted && (entry.selected.size !== entry.baseSelected.size || [...entry.selected].some(m => !entry.baseSelected.has(m))));
+    if (!changed) continue;
+    customModels[h] = entry.unrestricted ? knownModelsForHarness(h) : [...entry.selected];
+  }
+  if (Object.keys(customModels).length > 0) {
+    payload.models = customModels;
+  }
+  return Object.keys(payload).length > 0 ? payload : null;
+}
+function syncLauncherHarnessOptions(form, filterByRunConfig) {
+  const select = form?.elements?.harness;
+  if (!select || typeof select.replaceChildren !== 'function' || typeof Option !== 'function') return;
+  const allNames = Object.keys(state.harnesses || {});
+  const names = allNames.length ? allNames : (runConfigState?.harnessOrder || []);
+  if (!names.length) return;
+  const allowed = filterByRunConfig && runConfigState?.harnesses
+    ? names.filter(h => runConfigState.harnesses[h] !== false)
+    : names;
+  const old = select.value;
+  select.replaceChildren(new Option('Default', ''));
+  for (const name of allowed) select.add(new Option(name, name));
+  select.value = allowed.includes(old) ? old : '';
+}
+function syncHostBindingMirror() {
+  const form = $('#spawn-form');
+  const rcHarness = $('#rc-host-harness'), rcModel = $('#rc-host-model'), rcEffort = $('#rc-host-effort');
+  const rcCustomWrap = $('#rc-host-model-custom-wrap'), rcCustom = $('#rc-host-model-custom');
+  if (rcHarness && typeof rcHarness.replaceChildren === 'function' && form?.elements?.harness?.options) {
+    rcHarness.replaceChildren(...[...form.elements.harness.options].map(o => new Option(o.label || o.textContent || o.value, o.value)));
+    rcHarness.value = form.elements.harness.value;
+  }
+  if (rcModel && typeof rcModel.replaceChildren === 'function' && form?.elements?.model_select?.options) {
+    rcModel.replaceChildren(...[...form.elements.model_select.options].map(o => new Option(o.label || o.textContent || o.value, o.value)));
+    rcModel.value = form.elements.model_select.value;
+  }
+  if (rcEffort && form?.elements?.effort) {
+    rcEffort.disabled = !!form.elements.effort.disabled;
+    rcEffort.value = form.elements.effort.value;
+  }
+  if (rcCustomWrap && rcCustom && form?.elements?.model_select) {
+    const isCustom = form.elements.model_select.value === '__custom__';
+    rcCustomWrap.hidden = !isCustom;
+    rcCustom.disabled = !isCustom;
+    rcCustom.value = form.elements.model_custom?.value || '';
+  }
+}
+function syncSpawnTabs(showTabs) {
+  const tabsEl = $('#spawn-tabs'), launchPanel = $('#spawn-panel-launch'), rcPanel = $('#spawn-panel-run-config');
+  const tabLaunch = $('#spawn-tab-launch'), tabRc = $('#spawn-tab-run-config');
+  if (!showTabs) spawnActiveTab = 'launch';
+  if (tabsEl) tabsEl.hidden = !showTabs;
+  const isRc = showTabs && spawnActiveTab === 'run-config';
+  if (launchPanel) launchPanel.hidden = isRc;
+  if (rcPanel) rcPanel.hidden = !isRc;
+  if (typeof tabLaunch?.setAttribute === 'function') {
+    tabLaunch.setAttribute('aria-selected', String(!isRc));
+    tabLaunch.tabIndex = isRc ? -1 : 0;
+  }
+  if (typeof tabRc?.setAttribute === 'function') {
+    tabRc.setAttribute('aria-selected', String(isRc));
+    tabRc.tabIndex = isRc ? 0 : -1;
+  }
+  const customized = showTabs && !!buildRunConfigPayload();
+  const badge = $('#spawn-run-config-badge'), resetBtn = $('#spawn-run-config-reset');
+  if (badge) badge.hidden = !customized;
+  if (resetBtn) resetBtn.hidden = !customized;
+}
+function switchSpawnTab(tab) {
+  spawnActiveTab = tab === 'run-config' ? 'run-config' : 'launch';
+  const form = $('#spawn-form');
+  const isAiHead = form?.elements?.terminal_type?.value === 'agent' && !form?.elements?.terminal_type?.disabled && form?.elements?.skill?.value === 'aihead';
+  syncSpawnTabs(!!isAiHead);
+}
+function updateRunConfigChrome() {
+  const customized = !!buildRunConfigPayload();
+  const badge = $('#spawn-run-config-badge'), resetBtn = $('#spawn-run-config-reset');
+  if (badge) badge.hidden = !customized;
+  if (resetBtn) resetBtn.hidden = !customized;
+}
+function renderRunConfigModels() {
+  const container = $('#run-config-models');
+  if (typeof document === 'undefined' || !runConfigState || typeof container?.replaceChildren !== 'function') return;
+  container.replaceChildren();
+  const form = $('#spawn-form');
+  const enabledHarnesses = runConfigState.harnessOrder.filter(h => runConfigState.harnesses[h] !== false);
+  for (const h of enabledHarnesses) {
+    const entry = runConfigState.models[h];
+    const card = document.createElement('div');
+    card.className = 'run-config-harness-card';
+    card.dataset.harness = h;
+
+    const head = document.createElement('div');
+    head.className = 'run-config-harness-head';
+    head.append(text('strong', h));
+
+    const unrLabel = document.createElement('label');
+    unrLabel.className = 'check';
+    const unrInput = document.createElement('input');
+    unrInput.type = 'checkbox';
+    unrInput.checked = entry.unrestricted;
+    unrInput.setAttribute('aria-label', `${h} unrestricted models`);
+    unrInput.onchange = () => {
+      entry.unrestricted = unrInput.checked;
+      renderRunConfigModels();
+      updateLauncherModels({preserveSelection: true});
+      updateRunConfigChrome();
+    };
+    unrLabel.append(unrInput, document.createTextNode(' Unrestricted'));
+    head.append(unrLabel);
+    card.append(head);
+
+    const known = knownModelsForHarness(h);
+    if (known.length) {
+      const list = document.createElement('div');
+      list.className = `run-config-model-list${entry.unrestricted ? ' is-unrestricted' : ''}`;
+      for (const model of known) {
+        const lbl = document.createElement('label');
+        lbl.className = 'check';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = entry.unrestricted ? true : entry.selected.has(model);
+        cb.disabled = entry.unrestricted;
+        cb.onchange = () => {
+          if (cb.checked) entry.selected.add(model);
+          else entry.selected.delete(model);
+          updateLauncherModels({preserveSelection: true});
+          updateRunConfigChrome();
+        };
+        lbl.append(cb, document.createTextNode(` ${model}`));
+        list.append(lbl);
+      }
+      card.append(list);
+    } else {
+      card.append(text('p', 'No discovered models; add a custom model below or leave Unrestricted.', 'run-config-empty'));
+    }
+
+    const customRow = document.createElement('div');
+    customRow.className = 'run-config-custom-row';
+    const customInput = document.createElement('input');
+    customInput.type = 'text';
+    customInput.placeholder = `Add custom model for ${h}`;
+    customInput.setAttribute('aria-label', `Add custom model for ${h}`);
+    const addBtn = text('button', 'Add');
+    addBtn.type = 'button';
+    const addCustom = () => {
+      const val = customInput.value.trim();
+      if (!val) return;
+      if (!knownModelsForHarness(h).includes(val)) entry.custom.push(val);
+      entry.unrestricted = false;
+      entry.selected.add(val);
+      customInput.value = '';
+      renderRunConfigModels();
+      updateLauncherModels({preserveSelection: true});
+      updateRunConfigChrome();
+    };
+    addBtn.onclick = addCustom;
+    customInput.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); addCustom(); } };
+    customRow.append(customInput, addBtn);
+    card.append(customRow);
+    container.append(card);
+  }
+  syncHostBindingMirror();
+  void form;
+}
+function renderRunConfig() {
+  if (typeof document === 'undefined' || !runConfigState) return;
+  const skillsEl = $('#run-config-skills'), harnessesEl = $('#run-config-harnesses');
+  if (typeof skillsEl?.replaceChildren !== 'function' || typeof harnessesEl?.replaceChildren !== 'function') return;
+  const form = $('#spawn-form');
+  const skillsHint = $('#run-config-skills-hint'), harnessesHint = $('#run-config-harnesses-hint');
+  if (skillsHint) skillsHint.hidden = true;
+  if (harnessesHint) harnessesHint.hidden = true;
+
+  skillsEl.replaceChildren();
+  for (const s of runConfigState.skillOrder) {
+    const lbl = document.createElement('label');
+    lbl.className = 'check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = runConfigState.skills.has(s);
+    cb.onchange = () => {
+      if (!cb.checked && runConfigState.skills.size <= 1) {
+        cb.checked = true;
+        if (skillsHint) skillsHint.hidden = false;
+        return;
+      }
+      if (skillsHint) skillsHint.hidden = true;
+      if (cb.checked) runConfigState.skills.add(s);
+      else runConfigState.skills.delete(s);
+      updateRunConfigChrome();
+    };
+    lbl.append(cb, document.createTextNode(` ${s}`));
+    skillsEl.append(lbl);
+  }
+
+  harnessesEl.replaceChildren();
+  for (const h of runConfigState.harnessOrder) {
+    const lbl = document.createElement('label');
+    lbl.className = 'check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = runConfigState.harnesses[h] !== false;
+    cb.onchange = () => {
+      const enabledCount = runConfigState.harnessOrder.filter(k => runConfigState.harnesses[k] !== false).length;
+      if (!cb.checked && enabledCount <= 1) {
+        cb.checked = true;
+        if (harnessesHint) harnessesHint.hidden = false;
+        return;
+      }
+      if (harnessesHint) harnessesHint.hidden = true;
+      runConfigState.harnesses[h] = cb.checked;
+      syncLauncherHarnessOptions(form, true);
+      if (!cb.checked && form.elements.harness.value === h) form.elements.harness.value = '';
+      updateLauncherEffort(form, form.elements.skill.value);
+      updateLauncherModels({preserveSelection: true});
+      renderRunConfigModels();
+      updateRunConfigChrome();
+    };
+    lbl.append(cb, document.createTextNode(` ${h}`));
+    harnessesEl.append(lbl);
+  }
+
+  renderRunConfigModels();
+  updateRunConfigChrome();
 }
 $('#spawn-form').elements.harness.onchange=e=>{
   const form=e.target.form;
@@ -599,7 +949,42 @@ $('#spawn-form').elements.harness.onchange=e=>{
   updateLauncherEffort(form, form.elements.skill.value);
   updateLauncherModels();
 };
-$('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();};
+$('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();syncHostBindingMirror();};
+$('#spawn-form').elements.model_custom.addEventListener('input', syncHostBindingMirror);
+$('#spawn-form').elements.effort.addEventListener('change', syncHostBindingMirror);
+$('#spawn-tab-launch')?.addEventListener('click', () => switchSpawnTab('launch'));
+$('#spawn-tab-run-config')?.addEventListener('click', () => switchSpawnTab('run-config'));
+$('#spawn-tabs')?.addEventListener('keydown', e => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+  e.preventDefault();
+  const next = (e.key === 'Home' || e.key === 'ArrowLeft') && spawnActiveTab === 'run-config' ? 'launch'
+    : (e.key === 'End' || e.key === 'ArrowRight') && spawnActiveTab === 'launch' ? 'run-config'
+    : (e.key === 'Home' ? 'launch' : 'run-config');
+  switchSpawnTab(next);
+  $(`#spawn-tab-${next}`)?.focus();
+});
+$('#spawn-run-config-reset')?.addEventListener('click', () => {
+  runConfigState = null;
+  updateLauncher();
+});
+$('#rc-host-harness')?.addEventListener('change', e => {
+  const form = $('#spawn-form');
+  form.elements.harness.value = e.target.value;
+  form.elements.harness.onchange({target: form.elements.harness});
+});
+$('#rc-host-model')?.addEventListener('change', e => {
+  const form = $('#spawn-form');
+  form.elements.model_select.value = e.target.value;
+  form.elements.model_select.onchange();
+});
+$('#rc-host-model-custom')?.addEventListener('input', e => {
+  const form = $('#spawn-form');
+  form.elements.model_custom.value = e.target.value;
+});
+$('#rc-host-effort')?.addEventListener('change', e => {
+  const form = $('#spawn-form');
+  form.elements.effort.value = e.target.value;
+});
 $('#spawn-form').elements.cwd.addEventListener('input', suggestSessionName);
 $('#spawn-form').elements.cwd.addEventListener('change', suggestSessionName);
 $('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.currentTarget.value.trim().length>0;});
@@ -641,6 +1026,8 @@ $('#spawn-form').onsubmit=async e=>{
         if(form.elements.intent.value) data.task=form.elements.intent.value;
         data.automode=form.elements.automode.checked;
         data.use_merge_requests=form.elements.use_merge_requests.checked;
+        const runConfig=typeof buildRunConfigPayload==='function' ? buildRunConfigPayload() : null;
+        if(runConfig) data.run_config=runConfig;
         result=await api('/api/aihead/ensure','POST',data);
       } else {
         data.skill=skill;

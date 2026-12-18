@@ -79,6 +79,11 @@
 <dialog id="spawn-dialog" aria-labelledby="spawn-title">
   <form id="spawn-form" aria-labelledby="spawn-title">
     <h2 id="spawn-title">New terminal</h2>
+    <div id="spawn-tabs" class="spawn-tabs" role="tablist" aria-label="AiHead launch sections" hidden>
+      <button type="button" id="spawn-tab-launch" role="tab" aria-selected="true" aria-controls="spawn-panel-launch" tabindex="0">Launch</button>
+      <button type="button" id="spawn-tab-run-config" role="tab" aria-selected="false" aria-controls="spawn-panel-run-config" tabindex="-1">Run Config <span id="spawn-run-config-badge" class="spawn-tab-badge" hidden>Custom</span></button>
+    </div>
+    <div id="spawn-panel-launch" role="tabpanel" aria-labelledby="spawn-tab-launch">
     <label id="spawn-type-field">Terminal type (required)
       <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent">
         <option value="" disabled selected>Choose terminal type</option>
@@ -115,6 +120,36 @@
         <label id="spawn-standalone" class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label>
       </div>
     </fieldset>
+    </div>
+    <div id="spawn-panel-run-config" role="tabpanel" aria-labelledby="spawn-tab-run-config" hidden>
+      <div class="run-config-header">
+        <p class="run-config-note">Ephemeral overrides for this AiHead launch only. Does not modify <code>.herdr-master.toml</code>.</p>
+        <button type="button" id="spawn-run-config-reset" class="run-config-reset" hidden>Reset defaults</button>
+      </div>
+      <fieldset class="run-config-section">
+        <legend>Available Skills</legend>
+        <div id="run-config-skills" class="run-config-checks" role="group" aria-label="Available skills"></div>
+        <p id="run-config-skills-hint" class="run-config-hint" role="status" hidden>At least one skill must remain enabled.</p>
+      </fieldset>
+      <fieldset class="run-config-section">
+        <legend>Available Harnesses</legend>
+        <div id="run-config-harnesses" class="run-config-checks" role="group" aria-label="Available harnesses"></div>
+        <p id="run-config-harnesses-hint" class="run-config-hint" role="status" hidden>At least one harness must remain enabled.</p>
+      </fieldset>
+      <fieldset class="run-config-section">
+        <legend>AiHead Host &amp; Model Selection</legend>
+        <div class="spawn-agent-options">
+          <label>Host harness<select id="rc-host-harness" aria-label="AiHead host harness"><option value="">Default</option></select></label>
+          <label>Host model<select id="rc-host-model" aria-label="AiHead host model"><option value="">Default / Auto</option></select></label>
+          <label>Host effort<select id="rc-host-effort" aria-label="AiHead host effort"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label>
+        </div>
+        <label id="rc-host-model-custom-wrap" hidden>Custom host model<input id="rc-host-model-custom" placeholder="e.g. provider/model-id" autocomplete="off"></label>
+      </fieldset>
+      <fieldset class="run-config-section">
+        <legend>Available Models per Harness</legend>
+        <div id="run-config-models" class="run-config-models"></div>
+      </fieldset>
+    </div>
     <p id="spawn-error" class="warning" role="alert" hidden></p>
     <div class="button-row"><button type="button" data-close>Cancel</button><button type="submit" id="spawn-submit" class="primary" disabled>Launch</button></div>
   </form>

@@ -23,6 +23,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from herdr_master.cli.setup_catalog import discover_model_catalog
 from herdr_master.core import skill_resources
 from herdr_master.core.catalog import (
     CANONICAL_SKILLS,
@@ -45,6 +46,7 @@ from herdr_master.core.config import (
 )
 from herdr_master.core.model_ratings import find_unrated_models
 from herdr_master.core.models import HarnessBinding
+from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS, parse_run_config
 from herdr_master.herdr.core_aihead import ensure_core_aihead
 from herdr_master.herdr.core_delegation import (
     core_allowlist_for_harness,
@@ -575,6 +577,25 @@ class CockpitServices:
                 result[harness] = sorted(state.ratings[harness].keys())
         return result
 
+    def _known_harness_models(self, cfg: Any, state: Any) -> dict[str, list[str]]:
+        """Resolve known selectable models across all catalog harnesses (including disabled)."""
+        catalog = discover_model_catalog(cfg, probe_live=False)
+        result: dict[str, list[str]] = {}
+        for kind in HarnessKind:
+            harness = kind.value
+            seen: set[str] = set()
+            models: list[str] = []
+            for model_id in (
+                *(opt.value for opt in catalog.models(harness, mode="herdr")),
+                *(core_allowlist_for_harness(state.available, harness) or ()),
+                *sorted((state.ratings.get(harness) or {}).keys()),
+            ):
+                if model_id and model_id not in seen:
+                    seen.add(model_id)
+                    models.append(model_id)
+            result[harness] = models
+        return result
+
     async def get_aihead_status(self):
         workspace = await self.workspace_summary()
         cfg = load_effective_project_config(self.project_root)
@@ -591,6 +612,8 @@ class CockpitServices:
             "binding": cfg.ai_head.binding.model_dump(mode="json"),
             "available_models": available,
             "harness_models": harness_models,
+            "known_harness_models": self._known_harness_models(cfg, state),
+            "available_skills": list(RUN_CONFIG_WORKFLOW_SKILLS),
             "disabled_harnesses": sorted(state.disabled_harnesses),
             "unrated_models": find_unrated_models(harness_models, state.ratings),
             "ratings_count": sum(len(v) for v in state.ratings.values()),
@@ -785,9 +808,11 @@ class CockpitServices:
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
         use_merge_requests=None,
         cwd: str | None = None, name: str | None = None,
+        run_config=None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
+        parsed_run_config = parse_run_config(run_config)
         resolved_cwd = await self._resolve_launch_cwd(cwd)
         effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
         cfg = load_project_config(effective_config_path)
@@ -811,6 +836,7 @@ class CockpitServices:
             use_merge_requests=use_merge_requests,
             executable=self.executable,
             harness_executable=host_exe,
+            run_config=parsed_run_config,
         )
         payload = asdict(result)
         await self._label_custom_name(payload.get("address"), name)

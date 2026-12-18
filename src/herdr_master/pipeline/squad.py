@@ -61,6 +61,7 @@ from herdr_master.core.model_ratings import (
     lookup_rating,
 )
 from herdr_master.core.models import EffortLevel, HarnessBinding, Squad
+from herdr_master.core.run_config import load_active_run_config
 from herdr_master.core.selection_policy import (
     SelectionCandidate,
     binding_view,
@@ -1974,13 +1975,14 @@ def resolve_squad(
         if effective_config_path is not None and Path(effective_config_path).exists()
         else None
     )
+    active_run = load_active_run_config()
     effective_models = (
         load_effective_models_state(
             effective_config_path,
             project_cfg=raw_project_cfg,
             inherit_ancestors=should_inherit,
         )
-        if effective_config_path is not None
+        if effective_config_path is not None or active_run is not None
         else None
     )
     section_wmode: Optional[str] = None

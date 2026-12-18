@@ -26,6 +26,7 @@ from herdr_master.core.model_ratings import (
     lookup_rating,
 )
 from herdr_master.core.models import HarnessBinding, Squad
+from herdr_master.core.run_config import load_active_run_config
 from herdr_master.core.slug import InvalidBindingSlugError, parse_binding
 from herdr_master.pipeline.squad import (
     ResolvedSquad,
@@ -70,12 +71,19 @@ def build_proposal(
     agy_mode: str = "subagents",
     backend: str = "herdr",
     disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
+    allowed_skills: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """Compose the proposal payload for ``request``. Never raises for routing problems."""
     plan = request.plan
     errors: List[str] = []
     advisories: List[str] = []
     deviations: List[Dict[str, Any]] = []
+
+    effective_allowed_skills = allowed_skills
+    if effective_allowed_skills is None:
+        active_run = load_active_run_config()
+        if active_run is not None:
+            effective_allowed_skills = active_run.skills
 
     # One effective mode for the route check, squad resolution and the reported mode, so
     # the proposal can never validate against one mode and resolve in another.
@@ -99,6 +107,7 @@ def build_proposal(
         backend=backend,
         disabled_harnesses=disabled_harnesses,
         effective_profile=inherited_profile,
+        allowed_skills=effective_allowed_skills,
     )
     errors.extend(route.errors)
     advisories.extend(route.advisories)

@@ -1376,3 +1376,96 @@ async def test_install_skills_to_host_errors(
     with pytest.raises(CockpitError, match=message) as error:
         await service.install_skills_to_host(harnesses=["pi"], skills=["aihead"])
     assert (error.value.status_code, error.value.code) == (status, code)
+
+
+def test_get_aihead_status_exposes_available_skills_and_known_harness_models(tmp_path, monkeypatch):
+    from herdr_master.core.available_models import AvailableModels
+    from herdr_master.core.catalog import HarnessKind
+    from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS
+
+    fake_state = SimpleNamespace(
+        available=AvailableModels(
+            herdr={
+                "pi": ["litellm/coding-flash"],
+                "codex": ["gpt-6.1-terra"],
+            },
+            core=None,
+        ),
+        disabled_harnesses={"codex"},
+        ratings={"agy": {"gemini-4-neon-medium": SimpleNamespace(manual_override=True)}},
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_models_state", lambda _root: fake_state
+    )
+    probe_flags: list[bool] = []
+    real_discover = __import__(
+        "herdr_master.cli.setup_catalog", fromlist=["discover_model_catalog"]
+    ).discover_model_catalog
+
+    def spy_discover(cfg=None, squad=None, *, probe_live=True):
+        probe_flags.append(probe_live)
+        return real_discover(cfg, squad, probe_live=probe_live)
+
+    monkeypatch.setattr("herdr_master.cockpit.services.discover_model_catalog", spy_discover)
+
+    bridge = SimpleNamespace(
+        socket_path=tmp_path / "core.sock",
+        list_terminals=AsyncMock(return_value={"terminals": []}),
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    status = asyncio.run(service.get_aihead_status())
+
+    assert probe_flags == [False]
+    assert status["available_skills"] == list(RUN_CONFIG_WORKFLOW_SKILLS)
+    assert "codex" not in status["harness_models"]
+    assert set(status["known_harness_models"]) == {kind.value for kind in HarnessKind}
+    assert "gpt-6.1-terra" in status["known_harness_models"]["codex"]
+    assert "litellm/coding-flash" in status["known_harness_models"]["pi"]
+    assert "gemini-4-neon-medium" in status["known_harness_models"]["agy"]
+
+
+def test_ensure_aihead_validates_and_forwards_run_config_without_mutating_toml(
+    tmp_path, monkeypatch
+):
+    from dataclasses import dataclass
+
+    from herdr_master.core.run_config import AiHeadRunConfig
+
+    toml_path = tmp_path / ".herdr-master.toml"
+    original_toml = (
+        '[ai_head]\nautomode = true\n\n'
+        '[ai_head.binding]\nkind = "pi"\nmodel = "litellm/coding-flash"\n'
+    )
+    toml_path.write_text(original_toml, encoding="utf-8")
+
+    @dataclass
+    class Result:
+        state: str = "started"
+        address: str = "t42"
+
+    head = AsyncMock(return_value=Result())
+    monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", head)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
+    monkeypatch.setattr(
+        service, "_resolve_host_harness_executable", AsyncMock(return_value="/host/bin/pi")
+    )
+
+    run_cfg = {
+        "skills": ["ergo", "direct"],
+        "harnesses": {"codex": False},
+        "models": {"pi": ["litellm/coding-flash"]},
+    }
+    asyncio.run(service.ensure_aihead(kind="pi", run_config=run_cfg))
+    forwarded = head.await_args.kwargs["run_config"]
+    assert isinstance(forwarded, AiHeadRunConfig)
+    assert forwarded.skills == ["ergo", "direct"]
+    assert forwarded.harnesses == {"codex": False}
+    assert forwarded.models == {"pi": ["litellm/coding-flash"]}
+
+    asyncio.run(service.ensure_aihead(kind="pi", run_config={}))
+    assert head.await_args.kwargs["run_config"] is None
+
+    with pytest.raises(ValueError, match="unsupported workflow skill"):
+        asyncio.run(service.ensure_aihead(kind="pi", run_config={"skills": ["not-a-skill"]}))
+
+    assert toml_path.read_text(encoding="utf-8") == original_toml

@@ -112,6 +112,7 @@ async def terminal_run(
     cwd: str | None = None,
     name: str | None = None,
     labels: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
     parent: str | None = None,
     no_parent: bool = False,
     wait: bool = False,
@@ -126,6 +127,8 @@ async def terminal_run(
         params["name"] = name
     if labels is not None:
         params["labels"] = labels
+    if env is not None:
+        params["env"] = env
     if parent is not None:
         params["parent"] = parent
     return await request("terminal.run", params, timeout=timeout, executable=executable)
