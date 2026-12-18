@@ -24,6 +24,7 @@ from herdr_master.herdr.core_client import (
     CoreRPCError,
     open_pinned_endpoint,
     pin_endpoint,
+    resolve_pinned_socket,
     resolve_session_socket,
 )
 
@@ -61,6 +62,8 @@ def resolve_cockpit_socket(
     env = dict(os.environ if environ is None else environ)
     if socket_path is not None:
         return pin_endpoint(Path(socket_path))
+    if session is None and env.get("HC_TERMINAL_SOCKET"):
+        return pin_endpoint(resolve_pinned_socket(environ=env))
     if session is None and env.get("HC_SOCKET"):
         raise CoreClientError("ambiguous endpoint; pass --socket explicitly")
     env.pop("HC_SOCKET", None)

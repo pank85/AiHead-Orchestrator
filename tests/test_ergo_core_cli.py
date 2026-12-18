@@ -750,3 +750,261 @@ def test_accept_report_requires_an_explicit_reviewer_verdict(monkeypatch, tmp_pa
     )
     assert result.exit_code != 0
     assert "APPROVED" in result.output
+
+
+def _stub_preflight_deps(monkeypatch, tmp_path):
+    from herdr_master.cli import ergo_core
+    from herdr_master.core import skill_resources
+    from herdr_master.herdr import core_client
+    from herdr_master.pipeline import squad as squad_module
+    from herdr_master.pipeline import worker_dispatch
+
+    script = tmp_path / "herdr-ask.sh"
+    script.write_text("#!/bin/sh\n")
+    connected = []
+    conn = _Conn({
+        "hello": HELLO,
+        "terminal.get": _terminal("t19q", 1, None),
+    })
+
+    async def connect(path, *, timeout):
+        connected.append(Path(path))
+        return conn
+
+    class Resolved:
+        def to_dict(self):
+            return SQUAD
+
+    monkeypatch.setattr(core_client, "open_pinned_core", connect)
+    monkeypatch.setattr(squad_module, "resolve_squad", lambda *a, **k: Resolved())
+    monkeypatch.setattr(worker_dispatch, "resolve_core_executable", lambda kind: "/bin/bash")
+    monkeypatch.setattr(worker_dispatch, "core_launch_fingerprint", lambda *a: "f" * 64)
+    monkeypatch.setattr(skill_resources, "get_herdr_ask_script", lambda: script)
+    monkeypatch.setattr(ergo_core.shutil, "which", lambda name: "/bin/hc")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t19q")
+    monkeypatch.delenv("HC_SESSION", raising=False)
+    monkeypatch.delenv("HC_SOCKET", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_SOCKET", raising=False)
+    squad_file = tmp_path / "squad.toml"
+    squad_file.write_text("")
+    return connected, squad_file
+
+
+def test_preflight_uses_hc_terminal_socket_with_sibling_holder_and_matching_hc_socket(
+    monkeypatch, tmp_path
+):
+    import json
+
+    connected, squad_file = _stub_preflight_deps(monkeypatch, tmp_path)
+    runtime_dir = tmp_path / "herdr-core"
+    runtime_dir.mkdir()
+    default_sock = runtime_dir / "default.sock"
+    (runtime_dir / "default.holder.deadbeef.sock").write_text("")
+
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", str(default_sock))
+    first = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+    assert first.exit_code == 0, first.output
+    assert json.loads(first.stdout)["endpoint"]["socket_path"] == str(default_sock)
+
+    monkeypatch.setenv("HC_SOCKET", str(default_sock))
+    second = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+    assert second.exit_code == 0, second.output
+    assert json.loads(second.stdout)["endpoint"]["socket_path"] == str(default_sock)
+    assert connected == [default_sock, default_sock]
+
+
+def test_preflight_explicit_socket_conflicts_and_missing_socket_fail_closed(
+    monkeypatch, tmp_path
+):
+    import json
+
+    connected, squad_file = _stub_preflight_deps(monkeypatch, tmp_path)
+    default_sock = tmp_path / "default.sock"
+    other_sock = tmp_path / "other.sock"
+
+    # Missing socket: no --socket, no HC_TERMINAL_SOCKET, no HC_SESSION.
+    missing = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+    assert missing.exit_code != 0
+    assert "explicit socket required" in missing.output
+
+    # Explicit --socket succeeds even when HC_SOCKET is set to something else.
+    monkeypatch.setenv("HC_SOCKET", str(other_sock))
+    explicit = CliRunner().invoke(
+        aihead_app,
+        [
+            "core", "ergo", "preflight",
+            "--project", str(tmp_path),
+            "--squad", str(squad_file),
+            "--socket", str(default_sock),
+        ],
+    )
+    assert explicit.exit_code == 0, explicit.output
+    assert json.loads(explicit.stdout)["endpoint"]["socket_path"] == str(default_sock)
+    assert connected == [default_sock]
+
+    # Conflicting HC_TERMINAL_SOCKET vs HC_SOCKET fails closed.
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", str(default_sock))
+    monkeypatch.setenv("HC_SOCKET", str(other_sock))
+    conflict_env = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad_file)],
+    )
+    assert conflict_env.exit_code != 0
+    assert "ambiguous endpoint" in conflict_env.output
+
+    # Conflicting --socket vs HC_TERMINAL_SOCKET fails closed.
+    monkeypatch.delenv("HC_SOCKET", raising=False)
+    conflict_cli = CliRunner().invoke(
+        aihead_app,
+        [
+            "core", "ergo", "preflight",
+            "--project", str(tmp_path),
+            "--squad", str(squad_file),
+            "--socket", str(other_sock),
+        ],
+    )
+    assert conflict_cli.exit_code != 0
+    assert "conflicting socket" in conflict_cli.output
+
+    # Explicit --socket matching HC_TERMINAL_SOCKET succeeds even if HC_SOCKET conflicts.
+    monkeypatch.setenv("HC_SOCKET", str(other_sock))
+    matching_cli = CliRunner().invoke(
+        aihead_app,
+        [
+            "core", "ergo", "preflight",
+            "--project", str(tmp_path),
+            "--squad", str(squad_file),
+            "--socket", str(default_sock),
+        ],
+    )
+    assert matching_cli.exit_code == 0, matching_cli.output
+    assert connected == [default_sock, default_sock]
+
+
+def test_preflight_missing_socket_file_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setenv("HC_TERMINAL_ID", "t19q")
+    monkeypatch.setenv("HC_TERMINAL_SOCKET", str(tmp_path / "missing.sock"))
+    squad = tmp_path / "squad.toml"
+    squad.write_text("")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "preflight", "--project", str(tmp_path), "--squad", str(squad)],
+    )
+    assert result.exit_code != 0
+    assert "socket path is missing" in result.output
+
+
+def test_init_forwards_explicit_socket_to_preflight(monkeypatch, tmp_path):
+    import json
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.herdr import core_client
+
+    seen = {}
+    sock = tmp_path / "custom.sock"
+
+    async def preflight(project, squad, *, socket_path=None):
+        seen["socket_path"] = socket_path
+        return {
+            "status": "ok",
+            "endpoint": {
+                "socket_path": str(socket_path),
+                "identity": "core",
+                "generation": 1,
+                "version": "1",
+                "methods": ["hello"],
+            },
+            "parent": {"address": "parent", "generation": "1"},
+            "squad_snapshot": SQUAD,
+        }
+
+    monkeypatch.setattr(ergo_core, "_preflight", preflight)
+    monkeypatch.setattr(
+        core_client, "pin_endpoint", lambda path: core_client.CoreEndpoint(path, 1, 2)
+    )
+    monkeypatch.setattr(
+        ergo_core.subprocess,
+        "run",
+        lambda *a, **k: type("Done", (), {"stdout": "fix/socket\n"})(),
+    )
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    run_dir = tmp_path / "run"
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    result = CliRunner().invoke(
+        aihead_app,
+        [
+            "core", "ergo", "init",
+            "--run-dir", str(run_dir),
+            "--worktree", str(worktree),
+            "--squad", str(tmp_path / "squad.toml"),
+            "--socket", str(sock),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["socket_path"] == sock
+    assert json.loads(result.stdout)["branch"] == "fix/socket"
+
+
+def test_run_subcommands_verify_explicit_socket_against_pinned_binding(monkeypatch, tmp_path):
+    from herdr_master.pipeline.core_run_state import CoreRunState
+    from herdr_master.pipeline.ergo_core_transport import (
+        CoreErgoAdapter,
+        CoreTerminalIdentity,
+        CoreTerminalLabels,
+    )
+
+    state = _create_run(tmp_path)
+    state.reserve("scout", "scout", 1)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    parent = CoreTerminalIdentity(
+        "parent", 1, None, (), "/work", "shell", "live", CoreTerminalLabels(())
+    )
+
+    async def get_terminal(self, rpc, address):
+        return parent
+
+    async def list_terminals(self, rpc):
+        return ()
+
+    async def cleanup_owned(self, adapter, rpc):
+        return []
+
+    monkeypatch.setattr(CoreErgoAdapter, "get_terminal", get_terminal)
+    monkeypatch.setattr(CoreErgoAdapter, "list_terminals", list_terminals)
+    monkeypatch.setattr(CoreRunState, "cleanup_owned", cleanup_owned)
+
+    # Matching --socket succeeds on status, reconcile, cleanup.
+    for cmd in ("status", "reconcile", "cleanup"):
+        ok = CliRunner().invoke(
+            aihead_app,
+            ["core", "ergo", cmd, "--run-dir", str(tmp_path), "--socket", "/tmp/core.sock"],
+        )
+        assert ok.exit_code == 0, f"{cmd}: {ok.output}"
+
+    # Conflicting --socket fails closed on status, reconcile, spawn, and cleanup --cancel.
+    for args in (
+        ["status", "--run-dir", str(tmp_path), "--socket", "/tmp/wrong.sock"],
+        ["reconcile", "--run-dir", str(tmp_path), "--socket", "/tmp/wrong.sock"],
+        [
+            "spawn", "--run-dir", str(tmp_path), "--role", "scout",
+            "--brief", str(tmp_path / "briefs" / "scout.md"), "--attempt", "1",
+            "--socket", "/tmp/wrong.sock",
+        ],
+        ["cleanup", "--run-dir", str(tmp_path), "--cancel", "--socket", "/tmp/wrong.sock"],
+    ):
+        bad = CliRunner().invoke(aihead_app, ["core", "ergo", *args])
+        assert bad.exit_code != 0, f"{args}: expected failure"
+        assert "conflicting socket" in bad.output
+
+    # Conflicting cleanup --cancel must not mutate recorded attempt state.
+    assert state.attempts()[0].state == "reserved"
