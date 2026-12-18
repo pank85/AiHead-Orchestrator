@@ -279,6 +279,8 @@ def inbox_post(
     name: str = typer.Option("", "--name"),
     role: str = typer.Option("aihead", "--role"),
     dropbox_dir: Optional[Path] = typer.Option(None, "--dropbox-dir"),
+    option: Optional[list[str]] = typer.Option(None, "--option", "-o"),
+    recommended: Optional[str] = typer.Option(None, "--recommended"),
 ):
     """Write a file-based Inbox drop-in item without requiring the Cockpit HTTP server."""
     if kind not in {"question", "update", "blocker"}:
@@ -303,9 +305,14 @@ def inbox_post(
     if not body_text.strip():
         typer.echo("Body must be non-empty", err=True)
         raise typer.Exit(1)
+    if recommended and recommended not in (option or []):
+        typer.echo("--recommended must match an --option", err=True)
+        raise typer.Exit(1)
     created_ms = int(time.time() * 1000)
     content = _render_frontmatter(
         {
+            "options": json.dumps(option) if option else "",
+            "recommended": recommended or "",
             "kind": kind,
             "title": title.strip(),
             "status": "pending",
