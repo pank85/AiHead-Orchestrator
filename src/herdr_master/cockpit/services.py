@@ -869,10 +869,7 @@ class CockpitServices:
             for idx, m in enumerate(cfg.council.members)
         ]
 
-        harnesses_map = {
-            kind: is_harness_enabled(cfg.models.harnesses, kind)
-            for kind in supported_harnesses(mode="herdr")
-        }
+        harnesses_map = dict(cfg.models.harnesses)
         effective_harnesses_map = {
             kind: is_harness_enabled(effective.harnesses, kind)
             for kind in supported_harnesses(mode="herdr")
@@ -1229,7 +1226,7 @@ class CockpitServices:
                     elif isinstance(avail_in, dict):
                         # Accept either raw AvailableModels dict or wrapper {"local": ...}
                         raw_avail = avail_in["local"] if "local" in avail_in else avail_in
-                        if raw_avail is None:
+                        if raw_avail is None or raw_avail == {}:
                             cfg.models.available = None
                         else:
                             cfg.models.available = AvailableModels.model_validate(raw_avail)
@@ -1338,7 +1335,10 @@ class CockpitServices:
                                 f"Unknown harness '{h_key}'.",
                                 field_errors={"harnesses": f"Unknown harness '{h_key}'."},
                             )
-                        cfg.models.harnesses[h_norm] = bool(enabled_val)
+                        if enabled_val is None:
+                            cfg.models.harnesses.pop(h_norm, None)
+                        else:
+                            cfg.models.harnesses[h_norm] = bool(enabled_val)
 
                 catalog = discover_model_catalog(cfg, squad, probe_live=False)
                 validated_cfg, _validated_squad = validate_and_build_setup_config(
@@ -1872,13 +1872,12 @@ class CockpitServices:
         except ValueError as exc:
             raise CockpitError(str(exc), code="bad_request") from exc
         async with self._config_lock:
-            target = self._settings_config_path()
-            cfg = load_project_config(target)
+            cfg = load_project_config(self.config_path)
             if automode is not None:
                 cfg.ai_head.automode = automode
             if profile is not None:
                 cfg.ai_head.routing_profile = profile
-            save_project_config(cfg, target)
+            save_project_config(cfg, self.config_path)
         return await self.get_aihead_status()
 
     def list_skills(self):

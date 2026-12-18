@@ -20,7 +20,7 @@ from herdr_master.cli.setup_catalog import ChoiceOption
 from herdr_master.cockpit.core_bridge import CockpitError
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer
 from herdr_master.cockpit.services import CockpitServices
-from herdr_master.core.config import load_project_config
+from herdr_master.core.config import load_effective_models_state, load_project_config
 from herdr_master.core.model_ratings import ModelRating
 from herdr_master.pipeline.model_evaluator import EvaluationResult
 
@@ -395,20 +395,58 @@ async def test_settings_discover_evaluate_and_coder_preview(
 
 async def test_patch_aihead_settings_backward_compatible(tmp_path: Path):
     ancestor_cfg = tmp_path / ".herdr-master.toml"
-    ancestor_cfg.write_text('[general]\ndefault_session = "keep"\n', encoding="utf-8")
+    ancestor_raw = '[general]\ndefault_session = "keep"\n[ai_head]\nautomode = false\n'
+    ancestor_cfg.write_text(ancestor_raw, encoding="utf-8")
     project = tmp_path / "subproject"
     project.mkdir()
+    local_cfg = project / ".herdr-master.toml"
 
     services = _make_services(project)
     status = await services.update_aihead_settings(automode=True, routing_profile="frugal")
     assert status["automode"] is True
     assert status["routing_profile"] == "frugal"
-    # Wrote to resolved ancestor config and preserved [general]
-    assert not (project / ".herdr-master.toml").exists()
-    loaded = load_project_config(ancestor_cfg)
-    assert loaded.general.default_session == "keep"
-    assert loaded.ai_head.automode is True
-    assert loaded.ai_head.routing_profile == "frugal"
+    # Must write project-local config and NEVER mutate sparse ancestor config
+    assert local_cfg.is_file()
+    assert ancestor_cfg.read_text(encoding="utf-8") == ancestor_raw
+    loaded_local = load_project_config(local_cfg)
+    assert loaded_local.ai_head.automode is True
+    assert loaded_local.ai_head.routing_profile == "frugal"
+
+
+async def test_settings_harnesses_do_not_shadow_ancestor_disables(tmp_path: Path):
+    ancestor_cfg = tmp_path / ".herdr-master.toml"
+    ancestor_cfg.write_text(
+        "[models.harnesses]\ncodex = false\n",
+        encoding="utf-8",
+    )
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_cfg = child_dir / ".herdr-master.toml"
+    child_cfg.write_text("[ai_head]\nautomode = false\n", encoding="utf-8")
+
+    services = _make_services(child_dir, config_path=child_cfg)
+    snap = services.get_settings()
+
+    # Local harnesses must stay sparse (no unset harnesses expanded to True)
+    assert snap["values"]["harnesses"] == {}
+    assert snap["values"]["effective_harnesses"]["codex"] is False
+    assert snap["values"]["effective_harnesses"]["pi"] is True
+
+    # Saving an unrelated change or toggling a different harness must NOT write codex = true
+    await services.save_settings(
+        {
+            "expected_revision": snap["revision"],
+            "values": {"aihead": {"automode": True}, "harnesses": {"gemini": False}},
+        }
+    )
+    reloaded = load_project_config(child_cfg)
+    assert reloaded.models.harnesses == {"gemini": False}
+    assert "codex" not in reloaded.models.harnesses
+    assert "pi" not in reloaded.models.harnesses
+
+    effective = load_effective_models_state(child_cfg)
+    assert "codex" in effective.disabled_harnesses
+    assert "gemini" in effective.disabled_harnesses
 
 
 async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Path):
@@ -506,6 +544,7 @@ import {{
   herdrEffortSeparate,
   allowedEffortsFor,
   groupAvailableModels,
+  mergeAvailablePreview,
   createSettingsController,
 }} from {json.dumps(settings_js.as_uri())};
 
@@ -543,17 +582,21 @@ assert.equal(grouped.length, 2);
 assert.equal(grouped[0].label, 'gemini-3.8-flash');
 assert.deepEqual(grouped[0].ids, ['gemini-3.8-flash-low', 'gemini-3.8-flash-high']);
 
-// 2. Controller load -> harness toggle -> dirty -> save
+// 2. Controller load -> sparse harnesses, scoped available edit, and reload confirm
 const calls = [];
+const listeners = {{}};
+const reloadBtn = {{
+  addEventListener: (ev, fn) => {{ listeners[`reload:${{ev}}`] = fn; }},
+}};
 globalThis.document = {{
-  querySelector: () => null,
+  querySelector: sel => (sel === '#settings-reload-btn' ? reloadBtn : null),
   addEventListener: () => {{}},
 }};
 
 const sampleSnap = {{
-  config_path: '/tmp/.herdr-master.toml',
+  config_path: '/tmp/child/.herdr-master.toml',
   config_exists: true,
-  inherited_paths: [],
+  inherited_paths: ['/tmp/.herdr-master.toml'],
   revision: 'rev-1',
   values: {{
     aihead: {{
@@ -593,16 +636,34 @@ const sampleSnap = {{
       custom_coordinator: false,
       coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
     }},
-    available: {{local: null, effective: null, source: 'none'}},
+    available: {{
+      local: null,
+      effective: {{
+        herdr: {{pi: ['openai/gpt-6.1-sol']}},
+        coders: {{herdr: {{pi: ['openai/gpt-6.1-sol']}}}},
+      }},
+      source: 'inherited from /tmp/.herdr-master.toml',
+    }},
     evaluation: {{billing: {{}}, effective_billing: {{pi: 'api'}}}},
     ratings: {{effective: {{}}}},
-    harnesses: {{pi: true, codex: true}},
+    harnesses: {{}},
+    effective_harnesses: {{pi: true, codex: false, claude: true}},
   }},
   catalog: {{
     ...catalog,
-    herdr_harnesses: [{{value: 'pi', label: 'Pi'}}, {{value: 'codex', label: 'Codex'}}],
+    herdr_harnesses: [
+      {{value: 'pi', label: 'Pi'}},
+      {{value: 'codex', label: 'Codex'}},
+      {{value: 'claude', label: 'Claude'}},
+    ],
     native_harnesses: [{{value: 'agy', label: 'Antigravity'}}],
-    herdr_models: {{pi: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}]}},
+    herdr_models: {{
+      pi: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}],
+      claude: [
+        {{value: 'claude-opus-4-6', label: 'claude-opus-4-6'}},
+        {{value: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6'}},
+      ],
+    }},
     native_models: {{agy: [{{value: 'flash', label: 'flash'}}]}},
     default_orchestration_models: {{}},
     worker_tier_labels: {{'1': 'T1 Cheap/Fast'}},
@@ -619,7 +680,14 @@ const ctrl = createSettingsController({{
       return {{
         ...sampleSnap,
         revision: 'rev-2',
-        values: {{...sampleSnap.values, harnesses: body.values.harnesses}},
+        values: {{
+          ...sampleSnap.values,
+          harnesses: body.values.harnesses ?? sampleSnap.values.harnesses,
+          available: {{
+            ...sampleSnap.values.available,
+            local: body.values.available ?? sampleSnap.values.available.local,
+          }},
+        }},
       }};
     }}
     return sampleSnap;
@@ -627,22 +695,64 @@ const ctrl = createSettingsController({{
   notice: () => {{}},
 }});
 
+ctrl.init();
 await ctrl.load();
 assert.equal(ctrl.isDirty(), false);
-assert.equal(ctrl.isHarnessEnabled('codex'), true);
-
-ctrl.setHarnessEnabled('codex', false);
-assert.equal(ctrl.isDirty(), true);
+// Finding (2): inherits ancestor disable without local override
 assert.equal(ctrl.isHarnessEnabled('codex'), false);
+assert.equal(ctrl.isHarnessEnabled('pi'), true);
+assert.equal('harnesses' in ctrl.buildSavePayload().values, false);
 
+// Toggle ONLY claude -> payload must NOT include unset pi or ancestor codex
+ctrl.setHarnessEnabled('claude', false);
+assert.equal(ctrl.isDirty(), true);
+assert.deepEqual(ctrl.buildSavePayload().values.harnesses, {{claude: false}});
+
+// Finding (3): toggle ONLY claude allowlist -> must NOT copy inherited pi or coders
+ctrl.toggleAvailableModels({{
+  scope: 'roles',
+  mode: 'herdr',
+  harness: 'claude',
+  modelIds: ['claude-sonnet-4-6'],
+  enabled: false,
+  discovered: ['claude-opus-4-6', 'claude-sonnet-4-6'],
+}});
+assert.deepEqual(
+  ctrl.buildSavePayload().values.available,
+  {{herdr: {{claude: ['claude-opus-4-6']}}}},
+);
+// Effective preview still merges inherited pi alongside local claude
+const merged = mergeAvailablePreview(
+  sampleSnap.values.available.effective,
+  ctrl.buildSavePayload().values.available,
+);
+assert.deepEqual(merged.herdr.pi, ['openai/gpt-6.1-sol']);
+assert.deepEqual(merged.herdr.claude, ['claude-opus-4-6']);
+
+// Finding (4): reload while dirty prompts confirm; cancel preserves dirty state
+let confirmCount = 0;
+globalThis.confirm = () => {{ confirmCount += 1; return false; }};
+await listeners['reload:click']();
+assert.equal(confirmCount, 1);
+assert.equal(ctrl.isDirty(), true);
+assert.equal(calls.length, 1);
+
+// Confirming reload discards dirty draft and reloads from disk
+globalThis.confirm = () => {{ confirmCount += 1; return true; }};
+await listeners['reload:click']();
+assert.equal(confirmCount, 2);
+assert.equal(ctrl.isDirty(), false);
+assert.equal(calls.length, 2);
+
+// Save after toggling claude harness sends only claude
+ctrl.setHarnessEnabled('claude', false);
 const saved = await ctrl.save();
 assert.equal(saved, true);
 assert.equal(ctrl.isDirty(), false);
-assert.equal(calls.length, 2);
-assert.equal(calls[1].method, 'PUT');
-assert.equal(calls[1].body.expected_revision, 'rev-1');
-assert.equal(calls[1].body.values.harnesses.codex, false);
-assert.equal('available' in calls[1].body.values, false);
+assert.equal(calls[2].method, 'PUT');
+assert.equal(calls[2].body.expected_revision, 'rev-1');
+assert.deepEqual(calls[2].body.values.harnesses, {{claude: false}});
+assert.equal('available' in calls[2].body.values, false);
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],

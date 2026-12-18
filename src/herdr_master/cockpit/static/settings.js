@@ -107,6 +107,26 @@ export function groupAvailableModels(models, harness, mode, catalog) {
   return models.map(item => ({label: String(item.label || item.value), ids: [String(item.value)], items: [item]}));
 }
 
+export function mergeAvailablePreview(effective, local) {
+  if (!effective && !local) return null;
+  const out = effective ? deepClone(effective) : {};
+  if (!local || typeof local !== 'object') return out;
+  for (const mode of ['herdr', 'native', 'core']) {
+    if (local[mode] && typeof local[mode] === 'object') {
+      out[mode] = {...(out[mode] || {}), ...deepClone(local[mode])};
+    }
+  }
+  if (local.coders && typeof local.coders === 'object') {
+    out.coders = out.coders ? deepClone(out.coders) : {};
+    for (const mode of ['herdr', 'native', 'core']) {
+      if (local.coders[mode] && typeof local.coders[mode] === 'object') {
+        out.coders[mode] = {...(out.coders[mode] || {}), ...deepClone(local.coders[mode])};
+      }
+    }
+  }
+  return out;
+}
+
 export function createSettingsController({api, notice, onSaved, onHarnessesChanged}) {
   const ctx = {
     loaded: false,
@@ -116,6 +136,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     draft: null,
     dirty: false,
     availableDirty: false,
+    harnessesDirty: false,
     ratingsUpdates: {},
     workerTierOverrides: new Map(), // key "harness::modelId" -> {harness, model_id, tier, mode}
     fieldErrors: {},
@@ -151,6 +172,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       effectiveBilling: deepClone(v.evaluation.effective_billing || {}),
       ratings: deepClone(v.ratings.effective || {}),
       harnesses: deepClone(v.harnesses || {}),
+      effectiveHarnesses: deepClone(v.effective_harnesses || v.harnesses || {}),
     };
   }
 
@@ -159,12 +181,30 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.draft = cloneDraftFromSnapshot(ctx.snapshot);
     ctx.dirty = false;
     ctx.availableDirty = false;
+    ctx.harnessesDirty = false;
     ctx.ratingsUpdates = {};
     ctx.workerTierOverrides.clear();
     ctx.fieldErrors = {};
     ctx.topError = '';
     ensureValidAvailableSelection();
     renderAll();
+    if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+  }
+
+  function isHarnessEnabled(kind) {
+    if (!ctx.draft) return true;
+    if (Object.hasOwn(ctx.draft.harnesses, kind)) return ctx.draft.harnesses[kind] !== false;
+    if (Object.hasOwn(ctx.draft.effectiveHarnesses, kind)) return ctx.draft.effectiveHarnesses[kind] !== false;
+    return true;
+  }
+
+  function setHarnessEnabled(kind, enabled) {
+    if (!ctx.draft) return;
+    ctx.draft.harnesses[kind] = Boolean(enabled);
+    ctx.draft.effectiveHarnesses[kind] = Boolean(enabled);
+    ctx.harnessesDirty = true;
+    markDirty('harnesses');
+    renderHarnessesFallback();
     if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
   }
 
@@ -191,8 +231,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
   function previewAvailable() {
     if (!ctx.draft) return null;
-    if (ctx.availableDirty || ctx.draft.available !== null) return ctx.draft.available;
-    return ctx.draft.availableEffective;
+    if (!ctx.availableDirty && ctx.draft.available === null) {
+      return ctx.draft.availableEffective;
+    }
+    return mergeAvailablePreview(ctx.draft.availableEffective, ctx.draft.available);
   }
 
   function effectiveAllowlist(mode, harness) {
@@ -210,12 +252,57 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   function localizeAvailableForEdit() {
     if (!ctx.draft) return {};
     if (ctx.draft.available === null) {
-      ctx.draft.available = ctx.draft.availableEffective
-        ? deepClone(ctx.draft.availableEffective)
-        : {};
+      ctx.draft.available = {};
     }
     ctx.availableDirty = true;
     return ctx.draft.available;
+  }
+
+  function toggleAvailableModels({scope, mode, harness, modelIds, enabled, discovered}) {
+    const coderView = scope === 'coders';
+    const preview = previewAvailable();
+    const inheritedCoder = coderView ? (preview?.coders?.[mode]?.[harness] ?? null) : null;
+    const roleAllow = !coderView ? effectiveAllowlist(mode, harness) : null;
+    const avail = localizeAvailableForEdit();
+    if (coderView) {
+      if (!avail.coders) avail.coders = {};
+      if (!avail.coders[mode]) avail.coders[mode] = {};
+      let list;
+      if (Array.isArray(avail.coders[mode][harness])) {
+        list = [...avail.coders[mode][harness]];
+      } else if (Array.isArray(inheritedCoder)) {
+        list = [...inheritedCoder];
+      } else {
+        list = enabled ? [] : [...discovered];
+      }
+      for (const mid of modelIds) {
+        if (enabled) {
+          if (!list.includes(mid)) list.push(mid);
+        } else {
+          list = list.filter(x => x !== mid);
+        }
+      }
+      avail.coders[mode][harness] = list;
+    } else {
+      if (!avail[mode]) avail[mode] = {};
+      let list;
+      if (Array.isArray(avail[mode][harness])) {
+        list = [...avail[mode][harness]];
+      } else if (Array.isArray(roleAllow)) {
+        list = [...roleAllow];
+      } else {
+        list = [...discovered];
+      }
+      for (const mid of modelIds) {
+        if (enabled) {
+          if (!list.includes(mid)) list.push(mid);
+        } else {
+          list = list.filter(x => x !== mid);
+        }
+      }
+      avail[mode][harness] = list;
+    }
+    markDirty('available');
   }
 
   function catalogModelsFor(harness, mode) {
@@ -802,7 +889,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         mode: ctx.view.mode,
         harness: ctx.view.harness,
         available: previewAvailable(),
-        harnesses: ctx.draft.harnesses,
+        harnesses: ctx.draft.effectiveHarnesses,
         agy_mode: ctx.draft.orchestration.agy_mode,
       });
       if (reqId !== ctx.coderPreviewReq) return;
@@ -839,6 +926,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         if (!Object.keys(avail.coders[ctx.view.mode]).length) delete avail.coders[ctx.view.mode];
         if (!Object.keys(avail.coders).length) delete avail.coders;
       }
+      if (!Object.keys(avail).length) ctx.draft.available = null;
       markDirty('available');
       renderAvailableTab($('#settings-panel-available'));
       refreshCoderPreview();
@@ -1100,42 +1188,14 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
         const cb = el('input', {type: 'checkbox', checked: isChecked, 'aria-label': `Toggle ${group.label}`});
         cb.addEventListener('change', () => {
-          const avail = localizeAvailableForEdit();
-          if (coderView) {
-            if (!avail.coders) avail.coders = {};
-            if (!avail.coders[mode]) avail.coders[mode] = {};
-            let list;
-            if (!Array.isArray(avail.coders[mode][harness])) {
-              list = cb.checked ? [] : [...rawIds];
-            } else {
-              list = [...avail.coders[mode][harness]];
-            }
-            for (const mid of group.ids) {
-              if (cb.checked) {
-                if (!list.includes(mid)) list.push(mid);
-              } else {
-                list = list.filter(x => x !== mid);
-              }
-            }
-            avail.coders[mode][harness] = list;
-          } else {
-            if (!avail[mode]) avail[mode] = {};
-            let list;
-            if (!Array.isArray(avail[mode][harness])) {
-              list = Array.isArray(roleAllow) ? [...roleAllow] : [...rawIds];
-            } else {
-              list = [...avail[mode][harness]];
-            }
-            for (const mid of group.ids) {
-              if (cb.checked) {
-                if (!list.includes(mid)) list.push(mid);
-              } else {
-                list = list.filter(x => x !== mid);
-              }
-            }
-            avail[mode][harness] = list;
-          }
-          markDirty('available');
+          toggleAvailableModels({
+            scope,
+            mode,
+            harness,
+            modelIds: group.ids,
+            enabled: cb.checked,
+            discovered: rawIds,
+          });
           renderAvailableTab(panel);
           if (coderView) refreshCoderPreview();
         });
@@ -1200,23 +1260,15 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       const val = customInput.value.trim();
       if (!val || !harness) return;
       addCustomModelToCatalog(harness, val, catMode);
-      const avail = localizeAvailableForEdit();
-      if (coderView) {
-        if (!avail.coders) avail.coders = {};
-        if (!avail.coders[mode]) avail.coders[mode] = {};
-        const list = Array.isArray(avail.coders[mode][harness]) ? [...avail.coders[mode][harness]] : [];
-        if (!list.includes(val)) list.push(val);
-        avail.coders[mode][harness] = list;
-      } else {
-        if (!avail[mode]) avail[mode] = {};
-        const base = Array.isArray(avail[mode][harness])
-          ? [...avail[mode][harness]]
-          : (Array.isArray(roleAllow) ? [...roleAllow] : [...rawIds]);
-        if (!base.includes(val)) base.push(val);
-        avail[mode][harness] = base;
-      }
+      toggleAvailableModels({
+        scope,
+        mode,
+        harness,
+        modelIds: [val],
+        enabled: true,
+        discovered: rawIds,
+      });
       customInput.value = '';
-      markDirty('available');
       renderAvailableTab(panel);
       if (coderView) refreshCoderPreview();
     };
@@ -1253,13 +1305,9 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     box.replaceChildren();
     const harnesses = ctx.snapshot.catalog.herdr_harnesses || [];
     for (const h of harnesses) {
-      const enabled = ctx.draft.harnesses[h.value] !== false;
+      const enabled = isHarnessEnabled(h.value);
       const cb = el('input', {type: 'checkbox', checked: enabled, 'aria-label': `Enable ${h.label} (${h.value})`});
-      cb.addEventListener('change', () => {
-        ctx.draft.harnesses[h.value] = cb.checked;
-        markDirty('harnesses');
-        if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
-      });
+      cb.addEventListener('change', () => setHarnessEnabled(h.value, cb.checked));
       box.append(el('label', {className: 'check settings-harness-chip'}, [
         cb,
         el('strong', {textContent: h.label}),
@@ -1357,8 +1405,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       council: deepClone(ctx.draft.council),
       herdr_master: deepClone(ctx.draft.herdr_master),
       evaluation: {billing: deepClone(ctx.draft.billing)},
-      harnesses: deepClone(ctx.draft.harnesses),
     };
+    if (ctx.harnessesDirty) {
+      values.harnesses = deepClone(ctx.draft.harnesses);
+    }
     if (ctx.availableDirty) {
       values.available = deepClone(ctx.draft.available);
     }
@@ -1387,6 +1437,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ctx.draft = cloneDraftFromSnapshot(updated);
       ctx.dirty = false;
       ctx.availableDirty = false;
+      ctx.harnessesDirty = false;
       ctx.ratingsUpdates = {};
       ctx.workerTierOverrides.clear();
       ctx.fieldErrors = {};
@@ -1419,6 +1470,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.loaded = true;
     ctx.dirty = false;
     ctx.availableDirty = false;
+    ctx.harnessesDirty = false;
     ctx.ratingsUpdates = {};
     ctx.workerTierOverrides.clear();
     ctx.fieldErrors = {};
@@ -1470,6 +1522,9 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       renderSaveBar();
     });
     $('#settings-reload-btn')?.addEventListener('click', async () => {
+      if (ctx.dirty && typeof globalThis.confirm === 'function') {
+        if (!globalThis.confirm('Discard unsaved settings changes and reload from disk?')) return;
+      }
       try {
         await load({force: true});
         ctx.statusText = 'Reloaded from disk.';
@@ -1499,13 +1554,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     save,
     switchTab,
     isDirty: () => ctx.dirty,
-    isHarnessEnabled: kind => (ctx.draft ? ctx.draft.harnesses[kind] !== false : true),
-    setHarnessEnabled: (kind, enabled) => {
-      if (!ctx.draft) return;
-      ctx.draft.harnesses[kind] = Boolean(enabled);
-      markDirty('harnesses');
-      renderHarnessesFallback();
-    },
+    isHarnessEnabled,
+    setHarnessEnabled,
+    toggleAvailableModels,
+    buildSavePayload,
     getState: () => ctx,
   };
 }
