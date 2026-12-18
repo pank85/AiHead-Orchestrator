@@ -1469,3 +1469,90 @@ def test_ensure_aihead_validates_and_forwards_run_config_without_mutating_toml(
         asyncio.run(service.ensure_aihead(kind="pi", run_config={"skills": ["not-a-skill"]}))
 
     assert toml_path.read_text(encoding="utf-8") == original_toml
+
+
+async def test_host_harnesses_discovery_versions_tools_and_cache_invalidation(tmp_path):
+    probe_calls = 0
+
+    class FakeBridge:
+        def __init__(self):
+            self.terminals = {}
+
+        async def exec_probe(self, argv, *, timeout=15.0):
+            nonlocal probe_calls
+            probe_calls += 1
+            assert "VERSION:" in argv[-1]
+            assert "TOOL:" in argv[-1]
+            extra = (
+                "HARNESS:codex=/home/host/.local/bin/codex\nVERSION:codex=codex 1.0.0\n"
+                if probe_calls >= 2
+                else ""
+            )
+            return {
+                "exit_code": 0,
+                "text": (
+                    "__AIHEAD_PROBE_START__\n"
+                    "HOME=/home/host\n"
+                    "HOST=workstation\n"
+                    "TOOL:npm=1\n"
+                    "TOOL:curl=1\n"
+                    "TOOL:git=0\n"
+                    "HARNESS:agy=/home/host/.local/bin/agy\n"
+                    "VERSION:agy=\x1b[36m1.6.0\x1b[0m\n"
+                    "HARNESS:claude=/home/host/.local/bin/claude\n"
+                    "VERSION:claude=2.1.348 (Claude Code)\n"
+                    "MISSING_SKILL:claude=aihead\n"
+                    + extra
+                    + "__AIHEAD_PROBE_END__\n"
+                ),
+            }
+
+        async def run_terminal(self, *, argv=None, no_parent=False, keep=False, labels=None):
+            self.terminals["t9"] = {"address": "t9", "state": "finished", "exit_code": 0}
+            return {"address": "t9"}
+
+        async def get_terminal(self, address):
+            return {"terminal": self.terminals[address]}
+
+        async def read_terminal(self, address, *, lines=120):
+            return {"text": "codex installed\n"}
+
+        async def kill_terminal(self, address):
+            return {"killed": address}
+
+    bridge = FakeBridge()
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    service._harness_jobs.poll_interval = 0.01
+    try:
+        listing = await service.list_host_harnesses(refresh=True)
+        assert listing["hostname"] == "workstation"
+        assert listing["tools"] == {"npm": True, "curl": True, "git": False}
+        by_kind = {item["kind"]: item for item in listing["harnesses"]}
+        assert len(by_kind) == 8
+        assert by_kind["agy"]["installed"] is True
+        assert by_kind["agy"]["version"] == "1.6.0"
+        assert by_kind["agy"]["manual_only_install"] is True
+        assert by_kind["claude"]["missing_skills"] == ["aihead"]
+        assert by_kind["hermes"]["missing_install_prerequisites"] == ["git"]
+        assert by_kind["codex"]["installed"] is False
+        assert probe_calls == 1
+
+        # Cached read does not re-probe
+        await service.list_host_harnesses(refresh=False)
+        assert probe_calls == 1
+
+        # Running a harness install job invalidates _host_capabilities upon completion
+        job = await service.start_harness_op("codex", "install")
+        assert job["status"] == "running"
+        await asyncio.sleep(0.05)
+        done = await service.get_harness_job(job["job_id"])
+        assert done["status"] == "succeeded"
+        assert service._host_capabilities is None
+
+        refreshed = await service.list_host_harnesses(refresh=False)
+        assert probe_calls == 2
+        refreshed_by_kind = {item["kind"]: item for item in refreshed["harnesses"]}
+        assert refreshed_by_kind["codex"]["installed"] is True
+        assert refreshed_by_kind["codex"]["version"] == "codex 1.0.0"
+    finally:
+        await service.aclose()

@@ -99,6 +99,11 @@ class Services:
             "launch_worker",
             "discover_host_capabilities",
             "install_skills_to_host",
+            "list_host_harnesses",
+            "start_harness_op",
+            "list_harness_jobs",
+            "get_harness_job",
+            "cancel_harness_job",
         }:
 
             async def async_call(*args, **kwargs):
@@ -399,6 +404,12 @@ CASES = [
     ("GET", "/api/skills", None, 200, "list_skills"),
     ("GET", "/api/skills/ergo?harness=pi", None, 200, "get_skill_detail"),
     ("GET", "/api/host/capabilities?refresh=true", None, 200, "discover_host_capabilities"),
+    ("GET", "/api/host/harnesses?refresh=true", None, 200, "list_host_harnesses"),
+    ("GET", "/api/host/harnesses/jobs", None, 200, "list_harness_jobs"),
+    ("GET", "/api/host/harnesses/jobs/job123", None, 200, "get_harness_job"),
+    ("POST", "/api/host/harnesses/claude/install", {}, 202, "start_harness_op"),
+    ("POST", "/api/host/harnesses/claude/update", {}, 202, "start_harness_op"),
+    ("POST", "/api/host/harnesses/jobs/job123/cancel", {}, 200, "cancel_harness_job"),
     ("POST", "/api/host/skills/install", {"all_harnesses": False}, 200, "install_skills_to_host"),
     ("POST", "/api/workflows/launch", {"skill": "ergo", "intent": "x"}, 201, "launch_workflow"),
     ("POST", "/api/workers/launch", {"objective": "x", "parent": "t1"}, 201, "launch_worker"),
@@ -788,3 +799,134 @@ async def test_ensure_aihead_run_config_validation_and_forwarding(server):
     )
     assert b"400 Bad Request" in rejected
     assert b"unsupported workflow skill" in rejected
+
+
+async def test_host_harnesses_routes_auth_csrf_allowlist_and_locks(tmp_path):
+    class LiveFakeBridge(Bridge):
+        def __init__(self):
+            super().__init__()
+            self.terms = {}
+
+        async def exec_probe(self, argv, *, timeout=15.0):
+            return {
+                "exit_code": 0,
+                "text": (
+                    "__AIHEAD_PROBE_START__\n"
+                    "HOME=/home/host\n"
+                    "HOST=testbox\n"
+                    "TOOL:npm=1\n"
+                    "TOOL:curl=1\n"
+                    "TOOL:git=1\n"
+                    "HARNESS:agy=/home/host/.local/bin/agy\n"
+                    "VERSION:agy=1.6.0\n"
+                    "__AIHEAD_PROBE_END__\n"
+                ),
+            }
+
+        async def run_terminal(self, *, argv=None, no_parent=False, keep=False, labels=None):
+            addr = f"th{len(self.terms) + 1}"
+            self.terms[addr] = {"address": addr, "state": "live", "exit_code": None}
+            return {"address": addr}
+
+        async def get_terminal(self, address):
+            return {"terminal": dict(self.terms[address])}
+
+        async def read_terminal(self, address, *, lines=120):
+            return {"text": "installing...\n"}
+
+        async def kill_terminal(self, address):
+            self.terms[address]["state"] = "finished"
+            self.terms[address]["exit_code"] = -9
+            return {"killed": address}
+
+    bridge = LiveFakeBridge()
+    services = CockpitServices(project_root=tmp_path, bridge=bridge)
+    services._harness_jobs.poll_interval = 0.02
+    srv = CockpitServer(CockpitConfig(port=0, token="secret"), bridge=bridge, services=services)
+    await srv.start()
+    try:
+        # 1. Unauthenticated POST is rejected with 401
+        unauth = await request(srv, "/api/host/harnesses/codex/install", method="POST", body=b"{}")
+        assert b"401 Unauthorized" in unauth
+
+        # 2. Cross-origin CSRF POST is rejected with 403
+        csrf = await request(
+            srv,
+            "/api/host/harnesses/codex/install",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret", "Origin": "https://evil.example"},
+        )
+        assert b"403 Forbidden" in csrf
+
+        # 3. Unknown harness rejected with 400
+        bad = await request(
+            srv,
+            "/api/host/harnesses/evil-harness/install",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"400 Bad Request" in bad
+        assert b"unknown_harness" in bad
+
+        # 4. Manual-only agy install rejected with 501
+        manual = await request(
+            srv,
+            "/api/host/harnesses/agy/install",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"501 Not Implemented" in manual
+        assert b"manual_only" in manual
+
+        # 5. Valid install returns 202, duplicate concurrent returns 409, cancel returns 200
+        started = await request(
+            srv,
+            "/api/host/harnesses/codex/install",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        head, body = started.split(b"\r\n\r\n", 1)
+        assert b"202 Accepted" in head
+        job = json.loads(body)
+        assert job["harness"] == "codex"
+        assert job["status"] == "running"
+
+        conflict = await request(
+            srv,
+            "/api/host/harnesses/codex/install",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"409 Conflict" in conflict
+        assert b"harness_op_in_progress" in conflict
+
+        cancelled = await request(
+            srv,
+            f"/api/host/harnesses/jobs/{job['job_id']}/cancel",
+            method="POST",
+            body=b"{}",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        c_head, c_body = cancelled.split(b"\r\n\r\n", 1)
+        assert b"200 OK" in c_head
+        assert json.loads(c_body)["status"] == "cancelled"
+    finally:
+        await srv.stop()
+
+
+async def test_cockpit_static_index_includes_host_harnesses_ui(server):
+    resp = await request(server, "/", headers={"X-Cockpit-Token": "secret"})
+    assert b"200 OK" in resp
+    for marker in (
+        b'id="host-harnesses-card"',
+        b'id="host-harnesses-body"',
+        b'id="host-harness-sync-banner"',
+        b'id="harness-op-dialog"',
+        b'id="skills-manage-harnesses"',
+    ):
+        assert marker in resp

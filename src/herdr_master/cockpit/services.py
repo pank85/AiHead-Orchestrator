@@ -58,6 +58,13 @@ from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 from .core_bridge import CockpitError, CoreBridge, _resolve_executable
+from .harness_ops import (
+    HOST_PATH_PREFIX,
+    HarnessJob,
+    HarnessJobManager,
+    list_harness_recipes,
+    sanitize_version_line,
+)
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
@@ -108,6 +115,16 @@ class CockpitServices:
         )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._host_capabilities: dict[str, Any] | None = None
+        self._harness_jobs = HarnessJobManager(
+            bridge=self.bridge,
+            on_complete=self._on_harness_job_complete,
+        )
+
+    def _on_harness_job_complete(self, _job: HarnessJob) -> None:
+        self._host_capabilities = None
+
+    async def aclose(self) -> None:
+        await self._harness_jobs.aclose()
 
     def get_persona(self) -> dict[str, Any]:
         default_path = Path(__file__).resolve().parent / "personas" / "human-architect.md"
@@ -631,7 +648,7 @@ class CockpitServices:
     # The existing launch helpers resolve their own hc endpoint from the process environment;
     # an explicitly pinned bridge socket is not propagated by those helpers.
     async def discover_host_capabilities(self, *, refresh: bool = False) -> dict[str, Any]:
-        """Probe the connected Core host via `hc` for installed harnesses and $HOME."""
+        """Probe the connected Core host via `hc` for installed harnesses, versions, and tools."""
         if self._host_capabilities is not None and not refresh:
             return dict(self._host_capabilities)
         if not hasattr(self.bridge, "exec_probe"):
@@ -653,22 +670,38 @@ class CockpitServices:
                         f'{shlex.quote(skill)}; fi; '
                     )
         script = (
+            f"{HOST_PATH_PREFIX}; "
             "printf '__AIHEAD_PROBE_START__\\n'; "
             "printf 'HOME=%s\\n' \"$HOME\"; "
             "printf 'HOST=%s\\n' \"$(hostname 2>/dev/null || echo unknown)\"; "
+            "for t in npm curl git; do "
+            "if command -v \"$t\" >/dev/null 2>&1; then printf 'TOOL:%s=1\\n' \"$t\"; "
+            "else printf 'TOOL:%s=0\\n' \"$t\"; fi; "
+            "done; "
             f"for h in {harness_list}; do "
             "p=$(command -v \"$h\" 2>/dev/null || true); "
-            "[ -n \"$p\" ] && printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
+            "if [ -n \"$p\" ]; then "
+            "printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
+            "if command -v timeout >/dev/null 2>&1; then "
+            "v=$(timeout 3 \"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
+            "else "
+            "v=$(\"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
+            "fi; "
+            "[ -n \"$v\" ] && printf 'VERSION:%s=%s\\n' \"$h\" \"$v\"; "
+            "fi; "
             "done; "
             + "".join(skill_checks)
             + "printf '__AIHEAD_PROBE_END__\\n'"
         )
-        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
+        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=20.0)
         text = str(result.get("text") or "")
         home = ""
         hostname = ""
         harnesses: dict[str, str] = {}
+        versions: dict[str, str] = {}
+        tools: dict[str, bool] = {}
         missing_skills: dict[str, list[str]] = {}
+        known_kinds = {k.value for k in HarnessKind}
         complete = False
         in_block = False
         for raw_line in text.splitlines():
@@ -685,12 +718,23 @@ class CockpitServices:
                 home = line[5:].strip()
             elif line.startswith("HOST="):
                 hostname = line[5:].strip()
+            elif line.startswith("TOOL:") and "=" in line:
+                tool_name, flag = line[5:].split("=", 1)
+                tool_name = tool_name.strip()
+                if tool_name in {"npm", "curl", "git"}:
+                    tools[tool_name] = flag.strip() == "1"
             elif line.startswith("HARNESS:") and "=" in line:
                 kind, path_val = line[8:].split("=", 1)
                 kind = kind.strip()
                 path_val = path_val.strip()
-                if kind in {k.value for k in HarnessKind} and path_val:
+                if kind in known_kinds and path_val:
                     harnesses[kind] = path_val
+            elif line.startswith("VERSION:") and "=" in line:
+                kind, version_val = line[8:].split("=", 1)
+                kind = kind.strip()
+                cleaned = sanitize_version_line(version_val)
+                if kind in known_kinds and cleaned:
+                    versions[kind] = cleaned
             elif home and line.startswith("MISSING_SKILL:") and "=" in line:
                 kind, skill = line.removeprefix("MISSING_SKILL:").split("=", 1)
                 if kind in harnesses and skill in CANONICAL_SKILLS:
@@ -699,12 +743,70 @@ class CockpitServices:
             "hostname": hostname or "unknown",
             "home": home,
             "harnesses": harnesses,
+            "versions": versions,
+            "tools": tools,
             "detected_count": len(harnesses),
             "missing_skills": missing_skills if complete and home else None,
             "discovered_at": int(time.time()),
         }
         self._host_capabilities = payload
         return dict(payload)
+
+    async def list_host_harnesses(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return catalog harnesses enriched with host detection, versions, recipes, and jobs."""
+        caps = await self.discover_host_capabilities(refresh=refresh)
+        detected = caps.get("harnesses") or {}
+        versions = caps.get("versions") or {}
+        tools = caps.get("tools") or {}
+        missing_skills_map = caps.get("missing_skills") or {}
+        items: list[dict[str, Any]] = []
+        for recipe in list_harness_recipes():
+            path_val = detected.get(recipe.kind)
+            installed = bool(path_val)
+            missing_install = [
+                tool for tool in recipe.install_prerequisites if tools.get(tool) is False
+            ]
+            missing_update = [
+                tool for tool in recipe.update_prerequisites if tools.get(tool) is False
+            ]
+            items.append(
+                {
+                    **recipe.to_metadata(),
+                    "installed": installed,
+                    "path": path_val,
+                    "version": versions.get(recipe.kind),
+                    "missing_skills": list(missing_skills_map.get(recipe.kind) or []),
+                    "missing_install_prerequisites": missing_install,
+                    "missing_update_prerequisites": missing_update,
+                    "active_job": self._harness_jobs.active_job_for(recipe.kind),
+                    "last_job": self._harness_jobs.latest_job_for(recipe.kind),
+                }
+            )
+        return {
+            "hostname": caps.get("hostname") or "unknown",
+            "home": caps.get("home") or "",
+            "tools": tools,
+            "detected_count": caps.get("detected_count", len(detected)),
+            "discovered_at": caps.get("discovered_at"),
+            "harnesses": items,
+            "jobs": self._harness_jobs.list_jobs(),
+        }
+
+    async def start_harness_op(self, kind: str, action: str) -> dict[str, Any]:
+        """Launch an allowlisted install or update job for a harness on the connected host."""
+        tools = (self._host_capabilities or {}).get("tools")
+        return await self._harness_jobs.start_operation(
+            kind, action, host_tools=tools if isinstance(tools, dict) else None
+        )
+
+    async def list_harness_jobs(self) -> dict[str, Any]:
+        return {"jobs": self._harness_jobs.list_jobs()}
+
+    async def get_harness_job(self, job_id: str) -> dict[str, Any]:
+        return await self._harness_jobs.get_job(job_id)
+
+    async def cancel_harness_job(self, job_id: str) -> dict[str, Any]:
+        return await self._harness_jobs.cancel_job(job_id)
 
     async def _resolve_host_harness_executable(self, harness: str | None) -> str | None:
         if not harness or shutil.which(harness):
