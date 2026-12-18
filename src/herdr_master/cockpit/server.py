@@ -124,6 +124,8 @@ class CockpitServer:
             await asyncio.gather(*self._clients, return_exceptions=True)
         if self.server:
             await self.server.wait_closed()
+        if self.services and callable(getattr(type(self.services), "aclose", None)):
+            await self.services.aclose()
         if self.bridge:
             await self.bridge.stop()
 
@@ -201,18 +203,22 @@ class CockpitServer:
         reasons = {
             200: "OK",
             201: "Created",
+            202: "Accepted",
             302: "Found",
             400: "Bad Request",
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            409: "Conflict",
             413: "Payload Too Large",
             429: "Too Many Requests",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
+            501: "Not Implemented",
             502: "Bad Gateway",
             503: "Service Unavailable",
+            504: "Gateway Timeout",
         }
         all_headers = {
             **_SECURITY,
@@ -598,6 +604,16 @@ class CockpitServer:
                 return await s.discover_host_capabilities(
                     refresh=q("refresh", "false").lower() == "true"
                 ), 200
+            if path == "/api/host/harnesses":
+                return await s.list_host_harnesses(
+                    refresh=q("refresh", "false").lower() == "true"
+                ), 200
+            if path == "/api/host/harnesses/jobs":
+                return await s.list_harness_jobs(), 200
+            if path.startswith("/api/host/harnesses/jobs/"):
+                parts = path[len("/api/host/harnesses/jobs/") :].split("/")
+                if len(parts) == 1 and parts[0]:
+                    return await s.get_harness_job(parts[0]), 200
             if path.startswith("/api/skills/"):
                 return s.get_skill_detail(path[12:], harness=q("harness")), 200
             if path == "/api/catalog":
@@ -688,6 +704,14 @@ class CockpitServer:
                         skills=data.get("skills"),
                         all_harnesses=bool(data.get("all_harnesses", False)),
                     ), 200
+                if path.startswith("/api/host/harnesses/jobs/"):
+                    parts = path[len("/api/host/harnesses/jobs/") :].split("/")
+                    if len(parts) == 2 and parts[0] and parts[1] == "cancel":
+                        return await s.cancel_harness_job(parts[0]), 200
+                if path.startswith("/api/host/harnesses/"):
+                    parts = path[len("/api/host/harnesses/") :].split("/")
+                    if len(parts) == 2 and parts[0] and parts[1] in {"install", "update"}:
+                        return await s.start_harness_op(parts[0], parts[1]), 202
                 if path == "/api/proposal":
                     return s.evaluate_proposal(data), 200
                 if path == "/api/route/validate":
