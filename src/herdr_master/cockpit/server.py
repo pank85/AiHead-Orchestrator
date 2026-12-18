@@ -421,8 +421,12 @@ class CockpitServer:
         except Exception as exc:
             status = getattr(exc, "status_code", 500)
             code = getattr(exc, "code", "internal_error")
+            err_body: dict[str, object] = {"code": code, "message": str(exc)}
+            field_errors = getattr(exc, "field_errors", None)
+            if field_errors:
+                err_body["field_errors"] = field_errors
             try:
-                await self._json(writer, status, {"error": {"code": code, "message": str(exc)}})
+                await self._json(writer, status, {"error": err_body})
             except ConnectionError:
                 pass
         finally:
@@ -598,6 +602,8 @@ class CockpitServer:
                 return await b.list_templates(), 200
             if path == "/api/aihead":
                 return await s.get_aihead_status(), 200
+            if path == "/api/settings":
+                return s.get_settings(), 200
             if path == "/api/skills":
                 return s.list_skills(), 200
             if path == "/api/host/capabilities":
@@ -716,6 +722,14 @@ class CockpitServer:
                     return s.evaluate_proposal(data), 200
                 if path == "/api/route/validate":
                     return s.validate_route_plan(data), 200
+                if path == "/api/settings/discover-models":
+                    return await s.discover_settings_models(harness=required("harness", str)), 200
+                if path == "/api/settings/evaluate-models":
+                    return await s.evaluate_settings_models(data), 200
+                if path == "/api/settings/coder-scope-preview":
+                    return s.preview_coder_scope(data), 200
+            if method == "PUT" and path == "/api/settings":
+                return await s.save_settings(data), 200
             if method == "PATCH" and path == "/api/aihead/settings":
                 return await s.update_aihead_settings(**data), 200
         except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
