@@ -42,18 +42,12 @@ from herdr_master.core.catalog import (
     _FLASH_BASE,
     CatalogError,
     HarnessKind,
-    _allowed_efforts,
-    describe_herdr_agent,
-    ensure_herdr_routable,
     get_harness,
-    native_binding_error,
     supported_harnesses,
 )
 from herdr_master.core.config import (
     DEFAULT_ORCHESTRATION_MODELS,
-    CouncilConfig,
     CouncilMember,
-    ErgoConfig,
     HerdrMasterConfig,
     find_project_config_path,
     is_harness_enabled,
@@ -61,32 +55,31 @@ from herdr_master.core.config import (
     load_project_config,
     save_project_config,
     squad_from_project_config,
-    squad_to_project_config,
 )
 from herdr_master.core.model_ratings import (
     BILLING_TIERS,
     ModelEvaluationConfig,
     ModelRating,
     default_worker_tier_for_model,
-    derive_worker_tier,
-    detect_model_family,
     effective_worker_tier,
     format_context_window,
-    infer_supported_efforts,
     lookup_rating,
     merge_ratings,
     split_effort_suffix,
 )
-from herdr_master.core.models import EffortLevel, HarnessBinding, Squad
+from herdr_master.core.models import HarnessBinding, Squad
+from herdr_master.core.setup_state import (
+    WORKER_TIER_LABELS,
+    build_worker_tier_rating,
+    clear_redundant_herdr_efforts,
+    validate_and_build_setup_config,
+)
+from herdr_master.core.setup_state import effort_enum as _effort_enum
+from herdr_master.core.setup_state import effort_str as _effort_str
+from herdr_master.core.setup_state import herdr_effort_separate as _herdr_effort_separate
 from herdr_master.core.slug import InvalidBindingSlugError
 from herdr_master.pipeline.model_evaluator import EvaluationResult, evaluate_available_models
-from herdr_master.pipeline.squad import save_squad_as_default, validate_squad
-
-WORKER_TIER_LABELS: Dict[int, str] = {
-    1: "T1 Cheap/Fast",
-    2: "T2 Everyday",
-    3: "T3 Frontier",
-}
+from herdr_master.pipeline.squad import save_squad_as_default
 
 SECTIONS: Tuple[Tuple[str, str], ...] = (
     ("aihead", "aihead"),
@@ -159,33 +152,6 @@ class TextPromptState:
     title: str
     prompt: str
     value: str = ""
-
-
-def _effort_enum(value: Optional[str]) -> Optional[EffortLevel]:
-    return EffortLevel(value) if value else None
-
-
-def _effort_str(binding: HarnessBinding) -> Optional[str]:
-    return binding.effort.value if binding.effort else None
-
-
-_ENCODED_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-max", "-xhigh")
-
-
-def _herdr_effort_separate(kind: str, model: str) -> bool:
-    """Whether Herdr mode has a separate Effort selector for this binding.
-
-    ``agy`` slugs such as ``gemini-3.8-flash-high`` or ``claude-opus-5-5-medium``
-    already encode the tier. An empty allowed-effort list means the same thing:
-    there is nothing to pick, so the row would only restate the slug.
-    """
-    if kind != "agy":
-        return True
-    allowed = _allowed_efforts(kind, model or "", mode="herdr")
-    if not allowed:
-        return False
-    slug = (model or "").strip().lower()
-    return not slug.endswith(_ENCODED_EFFORT_SUFFIXES)
 
 
 class SetupTuiApp:
@@ -310,22 +276,20 @@ class SetupTuiApp:
         Worker-pool effort stays unset so the Architect can choose it per task.
         Persistence remains ``[models.worker_pool]``.
         """
-        bindings = [
-            self.cfg.ai_head.binding,
-            self.squad.scout,
-            self.squad.architect,
-            self.squad.reviewer,
-            self.ergo_coordinator,
-            self.master_coordinator,
-            self.cfg.council.coordinator,
-            self.cfg.council.scout,
-            *self.cfg.council.members,
-        ]
-        for binding in bindings:
-            if not _herdr_effort_separate(binding.kind.value, binding.model):
-                binding.effort = None
-        for worker in self.squad.worker_pool:
-            worker.effort = None
+        clear_redundant_herdr_efforts(
+            [
+                self.cfg.ai_head.binding,
+                self.squad.scout,
+                self.squad.architect,
+                self.squad.reviewer,
+                self.ergo_coordinator,
+                self.master_coordinator,
+                self.cfg.council.coordinator,
+                self.cfg.council.scout,
+                *self.cfg.council.members,
+            ],
+            self.squad.worker_pool,
+        )
 
     @property
     def current_section(self) -> str:
@@ -1907,56 +1871,22 @@ class SetupTuiApp:
     def _apply_available_worker_tier(self, harness: str, model_id: str, value: Any) -> bool:
         effective_ratings, effective_eval = self._effective_ratings_and_eval()
         existing = lookup_rating(effective_ratings, harness, model_id)
-        if value == "auto":
-            if existing is None:
-                self._set_status("No rating stored yet; evaluate or choose tier 1/2/3.", error=True)
-                return False
-            recomputed = derive_worker_tier(existing, model_id=model_id)
-            updated = existing.model_copy(
-                update={"worker_tier": recomputed, "worker_tier_override": False}
-            )
-            if self.cfg.models.ratings is None:
-                self.cfg.models.ratings = {}
-            self.cfg.models.ratings.setdefault(harness, {})[model_id] = updated
-            self._set_status(
-                f"Worker tier for {harness}:{model_id} set to Auto "
-                f"({WORKER_TIER_LABELS[recomputed]})"
-            )
-            return True
-        if value not in (1, 2, 3):
-            self._set_status(f"Invalid worker tier {value!r}.", error=True)
-            return False
-        if existing is not None:
-            updated = existing.model_copy(
-                update={"worker_tier": value, "worker_tier_override": True}
-            )
-        else:
-            mode = (
-                self._available_toggle_mode
-                if self._available_toggle_mode in ("herdr", "native")
-                else "herdr"
-            )
-            updated = ModelRating(
-                intelligence=75,
-                coding=75,
-                agentic=75,
-                speed=75,
-                cost_efficiency=75,
-                context_handling=75,
-                family=detect_model_family(harness, model_id),
+        try:
+            updated, label = build_worker_tier_rating(
+                existing,
+                harness,
+                model_id,
+                value,
                 billing_tier=effective_eval.billing_for(harness),
-                worker_tier=value,
-                worker_tier_override=True,
-                supported_efforts=infer_supported_efforts(harness, model_id, mode=mode),
-                notes="Manual worker tier",
-                source="manual_tier",
-                confidence="low",
-                manual_override=False,
+                mode=self._available_toggle_mode,
             )
+        except ValueError as err:
+            self._set_status(str(err), error=True)
+            return False
         if self.cfg.models.ratings is None:
             self.cfg.models.ratings = {}
         self.cfg.models.ratings.setdefault(harness, {})[model_id] = updated
-        self._set_status(f"Worker tier for {harness}:{model_id} set to {WORKER_TIER_LABELS[value]}")
+        self._set_status(f"Worker tier for {harness}:{model_id} set to {label}")
         return True
 
     def _inspect_current_available_rating(self) -> None:
@@ -2126,128 +2056,17 @@ class SetupTuiApp:
 
     def validate_and_build(self) -> Tuple[HerdrMasterConfig, Squad]:
         """Validate every skill and return a fresh validated (cfg, squad) pair."""
-        from herdr_master.pipeline.launcher import resolve_coordinator_binding
-
         self._clear_redundant_herdr_efforts()
-        cfg = self.cfg.model_copy(deep=True)
-        squad = self.squad.model_copy(deep=True)
-        for worker in squad.worker_pool:
-            worker.effort = None
-
-        # 1. AiHead
-        ah_bind = cfg.ai_head.binding
-        if not get_harness(ah_bind.kind.value).supports_herdr or not ah_bind.model.strip():
-            raise ValueError("AiHead requires a valid Herdr harness and model.")
-        resolve_coordinator_binding(ah_bind.kind, ah_bind.model, ah_bind.effort)
-        describe_herdr_agent(
-            ah_bind.kind.value,
-            ah_bind.model,
-            _effort_str(ah_bind),
-            "master",
+        return validate_and_build_setup_config(
+            cfg=self.cfg,
+            squad=self.squad,
+            ergo_custom_coordinator=self.ergo_custom_coordinator,
+            ergo_coordinator=self.ergo_coordinator,
+            ergo_worker_mode=self.ergo_worker_mode,
+            master_custom_coordinator=self.master_custom_coordinator,
+            master_coordinator=self.master_coordinator,
+            reconcile_orchestration_fn=self._reconcile_orchestration,
         )
-
-        # 2. Ergo & Worker Pool
-        errors = validate_squad(squad)
-        if errors:
-            raise ValueError(" ".join(errors))
-        for role in ("scout", "architect", "reviewer"):
-            binding = getattr(squad, role)
-            ensure_herdr_routable(
-                binding.kind.value,
-                binding.model,
-                _effort_str(binding),
-                role=role,
-                require_effort=True,
-            )
-        for worker in squad.worker_pool:
-            if worker.enabled:
-                ensure_herdr_routable(
-                    worker.kind.value,
-                    worker.model,
-                    None,
-                    role=worker.label or "worker",
-                    require_effort=False,
-                )
-        if self.ergo_custom_coordinator:
-            kind, model, effort = resolve_coordinator_binding(
-                self.ergo_coordinator.kind,
-                self.ergo_coordinator.model,
-                self.ergo_coordinator.effort,
-            )
-            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
-            cfg.ergo = ErgoConfig(
-                coordinator=HarnessBinding(
-                    kind=kind, model=model, effort=effort, label="ergo-coordinator"
-                ),
-                worker_mode=self.ergo_worker_mode,
-            )
-        elif self.ergo_worker_mode != "inherit":
-            cfg.ergo = ErgoConfig(coordinator=None, worker_mode=self.ergo_worker_mode)
-        else:
-            cfg.ergo = None
-
-        # 3. Orchestration
-        orch = cfg.orchestration
-        # The Harness row is the only orchestration binding on this screen: the
-        # per-harness profile in [orchestration.harnesses.<host>] is authoritative.
-        orch.sync_harness_to_active()
-        self._reconcile_orchestration(cfg)
-        host = orch.harness.value
-        if host not in supported_harnesses(mode="native"):
-            raise ValueError(f"Orchestration harness '{host}' does not support native mode.")
-        orch.default_harness = orch.harness
-        is_agy_swarm = host == "agy" and orch.agy_mode == "swarm"
-        for role in ("scout", "architect", "reviewer"):
-            model_val = getattr(orch, f"{role}_model") or ""
-            if not model_val or any(
-                model_val.startswith(f"{k}:") for k in supported_harnesses(mode="herdr")
-            ):
-                raise ValueError(
-                    f"Orchestration {role} model {model_val!r} "
-                    f"must be a native model ID for {host}."
-                )
-            if is_agy_swarm:
-                describe_herdr_agent(host, model_val, getattr(orch, f"{role}_effort"), "master")
-            else:
-                problem = native_binding_error(host, model_val, role=role, native_harness=host)
-                if problem:
-                    raise ValueError(problem)
-        # Workers are picked dynamically by the Architect from [models.available] + ratings;
-        # stop persisting static worker_models lists.
-        orch.worker_models = []
-        orch.sync_active_to_harnesses()
-
-        # 4. Council
-        for label, b in (("coordinator", cfg.council.coordinator), ("scout", cfg.council.scout)):
-            if not get_harness(b.kind.value).supports_herdr or not b.model.strip():
-                raise ValueError(f"Council {label} requires a valid Herdr harness and model.")
-            describe_herdr_agent(b.kind.value, b.model, _effort_str(b), "master")
-        for member in cfg.council.members:
-            if not get_harness(member.kind.value).supports_herdr or not member.model.strip():
-                raise ValueError(
-                    f"Council member '{member.label}' requires a valid Herdr harness and model."
-                )
-            describe_herdr_agent(member.kind.value, member.model, _effort_str(member), "master")
-        CouncilConfig.model_validate(cfg.council.model_dump())
-
-        # 5. Herdr-Master
-        if self.master_custom_coordinator:
-            kind, model, effort = resolve_coordinator_binding(
-                self.master_coordinator.kind,
-                self.master_coordinator.model,
-                self.master_coordinator.effort,
-            )
-            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
-            cfg.master_coordinator = HarnessBinding(kind=kind, model=model, effort=effort)
-        else:
-            cfg.master_coordinator = None
-
-        # Merge squad role bindings into cfg; omit static [models.worker_pool] since
-        # the Architect dynamically picks workers from [models.available] + [models.ratings].
-        cfg = squad_to_project_config(squad, existing_config=cfg, include_worker_pool=False)
-
-        validated_cfg = type(cfg).model_validate(cfg.model_dump())
-        return validated_cfg, squad
 
     def save(self) -> bool:
         """Validate and save once via save_squad_as_default + save_project_config."""

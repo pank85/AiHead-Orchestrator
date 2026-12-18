@@ -1,0 +1,1563 @@
+/**
+ * Full `aihead --setup` parity editor for the Web Cockpit Settings view.
+ * Safe DOM rendering only (no unsafe innerHTML).
+ */
+
+const SETTINGS_TABS = [
+  {id: 'aihead', label: 'AiHead'},
+  {id: 'ergo', label: 'Ergo'},
+  {id: 'orchestration', label: 'Orchestration'},
+  {id: 'council', label: 'Council'},
+  {id: 'herdr-master', label: 'Herdr-Master'},
+  {id: 'available', label: 'Available Models'},
+  {id: 'harnesses', label: 'Harnesses'},
+  {id: 'devices', label: 'Devices & Auth'},
+  {id: 'diagnostics', label: 'Diagnostics'},
+];
+
+const ROUTING_HINTS = {
+  balanced: 'Match model & effort to task complexity',
+  quality: 'Prefer highest intelligence & coding ratings',
+  fast: 'Prefer highest speed & low latency',
+  frugal: 'Prefer highest cost efficiency / free routes',
+};
+
+const WORKER_MODE_HINTS = {
+  inherit: 'Follow AiHead routing profile (or balanced standalone)',
+  ...ROUTING_HINTS,
+};
+
+const BILLING_LABELS = {
+  api: 'api — pay-per-token API pricing',
+  subscription: 'subscription — included subscription quota',
+  free: 'free — free route / $0 marginal cost',
+};
+
+const CUSTOM_MODEL_SENTINEL = '__custom__';
+
+function deepClone(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'className') node.className = v;
+    else if (k === 'textContent') node.textContent = String(v);
+    else if (k === 'checked' || k === 'disabled' || k === 'hidden' || k === 'selected') node[k] = Boolean(v);
+    else if (k === 'value') node.value = String(v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const child of children) {
+    if (child !== undefined && child !== null && child !== false) {
+      node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+  }
+  return node;
+}
+
+export function splitEffortSuffix(modelId, suffixes = ['-low', '-medium', '-high', '-max', '-xhigh']) {
+  const text = String(modelId || '').trim();
+  const lower = text.toLowerCase();
+  for (const suffix of suffixes) {
+    if (lower.endsWith(suffix) && text.length > suffix.length) {
+      return {base: text.slice(0, -suffix.length), effort: suffix.slice(1)};
+    }
+  }
+  return {base: text, effort: null};
+}
+
+export function herdrEffortSeparate(kind, model, catalog) {
+  if (kind !== 'agy') return true;
+  const flashBase = catalog?.flash_base || 'gemini-3-flash';
+  const suffixes = catalog?.encoded_effort_suffixes || ['-low', '-medium', '-high', '-max', '-xhigh'];
+  const slug = String(model || '').trim().toLowerCase();
+  if (!slug) return true;
+  if (slug === flashBase.toLowerCase()) return true;
+  if (suffixes.some(s => slug.endsWith(s))) return false;
+  const efforts = catalog?.efforts_by_harness?.[kind]?.herdr || [];
+  return efforts.length > 0;
+}
+
+export function allowedEffortsFor(kind, model, catalog) {
+  const flashBase = catalog?.flash_base || 'gemini-3-flash';
+  const entry = catalog?.efforts_by_harness?.[kind];
+  if (!entry) return ['low', 'medium', 'high', 'max'];
+  if (kind === 'agy' && String(model || '').trim() === flashBase) {
+    return entry.flash_base?.length ? entry.flash_base : ['low', 'medium', 'high'];
+  }
+  return entry.herdr || [];
+}
+
+export function groupAvailableModels(models, harness, mode, catalog) {
+  if (harness === 'agy' && mode === 'herdr') {
+    const suffixes = catalog?.encoded_effort_suffixes || ['-low', '-medium', '-high', '-max', '-xhigh'];
+    const map = new Map();
+    for (const item of models) {
+      const id = String(item.value);
+      const {base} = splitEffortSuffix(id, suffixes);
+      if (!map.has(base)) map.set(base, {label: base, ids: [], items: []});
+      const entry = map.get(base);
+      entry.ids.push(id);
+      entry.items.push(item);
+    }
+    return [...map.values()];
+  }
+  return models.map(item => ({label: String(item.label || item.value), ids: [String(item.value)], items: [item]}));
+}
+
+export function mergeAvailablePreview(effective, local) {
+  if (!effective && !local) return null;
+  const out = effective ? deepClone(effective) : {};
+  if (!local || typeof local !== 'object') return out;
+  for (const mode of ['herdr', 'native', 'core']) {
+    if (local[mode] && typeof local[mode] === 'object') {
+      out[mode] = {...(out[mode] || {}), ...deepClone(local[mode])};
+    }
+  }
+  if (local.coders && typeof local.coders === 'object') {
+    out.coders = out.coders ? deepClone(out.coders) : {};
+    for (const mode of ['herdr', 'native', 'core']) {
+      if (local.coders[mode] && typeof local.coders[mode] === 'object') {
+        out.coders[mode] = {...(out.coders[mode] || {}), ...deepClone(local.coders[mode])};
+      }
+    }
+  }
+  return out;
+}
+
+export function createSettingsController({api, notice, onSaved, onHarnessesChanged}) {
+  const ctx = {
+    loaded: false,
+    saving: false,
+    activeTab: 'aihead',
+    snapshot: null,
+    draft: null,
+    dirty: false,
+    availableDirty: false,
+    harnessesDirty: false,
+    ratingsUpdates: {},
+    workerTierOverrides: new Map(), // key "harness::modelId" -> {harness, model_id, tier, mode}
+    fieldErrors: {},
+    topError: '',
+    statusText: '',
+    view: {
+      scope: 'roles', // 'roles' | 'coders'
+      mode: 'herdr', // 'herdr' | 'native' | 'core'
+      harness: '',
+      search: '',
+    },
+    coderPreview: null,
+    coderPreviewReq: 0,
+    discovering: false,
+    evaluating: false,
+  };
+
+  const $ = sel => document.querySelector(sel);
+
+  function cloneDraftFromSnapshot(snap) {
+    const v = deepClone(snap.values);
+    return {
+      aihead: v.aihead,
+      delegation: v.delegation,
+      ergo: v.ergo,
+      orchestration: v.orchestration,
+      council: v.council,
+      herdr_master: v.herdr_master,
+      available: v.available.local !== null ? deepClone(v.available.local) : null,
+      availableSource: v.available.source,
+      availableEffective: deepClone(v.available.effective),
+      billing: deepClone(v.evaluation.billing || {}),
+      effectiveBilling: deepClone(v.evaluation.effective_billing || {}),
+      ratings: deepClone(v.ratings.effective || {}),
+      harnesses: deepClone(v.harnesses || {}),
+      effectiveHarnesses: deepClone(v.effective_harnesses || v.harnesses || {}),
+    };
+  }
+
+  function resetDraftFromSnapshot() {
+    if (!ctx.snapshot) return;
+    ctx.draft = cloneDraftFromSnapshot(ctx.snapshot);
+    ctx.dirty = false;
+    ctx.availableDirty = false;
+    ctx.harnessesDirty = false;
+    ctx.ratingsUpdates = {};
+    ctx.workerTierOverrides.clear();
+    ctx.fieldErrors = {};
+    ctx.topError = '';
+    ensureValidAvailableSelection();
+    renderAll();
+    if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+  }
+
+  function isHarnessEnabled(kind) {
+    if (!ctx.draft) return true;
+    if (Object.hasOwn(ctx.draft.harnesses, kind)) return ctx.draft.harnesses[kind] !== false;
+    if (Object.hasOwn(ctx.draft.effectiveHarnesses, kind)) return ctx.draft.effectiveHarnesses[kind] !== false;
+    return true;
+  }
+
+  function setHarnessEnabled(kind, enabled) {
+    if (!ctx.draft) return;
+    ctx.draft.harnesses[kind] = Boolean(enabled);
+    ctx.draft.effectiveHarnesses[kind] = Boolean(enabled);
+    ctx.harnessesDirty = true;
+    markDirty('harnesses');
+    renderHarnessesFallback();
+    if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+  }
+
+  function markDirty(clearField) {
+    ctx.dirty = true;
+    ctx.topError = '';
+    if (clearField) delete ctx.fieldErrors[clearField];
+    renderSaveBar();
+  }
+
+  function ensureValidAvailableSelection() {
+    if (!ctx.snapshot) return;
+    const modes = ctx.view.scope === 'coders' ? ['herdr', 'native', 'core'] : ['herdr', 'native'];
+    if (!modes.includes(ctx.view.mode)) ctx.view.mode = 'herdr';
+    const catMode = ctx.view.mode === 'core' ? 'herdr' : ctx.view.mode;
+    const harnesses = catMode === 'native'
+      ? (ctx.snapshot.catalog.native_harnesses || [])
+      : (ctx.snapshot.catalog.herdr_harnesses || []);
+    const valid = harnesses.map(h => h.value);
+    if (!valid.includes(ctx.view.harness)) {
+      ctx.view.harness = valid[0] || '';
+    }
+  }
+
+  function previewAvailable() {
+    if (!ctx.draft) return null;
+    if (!ctx.availableDirty && ctx.draft.available === null) {
+      return ctx.draft.availableEffective;
+    }
+    return mergeAvailablePreview(ctx.draft.availableEffective, ctx.draft.available);
+  }
+
+  function effectiveAllowlist(mode, harness) {
+    const avail = previewAvailable();
+    if (!avail) return null;
+    const direct = avail[mode]?.[harness];
+    if (Array.isArray(direct)) return direct;
+    if (mode === 'native' && harness !== 'agy') {
+      const fb = avail.herdr?.[harness];
+      if (Array.isArray(fb)) return fb;
+    }
+    return null;
+  }
+
+  function localizeAvailableForEdit() {
+    if (!ctx.draft) return {};
+    if (ctx.draft.available === null) {
+      ctx.draft.available = {};
+    }
+    ctx.availableDirty = true;
+    return ctx.draft.available;
+  }
+
+  function toggleAvailableModels({scope, mode, harness, modelIds, enabled, discovered}) {
+    const coderView = scope === 'coders';
+    const preview = previewAvailable();
+    const inheritedCoder = coderView ? (preview?.coders?.[mode]?.[harness] ?? null) : null;
+    const roleAllow = !coderView ? effectiveAllowlist(mode, harness) : null;
+    const avail = localizeAvailableForEdit();
+    if (coderView) {
+      if (!avail.coders) avail.coders = {};
+      if (!avail.coders[mode]) avail.coders[mode] = {};
+      let list;
+      if (Array.isArray(avail.coders[mode][harness])) {
+        list = [...avail.coders[mode][harness]];
+      } else if (Array.isArray(inheritedCoder)) {
+        list = [...inheritedCoder];
+      } else {
+        list = enabled ? [] : [...discovered];
+      }
+      for (const mid of modelIds) {
+        if (enabled) {
+          if (!list.includes(mid)) list.push(mid);
+        } else {
+          list = list.filter(x => x !== mid);
+        }
+      }
+      avail.coders[mode][harness] = list;
+    } else {
+      if (!avail[mode]) avail[mode] = {};
+      let list;
+      if (Array.isArray(avail[mode][harness])) {
+        list = [...avail[mode][harness]];
+      } else if (Array.isArray(roleAllow)) {
+        list = [...roleAllow];
+      } else {
+        list = [...discovered];
+      }
+      for (const mid of modelIds) {
+        if (enabled) {
+          if (!list.includes(mid)) list.push(mid);
+        } else {
+          list = list.filter(x => x !== mid);
+        }
+      }
+      avail[mode][harness] = list;
+    }
+    markDirty('available');
+  }
+
+  function catalogModelsFor(harness, mode) {
+    const cat = ctx.snapshot?.catalog;
+    if (!cat) return [];
+    const pool = mode === 'native' ? cat.native_models : cat.herdr_models;
+    return deepClone(pool?.[harness] || []);
+  }
+
+  function filteredModelsForPicker(harness, mode, current) {
+    const base = catalogModelsFor(harness, mode);
+    const allow = effectiveAllowlist(mode, harness);
+    let list;
+    if (allow === null) {
+      list = base;
+    } else {
+      const allowedSet = new Set(allow);
+      const byVal = new Map(base.map(o => [o.value, o]));
+      const seen = new Set();
+      list = [];
+      for (const opt of base) {
+        if (allowedSet.has(opt.value) && !seen.has(opt.value)) {
+          seen.add(opt.value);
+          list.push(opt);
+        }
+      }
+      for (const mid of allow) {
+        if (!seen.has(mid)) {
+          seen.add(mid);
+          list.push(byVal.get(mid) || {value: mid, label: mid, detail: 'configured allowlist'});
+        }
+      }
+    }
+    const curr = String(current || '').trim();
+    if (curr && !list.some(o => o.value === curr)) {
+      list.unshift({value: curr, label: curr, detail: 'current'});
+    }
+    return {options: list, emptyRestricted: allow !== null && allow.length === 0};
+  }
+
+  function addCustomModelToCatalog(harness, modelId, mode) {
+    const cat = ctx.snapshot?.catalog;
+    if (!cat) return;
+    const pool = mode === 'native' ? cat.native_models : cat.herdr_models;
+    if (!pool[harness]) pool[harness] = [];
+    if (!pool[harness].some(o => o.value === modelId)) {
+      pool[harness].push({value: modelId, label: modelId, detail: 'custom', default_worker_tier: null});
+    }
+  }
+
+  function reconcileBinding(binding, {allowEmptyModel = false, requireEffort = false} = {}) {
+    const {options} = filteredModelsForPicker(binding.kind, 'herdr', null);
+    if (!allowEmptyModel && options.length && !options.some(o => o.value === binding.model)) {
+      binding.model = options[0].value;
+    }
+    const cat = ctx.snapshot?.catalog;
+    if (!herdrEffortSeparate(binding.kind, binding.model, cat)) {
+      binding.effort = null;
+      return;
+    }
+    const allowed = allowedEffortsFor(binding.kind, binding.model, cat);
+    const mustRequire = requireEffort || (binding.kind === 'agy' && binding.model === (cat?.flash_base || 'gemini-3-flash'));
+    if (binding.effort && !allowed.includes(binding.effort)) {
+      binding.effort = allowed[0] || null;
+    } else if (mustRequire && !binding.effort && allowed.length) {
+      binding.effort = allowed[0];
+    }
+  }
+
+  function renderFieldError(fieldKey) {
+    const msg = ctx.fieldErrors[fieldKey];
+    if (!msg) return null;
+    return el('p', {id: `err-${fieldKey.replace(/[^a-z0-9_-]/gi, '-')}`, className: 'field-error', role: 'alert', textContent: msg});
+  }
+
+  function renderBindingTriplet({title, fieldKey, binding, onChange, allowEmptyModel = false, requireEffort = false, hint = ''}) {
+    const cat = ctx.snapshot.catalog;
+    const harnesses = cat.herdr_harnesses || [];
+    const {options: modelOpts, emptyRestricted} = filteredModelsForPicker(binding.kind, 'herdr', binding.model);
+    const showEffort = herdrEffortSeparate(binding.kind, binding.model, cat);
+    const efforts = allowedEffortsFor(binding.kind, binding.model, cat);
+    const isFlashBase = binding.kind === 'agy' && binding.model === (cat.flash_base || 'gemini-3-flash');
+    const mustEffort = requireEffort || isFlashBase;
+    const errId = ctx.fieldErrors[fieldKey] ? `err-${fieldKey.replace(/[^a-z0-9_-]/gi, '-')}` : undefined;
+
+    const harnessSelect = el('select', {'aria-label': `${title} harness`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
+    for (const h of harnesses) {
+      harnessSelect.append(el('option', {value: h.value, textContent: `${h.value} — ${h.label}`, selected: h.value === binding.kind}));
+    }
+    harnessSelect.value = binding.kind;
+    harnessSelect.addEventListener('change', () => {
+      binding.kind = harnessSelect.value;
+      reconcileBinding(binding, {allowEmptyModel, requireEffort});
+      markDirty(fieldKey);
+      onChange();
+    });
+
+    const modelSelect = el('select', {'aria-label': `${title} model`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
+    if (allowEmptyModel) {
+      modelSelect.append(el('option', {value: '', textContent: '(harness default)', selected: !binding.model}));
+    }
+    for (const m of modelOpts) {
+      const labelTxt = m.detail ? `${m.label} (${m.detail})` : m.label;
+      modelSelect.append(el('option', {value: m.value, textContent: labelTxt, selected: m.value === binding.model}));
+    }
+    modelSelect.append(el('option', {value: CUSTOM_MODEL_SENTINEL, textContent: '+ Add custom model...'}));
+    modelSelect.value = binding.model || '';
+
+    const customWrap = el('div', {className: 'settings-custom-model', hidden: true});
+    const customInput = el('input', {type: 'text', placeholder: `Custom ${binding.kind} model ID`, 'aria-label': `${title} custom model ID`});
+    const customApply = el('button', {type: 'button', textContent: 'Apply'});
+    const applyCustom = () => {
+      const val = customInput.value.trim();
+      if (!val) return;
+      addCustomModelToCatalog(binding.kind, val, 'herdr');
+      if (effectiveAllowlist('herdr', binding.kind) !== null) {
+        const avail = localizeAvailableForEdit();
+        if (!avail.herdr) avail.herdr = {};
+        if (!Array.isArray(avail.herdr[binding.kind])) {
+          avail.herdr[binding.kind] = [...(effectiveAllowlist('herdr', binding.kind) || [])];
+        }
+        if (!avail.herdr[binding.kind].includes(val)) avail.herdr[binding.kind].push(val);
+      }
+      binding.model = val;
+      reconcileBinding(binding, {allowEmptyModel, requireEffort});
+      markDirty(fieldKey);
+      onChange();
+    };
+    customApply.addEventListener('click', applyCustom);
+    customInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); applyCustom(); } });
+    customWrap.append(customInput, customApply);
+
+    modelSelect.addEventListener('change', () => {
+      if (modelSelect.value === CUSTOM_MODEL_SENTINEL) {
+        customWrap.hidden = false;
+        customInput.focus();
+        return;
+      }
+      customWrap.hidden = true;
+      binding.model = modelSelect.value;
+      reconcileBinding(binding, {allowEmptyModel, requireEffort});
+      markDirty(fieldKey);
+      onChange();
+    });
+
+    const row = el('div', {className: 'settings-binding-grid'}, [
+      el('label', {}, ['Harness', harnessSelect]),
+      el('label', {}, ['Model', modelSelect]),
+    ]);
+
+    if (showEffort && efforts.length) {
+      const effortSelect = el('select', {'aria-label': `${title} effort`});
+      if (!mustEffort) {
+        effortSelect.append(el('option', {value: '', textContent: 'none (default)', selected: !binding.effort}));
+      }
+      for (const eff of efforts) {
+        effortSelect.append(el('option', {value: eff, textContent: eff, selected: eff === binding.effort}));
+      }
+      effortSelect.value = binding.effort || (mustEffort ? efforts[0] : '');
+      effortSelect.addEventListener('change', () => {
+        binding.effort = effortSelect.value || null;
+        markDirty(fieldKey);
+        onChange();
+      });
+      row.append(el('label', {}, ['Effort', effortSelect]));
+    }
+
+    const fs = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: title}),
+      row,
+      customWrap,
+    ]);
+    if (emptyRestricted) {
+      fs.append(el('p', {className: 'settings-hint warning', textContent: `No models enabled for ${binding.kind} in Available Models.`}));
+    } else if (hint) {
+      fs.append(el('p', {className: 'settings-hint', textContent: hint}));
+    }
+    const errEl = renderFieldError(fieldKey);
+    if (errEl) fs.append(errEl);
+    return fs;
+  }
+
+  function renderCheckbox(labelText, checked, hint, onToggle) {
+    const input = el('input', {type: 'checkbox', checked});
+    input.addEventListener('change', () => onToggle(input.checked));
+    return el('div', {className: 'settings-toggle-item'}, [
+      el('label', {className: 'check'}, [input, el('span', {textContent: labelText})]),
+      hint ? el('small', {className: 'settings-hint', textContent: hint}) : null,
+    ]);
+  }
+
+  function renderAiHeadTab(panel) {
+    const ah = ctx.draft.aihead;
+    panel.replaceChildren();
+
+    const statusSlot = $('#settings-aihead-status-slot');
+    if (statusSlot) panel.append(statusSlot);
+
+    panel.append(
+      renderBindingTriplet({
+        title: 'Coordinator Binding',
+        fieldKey: 'aihead.binding',
+        binding: ah.binding,
+        onChange: () => renderAiHeadTab(panel),
+        hint: 'Primary harness, model, and effort used when launching AiHead.',
+      }),
+    );
+
+    const modeSelect = el('select', {'aria-label': 'AiHead execution mode'});
+    for (const [val, lbl] of [['', 'auto (unset)'], ['herdr', 'herdr — launch inside Herdr workspace'], ['cli', 'cli — direct CLI execution']]) {
+      modeSelect.append(el('option', {value: val, textContent: lbl, selected: (ah.mode || '') === val}));
+    }
+    modeSelect.value = ah.mode || '';
+    modeSelect.addEventListener('change', () => {
+      ah.mode = modeSelect.value || null;
+      markDirty('aihead.mode');
+    });
+
+    const autonomySelect = el('select', {'aria-label': 'AiHead autonomy policy'});
+    for (const [val, lbl] of [['routine', 'routine — proceed automatically on routine tasks'], ['ask', 'ask — ask before taking actions']]) {
+      autonomySelect.append(el('option', {value: val, textContent: lbl, selected: ah.autonomy === val}));
+    }
+    autonomySelect.value = ah.autonomy;
+    autonomySelect.addEventListener('change', () => {
+      ah.autonomy = autonomySelect.value;
+      markDirty('aihead.autonomy');
+    });
+
+    const profileSelect = el('select', {'aria-label': 'AiHead routing profile'});
+    for (const p of ctx.snapshot.catalog.routing_profiles || ['balanced', 'quality', 'fast', 'frugal']) {
+      profileSelect.append(el('option', {value: p, textContent: `${p} — ${ROUTING_HINTS[p] || ''}`, selected: ah.routing_profile === p}));
+    }
+    profileSelect.value = ah.routing_profile;
+    profileSelect.addEventListener('change', () => {
+      ah.routing_profile = profileSelect.value;
+      markDirty('aihead.routing_profile');
+    });
+
+    const optionsCard = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'AiHead Options'}),
+      el('div', {className: 'form-grid'}, [
+        el('label', {}, ['Execution Mode', modeSelect]),
+        el('label', {}, ['Autonomy Policy', autonomySelect]),
+        el('label', {className: 'wide'}, ['Routing Profile', profileSelect]),
+      ]),
+      el('div', {className: 'settings-toggle-grid'}, [
+        renderCheckbox('Enabled', ah.enabled, 'Enable AiHead discovery and auto-launch', v => { ah.enabled = v; markDirty('aihead.enabled'); }),
+        renderCheckbox('Split Pane', ah.split, 'Split Herdr screen when launching AiHead', v => { ah.split = v; markDirty('aihead.split'); }),
+        renderCheckbox('Brief Before Action', ah.brief_before_action, 'Present a brief before executing changes', v => { ah.brief_before_action = v; markDirty('aihead.brief_before_action'); }),
+        renderCheckbox('Close Foreign Tabs', ah.close_foreign_tabs, 'Close unrelated tabs when AiHead starts', v => { ah.close_foreign_tabs = v; markDirty('aihead.close_foreign_tabs'); }),
+        renderCheckbox('Skip Permissions', ah.dangerously_skip_permissions, 'Pass permission-skip flag to the harness CLI', v => { ah.dangerously_skip_permissions = v; markDirty('aihead.dangerously_skip_permissions'); }),
+        renderCheckbox('Automode', ah.automode, 'Compose Ergo/Orchestration squads automatically from Available models', v => { ah.automode = v; markDirty('aihead.automode'); }),
+        renderCheckbox('Use Merge Requests', ah.use_merge_requests, 'Default to Merge Request delivery instead of direct merge', v => { ah.use_merge_requests = v; markDirty('aihead.use_merge_requests'); }),
+      ]),
+      renderFieldError('aihead.mode'),
+      renderFieldError('aihead.autonomy'),
+      renderFieldError('aihead.routing_profile'),
+    ]);
+    panel.append(optionsCard);
+
+    panel.append(
+      renderBindingTriplet({
+        title: 'Delegation Default (simple jobs)',
+        fieldKey: 'delegation',
+        binding: ctx.draft.delegation,
+        allowEmptyModel: true,
+        onChange: () => renderAiHeadTab(panel),
+        hint: 'Default harness and optional model for direct single-worker delegation.',
+      }),
+    );
+  }
+
+  function renderErgoTab(panel) {
+    const ergo = ctx.draft.ergo;
+    panel.replaceChildren();
+
+    const modeSelect = el('select', {'aria-label': 'Ergo coordinator mode'});
+    modeSelect.append(
+      el('option', {value: 'scout', textContent: 'Same as Scout (inherit Scout binding)', selected: !ergo.custom_coordinator}),
+      el('option', {value: 'custom', textContent: 'Custom (dedicated Ergo coordinator binding)', selected: ergo.custom_coordinator}),
+    );
+    modeSelect.value = ergo.custom_coordinator ? 'custom' : 'scout';
+    modeSelect.addEventListener('change', () => {
+      ergo.custom_coordinator = modeSelect.value === 'custom';
+      if (ergo.custom_coordinator && !ergo.coordinator.model) {
+        ergo.coordinator = deepClone(ergo.scout);
+      }
+      markDirty('ergo.coordinator');
+      renderErgoTab(panel);
+    });
+
+    const coordCard = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'Ergo Coordinator'}),
+      el('label', {}, ['Coordinator Mode', modeSelect]),
+    ]);
+    if (ergo.custom_coordinator) {
+      coordCard.append(
+        renderBindingTriplet({
+          title: 'Custom Coordinator Binding',
+          fieldKey: 'ergo.coordinator',
+          binding: ergo.coordinator,
+          onChange: () => renderErgoTab(panel),
+        }),
+      );
+    }
+    panel.append(coordCard);
+
+    for (const [role, title] of [['scout', 'Scout'], ['architect', 'Architect'], ['reviewer', 'Reviewer']]) {
+      panel.append(
+        renderBindingTriplet({
+          title,
+          fieldKey: `ergo.${role}`,
+          binding: ergo[role],
+          requireEffort: ergo[role].kind === 'agy' && ergo[role].model === ctx.snapshot.catalog.flash_base,
+          onChange: () => renderErgoTab(panel),
+        }),
+      );
+    }
+
+    const wmSelect = el('select', {'aria-label': 'Ergo dynamic worker mode'});
+    for (const m of ctx.snapshot.catalog.worker_modes || ['inherit', 'balanced', 'quality', 'fast', 'frugal']) {
+      wmSelect.append(el('option', {value: m, textContent: `${m} — ${WORKER_MODE_HINTS[m] || ''}`, selected: ergo.worker_mode === m}));
+    }
+    wmSelect.value = ergo.worker_mode;
+    wmSelect.addEventListener('change', () => {
+      ergo.worker_mode = wmSelect.value;
+      markDirty('ergo.worker_mode');
+    });
+
+    const jumpBtn = el('button', {type: 'button', textContent: 'Manage Available Models & Ratings'});
+    jumpBtn.addEventListener('click', () => switchTab('available'));
+
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Dynamic Workers (Architect picks from Available + Ratings)'}),
+        el('label', {}, ['Worker Mode', wmSelect]),
+        el('div', {className: 'settings-info-row'}, [
+          el('span', {textContent: 'Worker Pool: Dynamic (Available models across enabled harnesses)'}),
+          jumpBtn,
+        ]),
+        renderFieldError('ergo.worker_mode'),
+        renderFieldError('ergo.squad'),
+      ]),
+    );
+  }
+
+  function renderOrchestrationTab(panel) {
+    const orch = ctx.draft.orchestration;
+    const cat = ctx.snapshot.catalog;
+    panel.replaceChildren();
+
+    const hostSelect = el('select', {'aria-label': 'Native orchestration harness'});
+    for (const h of cat.native_harnesses || []) {
+      hostSelect.append(el('option', {value: h.value, textContent: `${h.value} — ${h.label}`, selected: h.value === orch.harness}));
+    }
+    hostSelect.value = orch.harness;
+    hostSelect.addEventListener('change', () => {
+      orch.harness = hostSelect.value;
+      markDirty('orchestration.harness');
+      renderOrchestrationTab(panel);
+    });
+
+    const hostGroup = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'Native Host'}),
+      el('label', {}, ['Harness', hostSelect]),
+    ]);
+
+    if (orch.harness === 'agy') {
+      const agySelect = el('select', {'aria-label': 'AGY native mode'});
+      agySelect.append(
+        el('option', {value: 'subagents', textContent: 'subagents — invoke_subagent (tier IDs: flash_lite, flash, pro)', selected: orch.agy_mode === 'subagents'}),
+        el('option', {value: 'swarm', textContent: 'swarm — native swarm (exact agy models + shared board)', selected: orch.agy_mode === 'swarm'}),
+      );
+      agySelect.value = orch.agy_mode;
+      agySelect.addEventListener('change', () => {
+        orch.agy_mode = agySelect.value;
+        markDirty('orchestration.agy_mode');
+      });
+      hostGroup.append(el('label', {}, ['AGY Mode', agySelect]));
+    }
+    hostGroup.append(renderFieldError('orchestration.harness') || '', renderFieldError('orchestration.agy_mode') || '');
+    panel.append(hostGroup);
+
+    const profile = orch.profiles?.[orch.harness] || {};
+    const defaults = cat.default_orchestration_models?.[orch.harness] || {};
+    const tbody = el('tbody');
+    for (const role of ['scout', 'architect', 'reviewer']) {
+      const model = profile[`${role}_model`] || defaults[role] || '(harness default)';
+      const eff = profile[`${role}_effort`] || 'default';
+      tbody.append(el('tr', {}, [
+        el('td', {textContent: role.charAt(0).toUpperCase() + role.slice(1)}),
+        el('td', {}, [el('code', {textContent: model})]),
+        el('td', {textContent: eff}),
+      ]));
+    }
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: `Active Profile ([orchestration.harnesses.${orch.harness}])`}),
+        el('div', {className: 'table-wrap'}, [
+          el('table', {'aria-label': 'Orchestration role profile'}, [
+            el('thead', {}, [el('tr', {}, [el('th', {textContent: 'Role'}), el('th', {textContent: 'Model'}), el('th', {textContent: 'Effort'})])]),
+            tbody,
+          ]),
+        ]),
+        el('p', {className: 'settings-hint', textContent: `Per-harness profiles are preserved when switching native hosts. Workers are picked dynamically from ${orch.harness} Available models.`}),
+      ]),
+    );
+
+    const wmSelect = el('select', {'aria-label': 'Orchestration worker mode'});
+    for (const m of cat.worker_modes || ['inherit', 'balanced', 'quality', 'fast', 'frugal']) {
+      wmSelect.append(el('option', {value: m, textContent: `${m} — ${WORKER_MODE_HINTS[m] || ''}`, selected: orch.worker_mode === m}));
+    }
+    wmSelect.value = orch.worker_mode;
+    wmSelect.addEventListener('change', () => {
+      orch.worker_mode = wmSelect.value;
+      markDirty('orchestration.worker_mode');
+    });
+
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Dynamic Workers'}),
+        el('label', {}, ['Worker Mode', wmSelect]),
+        el('p', {className: 'settings-hint', textContent: `Worker Pool: Dynamic (${orch.harness} Available models only)`}),
+        renderFieldError('orchestration.worker_mode'),
+      ]),
+    );
+  }
+
+  function renderCouncilTab(panel) {
+    const council = ctx.draft.council;
+    panel.replaceChildren();
+
+    panel.append(
+      renderBindingTriplet({
+        title: 'Council Coordinator',
+        fieldKey: 'council.coordinator',
+        binding: council.coordinator,
+        onChange: () => renderCouncilTab(panel),
+      }),
+      renderBindingTriplet({
+        title: 'Council Scout',
+        fieldKey: 'council.scout',
+        binding: council.scout,
+        onChange: () => renderCouncilTab(panel),
+      }),
+    );
+
+    const enabledCount = council.members.filter(m => m.enabled).length;
+    const membersWrap = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: `Council Members (${enabledCount} enabled · minimum 2 required)`}),
+    ]);
+
+    if (enabledCount < 2) {
+      membersWrap.append(el('p', {className: 'field-error', role: 'alert', textContent: 'Council requires at least 2 enabled members.'}));
+    }
+
+    council.members.forEach((member, idx) => {
+      const card = el('div', {className: 'settings-member-card'});
+      const labelInput = el('input', {
+        type: 'text',
+        value: member.label || `council-${idx + 1}`,
+        'aria-label': `Council member ${idx + 1} label`,
+      });
+      labelInput.addEventListener('input', () => {
+        member.label = labelInput.value;
+        markDirty(`council.members.${idx}`);
+      });
+
+      const enabledInput = el('input', {type: 'checkbox', checked: Boolean(member.enabled)});
+      enabledInput.addEventListener('change', () => {
+        if (!enabledInput.checked && council.members.filter(m => m.enabled).length <= 2) {
+          enabledInput.checked = true;
+          ctx.fieldErrors['council.members'] = 'Council requires at least 2 enabled members.';
+          renderCouncilTab(panel);
+          return;
+        }
+        member.enabled = enabledInput.checked;
+        delete ctx.fieldErrors['council.members'];
+        markDirty(`council.members.${idx}`);
+        renderCouncilTab(panel);
+      });
+
+      const canRemove = council.members.length > 2 && (!member.enabled || enabledCount > 2);
+      const removeBtn = el('button', {
+        type: 'button',
+        className: 'danger',
+        textContent: 'Remove',
+        disabled: !canRemove,
+        title: canRemove ? `Remove ${member.label}` : 'At least 2 enabled members are required',
+      });
+      removeBtn.addEventListener('click', () => {
+        if (!canRemove) return;
+        council.members.splice(idx, 1);
+        markDirty('council.members');
+        renderCouncilTab(panel);
+      });
+
+      const header = el('div', {className: 'settings-member-head'}, [
+        el('label', {className: 'settings-member-label'}, ['Identity', labelInput]),
+        el('label', {className: 'check'}, [enabledInput, el('span', {textContent: 'Enabled'})]),
+        removeBtn,
+      ]);
+
+      card.append(
+        header,
+        renderBindingTriplet({
+          title: `${member.label || `council-${idx + 1}`} Binding`,
+          fieldKey: `council.members.${idx}`,
+          binding: member,
+          onChange: () => renderCouncilTab(panel),
+        }),
+      );
+      membersWrap.append(card);
+    });
+
+    const addBtn = el('button', {type: 'button', textContent: '+ Add Council Member'});
+    addBtn.addEventListener('click', () => {
+      const existingLabels = new Set(council.members.map(m => String(m.label || '').toLowerCase()));
+      let num = council.members.length + 1;
+      while (existingLabels.has(`council-${num}`)) num += 1;
+      const base = council.members.at(-1) || council.coordinator;
+      council.members.push({
+        label: `council-${num}`,
+        description: `Council Member ${num}`,
+        kind: base.kind,
+        model: base.model,
+        effort: base.effort,
+        enabled: true,
+        order: council.members.length,
+      });
+      markDirty('council.members');
+      renderCouncilTab(panel);
+    });
+
+    membersWrap.append(el('div', {className: 'button-row'}, [addBtn]), renderFieldError('council.members') || '');
+    panel.append(membersWrap);
+  }
+
+  function renderHerdrMasterTab(panel) {
+    const hm = ctx.draft.herdr_master;
+    panel.replaceChildren();
+
+    const modeSelect = el('select', {'aria-label': 'Master coordinator override mode'});
+    modeSelect.append(
+      el('option', {value: 'default', textContent: 'Default (inherit Scout)', selected: !hm.custom_coordinator}),
+      el('option', {value: 'custom', textContent: 'Custom (persist explicit [master_coordinator])', selected: hm.custom_coordinator}),
+    );
+    modeSelect.value = hm.custom_coordinator ? 'custom' : 'default';
+    modeSelect.addEventListener('change', () => {
+      hm.custom_coordinator = modeSelect.value === 'custom';
+      if (!hm.custom_coordinator) {
+        hm.coordinator = deepClone(ctx.draft.ergo.scout);
+      }
+      markDirty('herdr_master.coordinator');
+      renderHerdrMasterTab(panel);
+    });
+
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Master Coordinator'}),
+        el('label', {}, ['Override Mode', modeSelect]),
+        el('p', {className: 'settings-hint', textContent: 'Editing any binding field below automatically switches Override Mode to Custom.'}),
+      ]),
+      renderBindingTriplet({
+        title: hm.custom_coordinator ? 'Custom Master Coordinator Binding' : 'Inherited Preview (from Scout)',
+        fieldKey: 'herdr_master.coordinator',
+        binding: hm.coordinator,
+        onChange: () => {
+          hm.custom_coordinator = true;
+          renderHerdrMasterTab(panel);
+        },
+      }),
+    );
+  }
+
+  async function refreshCoderPreview() {
+    if (ctx.view.scope !== 'coders' || !ctx.view.harness || !ctx.draft) {
+      ctx.coderPreview = null;
+      return;
+    }
+    const reqId = ++ctx.coderPreviewReq;
+    try {
+      const res = await api('/api/settings/coder-scope-preview', 'POST', {
+        mode: ctx.view.mode,
+        harness: ctx.view.harness,
+        available: previewAvailable(),
+        harnesses: ctx.draft.effectiveHarnesses,
+        agy_mode: ctx.draft.orchestration.agy_mode,
+      });
+      if (reqId !== ctx.coderPreviewReq) return;
+      ctx.coderPreview = res;
+      const box = $('#settings-coder-diagnostics');
+      if (box) renderCoderDiagnostics(box);
+    } catch {
+      /* Keep last preview if transient error occurs. */
+    }
+  }
+
+  function renderCoderDiagnostics(container) {
+    container.replaceChildren();
+    const p = ctx.coderPreview;
+    const fmt = list => (list === null || list === undefined ? 'inherit' : list.length ? list.join(', ') : 'empty ([])');
+    const sourceText = ctx.availableDirty || ctx.draft.available !== null
+      ? 'project file'
+      : (ctx.draft.availableSource || 'none');
+    const grid = el('dl', {className: 'settings-diag-list'}, [
+      el('dt', {textContent: 'Source'}), el('dd', {textContent: sourceText}),
+      el('dt', {textContent: 'Saved key'}), el('dd', {textContent: p ? fmt(p.saved_key) : 'Loading...'}),
+      el('dt', {textContent: 'Effective'}), el('dd', {textContent: p ? fmt(p.effective) : 'Loading...'}),
+      el('dt', {textContent: 'Advisory'}), el('dd', {className: p?.advisories?.length ? 'warning' : '', textContent: p ? (p.advisories.join('; ') || 'none') : '—'}),
+    ]);
+    const resetBtn = el('button', {
+      type: 'button',
+      textContent: 'Reset coder key (inherit)',
+      disabled: !p || p.saved_key === null,
+    });
+    resetBtn.addEventListener('click', () => {
+      const avail = localizeAvailableForEdit();
+      if (avail.coders?.[ctx.view.mode]) {
+        delete avail.coders[ctx.view.mode][ctx.view.harness];
+        if (!Object.keys(avail.coders[ctx.view.mode]).length) delete avail.coders[ctx.view.mode];
+        if (!Object.keys(avail.coders).length) delete avail.coders;
+      }
+      if (!Object.keys(avail).length) ctx.draft.available = null;
+      markDirty('available');
+      renderAvailableTab($('#settings-panel-available'));
+      refreshCoderPreview();
+    });
+    container.append(grid, el('div', {className: 'button-row'}, [resetBtn]));
+  }
+
+  function openRatingInspector(harness, modelId, rating) {
+    const dialog = $('#rating-inspector-dialog');
+    if (!dialog) return;
+    $('#rating-inspector-title').textContent = `Model Rating — ${harness}:${modelId}`;
+    const body = $('#rating-inspector-body');
+    body.replaceChildren();
+    if (!rating) {
+      body.append(
+        el('p', {className: 'warning', textContent: 'Status: Unrated'}),
+        el('p', {className: 'settings-hint', textContent: 'Click "Evaluate Unrated" in Available Models or choose a manual Worker Tier (T1/T2/T3).'}),
+      );
+    } else {
+      const scores = [
+        ['Intelligence', rating.intelligence],
+        ['Coding', rating.coding],
+        ['Agentic', rating.agentic],
+        ['Speed', rating.speed],
+        ['Cost Efficiency', rating.cost_efficiency],
+        ['Context Handling', rating.context_handling],
+      ];
+      const scoreGrid = el('div', {className: 'rating-score-grid'});
+      for (const [name, val] of scores) {
+        scoreGrid.append(el('div', {className: 'rating-score-box'}, [
+          el('small', {textContent: name}),
+          el('strong', {textContent: `${val}/100`}),
+        ]));
+      }
+      const tierSource = rating.worker_tier_override ? 'manual' : (rating.worker_tier == null ? 'derived' : 'auto');
+      const meta = el('dl', {className: 'settings-diag-list'}, [
+        el('dt', {textContent: 'Family'}), el('dd', {textContent: rating.family || '—'}),
+        el('dt', {textContent: 'Billing Tier'}), el('dd', {textContent: rating.billing_tier || '—'}),
+        el('dt', {textContent: 'Worker Tier'}), el('dd', {textContent: `T${rating.effective_worker_tier ?? rating.worker_tier ?? '?'} (${tierSource})`}),
+        el('dt', {textContent: 'Context Window'}), el('dd', {textContent: rating.context_window_formatted || '—'}),
+        el('dt', {textContent: 'Supported Efforts'}), el('dd', {textContent: rating.supported_efforts?.length ? rating.supported_efforts.join(', ') : 'fixed / none'}),
+        el('dt', {textContent: 'Recommended Roles'}), el('dd', {textContent: rating.recommended_roles?.length ? rating.recommended_roles.join(', ') : '—'}),
+        el('dt', {textContent: 'Source & Confidence'}), el('dd', {textContent: `${rating.source || '—'} · ${rating.confidence || '—'} · manual=${String(Boolean(rating.manual_override))}`}),
+        el('dt', {textContent: 'Evaluated'}), el('dd', {textContent: rating.evaluated_at || '—'}),
+      ]);
+      body.append(scoreGrid, meta);
+      if (rating.notes) body.append(el('p', {className: 'settings-hint', textContent: `Notes: ${rating.notes}`}));
+    }
+    dialog.showModal();
+  }
+
+  function renderAvailableTab(panel) {
+    ensureValidAvailableSelection();
+    const cat = ctx.snapshot.catalog;
+    const {scope, mode, harness, search} = ctx.view;
+    const coderView = scope === 'coders';
+    const catMode = mode === 'core' ? 'herdr' : mode;
+    panel.replaceChildren();
+
+    // Filter Toolbar
+    const scopeSelect = el('select', {'aria-label': 'Allowlist scope'});
+    scopeSelect.append(
+      el('option', {value: 'roles', textContent: 'Roles (role allowlists)', selected: scope === 'roles'}),
+      el('option', {value: 'coders', textContent: 'Coders (automatic coder keys)', selected: scope === 'coders'}),
+    );
+    scopeSelect.value = scope;
+    scopeSelect.addEventListener('change', () => {
+      ctx.view.scope = scopeSelect.value;
+      ensureValidAvailableSelection();
+      renderAvailableTab(panel);
+      refreshCoderPreview();
+    });
+
+    const modeSelect = el('select', {'aria-label': 'Allowlist mode'});
+    const modeOpts = [['herdr', 'herdr'], ['native', 'native']];
+    if (coderView) modeOpts.push(['core', 'core']);
+    for (const [val, lbl] of modeOpts) {
+      modeSelect.append(el('option', {value: val, textContent: lbl, selected: mode === val}));
+    }
+    modeSelect.value = mode;
+    modeSelect.addEventListener('change', () => {
+      ctx.view.mode = modeSelect.value;
+      ensureValidAvailableSelection();
+      renderAvailableTab(panel);
+      refreshCoderPreview();
+    });
+
+    const harnesses = catMode === 'native' ? (cat.native_harnesses || []) : (cat.herdr_harnesses || []);
+    const harnessSelect = el('select', {'aria-label': 'Allowlist harness'});
+    for (const h of harnesses) {
+      harnessSelect.append(el('option', {value: h.value, textContent: `${h.value} — ${h.label}`, selected: h.value === harness}));
+    }
+    harnessSelect.value = harness;
+    harnessSelect.addEventListener('change', () => {
+      ctx.view.harness = harnessSelect.value;
+      renderAvailableTab(panel);
+      refreshCoderPreview();
+    });
+
+    const currentBilling = ctx.draft.billing[harness] || ctx.draft.effectiveBilling[harness] || 'api';
+    const billingSelect = el('select', {'aria-label': `Billing tier for ${harness}`});
+    for (const tier of cat.billing_tiers || ['api', 'subscription', 'free']) {
+      billingSelect.append(el('option', {value: tier, textContent: BILLING_LABELS[tier] || tier, selected: currentBilling === tier}));
+    }
+    billingSelect.value = currentBilling;
+    billingSelect.addEventListener('change', () => {
+      ctx.draft.billing[harness] = billingSelect.value;
+      ctx.draft.effectiveBilling[harness] = billingSelect.value;
+      markDirty('evaluation.billing');
+    });
+
+    const discoverBtn = el('button', {type: 'button', textContent: ctx.discovering ? 'Discovering...' : 'Discover Live Models', disabled: ctx.discovering || !harness});
+    discoverBtn.addEventListener('click', async () => {
+      if (!harness || ctx.discovering) return;
+      ctx.discovering = true;
+      renderAvailableTab(panel);
+      try {
+        const res = await api('/api/settings/discover-models', 'POST', {harness});
+        cat.herdr_models[harness] = res.herdr_models || [];
+        if (res.native_models?.length) cat.native_models[harness] = res.native_models;
+        notice(`Discovered ${res.live_count || 0} live model(s) for ${harness}.`);
+      } catch (err) {
+        notice(err.message);
+      } finally {
+        ctx.discovering = false;
+        renderAvailableTab(panel);
+      }
+    });
+
+    const evaluateBtn = el('button', {type: 'button', textContent: ctx.evaluating ? 'Evaluating...' : 'Evaluate Unrated', disabled: ctx.evaluating});
+    evaluateBtn.addEventListener('click', async () => {
+      if (ctx.evaluating) return;
+      ctx.evaluating = true;
+      renderAvailableTab(panel);
+      try {
+        const res = await api('/api/settings/evaluate-models', 'POST', {
+          available: previewAvailable(),
+          evaluation: {billing: ctx.draft.billing},
+          ratings_updates: ctx.ratingsUpdates,
+        });
+        const evaluated = res.evaluated || {};
+        for (const [hKey, mMap] of Object.entries(evaluated)) {
+          if (!ctx.draft.ratings[hKey]) ctx.draft.ratings[hKey] = {};
+          if (!ctx.ratingsUpdates[hKey]) ctx.ratingsUpdates[hKey] = {};
+          for (const [mid, rObj] of Object.entries(mMap)) {
+            ctx.draft.ratings[hKey][mid] = rObj;
+            ctx.ratingsUpdates[hKey][mid] = rObj;
+          }
+        }
+        if (res.evaluated_count > 0) {
+          markDirty('ratings');
+          notice(`Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Click Save Changes to persist.`);
+        } else {
+          notice(`No new ratings resolved (${res.skipped_count} already rated, ${res.unresolved_count} unresolved).`);
+        }
+      } catch (err) {
+        notice(err.message);
+      } finally {
+        ctx.evaluating = false;
+        renderAvailableTab(panel);
+      }
+    });
+
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Allowlist View & Evaluation'}),
+        el('div', {className: 'settings-filter-grid'}, [
+          el('label', {}, ['Scope (view only)', scopeSelect]),
+          el('label', {}, ['Mode (view only)', modeSelect]),
+          el('label', {}, ['Harness (view only)', harnessSelect]),
+          el('label', {}, ['Billing Tier', billingSelect]),
+        ]),
+        el('div', {className: 'button-row'}, [discoverBtn, evaluateBtn]),
+      ]),
+    );
+
+    if (coderView) {
+      const diagBox = el('div', {id: 'settings-coder-diagnostics'});
+      renderCoderDiagnostics(diagBox);
+      panel.append(el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Coder Scope Diagnostics'}),
+        diagBox,
+      ]));
+    }
+
+    // Build model list (catalog + saved ids)
+    const models = catalogModelsFor(harness, catMode);
+    const rawIds = models.map(m => String(m.value));
+    const preview = previewAvailable();
+    const savedCoder = coderView ? (preview?.coders?.[mode]?.[harness] ?? null) : null;
+    const roleAllow = !coderView ? effectiveAllowlist(mode, harness) : null;
+    const extraIds = coderView ? savedCoder : roleAllow;
+    if (Array.isArray(extraIds)) {
+      for (const mid of extraIds) {
+        if (!rawIds.includes(mid)) {
+          rawIds.push(mid);
+          models.push({value: mid, label: mid, detail: coderView ? 'coder scope' : 'configured allowlist', default_worker_tier: null});
+        }
+      }
+    }
+
+    const enabledList = coderView ? savedCoder : roleAllow;
+    const enabledSet = Array.isArray(enabledList) ? new Set(enabledList) : null;
+    const allEnabled = coderView
+      ? (rawIds.length > 0 && enabledSet !== null && rawIds.every(id => enabledSet.has(id)))
+      : (enabledSet === null || (rawIds.length > 0 && rawIds.every(id => enabledSet.has(id))));
+
+    const grouped = groupAvailableModels(models, harness, mode, cat);
+    const query = search.trim().toLowerCase();
+    const visibleGroups = query
+      ? grouped.filter(g => g.label.toLowerCase().includes(query) || g.ids.some(id => id.toLowerCase().includes(query)))
+      : grouped;
+
+    const searchInput = el('input', {type: 'search', value: search, placeholder: 'Filter models...', 'aria-label': 'Filter models'});
+    searchInput.addEventListener('input', () => {
+      ctx.view.search = searchInput.value;
+      renderAvailableTab(panel);
+      const refocused = panel.querySelector('input[type="search"]');
+      if (refocused) {
+        refocused.focus();
+        refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+      }
+    });
+
+    const allCb = el('input', {type: 'checkbox', checked: allEnabled});
+    allCb.addEventListener('change', () => {
+      const avail = localizeAvailableForEdit();
+      if (coderView) {
+        if (!avail.coders) avail.coders = {};
+        if (!avail.coders[mode]) avail.coders[mode] = {};
+        avail.coders[mode][harness] = allCb.checked ? [...rawIds] : [];
+      } else {
+        if (!avail[mode]) avail[mode] = {};
+        avail[mode][harness] = allCb.checked ? [...rawIds] : [];
+      }
+      markDirty('available');
+      renderAvailableTab(panel);
+      if (coderView) refreshCoderPreview();
+    });
+
+    const scopeSummary = coderView
+      ? (enabledSet === null ? 'Inheriting' : `${enabledSet.size} selected`)
+      : (enabledSet === null ? 'Unrestricted (all enabled)' : `${enabledSet.size} of ${rawIds.length} enabled`);
+
+    const tbody = el('tbody');
+    if (!visibleGroups.length) {
+      tbody.append(el('tr', {}, [el('td', {colSpan: 4, textContent: 'No matching models.'})]));
+    } else {
+      for (const group of visibleGroups) {
+        const isChecked = coderView && enabledSet === null
+          ? false
+          : (enabledSet === null || group.ids.some(id => enabledSet.has(id)));
+        let rating = null;
+        let repId = group.ids[0];
+        for (const mid of group.ids) {
+          const found = ctx.draft.ratings?.[harness]?.[mid];
+          if (found) { rating = found; repId = mid; break; }
+        }
+
+        const cb = el('input', {type: 'checkbox', checked: isChecked, 'aria-label': `Toggle ${group.label}`});
+        cb.addEventListener('change', () => {
+          toggleAvailableModels({
+            scope,
+            mode,
+            harness,
+            modelIds: group.ids,
+            enabled: cb.checked,
+            discovered: rawIds,
+          });
+          renderAvailableTab(panel);
+          if (coderView) refreshCoderPreview();
+        });
+
+        const overrideKey = `${harness}::${repId}`;
+        const pendingOverride = ctx.workerTierOverrides.get(overrideKey);
+        const currentTierVal = pendingOverride
+          ? String(pendingOverride.tier)
+          : (rating?.worker_tier_override ? String(rating.effective_worker_tier ?? rating.worker_tier) : 'auto');
+
+        const tierSelect = el('select', {'aria-label': `Worker tier for ${group.label}`, className: 'settings-tier-select'});
+        tierSelect.append(
+          el('option', {value: 'auto', textContent: 'Auto', selected: currentTierVal === 'auto'}),
+          el('option', {value: '1', textContent: 'T1 Cheap/Fast', selected: currentTierVal === '1'}),
+          el('option', {value: '2', textContent: 'T2 Everyday', selected: currentTierVal === '2'}),
+          el('option', {value: '3', textContent: 'T3 Frontier', selected: currentTierVal === '3'}),
+        );
+        tierSelect.value = currentTierVal;
+        tierSelect.addEventListener('change', () => {
+          const val = tierSelect.value === 'auto' ? 'auto' : Number(tierSelect.value);
+          if (val === 'auto' && !rating) {
+            notice('Model is unrated; evaluate first or choose T1/T2/T3.');
+            tierSelect.value = currentTierVal;
+            return;
+          }
+          for (const mid of group.ids) {
+            ctx.workerTierOverrides.set(`${harness}::${mid}`, {harness, model_id: mid, tier: val, mode: catMode});
+          }
+          markDirty('available.tiers');
+          renderAvailableTab(panel);
+        });
+
+        const presetTier = group.items[0]?.default_worker_tier;
+        const badgeText = rating
+          ? `I:${rating.intelligence} C:${rating.coding} S:${rating.speed}`
+          : (presetTier ? `T${presetTier} · unrated` : 'unrated');
+        const inspectBtn = el('button', {type: 'button', textContent: 'Inspect', 'aria-label': `Inspect rating for ${group.label}`});
+        inspectBtn.addEventListener('click', () => openRatingInspector(harness, repId, rating));
+
+        const nameCell = el('td', {}, [
+          el('code', {textContent: group.label}),
+          group.ids.length > 1 ? el('span', {className: 'chip muted', textContent: `${group.ids.length} tiers`}) : null,
+        ]);
+
+        tbody.append(el('tr', {}, [
+          el('td', {}, [cb]),
+          nameCell,
+          el('td', {}, [tierSelect]),
+          el('td', {}, [
+            el('div', {className: 'settings-rating-cell'}, [
+              el('span', {className: `chip ${rating ? 'good' : 'muted'}`, textContent: badgeText}),
+              inspectBtn,
+            ]),
+          ]),
+        ]));
+      }
+    }
+
+    const customInput = el('input', {type: 'text', placeholder: `Add custom model ID for ${harness} (${mode})`, 'aria-label': `Add custom model ID for ${harness}`});
+    const customAddBtn = el('button', {type: 'button', textContent: '+ Add Custom Model'});
+    const addCustomModel = () => {
+      const val = customInput.value.trim();
+      if (!val || !harness) return;
+      addCustomModelToCatalog(harness, val, catMode);
+      toggleAvailableModels({
+        scope,
+        mode,
+        harness,
+        modelIds: [val],
+        enabled: true,
+        discovered: rawIds,
+      });
+      customInput.value = '';
+      renderAvailableTab(panel);
+      if (coderView) refreshCoderPreview();
+    };
+    customAddBtn.addEventListener('click', addCustomModel);
+    customInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addCustomModel(); } });
+
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: `Models — ${harness} (${scope} · ${mode})`}),
+        el('div', {className: 'settings-models-toolbar'}, [
+          el('label', {className: 'check'}, [allCb, el('span', {textContent: 'All'})]),
+          el('span', {className: 'chip', textContent: scopeSummary}),
+          searchInput,
+        ]),
+        el('div', {className: 'table-wrap'}, [
+          el('table', {'aria-label': `Available models for ${harness}`}, [
+            el('thead', {}, [el('tr', {}, [
+              el('th', {scope: 'col', textContent: 'On'}),
+              el('th', {scope: 'col', textContent: 'Model'}),
+              el('th', {scope: 'col', textContent: 'Worker Tier'}),
+              el('th', {scope: 'col', textContent: 'Rating'}),
+            ])]),
+            tbody,
+          ]),
+        ]),
+        el('div', {className: 'settings-custom-model'}, [customInput, customAddBtn]),
+      ]),
+    );
+  }
+
+  function renderHarnessesFallback() {
+    const box = $('#settings-harnesses-config-list');
+    if (!box || !ctx.draft || !ctx.snapshot) return;
+    box.replaceChildren();
+    const harnesses = ctx.snapshot.catalog.herdr_harnesses || [];
+    for (const h of harnesses) {
+      const enabled = isHarnessEnabled(h.value);
+      const cb = el('input', {type: 'checkbox', checked: enabled, 'aria-label': `Enable ${h.label} (${h.value})`});
+      cb.addEventListener('change', () => setHarnessEnabled(h.value, cb.checked));
+      box.append(el('label', {className: 'check settings-harness-chip'}, [
+        cb,
+        el('strong', {textContent: h.label}),
+        el('code', {textContent: h.value}),
+      ]));
+    }
+  }
+
+  function renderSaveBar() {
+    const bar = $('#settings-save-bar');
+    if (!bar) return;
+    const chip = $('#settings-dirty-chip');
+    const saveBtn = $('#settings-save-btn');
+    const resetBtn = $('#settings-reset-btn');
+    const pathEl = $('#settings-config-path');
+    const errEl = $('#settings-error-banner');
+    const statusEl = $('#settings-save-status');
+
+    if (ctx.snapshot && pathEl) {
+      const suffix = ctx.snapshot.config_exists ? '' : ' (will be created on save)';
+      const inh = ctx.snapshot.inherited_paths?.length
+        ? ` · inherits ${ctx.snapshot.inherited_paths.length} ancestor(s)`
+        : '';
+      pathEl.textContent = `Config: ${ctx.snapshot.config_path}${suffix}${inh}`;
+      if (ctx.snapshot.inherited_paths?.length) {
+        pathEl.title = `Inherited ancestors:\n${ctx.snapshot.inherited_paths.join('\n')}`;
+      }
+    }
+    if (chip) {
+      chip.textContent = ctx.dirty ? 'Unsaved changes' : 'Saved';
+      chip.className = `chip ${ctx.dirty ? 'working' : 'good'}`;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = !ctx.dirty || ctx.saving;
+      saveBtn.textContent = ctx.saving ? 'Saving...' : 'Save Changes';
+    }
+    if (resetBtn) resetBtn.disabled = !ctx.dirty || ctx.saving;
+    if (errEl) {
+      errEl.textContent = ctx.topError;
+      errEl.hidden = !ctx.topError;
+    }
+    if (statusEl) statusEl.textContent = ctx.statusText;
+  }
+
+  function renderTabsChrome() {
+    const tablist = $('#settings-tabs');
+    if (!tablist) return;
+    for (const btn of tablist.querySelectorAll('[role="tab"]')) {
+      const active = btn.dataset.settingsTab === ctx.activeTab;
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    }
+    for (const tab of SETTINGS_TABS) {
+      const panel = $(`#settings-panel-${tab.id}`);
+      if (panel) panel.hidden = tab.id !== ctx.activeTab;
+    }
+  }
+
+  function renderAll() {
+    renderTabsChrome();
+    renderSaveBar();
+    if (!ctx.draft || !ctx.snapshot) return;
+    const pAi = $('#settings-panel-aihead');
+    const pErgo = $('#settings-panel-ergo');
+    const pOrch = $('#settings-panel-orchestration');
+    const pCouncil = $('#settings-panel-council');
+    const pMaster = $('#settings-panel-herdr-master');
+    const pAvail = $('#settings-panel-available');
+    if (pAi) renderAiHeadTab(pAi);
+    if (pErgo) renderErgoTab(pErgo);
+    if (pOrch) renderOrchestrationTab(pOrch);
+    if (pCouncil) renderCouncilTab(pCouncil);
+    if (pMaster) renderHerdrMasterTab(pMaster);
+    if (pAvail) renderAvailableTab(pAvail);
+    renderHarnessesFallback();
+  }
+
+  function switchTab(tabId) {
+    if (!SETTINGS_TABS.some(t => t.id === tabId)) return;
+    ctx.activeTab = tabId;
+    renderTabsChrome();
+    if (tabId === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
+  }
+
+  function buildSavePayload() {
+    const values = {
+      aihead: deepClone(ctx.draft.aihead),
+      delegation: deepClone(ctx.draft.delegation),
+      ergo: deepClone(ctx.draft.ergo),
+      orchestration: {
+        harness: ctx.draft.orchestration.harness,
+        agy_mode: ctx.draft.orchestration.agy_mode,
+        worker_mode: ctx.draft.orchestration.worker_mode,
+      },
+      council: deepClone(ctx.draft.council),
+      herdr_master: deepClone(ctx.draft.herdr_master),
+      evaluation: {billing: deepClone(ctx.draft.billing)},
+    };
+    if (ctx.harnessesDirty) {
+      values.harnesses = deepClone(ctx.draft.harnesses);
+    }
+    if (ctx.availableDirty) {
+      values.available = deepClone(ctx.draft.available);
+    }
+    if (Object.keys(ctx.ratingsUpdates).length) {
+      values.ratings_updates = deepClone(ctx.ratingsUpdates);
+    }
+    if (ctx.workerTierOverrides.size) {
+      values.worker_tier_overrides = [...ctx.workerTierOverrides.values()];
+    }
+    return {
+      expected_revision: ctx.snapshot?.revision ?? '',
+      values,
+    };
+  }
+
+  async function save() {
+    if (!ctx.draft || ctx.saving) return false;
+    ctx.saving = true;
+    ctx.topError = '';
+    ctx.fieldErrors = {};
+    ctx.statusText = 'Saving settings...';
+    renderSaveBar();
+    try {
+      const updated = await api('/api/settings', 'PUT', buildSavePayload());
+      ctx.snapshot = updated;
+      ctx.draft = cloneDraftFromSnapshot(updated);
+      ctx.dirty = false;
+      ctx.availableDirty = false;
+      ctx.harnessesDirty = false;
+      ctx.ratingsUpdates = {};
+      ctx.workerTierOverrides.clear();
+      ctx.fieldErrors = {};
+      ctx.topError = '';
+      ctx.statusText = `Saved to ${updated.config_path}`;
+      renderAll();
+      notice('Settings saved.');
+      if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+      if (typeof onSaved === 'function') await onSaved(updated);
+      return true;
+    } catch (err) {
+      ctx.topError = err.message || 'Failed to save settings.';
+      ctx.fieldErrors = err.field_errors || {};
+      ctx.statusText = '';
+      renderAll();
+      return false;
+    } finally {
+      ctx.saving = false;
+      renderSaveBar();
+    }
+  }
+
+  async function load({force = false} = {}) {
+    if (ctx.loaded && ctx.dirty && !force) return ctx.snapshot;
+    ctx.statusText = 'Loading settings...';
+    renderSaveBar();
+    const snap = await api('/api/settings');
+    ctx.snapshot = snap;
+    ctx.draft = cloneDraftFromSnapshot(snap);
+    ctx.loaded = true;
+    ctx.dirty = false;
+    ctx.availableDirty = false;
+    ctx.harnessesDirty = false;
+    ctx.ratingsUpdates = {};
+    ctx.workerTierOverrides.clear();
+    ctx.fieldErrors = {};
+    ctx.topError = '';
+    ctx.statusText = '';
+    ensureValidAvailableSelection();
+    renderAll();
+    if (ctx.activeTab === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
+    if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+    return snap;
+  }
+
+  function init() {
+    const tablist = $('#settings-tabs');
+    if (tablist && !tablist.children.length) {
+      for (const tab of SETTINGS_TABS) {
+        const btn = el('button', {
+          type: 'button',
+          id: `settings-tab-${tab.id}`,
+          role: 'tab',
+          'aria-controls': `settings-panel-${tab.id}`,
+          'aria-selected': String(tab.id === ctx.activeTab),
+          'data-settings-tab': tab.id,
+          textContent: tab.label,
+        });
+        btn.tabIndex = tab.id === ctx.activeTab ? 0 : -1;
+        btn.addEventListener('click', () => switchTab(tab.id));
+        tablist.append(btn);
+      }
+      tablist.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+        e.preventDefault();
+        const idx = SETTINGS_TABS.findIndex(t => t.id === ctx.activeTab);
+        let nextIdx = idx;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % SETTINGS_TABS.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = SETTINGS_TABS.length - 1;
+        const nextId = SETTINGS_TABS[nextIdx].id;
+        switchTab(nextId);
+        $(`#settings-tab-${nextId}`)?.focus();
+      });
+    }
+
+    $('#settings-save-btn')?.addEventListener('click', () => { save(); });
+    $('#settings-reset-btn')?.addEventListener('click', () => {
+      resetDraftFromSnapshot();
+      ctx.statusText = 'Reverted unsaved edits.';
+      renderSaveBar();
+    });
+    $('#settings-reload-btn')?.addEventListener('click', async () => {
+      if (ctx.dirty && typeof globalThis.confirm === 'function') {
+        if (!globalThis.confirm('Discard unsaved settings changes and reload from disk?')) return;
+      }
+      try {
+        await load({force: true});
+        ctx.statusText = 'Reloaded from disk.';
+        renderSaveBar();
+      } catch (err) {
+        notice(err.message);
+      }
+    });
+
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        const view = $('#view-settings');
+        if (view && !view.hidden && ctx.dirty && !ctx.saving) {
+          e.preventDefault();
+          save();
+        }
+      }
+    });
+
+    renderTabsChrome();
+    renderSaveBar();
+  }
+
+  return {
+    init,
+    load,
+    save,
+    switchTab,
+    isDirty: () => ctx.dirty,
+    isHarnessEnabled,
+    setHarnessEnabled,
+    toggleAvailableModels,
+    buildSavePayload,
+    getState: () => ctx,
+  };
+}
