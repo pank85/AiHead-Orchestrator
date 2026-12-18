@@ -6,12 +6,12 @@ metadata. A successful spawn does not establish that the harness processed the
 prompt.
 """
 
+import os
+import uuid
 from dataclasses import dataclass
 from hashlib import sha256
-import os
 from pathlib import Path
 from shutil import which
-import uuid
 
 from herdr_master.core.catalog import (
     CatalogError,
@@ -20,7 +20,17 @@ from herdr_master.core.catalog import (
     get_harness,
     supported_harnesses,
 )
-from herdr_master.core.config import load_effective_project_config, load_project_config
+from herdr_master.core.config import (
+    load_effective_models_state,
+    load_effective_project_config,
+    load_project_config,
+)
+from herdr_master.core.run_config import (
+    RUN_CONFIG_ENV,
+    apply_run_config_to_models_state,
+    load_active_run_config,
+    parse_run_config,
+)
 from herdr_master.herdr import core_client
 from herdr_master.herdr.core_delegation import core_allowlist_for_harness
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
@@ -74,11 +84,30 @@ def write_private_core_query_file(
     return query_path
 
 
+def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+    """Resolve or validate the Core AiHead project directory."""
+    if verify_cwd:
+        project = Path(cwd or Path.cwd()).expanduser().resolve()
+        if not project.is_dir():
+            raise CoreAiHeadError(f"project directory does not exist: {project}")
+        return project
+    if not isinstance(cwd, (str, Path)):
+        raise CoreAiHeadError("project directory must be a non-empty absolute path")
+    raw = str(cwd).strip()
+    if not raw or "\x00" in raw:
+        raise CoreAiHeadError("project directory must be a non-empty absolute path")
+    project = Path(raw)
+    if not project.is_absolute() or ".." in project.parts:
+        raise CoreAiHeadError(f"project directory must be an absolute path without '..': {raw}")
+    return project
+
+
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
-    use_merge_requests=None,
+    use_merge_requests=None, verify_cwd: bool = True,
     executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
+    run_config=None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -90,10 +119,22 @@ async def ensure_core_aihead(
     del dangerously_skip_permissions  # Ordinary Core launches never emit bypass flags.
     if backend != "core":
         raise CoreAiHeadError("Core lifecycle requires backend='core'")
-    project = Path(cwd or Path.cwd()).expanduser().resolve()
-    if not project.is_dir():
-        raise CoreAiHeadError(f"project directory does not exist: {project}")
+    try:
+        parsed_run_config = parse_run_config(run_config)
+        effective_run_config = (
+            parsed_run_config if parsed_run_config is not None else load_active_run_config()
+        )
+    except ValueError as exc:
+        raise CoreAiHeadError(f"invalid run_config: {exc}") from exc
+    project = _resolve_core_project_dir(cwd, verify_cwd=verify_cwd)
     config = load_project_config(config_path or project)
+    models_state = load_effective_models_state(
+        config_path or project,
+        project_cfg=config,
+        apply_run_config=False,
+    )
+    if effective_run_config is not None:
+        models_state = apply_run_config_to_models_state(models_state, effective_run_config)
     head = config.ai_head
     binding = head.binding
     kind = getattr(kind, "value", kind) or binding.kind.value
@@ -134,6 +175,11 @@ async def ensure_core_aihead(
             raise CoreAiHeadError("existing Core AiHead has no address")
         if task is not None:
             raise CoreAiHeadError(f"existing Core AiHead {address}; task was not sent")
+        if effective_run_config is not None:
+            raise CoreAiHeadError(
+                f"existing Core AiHead {address} is already running; cannot apply new per-run "
+                "configuration without restarting it"
+            )
         state = "spawn_pending" if matches[0].get("reason") == "spawn_pending" else "live"
         return CoreAiHeadResult(address, False, state, "not_sent")
 
@@ -150,12 +196,12 @@ async def ensure_core_aihead(
         raise CoreAiHeadError(
             f"unsupported Core head harness: {spec.kind}"
         )
-    if config.models.harnesses.get(spec.kind) is False:
-        raise CoreAiHeadError(f"harness '{spec.kind}' is disabled in project config")
+    if spec.kind in models_state.disabled_harnesses:
+        raise CoreAiHeadError(f"harness '{spec.kind}' is disabled in effective/run config")
     # Same Core allowlist policy as worker delegation: an explicit empty list denies all.
     # The allowlist is checked against the model the argv builder will actually launch:
     # effort can turn a base slug into a different variant.
-    allowed = core_allowlist_for_harness(config.models.available, spec.kind)
+    allowed = core_allowlist_for_harness(models_state.available, spec.kind)
     effective_model = None
     if model is not None:
         try:
@@ -188,7 +234,9 @@ async def ensure_core_aihead(
         head_config=head, initial_task=task, origin_cwd=str(project),
         automode=head.automode if automode is None else automode,
         use_merge_requests=use_merge_requests,
-        available=config.models.available,
+        available=models_state.available,
+        run_config=effective_run_config,
+        disabled_harnesses=models_state.disabled_harnesses,
     )
     try:
         if spec.core.prompt_delivery == "query_file":
@@ -217,10 +265,19 @@ async def ensure_core_aihead(
     except CatalogError as exc:
         raise CoreAiHeadError(f"invalid Core AiHead launch arguments: {exc}") from exc
 
+    run_params: dict[str, object] = {
+        "argv": argv,
+        "cwd": str(project),
+        "name": name,
+        "labels": labels,
+        "no_parent": True,
+        "wait": False,
+    }
+    if effective_run_config is not None:
+        run_params["env"] = {RUN_CONFIG_ENV: effective_run_config.to_env_json()}
     try:
         result = await core_client.request(
-            "terminal.run", {"argv": argv, "cwd": str(project), "name": name,
-                             "labels": labels, "no_parent": True, "wait": False},
+            "terminal.run", run_params,
             timeout=timeout, executable=executable,
         )
     except core_client.CoreClientError as exc:

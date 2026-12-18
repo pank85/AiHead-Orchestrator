@@ -50,6 +50,7 @@ from herdr_master.core.model_ratings import (
     lookup_rating,
 )
 from herdr_master.core.models import EffortLevel, HarnessBinding
+from herdr_master.core.run_config import load_active_run_config
 from herdr_master.core.selection_policy import (
     SelectionCandidate,
     binding_view,
@@ -282,13 +283,17 @@ def select_triage_models(
     agy_mode: str = "subagents",
     routing_profile: str = "balanced",
     catalog: Optional[ModelCatalog] = None,
+    disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> TriageModelsSelection:
     """Deterministically pick Stage-1 Mini-Scout and Stage-2 Router models."""
     host = get_harness(host_harness).kind
     profile = validate_routing_profile(routing_profile)
+    disabled_set = frozenset(str(h).strip().lower() for h in (disabled_harnesses or ()))
     notes: List[str] = []
 
     if host in NATIVE_TRIAGE_HARNESSES:
+        if host in disabled_set:
+            raise CatalogError(f"Host harness '{host}' is disabled for two-stage triage.")
         adapter: Literal["native_subagent", "headless_cli"] = "native_subagent"
         pool_mode = "herdr" if (host == "agy" and agy_mode == "swarm") else "native"
         models = _candidates_for_harness(
@@ -341,6 +346,8 @@ def select_triage_models(
     )
     pool_pairs: List[Tuple[str, str]] = []
     for h_kind in ("agy", "pi", "claude", "opencode"):
+        if h_kind in disabled_set:
+            continue
         for mid in _candidates_for_harness(
             h_kind, mode="herdr", available=available, ratings=ratings, catalog=catalog
         ):
@@ -658,6 +665,7 @@ def validate_route(
     disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
     effective_profile: Optional[str] = None,
     project_path: Optional[Path] = None,
+    allowed_skills: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> RouteValidationResult:
     """Deterministically validate a Stage-2 :class:`RoutingPlan` against all invariants.
 
@@ -687,6 +695,22 @@ def validate_route(
             advisories=advisories,
             normalized_plan=plan if not errors else None,
         )
+
+    effective_allowed_skills = allowed_skills
+    if effective_allowed_skills is None:
+        active_run = load_active_run_config()
+        if active_run is not None:
+            effective_allowed_skills = active_run.skills
+    if effective_allowed_skills is not None:
+        allowed_set = frozenset(
+            str(s).strip().lower() for s in effective_allowed_skills if str(s).strip()
+        )
+        if plan.workflow.strip().lower() not in allowed_set:
+            allowed_label = ", ".join(sorted(allowed_set)) if allowed_set else "none"
+            errors.append(
+                f"workflow '{plan.workflow}' is not permitted by the active per-run skills "
+                f"configuration (allowed: {allowed_label})."
+            )
 
     arch_binding: Optional[HarnessBinding] = None
     rev_binding: Optional[HarnessBinding] = None
@@ -918,6 +942,7 @@ def build_router_prompt(
     backend: str = "herdr",
     agy_mode: str = "subagents",
     previous_errors: Optional[Sequence[str]] = None,
+    allowed_skills: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> str:
     """Build the Stage-2 Strong Routing Decider prompt."""
     from herdr_master.pipeline.squad import format_mode_tier_guidance
@@ -937,6 +962,49 @@ def build_router_prompt(
         if backend_key == "core"
         else f"- backend: {backend}\n"
     )
+    allowed_list: Optional[List[str]] = None
+    if allowed_skills is not None:
+        allowed_list = [str(s).strip().lower() for s in allowed_skills if str(s).strip()]
+    allowed_constraint = (
+        f"- allowed_workflows (per-run): {', '.join(allowed_list)} "
+        "(ONLY select a workflow from this list; do NOT select any other workflow)\n"
+        if allowed_list is not None
+        else ""
+    )
+    rubric_items = [
+        (
+            "direct",
+            "- direct: atomic 1-2 file mechanical change, requires_design=false, ambiguity=low.",
+        ),
+        (
+            "orchestration",
+            "- orchestration: small/medium cohesive multi-file task where ONE native harness "
+            "covers scout/architect/reviewer strongly.",
+        ),
+        (
+            "ergo",
+            "- ergo: medium/large feature, high risk, or cross-harness best-of-breed & "
+            "cross-family Architect/Reviewer diversity beats a single harness.",
+        ),
+        (
+            "council",
+            "- council: ambiguity=high, major RFC/architecture trade-offs before coding "
+            "(>=2 members from distinct model families).",
+        ),
+        (
+            "herdr-master",
+            "- herdr-master: multi_job_detected=true (multiple independent parallel workstreams).",
+        ),
+    ]
+    if allowed_list is not None:
+        allowed_set = set(allowed_list)
+        rubric_items = [item for item in rubric_items if item[0] in allowed_set]
+    rubric_block = "\n".join(line for _, line in rubric_items)
+    workflow_schema = (
+        " | ".join(f'"{wf}"' for wf in allowed_list)
+        if allowed_list
+        else '"direct" | "orchestration" | "ergo" | "council" | "herdr-master"'
+    )
 
     return (
         "You are Stage-2 Routing Decider for AiHead.\n"
@@ -946,6 +1014,7 @@ def build_router_prompt(
         "per-task workers dynamically from Available models + ratings using `worker_mode`.\n\n"
         f"ACTIVE CONSTRAINTS:\n"
         f"{backend_constraints}"
+        f"{allowed_constraint}"
         f"- routing_profile: {profile}\n"
         f"- orchestration agy_mode: {agy_mode}\n"
         f"- native-capable harnesses for /orchestration: "
@@ -953,21 +1022,14 @@ def build_router_prompt(
         f"MODE & TIER BASELINE (AiHead makes the final decision per task; price/quota matters "
         f"even on subscription):\n{mode_guidance}\n\n"
         "WORKFLOW RUBRIC:\n"
-        "- direct: atomic 1-2 file mechanical change, requires_design=false, ambiguity=low.\n"
-        "- orchestration: small/medium cohesive multi-file task where ONE native harness covers "
-        "scout/architect/reviewer strongly.\n"
-        "- ergo: medium/large feature, high risk, or cross-harness best-of-breed & cross-family "
-        "Architect/Reviewer diversity beats a single harness.\n"
-        "- council: ambiguity=high, major RFC/architecture trade-offs before coding (>=2 members "
-        "from distinct model families).\n"
-        "- herdr-master: multi_job_detected=true (multiple independent parallel workstreams).\n\n"
+        f"{rubric_block}\n\n"
         f"USER REQUEST:\n{task.strip()}\n\n"
         f"STAGE-1 MINI-SCOUT REPORT:\n{scout_report.model_dump_json(indent=2)}\n\n"
         f"RATED AVAILABLE MODELS:\n{rated_models_table}\n"
         f"{repair_block}\n"
         "Respond ONLY with a single valid JSON object matching this schema:\n"
         "{\n"
-        '  "workflow": "direct" | "orchestration" | "ergo" | "council" | "herdr-master",\n'
+        f'  "workflow": {workflow_schema},\n'
         '  "confidence": "high" | "medium" | "low",\n'
         '  "needs_user": <bool>,\n'
         '  "question": "<string or null>",\n'
@@ -1041,12 +1103,16 @@ def _rated_models_map(
     catalog: ModelCatalog,
     *,
     backend: str = "herdr",
+    disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> Dict[str, List[str]]:
     models_by_harness: Dict[str, List[str]] = {}
     backend_key = backend.strip().lower()
+    disabled_set = frozenset(str(h).strip().lower() for h in (disabled_harnesses or ()))
     modes: Tuple[str, ...] = ("core", "native") if backend_key == "core" else ("herdr", "native")
     for mode in modes:
         for harness in supported_harnesses(mode=mode):
+            if harness in disabled_set:
+                continue
             if mode == "core":
                 if available is not None and available.core is not None:
                     allow = enabled_model_ids(available, "core", harness)
@@ -1094,6 +1160,8 @@ def run_triage(
         project_cfg=raw_cfg,
         inherit_ancestors=True,
     )
+    active_run = load_active_run_config()
+    allowed_skills = active_run.skills if active_run is not None else None
     catalog = discover_model_catalog(raw_cfg, probe_live=False)
 
     active_host = host_harness or raw_cfg.ai_head.binding.kind.value
@@ -1107,6 +1175,7 @@ def run_triage(
         agy_mode=agy_mode,
         routing_profile=active_profile,
         catalog=catalog,
+        disabled_harnesses=effective.disabled_harnesses,
     )
 
     # Headless execution always needs headless-capable bindings
@@ -1122,6 +1191,7 @@ def run_triage(
             agy_mode=agy_mode,
             routing_profile=active_profile,
             catalog=catalog,
+            disabled_harnesses=effective.disabled_harnesses,
         )
 
     runner = runner_fn or _default_headless_runner
@@ -1144,7 +1214,13 @@ def run_triage(
         )
 
     # Stage 2: Strong Routing Decider + Deterministic Validation Gate (max 1 bounded retry)
-    models_map = _rated_models_map(effective.available, effective.ratings, catalog, backend=backend)
+    models_map = _rated_models_map(
+        effective.available,
+        effective.ratings,
+        catalog,
+        backend=backend,
+        disabled_harnesses=effective.disabled_harnesses,
+    )
     rated_table = format_rated_models_table(models_map, effective.ratings)
 
     prev_errors: Optional[List[str]] = None
@@ -1161,6 +1237,7 @@ def run_triage(
             backend=backend,
             agy_mode=agy_mode,
             previous_errors=prev_errors,
+            allowed_skills=allowed_skills,
         )
         router_effort = exec_selection.router_effort
         try:
@@ -1192,6 +1269,7 @@ def run_triage(
             backend=backend,
             disabled_harnesses=effective.disabled_harnesses,
             effective_profile=active_profile,
+            allowed_skills=allowed_skills,
         )
         if last_validation.valid:
             break

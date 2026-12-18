@@ -41,6 +41,7 @@ async def delegate_core_child(
     cwd: str | Path,
     name: str | None = None,
     labels: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
     parent: str | None = None,
     allow_standalone: bool = False,
     wait: bool = False,
@@ -75,6 +76,7 @@ async def delegate_core_child(
             cwd=cwd_str,
             name=name,
             labels=labels,
+            env=env,
             parent=resolved_parent or None,
             no_parent=allow_standalone,
             wait=wait,
@@ -353,7 +355,13 @@ async def delegate_core_task(
     from herdr_master.core.config import (
         HerdrMasterConfig,
         find_project_config_path,
+        load_effective_models_state,
         load_project_config,
+    )
+    from herdr_master.core.run_config import (
+        RUN_CONFIG_ENV,
+        apply_run_config_to_models_state,
+        load_active_run_config,
     )
 
     if not isinstance(objective, str) or not objective.strip():
@@ -385,14 +393,22 @@ async def delegate_core_task(
             if effective_cfg_path is not None
             else HerdrMasterConfig()
         )
+        active_run = load_active_run_config()
+        models_state = load_effective_models_state(
+            effective_cfg_path or Path(cwd),
+            project_cfg=cfg,
+            apply_run_config=False,
+        )
+        if active_run is not None:
+            models_state = apply_run_config_to_models_state(models_state, active_run)
         all_kind_workers = _queried_workers(frozen_run, spec.kind)
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core worker configuration: {exc}") from exc
 
-    if cfg.models.harnesses.get(spec.kind) is False:
-        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
+    if spec.kind in models_state.disabled_harnesses:
+        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in effective/run config")
 
-    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
+    allowed = core_allowlist_for_harness(models_state.available, spec.kind)
     enabled_workers = [w for w in all_kind_workers if w.enabled]
     permitted_workers = (
         [w for w in enabled_workers if w.model in allowed]
@@ -475,6 +491,7 @@ async def delegate_core_task(
         prefix=f"worker-{spec.kind}",
         query_dir=query_dir,
     )
+    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
     return await delegate_core_child(
         argv,
         cwd=cwd,
@@ -484,6 +501,7 @@ async def delegate_core_task(
             "aihead.parent": resolved_parent,
             "aihead.harness": spec.kind,
         },
+        env=child_env,
         parent=resolved_parent,
         allow_standalone=False,
         wait=False,
@@ -570,6 +588,24 @@ def _build_core_workflow_prompt(
     return "\n\n".join(lines)
 
 
+def _resolve_core_workflow_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+    """Resolve or validate the Core workflow project directory."""
+    if verify_cwd:
+        project = Path(cwd).expanduser().resolve()
+        if not project.is_dir():
+            raise CoreDelegationError(f"project directory does not exist: {project}")
+        return project
+    if not isinstance(cwd, (str, Path)):
+        raise CoreDelegationError("project directory must be a non-empty absolute path")
+    raw = str(cwd).strip()
+    if not raw or "\x00" in raw:
+        raise CoreDelegationError("project directory must be a non-empty absolute path")
+    project = Path(raw)
+    if not project.is_absolute() or ".." in project.parts:
+        raise CoreDelegationError(f"project directory must be an absolute path without '..': {raw}")
+    return project
+
+
 async def launch_core_workflow(
     skill: str,
     intent: str,
@@ -583,6 +619,7 @@ async def launch_core_workflow(
     worker_mode: str | None = None,
     parent: str | None = None,
     allow_standalone: bool = False,
+    verify_cwd: bool = True,
     executable: str = "hc",
     harness_executable: str | None = None,
     timeout: float = 10.0,
@@ -596,7 +633,13 @@ async def launch_core_workflow(
     from herdr_master.core.config import (
         HerdrMasterConfig,
         find_project_config_path,
+        load_effective_models_state,
         load_project_config,
+    )
+    from herdr_master.core.run_config import (
+        RUN_CONFIG_ENV,
+        apply_run_config_to_models_state,
+        load_active_run_config,
     )
 
     if overrides is not None or worker_mode is not None:
@@ -613,9 +656,7 @@ async def launch_core_workflow(
     if skill_key != "herdr-master" and (not isinstance(intent, str) or not intent.strip()):
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
-    project = Path(cwd).expanduser().resolve()
-    if not project.is_dir():
-        raise CoreDelegationError(f"project directory does not exist: {project}")
+    project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)
 
     effective_cfg_path = config_path or find_project_config_path(project)
     try:
@@ -624,8 +665,21 @@ async def launch_core_workflow(
             if effective_cfg_path is not None
             else HerdrMasterConfig()
         )
+        active_run = load_active_run_config()
+        models_state = load_effective_models_state(
+            effective_cfg_path or project,
+            project_cfg=cfg,
+            apply_run_config=False,
+        )
+        if active_run is not None:
+            models_state = apply_run_config_to_models_state(models_state, active_run)
     except Exception as exc:
         raise CoreDelegationError(f"Invalid Core workflow configuration: {exc}") from exc
+
+    if active_run is not None and not active_run.allows_skill(skill_key):
+        raise CoreDelegationError(
+            f"Workflow skill {skill_key!r} is disabled by active run configuration"
+        )
 
     enrolled_host = None
     if frozen_run is not None and skill_key in {"ergo", "orchestration"}:
@@ -660,10 +714,10 @@ async def launch_core_workflow(
             f"Core orchestration requires a native-subagent-capable harness; "
             f"harness '{spec.kind}' does not support native subagents"
         )
-    if cfg.models.harnesses.get(spec.kind) is False:
-        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in project config")
+    if spec.kind in models_state.disabled_harnesses:
+        raise CoreDelegationError(f"Harness {spec.kind!r} is disabled in effective/run config")
 
-    allowed = core_allowlist_for_harness(cfg.models.available, spec.kind)
+    allowed = core_allowlist_for_harness(models_state.available, spec.kind)
     head_binding = cfg.ai_head.binding
     resolved_effort = effort
     if enrolled_host is not None:
@@ -763,11 +817,13 @@ async def launch_core_workflow(
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent
 
+    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
     return await delegate_core_child(
         argv,
         cwd=project,
         name=f"aihead-{skill_key}-{digest[:6]}-{uuid.uuid4().hex[:4]}",
         labels=labels,
+        env=child_env,
         parent=resolved_parent or None,
         allow_standalone=allow_standalone,
         wait=False,

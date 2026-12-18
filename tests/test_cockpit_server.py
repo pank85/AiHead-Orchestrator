@@ -728,3 +728,63 @@ async def test_terminals_accepts_plain_shell_and_line_and_workflow_errors_are_40
     )
     assert b"400 Bad Request" in failed
     assert b"missing model for harness" in failed
+
+
+async def test_ensure_aihead_run_config_validation_and_forwarding(server):
+    recorded: list[dict] = []
+
+    async def fake_ensure(**kwargs):
+        recorded.append(kwargs)
+        return {"state": "started", "address": "t1"}
+
+    server.services.ensure_aihead = fake_ensure
+
+    valid_cfg = {
+        "skills": ["ergo", "direct"],
+        "harnesses": {"codex": False},
+        "models": {"pi": ["litellm/coding-flash"]},
+    }
+    ok = await request(
+        server,
+        "/api/aihead/ensure",
+        method="POST",
+        body=json.dumps({"kind": "pi", "run_config": valid_cfg}).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"200 OK" in ok
+    assert recorded[-1]["run_config"] == valid_cfg
+
+    null_cfg = await request(
+        server,
+        "/api/aihead/ensure",
+        method="POST",
+        body=json.dumps({"kind": "pi", "run_config": None}).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"200 OK" in null_cfg
+    assert recorded[-1]["run_config"] is None
+
+    for bad_value in ("invalid", ["ergo"], 123, True):
+        bad = await request(
+            server,
+            "/api/aihead/ensure",
+            method="POST",
+            body=json.dumps({"kind": "pi", "run_config": bad_value}).encode(),
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"400 Bad Request" in bad
+        assert b"run_config has invalid type" in bad
+
+    async def fail_ensure(**_kwargs):
+        raise ValueError("unsupported workflow skill 'bogus'")
+
+    server.services.ensure_aihead = fail_ensure
+    rejected = await request(
+        server,
+        "/api/aihead/ensure",
+        method="POST",
+        body=json.dumps({"run_config": {"skills": ["bogus"]}}).encode(),
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in rejected
+    assert b"unsupported workflow skill" in rejected

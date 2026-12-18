@@ -1070,7 +1070,7 @@ class AiHeadConfig(BaseModel):
             val = d["cwd"]
             if isinstance(val, (str, Path)):
                 s = str(val).strip()
-                d["cwd"] = str(Path(os.path.expanduser(s))) if s else None
+                d["cwd"] = s if s else None
             elif val is None:
                 d["cwd"] = None
         return d
@@ -1082,7 +1082,7 @@ class AiHeadConfig(BaseModel):
             return None
         if isinstance(v, (str, Path)):
             s = str(v).strip()
-            return str(Path(os.path.expanduser(s))) if s else None
+            return s if s else None
         return str(v)
 
     @field_validator("split", mode="before")
@@ -1245,6 +1245,7 @@ def load_effective_models_state(
     *,
     project_cfg: Optional[HerdrMasterConfig] = None,
     inherit_ancestors: bool = True,
+    apply_run_config: bool = True,
 ) -> EffectiveModelsState:
     """Resolve effective allowlist, ratings, and evaluation settings with ancestor inheritance.
 
@@ -1303,7 +1304,7 @@ def load_effective_models_state(
     effective_eval = merge_evaluation_configs(effective_eval, active_cfg.models.evaluation)
     effective_harnesses.update(active_cfg.models.harnesses)
 
-    return EffectiveModelsState(
+    state = EffectiveModelsState(
         available=effective_available,
         ratings=effective_ratings,
         evaluation=effective_eval,
@@ -1311,6 +1312,16 @@ def load_effective_models_state(
         inherited_paths=tuple(loaded_ancestors),
         harnesses=effective_harnesses,
     )
+    if apply_run_config:
+        from herdr_master.core.run_config import (
+            apply_run_config_to_models_state,
+            load_active_run_config,
+        )
+
+        active_run = load_active_run_config()
+        if active_run is not None:
+            state = apply_run_config_to_models_state(state, active_run)
+    return state
 
 
 def load_effective_project_config(

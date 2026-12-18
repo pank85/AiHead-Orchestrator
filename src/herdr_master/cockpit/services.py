@@ -23,6 +23,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from herdr_master.cli.setup_catalog import discover_model_catalog
 from herdr_master.core import skill_resources
 from herdr_master.core.catalog import (
     CANONICAL_SKILLS,
@@ -36,6 +37,7 @@ from herdr_master.core.catalog import (
 )
 from herdr_master.core.config import (
     ProjectsConfig,
+    find_project_config_path,
     load_effective_models_state,
     load_effective_project_config,
     load_project_config,
@@ -44,6 +46,7 @@ from herdr_master.core.config import (
 )
 from herdr_master.core.model_ratings import find_unrated_models
 from herdr_master.core.models import HarnessBinding
+from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS, parse_run_config
 from herdr_master.herdr.core_aihead import ensure_core_aihead
 from herdr_master.herdr.core_delegation import (
     core_allowlist_for_harness,
@@ -90,6 +93,7 @@ class CockpitServices:
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
+        self._explicit_config_path = config_path is not None
         self.config_path = (
             Path(config_path).resolve() if config_path else self.project_root / ".herdr-master.toml"
         )
@@ -448,16 +452,116 @@ class CockpitServices:
             "truncated": truncated,
         }
 
-    def _launch_cwd(self, cwd: str | None) -> Path:
-        if not cwd:
-            return self.project_root
+    def _resolve_host_dir(self, target: Path) -> Path:
         try:
-            folder = Path(cwd).expanduser().resolve()
-            if folder.is_dir():
-                return folder
-        except (OSError, RuntimeError, ValueError):
-            pass
-        raise CockpitError("Working directory does not exist", status_code=400, code="bad_request")
+            records = self._host_browse_exec(
+                Path("/"),
+                "sh",
+                "-c",
+                'if [ -d "$1" ]; then realpath -ez -- "$1"; else printf "MISSING\\0"; fi',
+                "cockpit-cwd",
+                str(target),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise CockpitError(
+                f"Core host is unavailable: {exc}",
+                status_code=503,
+                code="core_unavailable",
+            ) from exc
+        if len(records) != 1 or records[0] == "MISSING":
+            raise CockpitError(
+                "Working directory does not exist", status_code=400, code="bad_request"
+            )
+        resolved = Path(records[0])
+        if not resolved.is_absolute():
+            raise CockpitError(
+                "Working directory does not exist", status_code=400, code="bad_request"
+            )
+        return resolved
+
+    async def _resolve_launch_cwd(self, cwd: str | None) -> Path:
+        if cwd is not None and not isinstance(cwd, str):
+            raise CockpitError(
+                "Working directory does not exist", status_code=400, code="bad_request"
+            )
+        cleaned = cwd.strip() if isinstance(cwd, str) else ""
+        if not _in_docker():
+            if not cleaned:
+                return self.project_root
+            try:
+                folder = Path(cleaned).expanduser().resolve()
+                if folder.is_dir():
+                    return folder
+            except (OSError, RuntimeError, ValueError):
+                pass
+            raise CockpitError(
+                "Working directory does not exist", status_code=400, code="bad_request"
+            )
+
+        host_home: Path | None = None
+        if cleaned:
+            if "\0" in cleaned:
+                raise CockpitError(
+                    "Working directory does not exist", status_code=400, code="bad_request"
+                )
+            if self._needs_host_home([cleaned]):
+                try:
+                    host_home = await asyncio.to_thread(self._host_home)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise CockpitError(
+                        f"Core host is unavailable: {exc}",
+                        status_code=503,
+                        code="core_unavailable",
+                    ) from exc
+            target = self._host_path(cleaned, host_home)
+            if target is None:
+                raise CockpitError(
+                    "Working directory does not exist", status_code=400, code="bad_request"
+                )
+            return await asyncio.to_thread(self._resolve_host_dir, target)
+
+        cfg = await asyncio.to_thread(load_effective_project_config, self.project_root)
+        configured_default = cfg.projects.default_folder
+        if configured_default:
+            if self._needs_host_home([configured_default]):
+                try:
+                    host_home = await asyncio.to_thread(self._host_home)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise CockpitError(
+                        f"Core host is unavailable: {exc}",
+                        status_code=503,
+                        code="core_unavailable",
+                    ) from exc
+            default_target = self._host_path(configured_default, host_home)
+            if default_target is not None:
+                try:
+                    return await asyncio.to_thread(self._resolve_host_dir, default_target)
+                except CockpitError as exc:
+                    if exc.status_code != 400:
+                        raise
+
+        if not any(self.project_root.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES):
+            try:
+                return await asyncio.to_thread(self._resolve_host_dir, self.project_root)
+            except CockpitError as exc:
+                if exc.status_code != 400:
+                    raise
+
+        if host_home is None:
+            try:
+                host_home = await asyncio.to_thread(self._host_home)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise CockpitError(
+                    f"Core host is unavailable: {exc}",
+                    status_code=503,
+                    code="core_unavailable",
+                ) from exc
+        return host_home
+
+    def _effective_config_path_for_launch(self, resolved_cwd: Path) -> Path:
+        if _in_docker() or self._explicit_config_path or self.config_path.is_file():
+            return self.config_path
+        return find_project_config_path(resolved_cwd) or self.config_path
 
     def _effective_harness_models(self, state: Any) -> dict[str, list[str]]:
         """Resolve suggested available models per harness (core -> herdr -> ratings fallback)."""
@@ -471,6 +575,25 @@ class CockpitServices:
                 result[harness] = list(allowed)
             elif state.ratings.get(harness):
                 result[harness] = sorted(state.ratings[harness].keys())
+        return result
+
+    def _known_harness_models(self, cfg: Any, state: Any) -> dict[str, list[str]]:
+        """Resolve known selectable models across all catalog harnesses (including disabled)."""
+        catalog = discover_model_catalog(cfg, probe_live=False)
+        result: dict[str, list[str]] = {}
+        for kind in HarnessKind:
+            harness = kind.value
+            seen: set[str] = set()
+            models: list[str] = []
+            for model_id in (
+                *(opt.value for opt in catalog.models(harness, mode="herdr")),
+                *(core_allowlist_for_harness(state.available, harness) or ()),
+                *sorted((state.ratings.get(harness) or {}).keys()),
+            ):
+                if model_id and model_id not in seen:
+                    seen.add(model_id)
+                    models.append(model_id)
+            result[harness] = models
         return result
 
     async def get_aihead_status(self):
@@ -489,6 +612,8 @@ class CockpitServices:
             "binding": cfg.ai_head.binding.model_dump(mode="json"),
             "available_models": available,
             "harness_models": harness_models,
+            "known_harness_models": self._known_harness_models(cfg, state),
+            "available_skills": list(RUN_CONFIG_WORKFLOW_SKILLS),
             "disabled_harnesses": sorted(state.disabled_harnesses),
             "unrated_models": find_unrated_models(harness_models, state.ratings),
             "ratings_count": sum(len(v) for v in state.ratings.values()),
@@ -683,20 +808,26 @@ class CockpitServices:
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
         use_merge_requests=None,
         cwd: str | None = None, name: str | None = None,
+        run_config=None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
-        cfg = load_project_config(self.config_path)
-        effective_kind = (
+        parsed_run_config = parse_run_config(run_config)
+        resolved_cwd = await self._resolve_launch_cwd(cwd)
+        effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
+        cfg = load_project_config(effective_config_path)
+        raw_kind = (
             kind
             or getattr(getattr(cfg.ai_head, "binding", None), "kind", None)
             or getattr(cfg.ai_head, "harness", None)
         )
+        effective_kind = getattr(raw_kind, "value", raw_kind)
         host_exe = await self._resolve_host_harness_executable(effective_kind)
         result = await ensure_core_aihead(
             backend="core",
-            config_path=self.config_path,
-            cwd=self._launch_cwd(cwd),
+            config_path=effective_config_path,
+            cwd=resolved_cwd,
+            verify_cwd=not _in_docker(),
             kind=kind,
             model=model,
             effort=effort,
@@ -705,6 +836,7 @@ class CockpitServices:
             use_merge_requests=use_merge_requests,
             executable=self.executable,
             harness_executable=host_exe,
+            run_config=parsed_run_config,
         )
         payload = asdict(result)
         await self._label_custom_name(payload.get("address"), name)
@@ -852,12 +984,21 @@ class CockpitServices:
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
-        host_exe = await self._resolve_host_harness_executable(harness)
+        resolved_cwd = await self._resolve_launch_cwd(cwd)
+        effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
+        if harness is None and skill != "orchestration":
+            cfg = load_project_config(effective_config_path)
+            binding_kind = getattr(getattr(cfg.ai_head, "binding", None), "kind", None)
+            effective_harness = getattr(binding_kind, "value", binding_kind)
+        else:
+            effective_harness = getattr(harness, "value", harness)
+        host_exe = await self._resolve_host_harness_executable(effective_harness)
         result = await launch_core_workflow(
             skill,
             intent,
-            cwd=self._launch_cwd(cwd),
-            config_path=self.config_path,
+            cwd=resolved_cwd,
+            verify_cwd=not _in_docker(),
+            config_path=effective_config_path,
             harness=harness,
             model=model,
             effort=effort,
@@ -876,6 +1017,8 @@ class CockpitServices:
         for field, value in fields.items():
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{field} must be a string")
+        if cwd is not None:
+            cwd = cwd.strip() or None
         if not harness:
             harness = load_effective_project_config(self.project_root).ai_head.binding.kind
         spec = get_harness(harness)
@@ -900,7 +1043,7 @@ class CockpitServices:
         host_exe = await self._resolve_host_harness_executable(harness)
         result = await delegate_core_task(
             objective,
-            cwd=self.project_root,
+            cwd=await self._resolve_launch_cwd(None),
             harness=harness,
             model=model,
             effort=effort,
