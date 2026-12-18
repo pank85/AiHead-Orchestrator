@@ -283,6 +283,36 @@ class PinnedCore:
         await self.aclose()
 
 
+def _validate_socket_path(raw: str | Path, *, label: str) -> Path:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise CoreClientError(f"{label} must not be empty")
+        if raw.endswith("/"):
+            raise CoreClientError(f"{label} must be canonical")
+        raw_parts = raw.split("/")
+        if "." in raw_parts or ".." in raw_parts:
+            raise CoreClientError(f"{label} must be canonical")
+    path = raw if isinstance(raw, Path) else Path(raw)
+    if not path.is_absolute():
+        raise CoreClientError(f"{label} must be absolute")
+    if "." in path.parts[1:] or ".." in path.parts:
+        raise CoreClientError(f"{label} must be canonical")
+    return path
+
+
+def _session_socket_path(chosen: str | None, env: Mapping[str, str]) -> Path:
+    if not isinstance(chosen, str) or _SESSION_RE.fullmatch(chosen) is None:
+        raise CoreClientError("explicit socket required")
+    runtime = env.get("XDG_RUNTIME_DIR")
+    if not isinstance(runtime, str) or not os.path.isabs(runtime):
+        raise CoreClientError("XDG_RUNTIME_DIR must be absolute to map HC_SESSION")
+    root = Path(runtime) / "herdr-core"
+    path = root / f"{chosen}.sock"
+    if path.parent != root or path.name != f"{chosen}.sock":
+        raise CoreClientError("invalid session socket path")
+    return path
+
+
 def resolve_session_socket(
     session: str | None = None,
     *,
@@ -299,16 +329,81 @@ def resolve_session_socket(
     chosen = session if session is not None else env.get("HC_SESSION")
     if session is not None and env.get("HC_SESSION") and env.get("HC_SESSION") != session:
         raise CoreClientError("ambiguous endpoint; pass an explicit socket")
-    if not isinstance(chosen, str) or _SESSION_RE.fullmatch(chosen) is None:
-        raise CoreClientError("explicit socket required")
-    runtime = env.get("XDG_RUNTIME_DIR")
-    if not isinstance(runtime, str) or not os.path.isabs(runtime):
-        raise CoreClientError("XDG_RUNTIME_DIR must be absolute to map HC_SESSION")
-    root = Path(runtime) / "herdr-core"
-    path = root / f"{chosen}.sock"
-    if path.parent != root or path.name != f"{chosen}.sock":
-        raise CoreClientError("invalid session socket path")
-    return path
+    return _session_socket_path(chosen, env)
+
+
+def resolve_pinned_socket(
+    socket_path: str | Path | None = None,
+    *,
+    session: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve an explicit pinned Core socket path, failing closed on ambiguity.
+
+    Precedence and fail-closed conflict rules:
+    - An explicit ``socket_path`` (e.g. ``--socket``) is accepted when absolute
+      and canonical. If ``HC_TERMINAL_SOCKET`` is set to a different path, or an
+      explicit ``session`` maps to a different path, fail closed.
+    - Otherwise, ``HC_TERMINAL_SOCKET`` (set by Herdr Core on every terminal) is
+      recognized as an explicit pinned socket when ``HC_SOCKET`` and
+      ``HC_SESSION`` (or ``session``) are unset or resolve to the same path.
+    - Otherwise, ``HC_SOCKET`` alone is never an endpoint; fall back to
+      :func:`resolve_session_socket` for ``HC_SESSION`` mapping and fail closed
+      when no explicit socket or valid session is present.
+    """
+    env = os.environ if environ is None else environ
+    raw_terminal = env.get("HC_TERMINAL_SOCKET")
+    terminal_socket = (
+        _validate_socket_path(raw_terminal, label="HC_TERMINAL_SOCKET")
+        if raw_terminal
+        else None
+    )
+
+    if socket_path is not None:
+        explicit = _validate_socket_path(socket_path, label="socket path")
+        if terminal_socket is not None and explicit != terminal_socket:
+            raise CoreClientError(
+                "conflicting socket: explicit socket does not match HC_TERMINAL_SOCKET"
+            )
+        if session is not None:
+            mapped = _session_socket_path(session, env)
+            if explicit != mapped:
+                raise CoreClientError(
+                    "conflicting socket: explicit socket does not match session"
+                )
+        return explicit
+
+    if terminal_socket is not None:
+        raw_hc_socket = env.get("HC_SOCKET")
+        if raw_hc_socket:
+            hc_socket = _validate_socket_path(raw_hc_socket, label="HC_SOCKET")
+            if hc_socket != terminal_socket:
+                raise CoreClientError(
+                    "ambiguous endpoint; conflicting HC_TERMINAL_SOCKET and HC_SOCKET; "
+                    "pass an explicit socket"
+                )
+        env_session = env.get("HC_SESSION")
+        if session is not None and env_session and env_session != session:
+            raise CoreClientError("ambiguous endpoint; pass an explicit socket")
+        chosen_session = session if session is not None else env_session
+        if chosen_session:
+            try:
+                mapped = _session_socket_path(chosen_session, env)
+            except CoreClientError as exc:
+                raise CoreClientError(
+                    "ambiguous endpoint; conflicting HC_TERMINAL_SOCKET and HC_SESSION; "
+                    "pass an explicit socket"
+                ) from exc
+            if mapped != terminal_socket:
+                raise CoreClientError(
+                    "ambiguous endpoint; conflicting HC_TERMINAL_SOCKET and HC_SESSION; "
+                    "pass an explicit socket"
+                )
+        return terminal_socket
+
+    if session is None and environ is None:
+        return resolve_session_socket()
+    return resolve_session_socket(session, environ=env)
 
 
 def pin_endpoint(socket_path: Path) -> CoreEndpoint:

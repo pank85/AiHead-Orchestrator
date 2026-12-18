@@ -806,6 +806,24 @@ def test_no_direct_legacy_imports():
 def test_ambiguous_socket_rejected():
     with pytest.raises(Exception, match="ambiguous endpoint"):
         resolve_cockpit_socket(environ={"HC_SOCKET": "/tmp/socket"})
+    with pytest.raises(Exception, match="ambiguous endpoint"):
+        resolve_cockpit_socket(
+            environ={"HC_TERMINAL_SOCKET": "/tmp/default.sock", "HC_SOCKET": "/tmp/other.sock"}
+        )
+
+
+def test_resolve_cockpit_socket_uses_hc_terminal_socket(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.pin_endpoint",
+        lambda path: seen.append(path) or SimpleNamespace(socket_path=path),
+    )
+    sock = "/run/user/1000/herdr-core/default.sock"
+    first = resolve_cockpit_socket(environ={"HC_TERMINAL_SOCKET": sock})
+    second = resolve_cockpit_socket(environ={"HC_TERMINAL_SOCKET": sock, "HC_SOCKET": sock})
+    assert first.socket_path == Path(sock)
+    assert second.socket_path == Path(sock)
+    assert seen == [Path(sock), Path(sock)]
 
 
 def test_inbox_and_plans_lifecycle(tmp_path):

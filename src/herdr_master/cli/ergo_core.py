@@ -10,6 +10,7 @@ import stat
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 import typer
 
@@ -66,11 +67,18 @@ def _worker_preflight_launch(row: dict, executable: str, label: str) -> dict:
     return record
 
 
-def _endpoint(binding):
-    from herdr_master.herdr.core_client import CoreEndpoint
+def _endpoint(binding, socket_path: Path | None = None):
+    from herdr_master.herdr.core_client import CoreEndpoint, _validate_socket_path
 
     data = binding.endpoint
-    return CoreEndpoint(Path(data["socket_path"]), data["dev"], data["ino"])
+    pinned = CoreEndpoint(Path(data["socket_path"]), data["dev"], data["ino"])
+    if socket_path is not None:
+        requested = _validate_socket_path(socket_path, label="socket path")
+        if requested != pinned.socket_path:
+            raise CoreClientError(
+                "conflicting socket: --socket does not match the pinned run endpoint"
+            )
+    return pinned
 
 
 def _rpc(binding):
@@ -81,11 +89,11 @@ def _rpc(binding):
     return CoreRpcPin(**data)
 
 
-def _adapter(binding, executables=None):
+def _adapter(binding, executables=None, *, socket_path: Path | None = None):
     from herdr_master.pipeline.ergo_core_transport import CoreErgoAdapter
 
     return CoreErgoAdapter(
-        _endpoint(binding),
+        _endpoint(binding, socket_path),
         trusted_executables=executables or {"bash": Path("/bin/bash")},
     )
 
@@ -144,7 +152,12 @@ def _attempt(state, role: str, task_id: str, attempt: int):
     raise KeyError("unknown attempt")
 
 
-async def _preflight(project: Path, squad: Path) -> dict:
+async def _preflight(
+    project: Path,
+    squad: Path,
+    *,
+    socket_path: Path | None = None,
+) -> dict:
     """Verify the pinned Core, parent, squad bindings and helpers. No mutation."""
     from herdr_master.core import skill_resources
     from herdr_master.herdr import core_client
@@ -156,8 +169,8 @@ async def _preflight(project: Path, squad: Path) -> dict:
     )
 
     parent_id = os.environ["HC_TERMINAL_ID"]
-    socket_path = core_client.resolve_session_socket()
-    conn = await core_client.open_pinned_core(socket_path, timeout=5.0)
+    resolved_socket = core_client.resolve_pinned_socket(socket_path)
+    conn = await core_client.open_pinned_core(resolved_socket, timeout=5.0)
     try:
         rpc = pin_rpc(await conn.call("hello", {"framed": False}))
         parent = pin_terminal(await conn.call("terminal.get", {"terminal": parent_id}))
@@ -199,7 +212,7 @@ async def _preflight(project: Path, squad: Path) -> dict:
     return {
         "status": "ok",
         "endpoint": {
-            "socket_path": str(socket_path),
+            "socket_path": str(resolved_socket),
             "identity": rpc.core_id,
             "generation": rpc.generation,
             "version": rpc.version,
@@ -218,13 +231,21 @@ async def _preflight(project: Path, squad: Path) -> dict:
 def preflight(
     project: Path = typer.Option(..., "--project"),
     squad: Path = typer.Option(..., "--squad"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Explicit pinned Core socket path."
+    ),
 ) -> None:
     """Reject unsafe or unverified Core Ergo launches without mutation."""
     if not os.environ.get("HC_TERMINAL_ID"):
         typer.echo("Core Ergo requires HC_TERMINAL_ID", err=True)
         raise typer.Exit(1)
     try:
-        report = asyncio.run(_preflight(project, squad))
+        coro = (
+            _preflight(project, squad)
+            if socket is None
+            else _preflight(project, squad, socket_path=socket)
+        )
+        report = asyncio.run(coro)
     except _FAILURES as exc:
         raise _fail("Core Ergo preflight failed at pinned socket", exc) from exc
     typer.echo(json.dumps(report, sort_keys=True))
@@ -235,7 +256,10 @@ def init(
     run_dir: Path = typer.Option(..., "--run-dir"),
     worktree: Path = typer.Option(..., "--worktree"),
     squad: Path = typer.Option(..., "--squad"),
-    project: Path = typer.Option(None, "--project"),
+    project: Optional[Path] = typer.Option(None, "--project"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Explicit pinned Core socket path."
+    ),
 ) -> None:
     """Create a fresh run binding after preflight and worktree verification."""
     from herdr_master.herdr import core_client
@@ -246,7 +270,12 @@ def init(
         raise typer.Exit(1)
     target = Path(project) if project is not None else worktree
     try:
-        report = asyncio.run(_preflight(target, squad))
+        coro = (
+            _preflight(target, squad)
+            if socket is None
+            else _preflight(target, squad, socket_path=socket)
+        )
+        report = asyncio.run(coro)
     except _FAILURES as exc:
         raise _fail("Core Ergo init refused by preflight", exc) from exc
     try:
@@ -316,6 +345,9 @@ def spawn(
     role: str = typer.Option(..., "--role"),
     brief: Path = typer.Option(..., "--brief"),
     attempt: int = typer.Option(..., "--attempt"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
 ) -> None:
     """Launch one phase role from the frozen run binding and a private brief."""
     from herdr_master.pipeline.core_run_state import CoreRunState
@@ -330,6 +362,7 @@ def spawn(
     async def launch() -> dict:
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
+        _endpoint(binding, socket)
         phases = list((binding.phase_recipes or {}).get("phases") or ROLES)
         if role not in phases:
             raise ValueError("role is not part of the frozen phase recipes")
@@ -344,7 +377,7 @@ def spawn(
             raise ValueError("role binding is missing or disabled in the frozen squad")
         executable = resolve_core_executable(row["kind"])
         brief_path = _private_brief(_inside(brief, Path(run_dir) / "briefs"))
-        adapter = _adapter(binding, {row["kind"]: Path(executable)})
+        adapter = _adapter(binding, {row["kind"]: Path(executable)}, socket_path=socket)
         rpc = _rpc(binding)
         await _parent(adapter, rpc, binding)
         record = state.reserve(role, task_id, attempt)
@@ -389,6 +422,9 @@ def inspect(
     run_dir: Path = typer.Option(..., "--run-dir"),
     kind: str = typer.Option("Plan", "--type"),
     file: Path = typer.Option(..., "--file"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
 ) -> None:
     """Show one run file in a single non-LLM inspection terminal."""
     from herdr_master.core import skill_resources
@@ -427,7 +463,7 @@ def inspect(
             "ergo.attempt": "1",
             "ergo.request": request_id,
         })
-        conn = await core_client.open_pinned_endpoint(_endpoint(binding), timeout=10.0)
+        conn = await core_client.open_pinned_endpoint(_endpoint(binding, socket), timeout=10.0)
         try:
             assert_same_core(_rpc(binding), await conn.call("hello", {"framed": False}))
             parent = pin_terminal(
@@ -479,6 +515,9 @@ def notify(
     task: str = typer.Option(..., "--task"),
     attempt: int = typer.Option(..., "--attempt"),
     artifact: Path = typer.Option(..., "--artifact"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
 ) -> None:
     """Child-side structured report notice bound to the caller's own attempt."""
     from herdr_master.pipeline.core_run_state import CoreRunState
@@ -497,7 +536,7 @@ def notify(
         if record.state not in {"awaiting_start", "prompt_accepted"} or record.report_digest:
             raise ValueError("attempt is stale or already reported")
         digest = hashlib.sha256(_private_file(artifact, MAX_REPORT_BYTES)).hexdigest()
-        adapter = _adapter(binding)
+        adapter = _adapter(binding, socket_path=socket)
         rpc = _rpc(binding)
         parent_identity = await _parent(adapter, rpc, binding)
         child = await adapter.get_terminal(rpc, record.address)
@@ -589,14 +628,19 @@ def accept_report(
 
 
 @app.command("status")
-def status(run_dir: Path = typer.Option(..., "--run-dir")) -> None:
+def status(
+    run_dir: Path = typer.Option(..., "--run-dir"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
+) -> None:
     """Show recorded attempts after verifying the pinned coordinator."""
     from herdr_master.pipeline.core_run_state import CoreRunState
 
     try:
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
-        asyncio.run(_parent(_adapter(binding), _rpc(binding), binding))
+        asyncio.run(_parent(_adapter(binding, socket_path=socket), _rpc(binding), binding))
         attempts = []
         for record in state.attempts():
             row = asdict(record)
@@ -608,14 +652,19 @@ def status(run_dir: Path = typer.Option(..., "--run-dir")) -> None:
 
 
 @app.command("reconcile")
-def reconcile(run_dir: Path = typer.Option(..., "--run-dir")) -> None:
+def reconcile(
+    run_dir: Path = typer.Option(..., "--run-dir"),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
+) -> None:
     """Adopt uniquely identified attempts from the pinned Core instance."""
     from herdr_master.pipeline.core_run_state import CoreRunState
 
     async def adopt() -> dict:
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
-        adapter = _adapter(binding)
+        adapter = _adapter(binding, socket_path=socket)
         rpc = _rpc(binding)
         await _parent(adapter, rpc, binding)
         adopted = []
@@ -646,6 +695,9 @@ def reconcile(run_dir: Path = typer.Option(..., "--run-dir")) -> None:
 def cleanup(
     run_dir: Path = typer.Option(..., "--run-dir"),
     cancel: bool = typer.Option(False, "--cancel", help="Abandon unresolved attempts first."),
+    socket: Optional[Path] = typer.Option(
+        None, "--socket", help="Verify against the pinned run Core socket path."
+    ),
 ) -> None:
     """Clean up only acknowledged attempts owned by this run."""
     from herdr_master.pipeline.core_run_state import CoreRunState
@@ -653,6 +705,7 @@ def cleanup(
     async def sweep() -> dict:
         state = CoreRunState.load_for_coordinator(run_dir)
         binding = state.binding
+        adapter = _adapter(binding, socket_path=socket)
         abandoned = []
         if cancel:
             for record in state.attempts():
@@ -665,7 +718,7 @@ def cleanup(
                             "attempt": record.attempt,
                         }
                     )
-        cleaned = await state.cleanup_owned(_adapter(binding), _rpc(binding))
+        cleaned = await state.cleanup_owned(adapter, _rpc(binding))
         return {"run_id": binding.run_id, "cleaned": cleaned, "abandoned": abandoned}
 
     try:

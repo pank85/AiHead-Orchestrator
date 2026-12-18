@@ -18,6 +18,7 @@ from herdr_master.herdr.core_client import (
     CoreRPCError,
     open_pinned_core,
     pin_endpoint,
+    resolve_pinned_socket,
     resolve_session_socket,
 )
 from herdr_master.pipeline.ergo_core_transport import (
@@ -675,6 +676,65 @@ def test_session_mapping_never_uses_hc_socket(monkeypatch: pytest.MonkeyPatch) -
         resolve_session_socket("default")
     with pytest.raises(CoreClientError, match="explicit socket"):
         resolve_session_socket("../escape")
+
+
+def test_resolve_pinned_socket_accepts_hc_terminal_socket_and_matching_env() -> None:
+    sock = "/run/user/1000/herdr-core/default.sock"
+    assert resolve_pinned_socket(environ={"HC_TERMINAL_SOCKET": sock}) == Path(sock)
+    assert (
+        resolve_pinned_socket(
+            environ={"HC_TERMINAL_SOCKET": sock, "HC_SOCKET": sock},
+        )
+        == Path(sock)
+    )
+    assert (
+        resolve_pinned_socket(
+            environ={
+                "HC_TERMINAL_SOCKET": sock,
+                "HC_SESSION": "default",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+            },
+        )
+        == Path(sock)
+    )
+
+
+def test_resolve_pinned_socket_explicit_socket_and_conflict_checks() -> None:
+    sock = "/run/user/1000/herdr-core/default.sock"
+    other = "/run/user/1000/herdr-core/other.sock"
+
+    assert resolve_pinned_socket(Path(sock), environ={}) == Path(sock)
+    assert resolve_pinned_socket(Path(sock), environ={"HC_SOCKET": other}) == Path(sock)
+    assert (
+        resolve_pinned_socket(
+            Path(sock),
+            environ={"HC_TERMINAL_SOCKET": sock, "HC_SOCKET": other},
+        )
+        == Path(sock)
+    )
+
+    with pytest.raises(CoreClientError, match="conflicting socket"):
+        resolve_pinned_socket(Path(other), environ={"HC_TERMINAL_SOCKET": sock})
+    with pytest.raises(CoreClientError, match="ambiguous endpoint"):
+        resolve_pinned_socket(environ={"HC_TERMINAL_SOCKET": sock, "HC_SOCKET": other})
+    with pytest.raises(CoreClientError, match="ambiguous endpoint"):
+        resolve_pinned_socket(
+            environ={
+                "HC_TERMINAL_SOCKET": sock,
+                "HC_SESSION": "other",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+            }
+        )
+    with pytest.raises(CoreClientError, match="ambiguous endpoint"):
+        resolve_pinned_socket(environ={"HC_SOCKET": sock})
+    with pytest.raises(CoreClientError, match="explicit socket required"):
+        resolve_pinned_socket(environ={})
+    with pytest.raises(CoreClientError, match="must be absolute"):
+        resolve_pinned_socket(environ={"HC_TERMINAL_SOCKET": "default.sock"})
+    with pytest.raises(CoreClientError, match="must be canonical"):
+        resolve_pinned_socket(environ={"HC_TERMINAL_SOCKET": "/run/user/1000/../default.sock"})
+    with pytest.raises(CoreClientError, match="must be absolute"):
+        resolve_pinned_socket(Path("relative.sock"), environ={})
 
 
 async def _serve(path: Path) -> tuple[asyncio.AbstractServer, list[int]]:
