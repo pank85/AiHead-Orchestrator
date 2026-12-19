@@ -944,3 +944,131 @@ async def test_cockpit_static_index_includes_host_harnesses_ui(server):
         b'id="skills-manage-harnesses"',
     ):
         assert marker in resp
+
+
+@pytest.mark.asyncio
+async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
+    recorded = {}
+
+    async def fake_transcribe(audio_bytes, *, content_type="", language=None):
+        recorded["audio"] = audio_bytes
+        recorded["content_type"] = content_type
+        recorded["language"] = language
+        return {"text": "hello cockpit", "provider": "wyoming", "latency_ms": 17}
+
+    async def fake_test(payload):
+        recorded["test_payload"] = payload
+        return {"ok": True, "provider": "wyoming", "latency_ms": 9, "message": "Connected"}
+
+    server.services.transcribe_stt = fake_transcribe
+    server.services.test_stt_connection = fake_test
+
+    # 1. Auth required -> 401
+    unauth = await request(
+        server,
+        "/api/stt/transcribe",
+        method="POST",
+        headers={"Content-Type": "audio/wav"},
+        body=b"RIFFdemo",
+    )
+    assert b"401 Unauthorized" in unauth
+
+    unauth_test = await request(
+        server,
+        "/api/stt/test",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert b"401 Unauthorized" in unauth_test
+
+    # 2. Cross-origin CSRF rejected -> 403
+    csrf = await request(
+        server,
+        "/api/stt/transcribe",
+        method="POST",
+        headers={
+            "X-Cockpit-Token": "secret",
+            "Origin": "https://evil.example",
+            "Content-Type": "audio/wav",
+        },
+        body=b"RIFFdemo",
+    )
+    assert b"403 Forbidden" in csrf
+
+    csrf_test = await request(
+        server,
+        "/api/stt/test",
+        method="POST",
+        headers={
+            "X-Cockpit-Token": "secret",
+            "Origin": "https://evil.example",
+            "Content-Type": "application/json",
+        },
+        body=b"{}",
+    )
+    assert b"403 Forbidden" in csrf_test
+
+    # 3. > 15 MiB rejected with 413 before reading body / JSON parsing
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    writer.write(
+        (
+            "POST /api/stt/transcribe HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            "X-Cockpit-Token: secret\r\n"
+            "Content-Type: audio/wav\r\n"
+            f"Content-Length: {15 * 1024 * 1024 + 1}\r\n\r\n"
+        ).encode()
+    )
+    await writer.drain()
+    too_large = await reader.read()
+    writer.close()
+    await writer.wait_closed()
+    assert b"413 Payload Too Large" in too_large
+
+    # 4. Happy path raw binary audio + ?language=el -> 200
+    ok = await request(
+        server,
+        "/api/stt/transcribe?language=el",
+        method="POST",
+        headers={"X-Cockpit-Token": "secret", "Content-Type": "audio/wav"},
+        body=b"RIFF\x00\x01\x02raw-binary",
+    )
+    head, body = ok.split(b"\r\n\r\n", 1)
+    assert b"200 OK" in head
+    payload = json.loads(body)
+    assert payload == {"text": "hello cockpit", "provider": "wyoming", "latency_ms": 17}
+    assert recorded["audio"] == b"RIFF\x00\x01\x02raw-binary"
+    assert recorded["content_type"] == "audio/wav"
+    assert recorded["language"] == "el"
+
+    # 5. POST /api/stt/test happy path -> 200
+    test_resp = await request(
+        server,
+        "/api/stt/test",
+        method="POST",
+        headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+        body=b'{"uri":"tcp://127.0.0.1:10300"}',
+    )
+    t_head, t_body = test_resp.split(b"\r\n\r\n", 1)
+    assert b"200 OK" in t_head
+    assert json.loads(t_body)["ok"] is True
+
+    # 6. GET /api/stt/status & static stt.js + index markers
+    status_resp = await request(server, "/api/stt/status", headers={"X-Cockpit-Token": "secret"})
+    assert b"200 OK" in status_resp
+
+    js_resp = await request(server, "/static/stt.js", headers={"X-Cockpit-Token": "secret"})
+    assert b"200 OK" in js_resp and b"createSTTController" in js_resp
+
+    page = await request(server, "/", headers={"X-Cockpit-Token": "secret"})
+    assert b"200 OK" in page
+    for marker in (
+        b'id="send-mic"',
+        b'id="send-mic-cancel"',
+        b'id="stt-status"',
+        b'id="settings-panel-stt"',
+        b"styles.css?v=11",
+        b"app.js?v=11",
+    ):
+        assert marker in page

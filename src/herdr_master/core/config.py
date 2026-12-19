@@ -7,7 +7,8 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -1159,6 +1160,224 @@ class AiHeadConfig(BaseModel):
         return self
 
 
+STT_PROVIDERS = ("auto", "wyoming", "openai")
+STT_ENV_URI = "AIHEAD_STT_URI"
+STT_ENV_MODEL = "AIHEAD_STT_MODEL"
+STT_ENV_LANGUAGE = "AIHEAD_STT_LANGUAGE"
+STT_ENV_API_KEY = "AIHEAD_STT_API_KEY"
+STT_ENV_API_KEY_FALLBACK = "STT_API_KEY"
+
+
+def validate_stt_uri(uri: Any, *, provider: str = "auto") -> str:
+    """Validate an STT endpoint URI (tcp:// for Wyoming, http(s):// for OpenAI-compatible)."""
+    if not isinstance(uri, str) or not uri.strip():
+        raise ValueError("stt.uri must be a non-empty URI string.")
+    cleaned = uri.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError("stt.uri contains invalid control characters.")
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("tcp", "http", "https"):
+        raise ValueError("stt.uri scheme must be tcp://, http://, or https://.")
+    if not parsed.hostname:
+        raise ValueError("stt.uri must include a hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "stt.uri must not embed username/password credentials; use API key secret storage."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError("stt.uri must not include a query string or fragment.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("stt.uri has an invalid port.") from exc
+    if scheme == "tcp":
+        if parsed.path not in ("", "/"):
+            raise ValueError("Wyoming tcp:// URI must not include a path.")
+        if port is None or not (1 <= port <= 65535):
+            raise ValueError("Wyoming tcp:// URI must specify a valid port (1-65535).")
+    if provider == "wyoming" and scheme != "tcp":
+        raise ValueError("Wyoming STT provider requires a tcp:// URI.")
+    if provider == "openai" and scheme not in ("http", "https"):
+        raise ValueError("OpenAI-compatible STT provider requires an http:// or https:// URI.")
+    return cleaned
+
+
+class STTConfig(BaseModel):
+    """Speech-to-text configuration for the Web Cockpit ([stt] in .herdr-master.toml).
+
+    API keys are strictly rejected from TOML; supply them via AIHEAD_STT_API_KEY,
+    STT_API_KEY, or the write-only Cockpit secrets store (stt_secrets.json).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    enabled: bool = False
+    provider: Literal["auto", "wyoming", "openai"] = "auto"
+    uri: str = "tcp://127.0.0.1:10300"
+    model: str = "whisper-1"
+    language: str = "auto"
+    allowed_languages: List[str] = Field(default_factory=list)
+    timeout_seconds: float = 60.0
+    max_seconds: int = 120
+    auto_send: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_secret_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        for key in data:
+            if str(key).strip().lower() == "api_key":
+                raise ValueError(
+                    "stt.api_key must not be stored in .herdr-master.toml; "
+                    "use AIHEAD_STT_API_KEY / STT_API_KEY or store it via Cockpit Settings."
+                )
+        return data
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _validate_enabled(cls, v: Any) -> bool:
+        return _coerce_config_bool(v, "stt.enabled")
+
+    @field_validator("auto_send", mode="before")
+    @classmethod
+    def _validate_auto_send(cls, v: Any) -> bool:
+        return _coerce_config_bool(v, "stt.auto_send")
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _validate_provider(cls, v: Any) -> str:
+        if v is None:
+            return "auto"
+        text = str(v).strip().lower()
+        if not text:
+            return "auto"
+        if text not in STT_PROVIDERS:
+            raise ValueError(
+                f"Unsupported stt.provider '{v}'. Expected one of: {', '.join(STT_PROVIDERS)}."
+            )
+        return text
+
+    @field_validator("uri", mode="before")
+    @classmethod
+    def _validate_uri(cls, v: Any) -> str:
+        return validate_stt_uri(v)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("stt.model must be a non-empty string.")
+        return v.strip()
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _validate_language(cls, v: Any) -> str:
+        if v is None:
+            return "auto"
+        if not isinstance(v, str):
+            raise ValueError("stt.language must be a string.")
+        cleaned = v.strip()
+        if not cleaned:
+            return "auto"
+        if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            raise ValueError("stt.language must not contain whitespace or control characters.")
+        return cleaned
+
+    @field_validator("allowed_languages", mode="before")
+    @classmethod
+    def _validate_allowed_languages(cls, v: Any) -> List[str]:
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            raise ValueError("stt.allowed_languages must be a list of language codes.")
+        out: List[str] = []
+        seen: set[str] = set()
+        for item in v:
+            if not isinstance(item, str):
+                raise ValueError("stt.allowed_languages entries must be strings.")
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+                raise ValueError(
+                    f"stt.allowed_languages entry '{cleaned}' contains invalid characters."
+                )
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+        return out
+
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def _validate_timeout_seconds(cls, v: Any) -> float:
+        if isinstance(v, bool):
+            raise ValueError("stt.timeout_seconds must be a number, not a boolean.")
+        try:
+            val = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stt.timeout_seconds must be a positive number.") from exc
+        if not (0.0 < val <= 600.0):
+            raise ValueError("stt.timeout_seconds must be between 0 and 600 seconds.")
+        return val
+
+    @field_validator("max_seconds", mode="before")
+    @classmethod
+    def _validate_max_seconds(cls, v: Any) -> int:
+        if isinstance(v, bool):
+            raise ValueError("stt.max_seconds must be an integer, not a boolean.")
+        try:
+            val = int(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stt.max_seconds must be an integer.") from exc
+        if isinstance(v, float) and not v.is_integer():
+            raise ValueError("stt.max_seconds must be a whole number of seconds.")
+        if not (1 <= val <= 600):
+            raise ValueError("stt.max_seconds must be between 1 and 600 seconds.")
+        return val
+
+    @model_validator(mode="after")
+    def _validate_provider_uri_compat(self) -> "STTConfig":
+        validate_stt_uri(self.uri, provider=self.provider)
+        return self
+
+
+def resolve_stt_env_overrides(
+    stt: STTConfig,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[STTConfig, List[str]]:
+    """Apply environment overrides (AIHEAD_STT_URI, AIHEAD_STT_MODEL, AIHEAD_STT_LANGUAGE)."""
+    source = os.environ if env is None else env
+    updates: Dict[str, Any] = {}
+    overridden: List[str] = []
+    for env_name, field_name in (
+        (STT_ENV_URI, "uri"),
+        (STT_ENV_MODEL, "model"),
+        (STT_ENV_LANGUAGE, "language"),
+    ):
+        raw = source.get(env_name)
+        if isinstance(raw, str) and raw.strip():
+            updates[field_name] = raw.strip()
+            overridden.append(field_name)
+    if not updates:
+        return stt, []
+    merged = stt.model_dump()
+    merged.update(updates)
+    return STTConfig.model_validate(merged), overridden
+
+
+def resolve_stt_api_key_env(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Resolve STT API key from environment (AIHEAD_STT_API_KEY -> STT_API_KEY)."""
+    source = os.environ if env is None else env
+    for name in (STT_ENV_API_KEY, STT_ENV_API_KEY_FALLBACK):
+        raw = source.get(name)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
 class HerdrMasterConfig(BaseModel):
     """Root configuration model for .herdr-master.toml."""
 
@@ -1172,6 +1391,7 @@ class HerdrMasterConfig(BaseModel):
     orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     council: CouncilConfig = Field(default_factory=CouncilConfig)
     ai_head: AiHeadConfig = Field(default_factory=AiHeadConfig)
+    stt: STTConfig = Field(default_factory=STTConfig)
     master_coordinator: Optional[HarnessBinding] = None
     ergo: Optional[ErgoConfig] = None
     delegation: HarnessBinding = Field(
@@ -1394,6 +1614,11 @@ def save_project_config(
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     dumped = config.model_dump(exclude_none=True)
+    stt_explicit = set(config.stt.model_fields_set) | set((config.stt.model_extra or {}).keys())
+    if stt_explicit:
+        dumped["stt"] = {k: v for k, v in dumped.get("stt", {}).items() if k in stt_explicit}
+    else:
+        dumped.pop("stt", None)
     toml_str = tomli_w.dumps(dumped)
 
     temp_path: Optional[Path] = None

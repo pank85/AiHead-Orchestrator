@@ -763,3 +763,111 @@ assert.equal('available' in calls[2].body.values, false);
     assert proc.returncode == 0, (
         f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+async def test_settings_stt_roundtrip_no_secret_leak_and_sparse_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import stat
+
+    monkeypatch.delenv("AIHEAD_STT_API_KEY", raising=False)
+    monkeypatch.delenv("STT_API_KEY", raising=False)
+    monkeypatch.delenv("AIHEAD_STT_URI", raising=False)
+    monkeypatch.delenv("AIHEAD_STT_MODEL", raising=False)
+    monkeypatch.delenv("AIHEAD_STT_LANGUAGE", raising=False)
+
+    ancestor_cfg = tmp_path / ".herdr-master.toml"
+    ancestor_cfg.write_text(
+        '[stt]\nenabled = true\nuri = "tcp://10.0.0.5:10300"\nlanguage = "el"\n',
+        encoding="utf-8",
+    )
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_cfg = child_dir / ".herdr-master.toml"
+    child_cfg.write_text("[ai_head]\nautomode = false\n", encoding="utf-8")
+
+    auth_dir = tmp_path / "auth"
+    services = CockpitServices(
+        project_root=child_dir,
+        bridge=_FakeBridge(),
+        config_path=child_cfg,
+        persona_dir=child_dir / ".persona",
+        dropbox_dir=child_dir / ".dropbox",
+        auth_dir=auth_dir,
+    )
+
+    # 1. Inherits ancestor [stt] without writing [stt] on unrelated save
+    snap = services.get_settings()
+    assert snap["values"]["stt"]["enabled"] is True
+    assert snap["values"]["stt"]["uri"] == "tcp://10.0.0.5:10300"
+    assert snap["values"]["stt"]["language"] == "el"
+    assert snap["values"]["stt"]["api_key_set"] is False
+    assert snap["values"]["stt"]["api_key_source"] == "none"
+
+    await services.save_settings(
+        {
+            "expected_revision": snap["revision"],
+            "values": {"aihead": {"automode": True}},
+        }
+    )
+    raw_child = tomllib.loads(child_cfg.read_text(encoding="utf-8"))
+    assert "stt" not in raw_child
+
+    # 2. Save extra key in child [stt], then round-trip non-secret + write-only api_key
+    child_cfg.write_text(
+        child_cfg.read_text(encoding="utf-8") + '\n[stt]\ncustom_stt_flag = "keep-me"\n',
+        encoding="utf-8",
+    )
+    snap2 = services.get_settings()
+    secret_key = "sk-cockpit-top-secret-999"
+    updated = await services.save_settings(
+        {
+            "expected_revision": snap2["revision"],
+            "values": {
+                "stt": {
+                    "enabled": True,
+                    "provider": "openai",
+                    "uri": "https://api.openai.com/v1",
+                    "model": "whisper-1",
+                    "language": "en",
+                    "allowed_languages": ["en", "el"],
+                    "timeout_seconds": 45.0,
+                    "max_seconds": 90,
+                    "auto_send": True,
+                    "api_key": secret_key,
+                }
+            },
+        }
+    )
+
+    # Secret must NEVER leak in response or TOML
+    assert secret_key not in json.dumps(updated)
+    toml_text = child_cfg.read_text(encoding="utf-8")
+    assert secret_key not in toml_text
+    assert "api_key" not in toml_text
+
+    # Extra key preserved + non-secret fields persisted
+    raw_after = tomllib.loads(toml_text)
+    assert raw_after["stt"]["custom_stt_flag"] == "keep-me"
+    assert raw_after["stt"]["provider"] == "openai"
+    assert raw_after["stt"]["auto_send"] is True
+    assert raw_after["stt"]["allowed_languages"] == ["en", "el"]
+
+    # Secrets file created with mode 0600 and reported safely
+    secrets_file = auth_dir / "stt_secrets.json"
+    assert secrets_file.is_file()
+    assert stat.S_IMODE(os.stat(secrets_file).st_mode) == 0o600
+    assert updated["values"]["stt"]["api_key_set"] is True
+    assert updated["values"]["stt"]["api_key_source"] == "stored"
+
+    # 3. Clear API key via PUT /api/settings
+    cleared = await services.save_settings(
+        {
+            "expected_revision": updated["revision"],
+            "values": {"stt": {"clear_api_key": True}},
+        }
+    )
+    assert cleared["values"]["stt"]["api_key_set"] is False
+    assert cleared["values"]["stt"]["api_key_source"] == "none"
+    assert not secrets_file.exists()
