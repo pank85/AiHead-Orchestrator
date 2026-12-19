@@ -11,6 +11,7 @@ const SETTINGS_TABS = [
   {id: 'herdr-master', label: 'Herdr-Master'},
   {id: 'available', label: 'Available Models'},
   {id: 'harnesses', label: 'Harnesses'},
+  {id: 'stt', label: 'Voice / STT'},
   {id: 'devices', label: 'Devices & Auth'},
   {id: 'diagnostics', label: 'Diagnostics'},
 ];
@@ -137,6 +138,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     dirty: false,
     availableDirty: false,
     harnessesDirty: false,
+    sttDirty: false,
+    sttTomlDirty: false,
+    sttApiKeyDraft: '',
+    sttClearApiKey: false,
+    sttTesting: false,
+    sttTestResult: null,
     ratingsUpdates: {},
     workerTierOverrides: new Map(), // key "harness::modelId" -> {harness, model_id, tier, mode}
     fieldErrors: {},
@@ -156,6 +163,23 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
   const $ = sel => document.querySelector(sel);
 
+  function defaultSttValue() {
+    return {
+      enabled: false,
+      provider: 'auto',
+      uri: 'tcp://127.0.0.1:10300',
+      model: 'whisper-1',
+      language: 'auto',
+      allowed_languages: [],
+      timeout_seconds: 60.0,
+      max_seconds: 120,
+      auto_send: false,
+      api_key_set: false,
+      api_key_source: 'none',
+      env_overrides: [],
+    };
+  }
+
   function cloneDraftFromSnapshot(snap) {
     const v = deepClone(snap.values);
     return {
@@ -173,6 +197,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ratings: deepClone(v.ratings.effective || {}),
       harnesses: deepClone(v.harnesses || {}),
       effectiveHarnesses: deepClone(v.effective_harnesses || v.harnesses || {}),
+      stt: {...defaultSttValue(), ...(v.stt || {})},
     };
   }
 
@@ -182,6 +207,11 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.dirty = false;
     ctx.availableDirty = false;
     ctx.harnessesDirty = false;
+    ctx.sttDirty = false;
+    ctx.sttTomlDirty = false;
+    ctx.sttApiKeyDraft = '';
+    ctx.sttClearApiKey = false;
+    ctx.sttTestResult = null;
     ctx.ratingsUpdates = {};
     ctx.workerTierOverrides.clear();
     ctx.fieldErrors = {};
@@ -1299,6 +1329,268 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     );
   }
 
+  function renderSttTab(panel) {
+    const stt = ctx.draft.stt;
+    panel.replaceChildren();
+
+    const markSttToml = field => {
+      ctx.sttDirty = true;
+      ctx.sttTomlDirty = true;
+      markDirty(field);
+    };
+
+    const providerSelect = el('select', {'aria-label': 'STT provider'});
+    for (const [val, lbl] of [
+      ['auto', 'auto — infer from URI (tcp:// -> Wyoming, http(s):// -> OpenAI)'],
+      ['wyoming', 'wyoming — Local Wyoming Whisper TCP (tcp://)'],
+      ['openai', 'openai — OpenAI-compatible HTTP(S) (/v1/audio/transcriptions)'],
+    ]) {
+      providerSelect.append(el('option', {value: val, textContent: lbl, selected: stt.provider === val}));
+    }
+    providerSelect.value = stt.provider;
+    providerSelect.addEventListener('change', () => {
+      stt.provider = providerSelect.value;
+      markSttToml('stt.provider');
+    });
+
+    const uriInput = el('input', {
+      type: 'text',
+      value: stt.uri || '',
+      placeholder: 'tcp://127.0.0.1:10300 or https://api.openai.com/v1',
+      'aria-label': 'STT endpoint URI',
+    });
+    uriInput.addEventListener('input', () => {
+      stt.uri = uriInput.value;
+      markSttToml('stt.uri');
+    });
+
+    const modelInput = el('input', {
+      type: 'text',
+      value: stt.model || '',
+      placeholder: 'whisper-1',
+      'aria-label': 'STT model',
+    });
+    modelInput.addEventListener('input', () => {
+      stt.model = modelInput.value;
+      markSttToml('stt.model');
+    });
+
+    const langInput = el('input', {
+      type: 'text',
+      value: stt.language || 'auto',
+      placeholder: 'auto (or ISO code, e.g. el, en)',
+      'aria-label': 'STT language',
+    });
+    langInput.addEventListener('input', () => {
+      stt.language = langInput.value;
+      markSttToml('stt.language');
+    });
+
+    const allowedLangsInput = el('input', {
+      type: 'text',
+      value: Array.isArray(stt.allowed_languages) ? stt.allowed_languages.join(', ') : '',
+      placeholder: 'Optional comma-separated codes (e.g. el, en)',
+      'aria-label': 'STT allowed languages',
+    });
+    allowedLangsInput.addEventListener('input', () => {
+      stt.allowed_languages = allowedLangsInput.value
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      markSttToml('stt.allowed_languages');
+    });
+
+    const timeoutInput = el('input', {
+      type: 'number',
+      min: '1',
+      max: '600',
+      step: '1',
+      value: String(stt.timeout_seconds ?? 60),
+      'aria-label': 'STT timeout seconds',
+    });
+    timeoutInput.addEventListener('input', () => {
+      stt.timeout_seconds = Number(timeoutInput.value);
+      markSttToml('stt.timeout_seconds');
+    });
+
+    const maxSecInput = el('input', {
+      type: 'number',
+      min: '1',
+      max: '600',
+      step: '1',
+      value: String(stt.max_seconds ?? 120),
+      'aria-label': 'STT max recording seconds',
+    });
+    maxSecInput.addEventListener('input', () => {
+      stt.max_seconds = Number(maxSecInput.value);
+      markSttToml('stt.max_seconds');
+    });
+
+    const configGroup = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'Voice / Speech-to-Text ([stt])'}),
+      el('div', {className: 'settings-toggle-grid'}, [
+        renderCheckbox('Enable Voice Input (STT)', Boolean(stt.enabled), 'Show microphone button in Terminals composer (Alt+M)', v => {
+          stt.enabled = v;
+          markSttToml('stt.enabled');
+        }),
+        renderCheckbox('Auto-Send Transcript', Boolean(stt.auto_send), 'Send transcribed speech immediately instead of inserting at cursor', v => {
+          stt.auto_send = v;
+          markSttToml('stt.auto_send');
+        }),
+      ]),
+      el('div', {className: 'form-grid stt-form-grid'}, [
+        el('label', {className: 'wide'}, ['Provider', providerSelect]),
+        el('label', {className: 'wide'}, ['Endpoint URI', uriInput]),
+        el('label', {}, ['Model (OpenAI-compatible)', modelInput]),
+        el('label', {}, ['Language', langInput]),
+        el('label', {className: 'wide'}, ['Allowed Languages (Wyoming / ha-faster-whisper)', allowedLangsInput]),
+        el('label', {}, ['Timeout (seconds)', timeoutInput]),
+        el('label', {}, ['Max Recording (seconds)', maxSecInput]),
+      ]),
+      stt.env_overrides?.length
+        ? el('p', {
+          className: 'settings-hint warning',
+          textContent: `Environment overrides active for: ${stt.env_overrides.join(', ')} (AIHEAD_STT_*).`,
+        })
+        : null,
+      renderFieldError('stt'),
+      renderFieldError('stt.provider'),
+      renderFieldError('stt.uri'),
+      renderFieldError('stt.model'),
+      renderFieldError('stt.language'),
+      renderFieldError('stt.allowed_languages'),
+      renderFieldError('stt.timeout_seconds'),
+      renderFieldError('stt.max_seconds'),
+    ]);
+    panel.append(configGroup);
+
+    // Write-only API key card
+    const keySource = stt.api_key_source || 'none';
+    const keyStatusText = keySource === 'env'
+      ? 'Set via environment (AIHEAD_STT_API_KEY / STT_API_KEY)'
+      : keySource === 'stored'
+        ? 'Stored in stt_secrets.json (write-only, mode 0600)'
+        : 'Not set';
+    const keyChipClass = stt.api_key_set ? 'chip good' : 'chip muted';
+
+    const apiKeyInput = el('input', {
+      type: 'password',
+      value: ctx.sttApiKeyDraft,
+      autocomplete: 'new-password',
+      placeholder: 'Paste API key (write-only; never written to .herdr-master.toml)',
+      'aria-label': 'STT API key',
+    });
+    apiKeyInput.addEventListener('input', () => {
+      ctx.sttApiKeyDraft = apiKeyInput.value;
+      if (ctx.sttApiKeyDraft.trim()) {
+        ctx.sttClearApiKey = false;
+        ctx.sttDirty = true;
+        markDirty('stt.api_key');
+      }
+    });
+
+    const stageSetBtn = el('button', {type: 'button', textContent: 'Set Key'});
+    stageSetBtn.addEventListener('click', () => {
+      if (!apiKeyInput.value.trim()) {
+        notice('Enter an API key first.');
+        return;
+      }
+      ctx.sttApiKeyDraft = apiKeyInput.value.trim();
+      ctx.sttClearApiKey = false;
+      ctx.sttDirty = true;
+      markDirty('stt.api_key');
+      renderSttTab(panel);
+    });
+
+    const stageClearBtn = el('button', {
+      type: 'button',
+      className: 'danger',
+      textContent: 'Clear Stored Key',
+      disabled: keySource !== 'stored' && !ctx.sttApiKeyDraft.trim(),
+    });
+    stageClearBtn.addEventListener('click', () => {
+      ctx.sttApiKeyDraft = '';
+      ctx.sttClearApiKey = true;
+      ctx.sttDirty = true;
+      markDirty('stt.api_key');
+      renderSttTab(panel);
+    });
+
+    let pendingKeyNote = '';
+    if (ctx.sttClearApiKey) {
+      pendingKeyNote = 'Pending: stored API key will be cleared when you click Save Changes.';
+    } else if (ctx.sttApiKeyDraft.trim()) {
+      pendingKeyNote = 'Pending: new API key will be saved to stt_secrets.json when you click Save Changes.';
+    }
+
+    const secretGroup = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'API Key (OpenAI-compatible, write-only)'}),
+      el('div', {className: 'settings-info-row'}, [
+        el('span', {className: keyChipClass, textContent: `Status: ${keyStatusText}`}),
+      ]),
+      el('div', {className: 'settings-custom-model'}, [apiKeyInput, stageSetBtn, stageClearBtn]),
+      el('p', {
+        className: 'settings-hint',
+        textContent: 'API keys are never stored in .herdr-master.toml and never sent back to the browser. Environment variables take precedence over stt_secrets.json.',
+      }),
+      pendingKeyNote ? el('p', {className: 'settings-hint warning', textContent: pendingKeyNote}) : null,
+      renderFieldError('stt.api_key'),
+    ]);
+    panel.append(secretGroup);
+
+    // Connectivity test card
+    const testBtn = el('button', {
+      type: 'button',
+      textContent: ctx.sttTesting ? 'Testing...' : 'Test Connection',
+      disabled: ctx.sttTesting,
+    });
+    testBtn.addEventListener('click', async () => {
+      if (ctx.sttTesting) return;
+      ctx.sttTesting = true;
+      ctx.sttTestResult = null;
+      renderSttTab(panel);
+      try {
+        const testPayload = {
+          provider: stt.provider,
+          uri: stt.uri,
+          model: stt.model,
+          language: stt.language,
+          allowed_languages: stt.allowed_languages,
+          timeout_seconds: Number(stt.timeout_seconds) || 60,
+          max_seconds: Number(stt.max_seconds) || 120,
+        };
+        if (ctx.sttClearApiKey) {
+          testPayload.clear_api_key = true;
+        } else if (ctx.sttApiKeyDraft.trim()) {
+          testPayload.api_key = ctx.sttApiKeyDraft.trim();
+        }
+        ctx.sttTestResult = await api('/api/stt/test', 'POST', testPayload);
+      } catch (err) {
+        ctx.sttTestResult = {ok: false, message: err.message || 'Connection test failed.'};
+      } finally {
+        ctx.sttTesting = false;
+        renderSttTab(panel);
+      }
+    });
+
+    const testNodes = [
+      el('legend', {textContent: 'Connectivity Test'}),
+      el('div', {className: 'button-row'}, [testBtn]),
+    ];
+    if (ctx.sttTestResult) {
+      const r = ctx.sttTestResult;
+      const meta = [r.provider, r.latency_ms != null ? `${r.latency_ms} ms` : ''].filter(Boolean).join(' · ');
+      testNodes.push(
+        el('p', {
+          className: r.ok ? 'stt-test-result ok' : 'stt-test-result err',
+          role: 'status',
+          textContent: `${r.ok ? 'OK' : 'Failed'}${meta ? ` (${meta})` : ''}: ${r.message || ''}`,
+        }),
+      );
+    }
+    panel.append(el('fieldset', {className: 'settings-group'}, testNodes));
+  }
+
   function renderHarnessesFallback() {
     const box = $('#settings-harnesses-config-list');
     if (!box || !ctx.draft || !ctx.snapshot) return;
@@ -1376,12 +1668,14 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const pCouncil = $('#settings-panel-council');
     const pMaster = $('#settings-panel-herdr-master');
     const pAvail = $('#settings-panel-available');
+    const pStt = $('#settings-panel-stt');
     if (pAi) renderAiHeadTab(pAi);
     if (pErgo) renderErgoTab(pErgo);
     if (pOrch) renderOrchestrationTab(pOrch);
     if (pCouncil) renderCouncilTab(pCouncil);
     if (pMaster) renderHerdrMasterTab(pMaster);
     if (pAvail) renderAvailableTab(pAvail);
+    if (pStt) renderSttTab(pStt);
     renderHarnessesFallback();
   }
 
@@ -1390,6 +1684,43 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.activeTab = tabId;
     renderTabsChrome();
     if (tabId === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
+  }
+
+  const STT_TOML_FIELDS = [
+    'enabled',
+    'provider',
+    'uri',
+    'model',
+    'language',
+    'allowed_languages',
+    'timeout_seconds',
+    'max_seconds',
+    'auto_send',
+  ];
+
+  function normalizedSttField(stt, field) {
+    const value = stt?.[field];
+    switch (field) {
+      case 'enabled':
+      case 'auto_send':
+        return Boolean(value);
+      case 'allowed_languages':
+        return Array.isArray(value) ? value.map(String) : [];
+      case 'timeout_seconds':
+      case 'max_seconds':
+        return Number(value);
+      default:
+        return value == null ? '' : String(value);
+    }
+  }
+
+  function sttFieldChanged(draftStt, snapshotStt, field) {
+    const next = normalizedSttField(draftStt, field);
+    const prev = normalizedSttField(snapshotStt, field);
+    if (Array.isArray(next) || Array.isArray(prev)) {
+      return JSON.stringify(next) !== JSON.stringify(prev);
+    }
+    return next !== prev;
   }
 
   function buildSavePayload() {
@@ -1418,6 +1749,28 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (ctx.workerTierOverrides.size) {
       values.worker_tier_overrides = [...ctx.workerTierOverrides.values()];
     }
+    if (ctx.sttDirty && ctx.draft.stt) {
+      const sttPayload = {};
+      if (ctx.sttTomlDirty) {
+        // Only send fields the user actually changed. The draft starts from the
+        // effective config (ancestor TOML + AIHEAD_STT_* env), so echoing every
+        // field would pin inherited values into the child .herdr-master.toml.
+        const snapshotStt = {...defaultSttValue(), ...((ctx.snapshot?.values?.stt) || {})};
+        for (const field of STT_TOML_FIELDS) {
+          if (sttFieldChanged(ctx.draft.stt, snapshotStt, field)) {
+            sttPayload[field] = normalizedSttField(ctx.draft.stt, field);
+          }
+        }
+      }
+      if (ctx.sttClearApiKey) {
+        sttPayload.clear_api_key = true;
+      } else if (ctx.sttApiKeyDraft.trim()) {
+        sttPayload.api_key = ctx.sttApiKeyDraft.trim();
+      }
+      if (Object.keys(sttPayload).length) {
+        values.stt = sttPayload;
+      }
+    }
     return {
       expected_revision: ctx.snapshot?.revision ?? '',
       values,
@@ -1438,6 +1791,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ctx.dirty = false;
       ctx.availableDirty = false;
       ctx.harnessesDirty = false;
+      ctx.sttDirty = false;
+      ctx.sttTomlDirty = false;
+      ctx.sttApiKeyDraft = '';
+      ctx.sttClearApiKey = false;
       ctx.ratingsUpdates = {};
       ctx.workerTierOverrides.clear();
       ctx.fieldErrors = {};
@@ -1471,6 +1828,11 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.dirty = false;
     ctx.availableDirty = false;
     ctx.harnessesDirty = false;
+    ctx.sttDirty = false;
+    ctx.sttTomlDirty = false;
+    ctx.sttApiKeyDraft = '';
+    ctx.sttClearApiKey = false;
+    ctx.sttTestResult = null;
     ctx.ratingsUpdates = {};
     ctx.workerTierOverrides.clear();
     ctx.fieldErrors = {};

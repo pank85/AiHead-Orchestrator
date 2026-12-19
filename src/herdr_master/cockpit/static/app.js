@@ -1,5 +1,6 @@
 import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize} from './terminal.js';
 import {createSettingsController} from './settings.js';
+import {createSTTController} from './stt.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -126,7 +127,7 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && !$('#view-terminals').hidden && state.selected) { e.preventDefault(); sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
 function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
 if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
@@ -231,7 +232,7 @@ function renderFleet() {
 }
 async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished} hidden)`:''; renderFleet(); }
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
-async function health() { try { const h=await api('/api/health'); const core=h.core||{}; const live=state.terminals.filter(t=>!finished(t)).length; $('#health').textContent=`${core.name||'HERDR CORE'}  ${core.version||''}\nUptime: ${core.uptime ?? core.uptime_seconds ?? '—'}  |  Live: ${live}  Finished: ${state.terminals.length-live}\n${(core.machines || []).length || 0} connected machines`; } catch(e) { $('#health').textContent=`Core unavailable: ${e.message}`; } }
+async function health() { try { const h=await api('/api/health'); if(h.stt) sttController.updateStatus(h.stt); const core=h.core||{}; const live=state.terminals.filter(t=>!finished(t)).length; $('#health').textContent=`${core.name||'HERDR CORE'}  ${core.version||''}\nUptime: ${core.uptime ?? core.uptime_seconds ?? '—'}  |  Live: ${live}  Finished: ${state.terminals.length-live}\n${(core.machines || []).length || 0} connected machines`; } catch(e) { $('#health').textContent=`Core unavailable: ${e.message}`; } }
 function paneOf(address) {
   if (state.panes.left.includes(address)) return 'left';
   if (state.panes.right.includes(address)) return 'right';
@@ -1560,11 +1561,21 @@ $('#worker-form').onsubmit=action(async e=>{e.preventDefault();const result=awai
 async function readArtifact(relative) { const result=await api(`/api/runs/artifact?path=${encodeURIComponent(relative)}`);$('#artifact-title').textContent=result.path;$('#artifact-content').textContent=result.content;switchView('skills');$('#reports').open=true; }
 async function loadRuns() {try {const data=await api('/api/runs');const list=$('#runs-list'), inspector=$('#inspector-artifacts');list.replaceChildren();inspector.replaceChildren();for(const run of data.runs||[]) {const details=document.createElement('details');const summary=text('summary',run.run_id);details.append(summary);for(const file of run.files||[]) {const name=typeof file==='string'?file:(file.path||file.name);if(!name)continue;const relative=name.startsWith(`${run.run_id}/`)?name:`${run.run_id}/${name}`;const b=text('button',name);b.onclick=action(()=>readArtifact(relative));details.append(b);if(/(?:^|\/)(?:plan|scout_report|final_plan|review_report)\.md$/.test(name)){const link=text('button',`${run.run_id} / ${name}`);link.onclick=action(()=>readArtifact(relative));inspector.append(link);}}list.append(details);}if(!(data.runs||[]).length)list.append(text('p','No runs found.'));}catch(e){notice(e.message);}}
 $('#runs-refresh').onclick=loadRuns;
+const sttController = createSTTController({
+  micButton: $('#send-mic'),
+  cancelButton: $('#send-mic-cancel'),
+  statusEl: $('#stt-status'),
+  input: $('#send-text'),
+  sendAction: async transcript => terminalAction('send', {text: transcript, force: $('#send-force').checked}),
+  notice,
+  fetchStatus: () => api('/api/stt/status'),
+  getSelectedTerminal: () => state.selected,
+});
 const settingsController = createSettingsController({
   api,
   notice,
   onSaved: async () => {
-    await Promise.all([loadAihead(), loadSkills()]);
+    await Promise.all([loadAihead(), loadSkills(), sttController.refreshStatus()]);
     renderHostHarnesses();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
@@ -1740,7 +1751,7 @@ $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.sel
 function refreshCenters() {refreshInbox().catch(()=>{});refreshPlans().catch(()=>{});}
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
-setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);
+setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);
 
 // Keep the other editor intact when saving only one part of the persona.
 let personaLoaded=false, personaDecisionsSaved='';
