@@ -337,6 +337,10 @@ export function createSTTController({
 
   async function uploadAndDeliver(blob) {
     ctx.phase = 'transcribing';
+    // Register the abort controller before the async WAV decode so Esc/cancel
+    // during decoding aborts the whole operation and never starts the fetch.
+    const controller = new AbortController();
+    ctx.abortController = controller;
     render();
 
     let payloadBody;
@@ -362,8 +366,12 @@ export function createSTTController({
       }
     }
 
-    const controller = new AbortController();
-    ctx.abortController = controller;
+    if (controller.signal.aborted || ctx.cancelled) {
+      resetToIdle();
+      notice('Transcription cancelled.');
+      return;
+    }
+
     try {
       const lang = String(ctx.status.language || '').trim();
       const qs = lang && lang.toLowerCase() !== 'auto'
@@ -493,7 +501,20 @@ export function createSTTController({
       uploadAndDeliver(blob);
     });
 
-    recorder.start(250);
+    try {
+      recorder.start(250);
+    } catch (err) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          /* Ignore track stop errors. */
+        }
+      }
+      resetToIdle();
+      notice(`Could not start audio recorder: ${err?.message || 'unsupported'}`);
+      return;
+    }
     render();
 
     ctx.timerId = setInterval(() => {

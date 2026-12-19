@@ -546,8 +546,9 @@ class WyomingWhisperProvider:
             if writer is not None:
                 writer.close()
                 try:
-                    await writer.wait_closed()
-                except OSError:
+                    # Never let a stuck TLS/transport close exceed the STT timeout.
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except (asyncio.TimeoutError, OSError):
                     pass
 
     async def test_connection(self) -> dict[str, Any]:

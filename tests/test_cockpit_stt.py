@@ -162,6 +162,17 @@ def test_stt_config_rejects_api_key_in_toml(tmp_path: Path):
         load_project_config(cfg_path)
 
 
+def test_stt_config_rejects_crlf_in_model_and_language():
+    for field in ("model", "language"):
+        for bad in ("value\n", "\rvalue", "va\rlue", "va\nlue"):
+            with pytest.raises(ValidationError, match=field):
+                STTConfig.model_validate({field: bad})
+    # Plain values still pass and are normalized.
+    normalized = STTConfig.model_validate({"model": " whisper-1 ", "language": " en "})
+    assert normalized.model == "whisper-1"
+    assert normalized.language == "en"
+
+
 def test_stt_config_rejects_embedded_credentials_query_and_fragment():
     for bad_uri in (
         "https://user:pass@api.openai.com/v1",

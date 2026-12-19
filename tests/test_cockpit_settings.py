@@ -646,6 +646,20 @@ const sampleSnap = {{
     }},
     evaluation: {{billing: {{}}, effective_billing: {{pi: 'api'}}}},
     ratings: {{effective: {{}}}},
+    stt: {{
+      enabled: true,
+      provider: 'wyoming',
+      uri: 'tcp://10.0.0.5:10300',
+      model: 'ancestor-model',
+      language: 'el',
+      allowed_languages: ['el', 'en'],
+      timeout_seconds: 30,
+      max_seconds: 90,
+      auto_send: true,
+      api_key_set: false,
+      api_key_source: 'none',
+      env_overrides: ['uri', 'model'],
+    }},
     harnesses: {{}},
     effective_harnesses: {{pi: true, codex: false, claude: true}},
   }},
@@ -753,6 +767,34 @@ assert.equal(calls[2].method, 'PUT');
 assert.equal(calls[2].body.expected_revision, 'rev-1');
 assert.deepEqual(calls[2].body.values.harnesses, {{claude: false}});
 assert.equal('available' in calls[2].body.values, false);
+
+// 3. STT TOML save is a sparse per-field diff against the loaded snapshot:
+// inherited ancestor/env values must never be pinned into the child TOML.
+const sttState = ctrl.getState();
+sttState.draft.stt.model = 'child-model';
+sttState.draft.stt.timeout_seconds = 45;
+sttState.draft.stt.allowed_languages = ['el', 'en', 'de'];
+sttState.sttDirty = true;
+sttState.sttTomlDirty = true;
+assert.deepEqual(ctrl.buildSavePayload().values.stt, {{
+  model: 'child-model',
+  allowed_languages: ['el', 'en', 'de'],
+  timeout_seconds: 45,
+}});
+
+// Reverting a field back to the snapshot value drops it from the payload.
+sttState.draft.stt.timeout_seconds = 30;
+assert.deepEqual(ctrl.buildSavePayload().values.stt, {{
+  model: 'child-model',
+  allowed_languages: ['el', 'en', 'de'],
+}});
+
+// API key write/clear still rides along with the sparse diff.
+sttState.sttApiKeyDraft = '  sk-test-key  ';
+assert.equal(ctrl.buildSavePayload().values.stt.api_key, 'sk-test-key');
+sttState.sttApiKeyDraft = '';
+sttState.sttClearApiKey = true;
+assert.equal(ctrl.buildSavePayload().values.stt.clear_api_key, true);
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],

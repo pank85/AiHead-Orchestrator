@@ -1269,6 +1269,8 @@ class STTConfig(BaseModel):
     def _validate_model(cls, v: Any) -> str:
         if not isinstance(v, str) or not v.strip():
             raise ValueError("stt.model must be a non-empty string.")
+        if "\r" in v or "\n" in v:
+            raise ValueError("stt.model must not contain CR/LF characters.")
         return v.strip()
 
     @field_validator("language", mode="before")
@@ -1278,6 +1280,8 @@ class STTConfig(BaseModel):
             return "auto"
         if not isinstance(v, str):
             raise ValueError("stt.language must be a string.")
+        if "\r" in v or "\n" in v:
+            raise ValueError("stt.language must not contain CR/LF characters.")
         cleaned = v.strip()
         if not cleaned:
             return "auto"

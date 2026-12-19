@@ -1686,6 +1686,43 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (tabId === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
   }
 
+  const STT_TOML_FIELDS = [
+    'enabled',
+    'provider',
+    'uri',
+    'model',
+    'language',
+    'allowed_languages',
+    'timeout_seconds',
+    'max_seconds',
+    'auto_send',
+  ];
+
+  function normalizedSttField(stt, field) {
+    const value = stt?.[field];
+    switch (field) {
+      case 'enabled':
+      case 'auto_send':
+        return Boolean(value);
+      case 'allowed_languages':
+        return Array.isArray(value) ? value.map(String) : [];
+      case 'timeout_seconds':
+      case 'max_seconds':
+        return Number(value);
+      default:
+        return value == null ? '' : String(value);
+    }
+  }
+
+  function sttFieldChanged(draftStt, snapshotStt, field) {
+    const next = normalizedSttField(draftStt, field);
+    const prev = normalizedSttField(snapshotStt, field);
+    if (Array.isArray(next) || Array.isArray(prev)) {
+      return JSON.stringify(next) !== JSON.stringify(prev);
+    }
+    return next !== prev;
+  }
+
   function buildSavePayload() {
     const values = {
       aihead: deepClone(ctx.draft.aihead),
@@ -1715,17 +1752,15 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (ctx.sttDirty && ctx.draft.stt) {
       const sttPayload = {};
       if (ctx.sttTomlDirty) {
-        Object.assign(sttPayload, {
-          enabled: Boolean(ctx.draft.stt.enabled),
-          provider: ctx.draft.stt.provider,
-          uri: ctx.draft.stt.uri,
-          model: ctx.draft.stt.model,
-          language: ctx.draft.stt.language,
-          allowed_languages: deepClone(ctx.draft.stt.allowed_languages || []),
-          timeout_seconds: Number(ctx.draft.stt.timeout_seconds),
-          max_seconds: Number(ctx.draft.stt.max_seconds),
-          auto_send: Boolean(ctx.draft.stt.auto_send),
-        });
+        // Only send fields the user actually changed. The draft starts from the
+        // effective config (ancestor TOML + AIHEAD_STT_* env), so echoing every
+        // field would pin inherited values into the child .herdr-master.toml.
+        const snapshotStt = {...defaultSttValue(), ...((ctx.snapshot?.values?.stt) || {})};
+        for (const field of STT_TOML_FIELDS) {
+          if (sttFieldChanged(ctx.draft.stt, snapshotStt, field)) {
+            sttPayload[field] = normalizedSttField(ctx.draft.stt, field);
+          }
+        }
       }
       if (ctx.sttClearApiKey) {
         sttPayload.clear_api_key = true;
