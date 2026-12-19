@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
+from pydantic import ValidationError
+
 from herdr_master.core.catalog import (
     _allowed_efforts,
     describe_herdr_agent,
@@ -16,6 +18,7 @@ from herdr_master.core.config import (
     CouncilConfig,
     ErgoConfig,
     HerdrMasterConfig,
+    STTConfig,
     squad_to_project_config,
 )
 from herdr_master.core.model_ratings import (
@@ -336,8 +339,30 @@ def validate_and_build_setup_config(
     else:
         out_cfg.master_coordinator = None
 
+    # 6. Speech-to-Text (preserve sparse field set and extra keys)
+    stt_explicit = set(out_cfg.stt.model_fields_set) | set((out_cfg.stt.model_extra or {}).keys())
+    if stt_explicit:
+        stt_raw = {k: v for k, v in out_cfg.stt.model_dump().items() if k in stt_explicit}
+        try:
+            STTConfig.model_validate(stt_raw)
+        except ValidationError as exc:
+            field_errors: Dict[str, str] = {}
+            for err in exc.errors():
+                loc = err.get("loc") or ()
+                key = f"stt.{loc[0]}" if loc else "stt"
+                field_errors[key] = str(err.get("msg") or "Invalid STT configuration.")
+            first_msg = next(iter(field_errors.values()), str(exc))
+            raise SetupValidationError(first_msg, field_errors=field_errors) from exc
+        except ValueError as exc:
+            raise SetupValidationError(str(exc), field_errors={"stt": str(exc)}) from exc
+
     # Merge squad role bindings into cfg; omit static [models.worker_pool].
     out_cfg = squad_to_project_config(out_squad, existing_config=out_cfg, include_worker_pool=False)
 
-    validated_cfg = type(out_cfg).model_validate(out_cfg.model_dump())
+    dumped = out_cfg.model_dump()
+    if stt_explicit:
+        dumped["stt"] = {k: v for k, v in dumped["stt"].items() if k in stt_explicit}
+    else:
+        dumped.pop("stt", None)
+    validated_cfg = type(out_cfg).model_validate(dumped)
     return validated_cfg, out_squad

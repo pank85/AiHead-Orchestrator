@@ -104,6 +104,7 @@ class CockpitServer:
                 project_root=self.config.project_root,
                 bridge=self.bridge,
                 executable=self.config.executable,
+                auth_dir=self.config.auth_dir,
             )
         await self.bridge.start()
         try:
@@ -212,6 +213,7 @@ class CockpitServer:
             405: "Method Not Allowed",
             409: "Conflict",
             413: "Payload Too Large",
+            415: "Unsupported Media Type",
             429: "Too Many Requests",
             431: "Request Header Fields Too Large",
             500: "Internal Server Error",
@@ -292,7 +294,8 @@ class CockpitServer:
                 and bool(parts[3])
                 and parts[4] == "put"
             )
-            if length > (15 * 1024 * 1024 if is_put else _LIMIT):
+            is_stt_transcribe = method == "POST" and path == "/api/stt/transcribe"
+            if length > (15 * 1024 * 1024 if (is_put or is_stt_transcribe) else _LIMIT):
                 raise HTTPError(413, "Body too large")
             body = await reader.readexactly(length)
             ws = path.startswith("/ws/")
@@ -410,6 +413,15 @@ class CockpitServer:
                 await self._sse(writer)
             elif ws and method == "GET":
                 await self._websocket(reader, writer, path, query, headers)
+            elif is_stt_transcribe:
+                language = query.get("language", [None])[0]
+                content_type = headers.get("content-type", "")
+                result = await self.services.transcribe_stt(
+                    body,
+                    content_type=content_type,
+                    language=language,
+                )
+                await self._json(writer, 200, result)
             else:
                 try:
                     result, status = await self._dispatch(method, path, query, self._body(body))
@@ -591,7 +603,10 @@ class CockpitServer:
                     "ok": True,
                     "core": await b.status(),
                     "workspace": await s.workspace_summary(),
+                    "stt": s.get_stt_status(),
                 }, 200
+            if path == "/api/stt/status":
+                return s.get_stt_status(), 200
             if path == "/api/terminals":
                 if q("all", "false").lower() not in {"true", "false"}:
                     raise HTTPError(400, "all must be true or false")
@@ -728,6 +743,8 @@ class CockpitServer:
                     return await s.evaluate_settings_models(data), 200
                 if path == "/api/settings/coder-scope-preview":
                     return s.preview_coder_scope(data), 200
+                if path == "/api/stt/test":
+                    return await s.test_stt_connection(data), 200
             if method == "PUT" and path == "/api/settings":
                 return await s.save_settings(data), 200
             if method == "PATCH" and path == "/api/aihead/settings":

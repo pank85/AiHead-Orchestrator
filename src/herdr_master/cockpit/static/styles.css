@@ -1464,3 +1464,93 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Speech-to-Text (STT) mic controls & settings */
+.mic-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 32px;
+  padding: 4px 8px;
+  flex-shrink: 0;
+  color: var(--text-primary);
+}
+.mic-button svg {
+  display: block;
+}
+.mic-button.recording {
+  background: #45151a;
+  border-color: #ef4444;
+  color: #fecaca;
+  animation: stt-pulse 1.2s ease-in-out infinite;
+}
+.mic-button.transcribing {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.mic-button.transcribing svg {
+  animation: stt-spin 0.9s linear infinite;
+}
+.stt-status {
+  font: 700 0.72rem ui-monospace, monospace;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid #33425a;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.stt-status.recording {
+  color: #fecaca;
+  border-color: #ef4444;
+  background: #3b1318;
+}
+.stt-status.transcribing {
+  color: #7dd3fc;
+  border-color: #0284c7;
+  background: #0f2940;
+}
+.mic-cancel {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 7px;
+  font-weight: 700;
+  color: #fca5a5;
+  border-color: #813b49;
+  flex-shrink: 0;
+}
+.stt-form-grid {
+  margin-top: 0.75rem;
+}
+.stt-test-result {
+  margin: 0.65rem 0 0;
+  padding: 0.5rem 0.7rem;
+  border-radius: 5px;
+  font-size: 0.8rem;
+}
+.stt-test-result.ok {
+  border: 1px solid #278459;
+  border-left: 3px solid var(--status-done);
+  background: #10261d;
+  color: #bbf7d0;
+}
+.stt-test-result.err {
+  border: 1px solid #991b1b;
+  border-left: 3px solid var(--status-error);
+  background: #2c1215;
+  color: #fecaca;
+}
+@keyframes stt-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55); }
+  50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+}
+@keyframes stt-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mic-button.recording,
+  .mic-button.transcribing svg {
+    animation: none !important;
+  }
+}

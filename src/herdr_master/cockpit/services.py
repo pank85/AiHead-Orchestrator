@@ -51,15 +51,18 @@ from herdr_master.core.catalog import (
 from herdr_master.core.config import (
     DEFAULT_ORCHESTRATION_MODELS,
     ROUTING_PROFILES,
+    STT_PROVIDERS,
     WORKER_MODES,
     CouncilMember,
     HerdrMasterConfig,
     ProjectsConfig,
+    STTConfig,
     find_project_config_path,
     is_harness_enabled,
     load_effective_models_state,
     load_effective_project_config,
     load_project_config,
+    resolve_stt_env_overrides,
     save_project_config,
     squad_from_project_config,
     validate_routing_profile,
@@ -108,6 +111,12 @@ from .harness_ops import (
     list_harness_recipes,
     sanitize_version_line,
 )
+from .stt import (
+    STTError,
+    STTSecretsStore,
+    build_stt_provider,
+    resolve_provider_kind,
+)
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
@@ -140,6 +149,7 @@ class CockpitServices:
         executable: str = "hc",
         persona_dir: Path | None = None,
         dropbox_dir: Path | None = None,
+        auth_dir: Path | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
@@ -156,6 +166,7 @@ class CockpitServices:
             if dropbox_dir is not None
             else (Path.home() / ".herdr-master" / "cockpit")
         )
+        self.stt_secrets = STTSecretsStore(auth_dir)
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
@@ -764,6 +775,94 @@ class CockpitServices:
             if getattr(orch, f"{role}_effort") not in allowed_effs:
                 setattr(orch, f"{role}_effort", None)
 
+    def _effective_stt_config(self) -> tuple[STTConfig, list[str]]:
+        target = self._settings_config_path()
+        eff_cfg = load_effective_project_config(target)
+        return resolve_stt_env_overrides(eff_cfg.stt)
+
+    def get_stt_status(self) -> dict[str, Any]:
+        """Lightweight STT capability/status payload for the Terminals view."""
+        try:
+            eff_stt, _overrides = self._effective_stt_config()
+            resolved_provider = resolve_provider_kind(eff_stt)
+        except (STTError, ValidationError, ValueError):
+            eff_stt = STTConfig()
+            resolved_provider = "wyoming"
+        return {
+            "enabled": bool(eff_stt.enabled),
+            "provider": eff_stt.provider,
+            "resolved_provider": resolved_provider,
+            "auto_send": bool(eff_stt.auto_send),
+            "language": eff_stt.language,
+            "max_seconds": int(eff_stt.max_seconds),
+        }
+
+    async def transcribe_stt(
+        self,
+        audio_bytes: bytes,
+        *,
+        content_type: str = "",
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe uploaded audio bytes via the configured STT provider."""
+        try:
+            eff_stt, _overrides = self._effective_stt_config()
+        except (ValidationError, ValueError) as exc:
+            raise STTError(str(exc), status_code=400, code="invalid_config") from exc
+        if not eff_stt.enabled:
+            raise STTError(
+                "Speech-to-text is disabled. Enable it in Settings -> Voice / STT.",
+                status_code=501,
+                code="stt_disabled",
+            )
+        provider = build_stt_provider(eff_stt, secrets_store=self.stt_secrets)
+        result = await provider.transcribe(
+            audio_bytes,
+            content_type=content_type,
+            language=language,
+        )
+        return result.to_dict()
+
+    async def test_stt_connection(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Test connectivity to the saved or draft STT backend (sanitized)."""
+        data = payload if isinstance(payload, dict) else {}
+        try:
+            eff_stt, _overrides = self._effective_stt_config()
+        except (ValidationError, ValueError) as exc:
+            raise STTError(str(exc), status_code=400, code="invalid_config") from exc
+
+        merged = eff_stt.model_dump()
+        for key in (
+            "provider",
+            "uri",
+            "model",
+            "language",
+            "allowed_languages",
+            "timeout_seconds",
+            "max_seconds",
+        ):
+            if key in data and data[key] is not None:
+                merged[key] = data[key]
+        try:
+            test_cfg = STTConfig.model_validate(merged)
+        except (ValidationError, ValueError) as exc:
+            raise STTError(
+                "Invalid STT configuration for connection test.",
+                status_code=400,
+                code="invalid_config",
+            ) from exc
+
+        raw_key = data.get("api_key")
+        api_key_override = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+        clear_key = bool(data.get("clear_api_key", False))
+        secrets_store = None if clear_key else self.stt_secrets
+        provider = build_stt_provider(
+            test_cfg,
+            secrets_store=secrets_store,
+            api_key_override=api_key_override,
+        )
+        return await provider.test_connection()
+
     def get_settings(self) -> dict[str, Any]:
         """Return full editable configuration parity payload for the Web Cockpit Settings view."""
         target = self._settings_config_path()
@@ -887,6 +986,14 @@ class CockpitServices:
             for kind in supported_harnesses(mode="herdr")
         }
 
+        eff_full_cfg = load_effective_project_config(target)
+        try:
+            eff_stt, stt_env_overrides = resolve_stt_env_overrides(eff_full_cfg.stt)
+        except (ValidationError, ValueError):
+            eff_stt = eff_full_cfg.stt
+            stt_env_overrides = []
+        stt_key_status = self.stt_secrets.status()
+
         return {
             "config_path": str(target),
             "config_exists": target.is_file(),
@@ -952,6 +1059,20 @@ class CockpitServices:
                 },
                 "harnesses": harnesses_map,
                 "effective_harnesses": effective_harnesses_map,
+                "stt": {
+                    "enabled": bool(eff_stt.enabled),
+                    "provider": eff_stt.provider,
+                    "uri": eff_stt.uri,
+                    "model": eff_stt.model,
+                    "language": eff_stt.language,
+                    "allowed_languages": list(eff_stt.allowed_languages),
+                    "timeout_seconds": float(eff_stt.timeout_seconds),
+                    "max_seconds": int(eff_stt.max_seconds),
+                    "auto_send": bool(eff_stt.auto_send),
+                    "api_key_set": bool(stt_key_status["api_key_set"]),
+                    "api_key_source": stt_key_status["api_key_source"],
+                    "env_overrides": list(stt_env_overrides),
+                },
             },
             "catalog": {
                 "herdr_harnesses": herdr_harnesses,
@@ -966,6 +1087,7 @@ class CockpitServices:
                 "billing_tiers": list(BILLING_TIERS),
                 "routing_profiles": list(ROUTING_PROFILES),
                 "worker_modes": list(WORKER_MODES),
+                "stt_providers": list(STT_PROVIDERS),
             },
         }
 
@@ -1011,6 +1133,9 @@ class CockpitServices:
                 if master_custom and cfg.master_coordinator
                 else squad.scout.model_copy(update={"label": "master-coordinator"})
             )
+
+            pending_stt_api_key: str | None = None
+            pending_stt_clear_api_key = False
 
             try:
                 # 1. AiHead
@@ -1340,6 +1465,77 @@ class CockpitServices:
                         else:
                             cfg.models.harnesses[h_norm] = bool(enabled_val)
 
+                # 8. Speech-to-Text (non-secret TOML + write-only secrets store)
+                if "stt" in values:
+                    stt_in = values["stt"]
+                    if not isinstance(stt_in, dict):
+                        raise SetupValidationError(
+                            "stt must be an object.",
+                            field_errors={"stt": "Invalid STT payload."},
+                        )
+                    if "clear_api_key" in stt_in:
+                        if not isinstance(stt_in["clear_api_key"], bool):
+                            raise SetupValidationError(
+                                "stt.clear_api_key must be a boolean.",
+                                field_errors={
+                                    "stt.api_key": "clear_api_key must be true or false."
+                                },
+                            )
+                        pending_stt_clear_api_key = stt_in["clear_api_key"]
+                    if "api_key" in stt_in and stt_in["api_key"] is not None:
+                        if not isinstance(stt_in["api_key"], str):
+                            raise SetupValidationError(
+                                "stt.api_key must be a string.",
+                                field_errors={"stt.api_key": "API key must be a string."},
+                            )
+                        cleaned_key = stt_in["api_key"].strip()
+                        if cleaned_key:
+                            if any(ch in cleaned_key for ch in ("\r", "\n", "\x00")):
+                                raise SetupValidationError(
+                                    "stt.api_key contains invalid control characters.",
+                                    field_errors={"stt.api_key": "Invalid characters in API key."},
+                                )
+                            pending_stt_api_key = cleaned_key
+
+                    readonly_or_secret = {
+                        "api_key",
+                        "clear_api_key",
+                        "api_key_set",
+                        "api_key_source",
+                        "env_overrides",
+                    }
+                    non_secret_updates = {
+                        k: v for k, v in stt_in.items() if k not in readonly_or_secret
+                    }
+                    if non_secret_updates:
+                        existing_explicit = set(cfg.stt.model_fields_set) | set(
+                            (cfg.stt.model_extra or {}).keys()
+                        )
+                        raw_stt = {
+                            k: v
+                            for k, v in cfg.stt.model_dump().items()
+                            if k in existing_explicit
+                        }
+                        raw_stt.update(non_secret_updates)
+                        try:
+                            cfg.stt = STTConfig.model_validate(raw_stt)
+                        except ValidationError as exc:
+                            field_errors: dict[str, str] = {}
+                            for err in exc.errors():
+                                loc = err.get("loc") or ()
+                                key = f"stt.{loc[0]}" if loc else "stt"
+                                field_errors[key] = str(
+                                    err.get("msg") or "Invalid STT configuration."
+                                )
+                            first_msg = next(iter(field_errors.values()), str(exc))
+                            raise SetupValidationError(
+                                first_msg, field_errors=field_errors
+                            ) from exc
+                        except ValueError as exc:
+                            raise SetupValidationError(
+                                str(exc), field_errors={"stt": str(exc)}
+                            ) from exc
+
                 catalog = discover_model_catalog(cfg, squad, probe_live=False)
                 validated_cfg, _validated_squad = validate_and_build_setup_config(
                     cfg=cfg,
@@ -1366,6 +1562,10 @@ class CockpitServices:
                 ) from exc
 
             save_project_config(validated_cfg, target)
+            if pending_stt_clear_api_key:
+                self.stt_secrets.clear_api_key()
+            elif pending_stt_api_key is not None:
+                self.stt_secrets.set_api_key(pending_stt_api_key)
 
         return self.get_settings()
 
@@ -1783,7 +1983,9 @@ class CockpitServices:
                     rendered = skill_resources.render_skill_for_harness(skill_name, harness_kind)
                     data = rendered.encode("utf-8")
                     for target in spec.install_targets:
-                        formatted = target.path_template.format(home="", skill=skill_name).lstrip("/")
+                        formatted = target.path_template.format(
+                            home="", skill=skill_name
+                        ).lstrip("/")
                         rel = Path(formatted)
                         if rel.is_absolute() or ".." in rel.parts or not formatted:
                             continue

@@ -40,6 +40,7 @@ SECTION_MODELS = [
     "CouncilConfig",
     "ErgoConfig",
     "AiHeadConfig",
+    "STTConfig",
     "HerdrMasterConfig",
 ]
 
@@ -118,7 +119,11 @@ def resolve_field(model: type[BaseModel], dotted: str):
             return field
         annotation = field.annotation
         if get_origin(annotation) is Union:
-            options = [a for a in get_args(annotation) if isinstance(a, type) and issubclass(a, BaseModel)]
+            options = [
+                a
+                for a in get_args(annotation)
+                if isinstance(a, type) and issubclass(a, BaseModel)
+            ]
             assert options, f"{dotted!r}: {part!r} is not a nested model"
             annotation = options[0]
         assert isinstance(annotation, type) and issubclass(annotation, BaseModel), (
