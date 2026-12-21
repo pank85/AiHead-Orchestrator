@@ -1074,7 +1074,7 @@ function display(value) { return value == null ? '—' : typeof value === 'objec
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
 function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
 async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
-async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
+async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;state.models=data.harness_models||data.available_models?.core||data.available_models?.herdr||{};const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});
 $('#settings-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/settings','PATCH',{automode:e.currentTarget.elements.automode.checked,routing_profile:e.currentTarget.elements.routing_profile.value});notice('Settings saved.');await loadAihead();});
@@ -1264,6 +1264,13 @@ function renderHostHarnessLogs() {
 }
 
 function renderHostHarnesses() {
+  const refreshAllModelsBtn = $('#host-harnesses-refresh-models');
+  if (refreshAllModelsBtn) {
+    const refreshingAll = settingsController.isRefreshingAllModels();
+    refreshAllModelsBtn.disabled = settingsController.isRefreshingModels();
+    refreshAllModelsBtn.textContent = refreshingAll ? 'Refreshing...' : 'Refresh All Models';
+    refreshAllModelsBtn.setAttribute('aria-busy', String(refreshingAll));
+  }
   const tbody = $('#host-harnesses-body');
   const metaEl = $('#host-harnesses-meta');
   const data = hostHarnessesState.data;
@@ -1392,6 +1399,16 @@ function renderHostHarnesses() {
         installBtn.onclick = action(() => runHostHarnessOperation(item, 'install'));
       }
       actions.append(installBtn);
+    }
+    if (settingsController.isHarnessEnabled(item.kind)) {
+      const refreshingRow = settingsController.isRefreshingModels(item.kind);
+      const refreshModelsBtn = text('button', refreshingRow ? 'Refreshing...' : 'Refresh Models');
+      refreshModelsBtn.type = 'button';
+      refreshModelsBtn.setAttribute('aria-label', `Refresh models for ${item.label || item.kind}`);
+      refreshModelsBtn.setAttribute('aria-busy', String(refreshingRow));
+      refreshModelsBtn.disabled = refreshingRow || settingsController.isRefreshingAllModels();
+      refreshModelsBtn.onclick = action(() => settingsController.refreshModels({harness: item.kind}));
+      actions.append(refreshModelsBtn);
     }
     const refJob = activeJob || lastJob;
     if (refJob) {
@@ -1533,6 +1550,7 @@ async function cancelHostHarnessJob(jobId) {
   await refreshFleet().catch(() => {});
 }
 
+$('#host-harnesses-refresh-models')?.addEventListener('click', action(() => settingsController.refreshModels({all: true})));
 $('#host-harnesses-refresh')?.addEventListener('click', action(() => loadHostHarnesses(true)));
 $('#host-harness-sync-dismiss')?.addEventListener('click', hideHarnessSyncBanner);
 $('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
@@ -1579,6 +1597,10 @@ const settingsController = createSettingsController({
     renderHostHarnesses();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
+  onModelsRefreshed: async () => {
+    await loadAihead();
+    renderHostHarnesses();
+  },
 });
 
 function setupViews() {

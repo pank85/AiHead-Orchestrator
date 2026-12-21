@@ -14,8 +14,10 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -24,7 +26,12 @@ from typing import Any
 from pydantic import ValidationError
 
 from herdr_master.cli.setup_catalog import (
+    ChoiceOption,
     ModelCatalog,
+    _parse_agy_models,
+    _parse_kilo_models,
+    _parse_opencode_models,
+    _parse_pi_models,
     discover_harness_models,
     discover_model_catalog,
 )
@@ -136,7 +143,15 @@ statuses=("${PIPESTATUS[@]}")
 
 def _in_docker() -> bool:
     return Path("/.dockerenv").is_file()
+
+
 _SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
+_DOCKER_MODEL_PROBE_SPECS: dict[str, tuple[str, float, Any]] = {
+    "opencode": ("opencode models", 10.0, _parse_opencode_models),
+    "pi": ("pi --list-models", 10.0, _parse_pi_models),
+    "agy": ("agy models", 10.0, _parse_agy_models),
+    "kilo": ("kilo models", 20.0, _parse_kilo_models),
+}
 
 
 class CockpitServices:
@@ -170,6 +185,14 @@ class CockpitServices:
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
+        self._live_models_cache: dict[str, tuple[list[ChoiceOption], int]] = {}
+        self._live_models_cache_lock = threading.Lock()
+        self._model_discovery_locks: dict[str, threading.Lock] = {
+            kind.value: threading.Lock() for kind in HarnessKind
+        }
+        self._async_model_discovery_locks: dict[str, asyncio.Lock] = {
+            kind.value: asyncio.Lock() for kind in HarnessKind
+        }
         self._harness_jobs = HarnessJobManager(
             bridge=self.bridge,
             on_complete=self._on_harness_job_complete,
@@ -635,8 +658,35 @@ class CockpitServices:
             return self.config_path
         return find_project_config_path(resolved_cwd) or self.config_path
 
+    def _apply_live_models_cache(self, catalog: ModelCatalog) -> None:
+        with self._live_models_cache_lock:
+            snapshot = list(self._live_models_cache.items())
+        for kind_key, (options, _refreshed_at) in snapshot:
+            if options:
+                catalog.merge_live_models(kind_key, options)
+
+    def _build_model_catalog(
+        self,
+        cfg: HerdrMasterConfig | None = None,
+        squad: Any = None,
+    ) -> ModelCatalog:
+        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+        self._apply_live_models_cache(catalog)
+        return catalog
+
+    def _cached_live_model_ids(self, harness: str) -> list[str]:
+        with self._live_models_cache_lock:
+            entry = self._live_models_cache.get(harness)
+        if not entry:
+            return []
+        return [str(opt.value) for opt in entry[0] if opt.value]
+
+    def _cached_live_refreshed_at(self) -> dict[str, int]:
+        with self._live_models_cache_lock:
+            return {k: ts for k, (_opts, ts) in self._live_models_cache.items()}
+
     def _effective_harness_models(self, state: Any) -> dict[str, list[str]]:
-        """Resolve suggested available models per harness (core -> herdr -> ratings fallback)."""
+        """Resolve suggested models per harness (core -> herdr -> ratings/live fallback)."""
         result: dict[str, list[str]] = {}
         for kind in HarnessKind:
             harness = kind.value
@@ -645,13 +695,17 @@ class CockpitServices:
             allowed = core_allowlist_for_harness(state.available, harness)
             if allowed is not None:
                 result[harness] = list(allowed)
-            elif state.ratings.get(harness):
-                result[harness] = sorted(state.ratings[harness].keys())
+            else:
+                rated = sorted((state.ratings.get(harness) or {}).keys())
+                cached_live = self._cached_live_model_ids(harness)
+                combined = list(dict.fromkeys([*rated, *cached_live]))
+                if combined:
+                    result[harness] = combined
         return result
 
     def _known_harness_models(self, cfg: Any, state: Any) -> dict[str, list[str]]:
         """Resolve known selectable models across all catalog harnesses (including disabled)."""
-        catalog = discover_model_catalog(cfg, probe_live=False)
+        catalog = self._build_model_catalog(cfg)
         result: dict[str, list[str]] = {}
         for kind in HarnessKind:
             harness = kind.value
@@ -874,7 +928,7 @@ class CockpitServices:
             inherit_ancestors=True,
             apply_run_config=False,
         )
-        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+        catalog = self._build_model_catalog(cfg, squad)
 
         available_source = "none"
         if cfg.models.available is not None:
@@ -1088,6 +1142,7 @@ class CockpitServices:
                 "routing_profiles": list(ROUTING_PROFILES),
                 "worker_modes": list(WORKER_MODES),
                 "stt_providers": list(STT_PROVIDERS),
+                "live_models_refreshed_at": self._cached_live_refreshed_at(),
             },
         }
 
@@ -1536,7 +1591,7 @@ class CockpitServices:
                                 str(exc), field_errors={"stt": str(exc)}
                             ) from exc
 
-                catalog = discover_model_catalog(cfg, squad, probe_live=False)
+                catalog = self._build_model_catalog(cfg, squad)
                 validated_cfg, _validated_squad = validate_and_build_setup_config(
                     cfg=cfg,
                     squad=squad,
@@ -1569,34 +1624,243 @@ class CockpitServices:
 
         return self.get_settings()
 
-    async def discover_settings_models(self, *, harness: str) -> dict[str, Any]:
-        """Run on-demand live CLI model discovery for one harness."""
-        kind_key = harness.strip().lower()
-        if kind_key not in supported_harnesses(mode="herdr"):
+    async def _probe_harness_models_via_host(self, kind_key: str) -> list[ChoiceOption]:
+        cmd, timeout, parser = _DOCKER_MODEL_PROBE_SPECS[kind_key]
+        script = (
+            f"{HOST_PATH_PREFIX}; "
+            "printf '__AIHEAD_MODELS_START__\\n'; "
+            f"{{ {cmd}; }} 2>/dev/null; "
+            "rc=$?; "
+            "printf '\\n__AIHEAD_MODELS_END__:%s\\n' \"$rc\"; "
+            "exit $rc"
+        )
+        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=timeout)
+        text = str(result.get("text") or "")
+        lines: list[str] = []
+        in_block = False
+        parsed_rc: int | None = None
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped == "__AIHEAD_MODELS_START__":
+                in_block = True
+                continue
+            if in_block and stripped.startswith("__AIHEAD_MODELS_END__"):
+                _, sep, rc_part = stripped.partition(":")
+                if sep:
+                    try:
+                        parsed_rc = int(rc_part.strip())
+                    except ValueError:
+                        parsed_rc = None
+                break
+            if in_block:
+                lines.append(raw_line)
+        if parsed_rc not in (0, None):
+            raise RuntimeError(f"Host probe for '{kind_key}' exited with {parsed_rc}")
+        exit_code = result.get("exit_code")
+        if exit_code not in (0, None):
+            raise RuntimeError(f"Host probe for '{kind_key}' exited with {exit_code}")
+        return parser("\n".join(lines))
+
+    async def discover_settings_models(
+        self,
+        *,
+        harness: str | None = None,
+        harnesses: list[str] | None = None,
+        all_harnesses: bool = False,
+        include_disabled: bool = False,
+    ) -> dict[str, Any]:
+        """Run on-demand live CLI model discovery for one, several, or all harnesses."""
+        valid_harnesses = {kind.value for kind in HarnessKind}
+        modes = (
+            int(harness is not None)
+            + int(harnesses is not None)
+            + int(bool(all_harnesses))
+        )
+        if modes == 0:
             raise CockpitError(
-                f"Unknown harness '{harness}'.", status_code=400, code="bad_request"
+                "Provide one of 'harness', 'harnesses', or 'all': true.",
+                status_code=400,
+                code="bad_request",
             )
+        if modes > 1:
+            raise CockpitError(
+                "Provide only one of 'harness', 'harnesses', or 'all': true.",
+                status_code=400,
+                code="bad_request",
+            )
+
         target = self._settings_config_path()
         cfg = load_project_config(target)
         squad = squad_from_project_config(cfg)
-        catalog = discover_model_catalog(cfg, squad, probe_live=False)
-        live = await asyncio.to_thread(discover_harness_models, kind_key)
-        if live:
-            catalog.merge_live_models(kind_key, live)
-        return {
-            "harness": kind_key,
-            "live_count": len(live),
-            "herdr_models": self._serialize_model_options(
-                catalog.models(kind_key, mode="herdr", current=None)
-            ),
-            "native_models": (
-                self._serialize_model_options(
-                    catalog.models(kind_key, mode="native", current=None)
+
+        single_harness: str | None = None
+        target_harnesses: list[str] = []
+
+        if harness is not None:
+            if not isinstance(harness, str) or not harness.strip():
+                raise CockpitError(
+                    "harness must be a non-empty string.",
+                    status_code=400,
+                    code="bad_request",
                 )
-                if kind_key in supported_harnesses(mode="native")
-                else []
-            ),
+            kind_key = harness.strip().lower()
+            if kind_key not in valid_harnesses:
+                raise CockpitError(
+                    f"Unknown harness '{harness}'.",
+                    status_code=400,
+                    code="bad_request",
+                )
+            single_harness = kind_key
+            target_harnesses = [kind_key]
+        elif harnesses is not None:
+            if not isinstance(harnesses, list) or not harnesses:
+                raise CockpitError(
+                    "harnesses must be a non-empty list of harness names.",
+                    status_code=400,
+                    code="bad_request",
+                )
+            seen: set[str] = set()
+            for raw_h in harnesses:
+                if not isinstance(raw_h, str) or not raw_h.strip():
+                    raise CockpitError(
+                        "Each harness name must be a non-empty string.",
+                        status_code=400,
+                        code="bad_request",
+                    )
+                kind_key = raw_h.strip().lower()
+                if kind_key not in valid_harnesses:
+                    raise CockpitError(
+                        f"Unknown harness '{raw_h}'.",
+                        status_code=400,
+                        code="bad_request",
+                    )
+                if kind_key not in seen:
+                    seen.add(kind_key)
+                    target_harnesses.append(kind_key)
+        else:
+            effective = load_effective_models_state(
+                target,
+                project_cfg=cfg,
+                inherit_ancestors=True,
+                apply_run_config=False,
+            )
+            target_harnesses = [
+                kind.value
+                for kind in HarnessKind
+                if include_disabled or kind.value not in effective.disabled_harnesses
+            ]
+
+        use_docker_probe = _in_docker() and hasattr(self.bridge, "exec_probe")
+        docker_targets = [
+            h for h in target_harnesses if use_docker_probe and h in _DOCKER_MODEL_PROBE_SPECS
+        ]
+        local_targets = [h for h in target_harnesses if h not in docker_targets]
+
+        outcomes: dict[str, tuple[list[ChoiceOption], str, str | None, int]] = {}
+
+        def _probe_local_one(
+            kind_key: str,
+        ) -> tuple[str, list[ChoiceOption], str, str | None, int]:
+            lock = self._model_discovery_locks[kind_key]
+            with lock:
+                try:
+                    live = list(discover_harness_models(kind_key) or [])
+                except Exception as exc:
+                    return kind_key, [], "error", str(exc), int(time.time())
+                now_ts = int(time.time())
+                if live:
+                    return kind_key, live, "ok", None, now_ts
+                return kind_key, [], "catalog_fallback", None, now_ts
+
+        async def _probe_docker_one(
+            kind_key: str,
+        ) -> tuple[str, list[ChoiceOption], str, str | None, int]:
+            async with self._async_model_discovery_locks[kind_key]:
+                try:
+                    live = list(await self._probe_harness_models_via_host(kind_key) or [])
+                except Exception as exc:
+                    return kind_key, [], "error", str(exc), int(time.time())
+                now_ts = int(time.time())
+                if live:
+                    return kind_key, live, "ok", None, now_ts
+                return kind_key, [], "catalog_fallback", None, now_ts
+
+        def _run_local_batch(
+            kinds: list[str],
+        ) -> list[tuple[str, list[ChoiceOption], str, str | None, int]]:
+            if not kinds:
+                return []
+            if len(kinds) == 1:
+                return [_probe_local_one(kinds[0])]
+            max_workers = min(len(kinds), 8)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_probe_local_one, k) for k in kinds]
+                return [f.result() for f in futures]
+
+        coros: list[Any] = []
+        if local_targets:
+            coros.append(asyncio.to_thread(_run_local_batch, local_targets))
+        for dk in docker_targets:
+            coros.append(_probe_docker_one(dk))
+
+        gathered = await asyncio.gather(*coros) if coros else []
+        for item in gathered:
+            if isinstance(item, list):
+                for k, live, st, err, ts in item:
+                    outcomes[k] = (live, st, err, ts)
+            else:
+                k, live, st, err, ts = item
+                outcomes[k] = (live, st, err, ts)
+
+        with self._live_models_cache_lock:
+            for kind_key, (live, st, _err, ts) in outcomes.items():
+                if st == "ok":
+                    self._live_models_cache[kind_key] = (list(live), ts)
+                elif st == "catalog_fallback" and kind_key not in self._live_models_cache:
+                    self._live_models_cache[kind_key] = ([], ts)
+
+        catalog = self._build_model_catalog(cfg, squad)
+        native_set = set(supported_harnesses(mode="native"))
+        results: dict[str, dict[str, Any]] = {}
+        total_live_count = 0
+        batch_refreshed_at = int(time.time())
+
+        for kind_key in target_harnesses:
+            live, st, err, ts = outcomes[kind_key]
+            total_live_count += len(live)
+            results[kind_key] = {
+                "live_count": len(live),
+                "status": st,
+                "error": err,
+                "herdr_models": self._serialize_model_options(
+                    catalog.models(kind_key, mode="herdr", current=None)
+                ),
+                "native_models": (
+                    self._serialize_model_options(
+                        catalog.models(kind_key, mode="native", current=None)
+                    )
+                    if kind_key in native_set
+                    else []
+                ),
+                "refreshed_at": ts,
+            }
+
+        response: dict[str, Any] = {
+            "results": results,
+            "total_live_count": total_live_count,
+            "refreshed_at": batch_refreshed_at,
         }
+        if single_harness is not None:
+            single = results[single_harness]
+            response.update(
+                {
+                    "harness": single_harness,
+                    "live_count": single["live_count"],
+                    "herdr_models": single["herdr_models"],
+                    "native_models": single["native_models"],
+                }
+            )
+        return response
 
     async def evaluate_settings_models(
         self, payload: dict[str, Any] | None = None
@@ -1628,7 +1892,7 @@ class CockpitServices:
         except (ValidationError, ValueError) as exc:
             raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
 
-        catalog = discover_model_catalog(cfg, squad, probe_live=False)
+        catalog = self._build_model_catalog(cfg, squad)
         res = await asyncio.to_thread(
             evaluate_available_models,
             project_path=target,

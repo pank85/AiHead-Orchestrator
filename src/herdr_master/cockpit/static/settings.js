@@ -128,7 +128,7 @@ export function mergeAvailablePreview(effective, local) {
   return out;
 }
 
-export function createSettingsController({api, notice, onSaved, onHarnessesChanged}) {
+export function createSettingsController({api, notice, onSaved, onHarnessesChanged, onModelsRefreshed}) {
   const ctx = {
     loaded: false,
     saving: false,
@@ -157,7 +157,11 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     },
     coderPreview: null,
     coderPreviewReq: 0,
-    discovering: false,
+    refreshingAll: false,
+    refreshingHarnesses: new Set(),
+    modelRefreshStatus: '',
+    modelRefreshAt: null,
+    modelRefreshedByHarness: {},
     evaluating: false,
   };
 
@@ -1008,6 +1012,125 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     dialog.showModal();
   }
 
+  function isRefreshingAllModels() {
+    return Boolean(ctx.refreshingAll);
+  }
+
+  function isRefreshingModels(harness) {
+    if (harness) return ctx.refreshingHarnesses.has(harness);
+    return ctx.refreshingAll || ctx.refreshingHarnesses.size > 0;
+  }
+
+  function formatRefreshedTime(epochSec) {
+    if (!epochSec) return '';
+    const date = new Date(Number(epochSec) * 1000);
+    if (Number.isNaN(date.valueOf())) return '';
+    return date.toLocaleTimeString();
+  }
+
+  async function refreshModels({harness = null, harnesses = null, all = false, includeDisabled = false} = {}) {
+    const cleanHarness = typeof harness === 'string' ? harness.trim() : null;
+    const cleanList = Array.isArray(harnesses)
+      ? harnesses.map(h => String(h || '').trim()).filter(Boolean)
+      : null;
+
+    if (all) {
+      if (ctx.refreshingAll || ctx.refreshingHarnesses.size > 0) return null;
+      ctx.refreshingAll = true;
+      ctx.modelRefreshStatus = 'Refreshing models for all enabled harnesses...';
+    } else if (cleanHarness) {
+      if (ctx.refreshingAll || ctx.refreshingHarnesses.has(cleanHarness)) return null;
+      ctx.refreshingHarnesses.add(cleanHarness);
+      ctx.modelRefreshStatus = `Refreshing ${cleanHarness} models...`;
+    } else if (cleanList && cleanList.length) {
+      if (ctx.refreshingAll || cleanList.some(h => ctx.refreshingHarnesses.has(h))) return null;
+      for (const h of cleanList) ctx.refreshingHarnesses.add(h);
+      ctx.modelRefreshStatus = `Refreshing models for ${cleanList.join(', ')}...`;
+    } else {
+      return null;
+    }
+
+    if (ctx.snapshot && ctx.draft) {
+      const pAvail = $('#settings-panel-available');
+      if (pAvail) renderAvailableTab(pAvail);
+    }
+    if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+
+    const payload = all
+      ? (includeDisabled ? {all: true, include_disabled: true} : {all: true})
+      : cleanHarness
+        ? {harness: cleanHarness}
+        : {harnesses: cleanList};
+
+    try {
+      const res = await api('/api/settings/discover-models', 'POST', payload);
+      const cat = ctx.snapshot?.catalog;
+      const resultsMap = res?.results && typeof res.results === 'object' ? res.results : null;
+      if (cat && resultsMap) {
+        for (const [hKey, entry] of Object.entries(resultsMap)) {
+          if (Array.isArray(entry?.herdr_models)) cat.herdr_models[hKey] = entry.herdr_models;
+          if (Array.isArray(entry?.native_models) && entry.native_models.length) {
+            cat.native_models[hKey] = entry.native_models;
+          }
+          if (entry?.refreshed_at) ctx.modelRefreshedByHarness[hKey] = entry.refreshed_at;
+        }
+      } else if (cat && cleanHarness) {
+        if (Array.isArray(res?.herdr_models)) cat.herdr_models[cleanHarness] = res.herdr_models;
+        if (Array.isArray(res?.native_models) && res.native_models.length) {
+          cat.native_models[cleanHarness] = res.native_models;
+        }
+      }
+
+      const nowTs = res?.refreshed_at || Math.floor(Date.now() / 1000);
+      ctx.modelRefreshAt = nowTs;
+      if (cleanHarness && !ctx.modelRefreshedByHarness[cleanHarness]) {
+        ctx.modelRefreshedByHarness[cleanHarness] = nowTs;
+      }
+
+      let summary = '';
+      if (cleanHarness) {
+        const entry = resultsMap?.[cleanHarness];
+        const liveCount = entry?.live_count ?? res?.live_count ?? 0;
+        const st = entry?.status || (liveCount > 0 ? 'ok' : 'catalog_fallback');
+        if (st === 'error') {
+          summary = `Refresh failed for ${cleanHarness}: ${entry?.error || 'probe error'}.`;
+        } else if (st === 'catalog_fallback') {
+          summary = `Refreshed ${cleanHarness}: catalog fallback (0 live models).`;
+        } else {
+          summary = `Refreshed ${cleanHarness}: ${liveCount} live model(s).`;
+        }
+      } else {
+        const entries = Object.entries(resultsMap || {});
+        const totalLive = res?.total_live_count ?? entries.reduce((sum, [, e]) => sum + (e?.live_count || 0), 0);
+        const fallbackCount = entries.filter(([, e]) => e?.status === 'catalog_fallback').length;
+        const errorCount = entries.filter(([, e]) => e?.status === 'error').length;
+        const extra = [];
+        if (fallbackCount) extra.push(`${fallbackCount} catalog fallback`);
+        if (errorCount) extra.push(`${errorCount} error(s)`);
+        summary = `Refreshed ${entries.length} harness(es): ${totalLive} live model(s)${extra.length ? ` (${extra.join(', ')})` : ''}.`;
+      }
+
+      ctx.modelRefreshStatus = summary;
+      notice(summary);
+      if (typeof onModelsRefreshed === 'function') await onModelsRefreshed(res);
+      return res;
+    } catch (err) {
+      ctx.modelRefreshStatus = err.message || 'Model refresh failed.';
+      notice(ctx.modelRefreshStatus);
+      return null;
+    } finally {
+      if (all) {
+        ctx.refreshingAll = false;
+      } else if (cleanHarness) {
+        ctx.refreshingHarnesses.delete(cleanHarness);
+      } else if (cleanList) {
+        for (const h of cleanList) ctx.refreshingHarnesses.delete(h);
+      }
+      if (ctx.snapshot && ctx.draft) renderAll();
+      if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
+    }
+  }
+
   function renderAvailableTab(panel) {
     ensureValidAvailableSelection();
     const cat = ctx.snapshot.catalog;
@@ -1068,22 +1191,43 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('evaluation.billing');
     });
 
-    const discoverBtn = el('button', {type: 'button', textContent: ctx.discovering ? 'Discovering...' : 'Discover Live Models', disabled: ctx.discovering || !harness});
-    discoverBtn.addEventListener('click', async () => {
-      if (!harness || ctx.discovering) return;
-      ctx.discovering = true;
-      renderAvailableTab(panel);
-      try {
-        const res = await api('/api/settings/discover-models', 'POST', {harness});
-        cat.herdr_models[harness] = res.herdr_models || [];
-        if (res.native_models?.length) cat.native_models[harness] = res.native_models;
-        notice(`Discovered ${res.live_count || 0} live model(s) for ${harness}.`);
-      } catch (err) {
-        notice(err.message);
-      } finally {
-        ctx.discovering = false;
-        renderAvailableTab(panel);
-      }
+    const harnessBusy = ctx.refreshingHarnesses.has(harness);
+    const anyBusy = ctx.refreshingAll || ctx.refreshingHarnesses.size > 0;
+    const refreshHarnessBtn = el('button', {
+      type: 'button',
+      id: 'settings-refresh-harness-models',
+      textContent: harnessBusy ? 'Refreshing...' : `Refresh ${harness || 'Harness'} Models`,
+      'aria-label': harness ? `Refresh models for ${harness}` : 'Refresh harness models',
+      'aria-busy': harnessBusy ? 'true' : undefined,
+      disabled: !harness || harnessBusy || ctx.refreshingAll,
+    });
+    refreshHarnessBtn.addEventListener('click', () => {
+      if (harness) refreshModels({harness});
+    });
+
+    const refreshAllBtn = el('button', {
+      type: 'button',
+      id: 'settings-refresh-all-models',
+      textContent: ctx.refreshingAll ? 'Refreshing...' : 'Refresh All Models',
+      'aria-label': 'Refresh models for all enabled harnesses',
+      'aria-busy': ctx.refreshingAll ? 'true' : undefined,
+      disabled: anyBusy,
+    });
+    refreshAllBtn.addEventListener('click', () => {
+      refreshModels({all: true});
+    });
+
+    const lastTs = ctx.modelRefreshedByHarness[harness] || ctx.modelRefreshAt;
+    const tsText = formatRefreshedTime(lastTs);
+    const statusParts = [];
+    if (ctx.modelRefreshStatus) statusParts.push(ctx.modelRefreshStatus);
+    if (tsText) statusParts.push(`Last refreshed: ${tsText}`);
+    const refreshStatusEl = el('p', {
+      id: 'settings-models-refresh-status',
+      className: 'settings-hint settings-refresh-status',
+      role: 'status',
+      'aria-live': 'polite',
+      textContent: statusParts.join(' · '),
     });
 
     const evaluateBtn = el('button', {type: 'button', textContent: ctx.evaluating ? 'Evaluating...' : 'Evaluate Unrated', disabled: ctx.evaluating});
@@ -1129,7 +1273,8 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
           el('label', {}, ['Harness (view only)', harnessSelect]),
           el('label', {}, ['Billing Tier', billingSelect]),
         ]),
-        el('div', {className: 'button-row'}, [discoverBtn, evaluateBtn]),
+        el('div', {className: 'button-row'}, [refreshHarnessBtn, refreshAllBtn, evaluateBtn]),
+        refreshStatusEl,
       ]),
     );
 
@@ -1824,6 +1969,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const snap = await api('/api/settings');
     ctx.snapshot = snap;
     ctx.draft = cloneDraftFromSnapshot(snap);
+    ctx.modelRefreshedByHarness = {...(snap.catalog?.live_models_refreshed_at || {})};
     ctx.loaded = true;
     ctx.dirty = false;
     ctx.availableDirty = false;
@@ -1918,6 +2064,9 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     isDirty: () => ctx.dirty,
     isHarnessEnabled,
     setHarnessEnabled,
+    refreshModels,
+    isRefreshingModels,
+    isRefreshingAllModels,
     toggleAvailableModels,
     buildSavePayload,
     getState: () => ctx,

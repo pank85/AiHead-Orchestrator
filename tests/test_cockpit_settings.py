@@ -516,6 +516,7 @@ async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Pa
             b'id="settings-save-bar"',
             b'id="rating-inspector-dialog"',
             b'id="host-harnesses-card"',
+            b'id="host-harnesses-refresh-models"',
             b'id="devices-card"',
         ):
             assert marker in html_resp[2]
@@ -584,6 +585,8 @@ assert.deepEqual(grouped[0].ids, ['gemini-3.8-flash-low', 'gemini-3.8-flash-high
 
 // 2. Controller load -> sparse harnesses, scoped available edit, and reload confirm
 const calls = [];
+let modelRefreshCallbacks = 0;
+let harnessChangedCallbacks = 0;
 const listeners = {{}};
 const reloadBtn = {{
   addEventListener: (ev, fn) => {{ listeners[`reload:${{ev}}`] = fn; }},
@@ -690,6 +693,61 @@ const sampleSnap = {{
 const ctrl = createSettingsController({{
   api: async (url, method = 'GET', body = undefined) => {{
     calls.push({{url, method, body}});
+    if (url === '/api/settings/discover-models' && method === 'POST') {{
+      if (body?.harness === 'pi') {{
+        return {{
+          harness: 'pi',
+          live_count: 1,
+          herdr_models: [
+            {{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}},
+            {{value: 'pi/fresh-live', label: 'pi/fresh-live'}},
+          ],
+          native_models: [],
+          results: {{
+            pi: {{
+              live_count: 1,
+              status: 'ok',
+              error: null,
+              herdr_models: [
+                {{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}},
+                {{value: 'pi/fresh-live', label: 'pi/fresh-live'}},
+              ],
+              native_models: [],
+              refreshed_at: 1700000100,
+            }},
+          }},
+          total_live_count: 1,
+          refreshed_at: 1700000100,
+        }};
+      }}
+      if (body?.all === true) {{
+        return {{
+          results: {{
+            pi: {{
+              live_count: 2,
+              status: 'ok',
+              error: null,
+              herdr_models: [
+                {{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}},
+                {{value: 'pi/all-live', label: 'pi/all-live'}},
+              ],
+              native_models: [],
+              refreshed_at: 1700000200,
+            }},
+            claude: {{
+              live_count: 0,
+              status: 'catalog_fallback',
+              error: null,
+              herdr_models: [{{value: 'claude-opus-4-6', label: 'claude-opus-4-6'}}],
+              native_models: [],
+              refreshed_at: 1700000200,
+            }},
+          }},
+          total_live_count: 2,
+          refreshed_at: 1700000200,
+        }};
+      }}
+    }}
     if (method === 'PUT') {{
       return {{
         ...sampleSnap,
@@ -707,6 +765,8 @@ const ctrl = createSettingsController({{
     return sampleSnap;
   }},
   notice: () => {{}},
+  onModelsRefreshed: () => {{ modelRefreshCallbacks += 1; }},
+  onHarnessesChanged: () => {{ harnessChangedCallbacks += 1; }},
 }});
 
 ctrl.init();
@@ -795,6 +855,34 @@ assert.equal(ctrl.buildSavePayload().values.stt.api_key, 'sk-test-key');
 sttState.sttApiKeyDraft = '';
 sttState.sttClearApiKey = true;
 assert.equal(ctrl.buildSavePayload().values.stt.clear_api_key, true);
+
+// 4. Refresh models (single harness + all) updates catalog and invokes callbacks
+const prevCbCount = modelRefreshCallbacks;
+const singleRes = await ctrl.refreshModels({{harness: 'pi'}});
+assert.equal(singleRes.live_count, 1);
+assert.equal(ctrl.isRefreshingModels('pi'), false);
+assert.equal(ctrl.isRefreshingAllModels(), false);
+assert.equal(modelRefreshCallbacks, prevCbCount + 1);
+assert.equal(
+  ctrl.getState().snapshot.catalog.herdr_models.pi.some(m => m.value === 'pi/fresh-live'),
+  true,
+);
+assert.equal(ctrl.getState().modelRefreshedByHarness.pi, 1700000100);
+assert.match(ctrl.getState().modelRefreshStatus, /Refreshed pi: 1 live model/);
+
+const allRes = await ctrl.refreshModels({{all: true}});
+assert.equal(allRes.total_live_count, 2);
+assert.equal(ctrl.isRefreshingAllModels(), false);
+assert.equal(modelRefreshCallbacks, prevCbCount + 2);
+assert.equal(
+  ctrl.getState().snapshot.catalog.herdr_models.pi.some(m => m.value === 'pi/all-live'),
+  true,
+);
+assert.match(
+  ctrl.getState().modelRefreshStatus,
+  /Refreshed 2 harness\\(es\\): 2 live model\\(s\\)/,
+);
+assert.match(ctrl.getState().modelRefreshStatus, /1 catalog fallback/);
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],
@@ -913,3 +1001,294 @@ async def test_settings_stt_roundtrip_no_secret_leak_and_sparse_preservation(
     assert cleared["values"]["stt"]["api_key_set"] is False
     assert cleared["values"]["stt"]["api_key_source"] == "none"
     assert not secrets_file.exists()
+
+
+async def test_discover_models_single_multi_all_validation_and_error_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text(
+        "[ai_head]\nautomode = false\n[models.harnesses]\ncodex = false\n",
+        encoding="utf-8",
+    )
+    services = _make_services(tmp_path, config_path=cfg_path)
+
+    def _fake_probe(kind: str):
+        if kind == "pi":
+            return [ChoiceOption("pi/live-model", "pi/live-model", "pi live")]
+        if kind == "opencode":
+            raise RuntimeError("opencode CLI crashed")
+        if kind == "codex":
+            return [ChoiceOption("codex-live", "codex-live", "codex live")]
+        return []
+
+    monkeypatch.setattr("herdr_master.cockpit.services.discover_harness_models", _fake_probe)
+
+    # 1. Single harness preserves backward-compatible top-level fields + structured results
+    single = await services.discover_settings_models(harness="pi")
+    assert single["harness"] == "pi"
+    assert single["live_count"] == 1
+    assert single["total_live_count"] == 1
+    assert isinstance(single["refreshed_at"], int)
+    assert single["results"]["pi"]["status"] == "ok"
+    assert single["results"]["pi"]["error"] is None
+    assert any(m["value"] == "pi/live-model" for m in single["herdr_models"])
+
+    # 2. Multi-harness list isolates per-harness errors and reports catalog_fallback cleanly
+    multi = await services.discover_settings_models(harnesses=["pi", "opencode", "claude"])
+    assert "harness" not in multi
+    assert multi["total_live_count"] == 1
+    assert multi["results"]["pi"]["status"] == "ok"
+    assert multi["results"]["opencode"]["status"] == "error"
+    assert "opencode CLI crashed" in multi["results"]["opencode"]["error"]
+    assert multi["results"]["claude"]["status"] == "catalog_fallback"
+    assert multi["results"]["claude"]["error"] is None
+
+    # 3. all=True respects disabled_harnesses by default, and include_disabled=True includes them
+    all_enabled = await services.discover_settings_models(all_harnesses=True)
+    assert "codex" not in all_enabled["results"]
+    assert "pi" in all_enabled["results"]
+    assert "claude" in all_enabled["results"]
+    assert all_enabled["results"]["claude"]["status"] == "catalog_fallback"
+
+    all_including_disabled = await services.discover_settings_models(
+        all_harnesses=True, include_disabled=True
+    )
+    assert "codex" in all_including_disabled["results"]
+    assert all_including_disabled["results"]["codex"]["status"] == "ok"
+
+    # 4. Strict validation rejects invalid harness, empty list, missing mode, or conflicting modes
+    for kwargs in (
+        {},
+        {"harness": "unknown-cli"},
+        {"harnesses": []},
+        {"harnesses": ["pi", "unknown-cli"]},
+        {"harness": "pi", "all_harnesses": True},
+    ):
+        with pytest.raises(CockpitError) as exc_info:
+            await services.discover_settings_models(**kwargs)
+        assert exc_info.value.status_code == 400
+
+
+async def test_discover_models_cache_persists_into_settings_known_models_and_evaluate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text("[ai_head]\nautomode = false\n", encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.discover_harness_models",
+        lambda kind: (
+            [ChoiceOption("pi/cached-live-9", "pi/cached-live-9", "pi live")]
+            if kind == "pi"
+            else []
+        ),
+    )
+    await services.discover_settings_models(harness="pi")
+
+    # 1. get_settings() merges cached live models and exposes refreshed timestamp
+    snap = services.get_settings()
+    assert any(
+        m["value"] == "pi/cached-live-9" for m in snap["catalog"]["herdr_models"]["pi"]
+    )
+    assert isinstance(snap["catalog"]["live_models_refreshed_at"]["pi"], int)
+
+    # 2. get_aihead_status() exposes cached live models in known_harness_models & harness_models
+    status = await services.get_aihead_status()
+    assert "pi/cached-live-9" in status["known_harness_models"]["pi"]
+    assert "pi/cached-live-9" in status["harness_models"]["pi"]
+
+    # 3. evaluate_settings_models() receives catalog merged with cached live models
+    seen_catalog_values: list[str] = []
+
+    def _fake_eval(**kwargs):
+        cat = kwargs["catalog"]
+        seen_catalog_values.extend(opt.value for opt in cat.models("pi", mode="herdr"))
+        return EvaluationResult()
+
+    monkeypatch.setattr("herdr_master.cockpit.services.evaluate_available_models", _fake_eval)
+    await services.evaluate_settings_models({})
+    assert "pi/cached-live-9" in seen_catalog_values
+
+    # 4. A subsequent failing probe does NOT wipe the previously cached live models
+    def _failing_probe(_kind: str):
+        raise RuntimeError("transient timeout")
+
+    monkeypatch.setattr("herdr_master.cockpit.services.discover_harness_models", _failing_probe)
+    failed = await services.discover_settings_models(harness="pi")
+    assert failed["results"]["pi"]["status"] == "error"
+    snap_after_fail = services.get_settings()
+    assert any(
+        m["value"] == "pi/cached-live-9"
+        for m in snap_after_fail["catalog"]["herdr_models"]["pi"]
+    )
+
+
+async def test_discover_models_http_modes_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text(
+        "[ai_head]\nautomode = false\n[models.harnesses]\ngemini = false\n",
+        encoding="utf-8",
+    )
+    services = _make_services(tmp_path, config_path=cfg_path)
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.discover_harness_models",
+        lambda kind: (
+            [ChoiceOption(f"{kind}/http-live", f"{kind}/http-live", "live")]
+            if kind in ("pi", "agy")
+            else []
+        ),
+    )
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", project_root=tmp_path),
+        bridge=_FakeBridge(),
+        services=services,
+    )
+    await server.start()
+    try:
+        headers = {"X-Cockpit-Token": "secret"}
+
+        # Empty body -> 400
+        bad_empty = await _http_request(
+            server, "/api/settings/discover-models", method="POST", body=b"{}", headers=headers
+        )
+        assert bad_empty[0] == 400
+
+        # Invalid harness -> 400
+        bad_kind = await _http_request(
+            server,
+            "/api/settings/discover-models",
+            method="POST",
+            body=b'{"harness":"not-valid"}',
+            headers=headers,
+        )
+        assert bad_kind[0] == 400
+
+        # Conflicting modes -> 400
+        bad_conflict = await _http_request(
+            server,
+            "/api/settings/discover-models",
+            method="POST",
+            body=b'{"harness":"pi","all":true}',
+            headers=headers,
+        )
+        assert bad_conflict[0] == 400
+
+        # Harnesses list -> 200
+        ok_list = await _http_request(
+            server,
+            "/api/settings/discover-models",
+            method="POST",
+            body=b'{"harnesses":["pi","claude"]}',
+            headers=headers,
+        )
+        assert ok_list[0] == 200
+        list_data = json.loads(ok_list[2])
+        assert set(list_data["results"].keys()) == {"pi", "claude"}
+        assert list_data["results"]["pi"]["live_count"] == 1
+        assert list_data["results"]["claude"]["status"] == "catalog_fallback"
+
+        # All enabled -> 200 (excludes disabled gemini)
+        ok_all = await _http_request(
+            server,
+            "/api/settings/discover-models",
+            method="POST",
+            body=b'{"all":true}',
+            headers=headers,
+        )
+        assert ok_all[0] == 200
+        all_data = json.loads(ok_all[2])
+        assert "gemini" not in all_data["results"]
+        assert "pi" in all_data["results"]
+        assert "agy" in all_data["results"]
+    finally:
+        await server.stop()
+
+
+async def test_probe_harness_models_via_host_nonzero_exit_raises_and_sets_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text("[ai_head]\nautomode = false\n", encoding="utf-8")
+
+    class _ProbeBridge(_FakeBridge):
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], float]] = []
+            self.response: dict[str, object] = {}
+
+        async def exec_probe(self, argv: list[str], *, timeout: float = 10.0):
+            self.calls.append((argv, timeout))
+            return self.response
+
+    bridge = _ProbeBridge()
+    services = CockpitServices(
+        project_root=tmp_path,
+        bridge=bridge,
+        config_path=cfg_path,
+        persona_dir=tmp_path / ".persona",
+        dropbox_dir=tmp_path / ".dropbox",
+    )
+
+    # 1. Non-zero marker rc with noise/output text must raise instead of parsing fake model IDs
+    bridge.response = {
+        "text": (
+            "__AIHEAD_MODELS_START__\n"
+            "sh: 1: opencode: not found\n"
+            "__AIHEAD_MODELS_END__:127\n"
+        ),
+        "exit_code": 0,
+    }
+    with pytest.raises(RuntimeError, match="exited with 127"):
+        await services._probe_harness_models_via_host("opencode")
+    assert len(bridge.calls) == 1
+    assert "2>/dev/null" in bridge.calls[0][0][-1]
+
+    # 2. Non-zero exit with empty output must also raise
+    bridge.response = {
+        "text": "__AIHEAD_MODELS_START__\n\n__AIHEAD_MODELS_END__:1\n",
+        "exit_code": 1,
+    }
+    with pytest.raises(RuntimeError, match="exited with 1"):
+        await services._probe_harness_models_via_host("opencode")
+
+    # 3. Fallback non-zero exit_code without end marker must raise even when output lines exist
+    bridge.response = {
+        "text": "__AIHEAD_MODELS_START__\npartial/output-line\n",
+        "exit_code": 2,
+    }
+    with pytest.raises(RuntimeError, match="exited with 2"):
+        await services._probe_harness_models_via_host("opencode")
+
+    # 4. Via discover_settings_models in Docker mode, non-zero exit yields status='error'
+    #    and never injects stderr/noise text as fake model IDs
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
+    bridge.response = {
+        "text": (
+            "__AIHEAD_MODELS_START__\n"
+            "sh: 1: opencode: not found\n"
+            "__AIHEAD_MODELS_END__:127\n"
+        ),
+        "exit_code": 127,
+    }
+    disc = await services.discover_settings_models(harness="opencode")
+    assert disc["results"]["opencode"]["status"] == "error"
+    assert disc["results"]["opencode"]["live_count"] == 0
+    assert "127" in (disc["results"]["opencode"]["error"] or "")
+    assert not any(
+        "not found" in m["value"] for m in disc["results"]["opencode"]["herdr_models"]
+    )
+
+    # 5. Zero exit parses valid models normally
+    bridge.response = {
+        "text": (
+            "__AIHEAD_MODELS_START__\n"
+            "opencode/live-model\n"
+            "__AIHEAD_MODELS_END__:0\n"
+        ),
+        "exit_code": 0,
+    }
+    ok_models = await services._probe_harness_models_via_host("opencode")
+    assert [m.value for m in ok_models] == ["opencode/live-model"]
