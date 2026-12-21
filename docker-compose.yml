@@ -29,11 +29,14 @@ services:
       - "/run/user/${UID:-1000}/herdr-core:/run/user/${UID:-1000}/herdr-core"
       # 2. Optional host `hc` binary for live PTY attach (without it, terminals use snapshot fallback):
       - "${HC_BIN:-/home/${USER}/.local/bin/hc}:/usr/local/bin/hc:ro"
-      # 3. Persistent cockpit state (auth, paired devices, persona, inbox, plans):
+      # 3. Persistent cockpit state (keeps auth.json, stt_secrets.json, paired devices, persona isolated):
       - cockpit-home:/data/home
       # 4. Recommended: share host ~/.herdr-master.toml so Cockpit & host CLI share models, ratings, squad, and settings:
       - "${HERDR_MASTER_TOML:-/home/${USER}/.herdr-master.toml}:/data/home/.herdr-master.toml"
-      # 5. Optional: mount your projects directory at the same path to read .orchestration/ artifacts directly:
+      # 5. Share host Cockpit inbox and plans dropboxes (keeps auth.json & stt_secrets.json isolated):
+      - "${HERDR_COCKPIT_INBOX_DIR:-/home/${USER}/.herdr-master/cockpit/inbox}:/data/home/.herdr-master/cockpit/inbox"
+      - "${HERDR_COCKPIT_PLANS_DIR:-/home/${USER}/.herdr-master/cockpit/plans}:/data/home/.herdr-master/cockpit/plans"
+      # 6. Optional: mount your projects directory at the same path to read .orchestration/ artifacts directly:
       # - "/home/${USER}/projects:/home/${USER}/projects"
 
 volumes:

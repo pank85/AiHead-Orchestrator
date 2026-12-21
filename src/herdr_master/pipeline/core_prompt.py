@@ -143,6 +143,14 @@ def build_core_aihead_prompt(
         "ambiguity, security-sensitive or destructive actions, and missing permissions. "
         "Do not commit, merge, delete worktrees or branches, or bypass safety controls "
         "without appropriate user authorization.",
+        "COCKPIT INBOX & PLANS:\n"
+        "By default, whenever requesting user approval, decisions, or clarifications, post "
+        "an interactive item with `aihead cockpit inbox-post --terminal $HC_TERMINAL_ID "
+        "--kind question|blocker|update --title <title> -o <option> [--recommended <option>] "
+        "--body <details>` (repeat `-o` for multiple options; `--recommended` must match an "
+        "`-o` value). When presenting a saved plan file, also publish it with "
+        "`aihead cockpit plan-post --terminal $HC_TERMINAL_ID --title <title> --plan <path>`. "
+        "Still give a brief summary in the terminal conversation alongside each Cockpit post.",
         "REVIEWED DELIVERY POLICY:\n" + _format_delivery_policy(cfg, use_merge_requests),
         "OPERATING PREFERENCES:\n"
         f"autonomy = {cfg.autonomy}\n"

@@ -1057,6 +1057,24 @@ def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:
         assert required.lower() in prompt.lower()
 
 
+def test_build_core_aihead_prompt_documents_cockpit_inbox_and_plans() -> None:
+    prompt = build_core_aihead_prompt(origin_cwd="/tmp/repo")
+    for required in (
+        "COCKPIT INBOX & PLANS:",
+        "aihead cockpit inbox-post",
+        "--terminal $HC_TERMINAL_ID",
+        "--kind question|blocker|update",
+        "--title",
+        "-o",
+        "--recommended",
+        "--body",
+        "aihead cockpit plan-post",
+        "--plan",
+        "brief summary",
+    ):
+        assert required in prompt
+
+
 def test_aihead_prompts_delegate_every_task_including_read_only_work() -> None:
     prompts = {
         "core": build_core_aihead_prompt(origin_cwd="/tmp/repo"),
