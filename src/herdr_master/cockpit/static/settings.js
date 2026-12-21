@@ -163,6 +163,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     modelRefreshAt: null,
     modelRefreshedByHarness: {},
     evaluating: false,
+    aiheadStatusSlot: null,
   };
 
   const $ = sel => document.querySelector(sel);
@@ -529,10 +530,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderAiHeadTab(panel) {
+    if (!panel) return;
     const ah = ctx.draft.aihead;
+    const statusSlot = $('#settings-aihead-status-slot') || ctx.aiheadStatusSlot;
+    if (statusSlot) ctx.aiheadStatusSlot = statusSlot;
     panel.replaceChildren();
 
-    const statusSlot = $('#settings-aihead-status-slot');
     if (statusSlot) panel.append(statusSlot);
 
     panel.append(
@@ -610,6 +613,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderErgoTab(panel) {
+    if (!panel) return;
     const ergo = ctx.draft.ergo;
     panel.replaceChildren();
 
@@ -684,6 +688,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderOrchestrationTab(panel) {
+    if (!panel) return;
     const orch = ctx.draft.orchestration;
     const cat = ctx.snapshot.catalog;
     panel.replaceChildren();
@@ -766,6 +771,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderCouncilTab(panel) {
+    if (!panel) return;
     const council = ctx.draft.council;
     panel.replaceChildren();
 
@@ -876,6 +882,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderHerdrMasterTab(panel) {
+    if (!panel) return;
     const hm = ctx.draft.herdr_master;
     panel.replaceChildren();
 
@@ -936,6 +943,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderCoderDiagnostics(container) {
+    if (!container) return;
     container.replaceChildren();
     const p = ctx.coderPreview;
     const fmt = list => (list === null || list === undefined ? 'inherit' : list.length ? list.join(', ') : 'empty ([])');
@@ -971,8 +979,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   function openRatingInspector(harness, modelId, rating) {
     const dialog = $('#rating-inspector-dialog');
     if (!dialog) return;
-    $('#rating-inspector-title').textContent = `Model Rating — ${harness}:${modelId}`;
+    const titleEl = $('#rating-inspector-title');
+    if (titleEl) titleEl.textContent = `Model Rating — ${harness}:${modelId}`;
     const body = $('#rating-inspector-body');
+    if (!body) return;
     body.replaceChildren();
     if (!rating) {
       body.append(
@@ -1132,6 +1142,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderAvailableTab(panel) {
+    if (!panel) return;
     ensureValidAvailableSelection();
     const cat = ctx.snapshot.catalog;
     const {scope, mode, harness, search} = ctx.view;
@@ -1475,6 +1486,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function renderSttTab(panel) {
+    if (!panel) return;
     const stt = ctx.draft.stt;
     panel.replaceChildren();
 

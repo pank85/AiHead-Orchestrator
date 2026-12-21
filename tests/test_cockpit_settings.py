@@ -1292,3 +1292,293 @@ async def test_probe_harness_models_via_host_nonzero_exit_raises_and_sets_error(
     }
     ok_models = await services._probe_harness_models_via_host("opencode")
     assert [m.value for m in ok_models] == ["opencode/live-model"]
+
+
+def test_settings_aihead_status_slot_preserved_across_rerenders_and_reopen():
+    """Regression: renderAiHeadTab() must not detach #settings-aihead-status-slot / #aihead-status.
+
+    Previously, renderAiHeadTab() called panel.replaceChildren() before querying
+    $('#settings-aihead-status-slot'). On the 2nd render (reopening Settings,
+    editing an AiHead binding, saving, or refreshing models), the status slot
+    and its child #aihead-status were detached from the DOM, causing loadAihead()
+    to fail with "Cannot read properties of null (reading 'replaceChildren')".
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to test settings.js DOM rendering")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static"
+    settings_js = static_dir / "settings.js"
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+
+    # Sanity-check that index.html contains the status slot and panels queried by settings.js
+    for required_id in (
+        "view-settings",
+        "settings-tabs",
+        "settings-panel-aihead",
+        "settings-panel-ergo",
+        "settings-panel-orchestration",
+        "settings-panel-council",
+        "settings-panel-herdr-master",
+        "settings-panel-available",
+        "settings-panel-harnesses",
+        "settings-panel-stt",
+        "settings-aihead-status-slot",
+        "aihead-status",
+    ):
+        assert f'id="{required_id}"' in index_html
+
+    script = f"""
+import assert from 'node:assert/strict';
+import {{createSettingsController}} from {json.dumps(settings_js.as_uri())};
+
+class FakeNode {{
+  constructor(tag, id = '') {{
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.listeners = {{}};
+    this.textContent = '';
+    this.className = '';
+    this.value = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+  }}
+  setAttribute(k, v) {{
+    this.attrs[k] = String(v);
+    if (k === 'id') this.id = String(v);
+    if (k.startsWith('data-')) {{
+      const prop = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[prop] = String(v);
+    }}
+  }}
+  getAttribute(k) {{ return this.attrs[k] ?? null; }}
+  addEventListener(ev, fn) {{ (this.listeners[ev] ??= []).push(fn); }}
+  append(...nodes) {{
+    for (const child of nodes) {{
+      if (child === null || child === undefined || typeof child === 'string') continue;
+      if (child.parentNode) {{
+        child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+      }}
+      child.parentNode = this;
+      this.children.push(child);
+    }}
+  }}
+  replaceChildren(...nodes) {{
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }}
+  querySelector(sel) {{
+    if (sel.startsWith('#')) {{
+      const target = sel.slice(1);
+      const walk = node => {{
+        for (const c of node.children) {{
+          if (c.id === target) return c;
+          const found = walk(c);
+          if (found) return found;
+        }}
+        return null;
+      }};
+      return walk(this);
+    }}
+    return null;
+  }}
+  querySelectorAll(sel) {{
+    const out = [];
+    const walk = node => {{
+      for (const c of node.children) {{
+        if (sel === '[role="tab"]' && c.attrs.role === 'tab') out.push(c);
+        walk(c);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+}}
+
+// Build tree mirroring index.html after app.js setupViews()
+const root = new FakeNode('body');
+const viewSettings = new FakeNode('section', 'view-settings');
+const settingsTabs = new FakeNode('div', 'settings-tabs');
+const panelAihead = new FakeNode('div', 'settings-panel-aihead');
+const panelErgo = new FakeNode('div', 'settings-panel-ergo');
+const panelOrch = new FakeNode('div', 'settings-panel-orchestration');
+const panelCouncil = new FakeNode('div', 'settings-panel-council');
+const panelMaster = new FakeNode('div', 'settings-panel-herdr-master');
+const panelAvail = new FakeNode('div', 'settings-panel-available');
+const panelStt = new FakeNode('div', 'settings-panel-stt');
+const harnessesList = new FakeNode('div', 'settings-harnesses-config-list');
+const statusSlot = new FakeNode('div', 'settings-aihead-status-slot');
+const aiheadStatus = new FakeNode('div', 'aihead-status');
+
+// Mirror setupViews(): #aihead-status is moved into #settings-aihead-status-slot
+statusSlot.append(aiheadStatus);
+viewSettings.append(
+  settingsTabs,
+  panelAihead,
+  panelErgo,
+  panelOrch,
+  panelCouncil,
+  panelMaster,
+  panelAvail,
+  panelStt,
+  harnessesList,
+  statusSlot,
+);
+root.append(viewSettings);
+
+globalThis.document = {{
+  createElement: tag => new FakeNode(tag),
+  createTextNode: txt => String(txt),
+  querySelector: sel => root.querySelector(sel),
+  addEventListener: () => {{}},
+}};
+
+const sampleSnap = {{
+  config_path: '/tmp/.herdr-master.toml',
+  config_exists: true,
+  inherited_paths: [],
+  revision: 'rev-1',
+  values: {{
+    aihead: {{
+      binding: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      enabled: true, mode: null, split: true, autonomy: 'routine',
+      brief_before_action: true, close_foreign_tabs: false,
+      dangerously_skip_permissions: false, automode: false,
+      use_merge_requests: true, routing_profile: 'balanced',
+    }},
+    delegation: {{kind: 'pi', model: '', effort: null}},
+    ergo: {{
+      custom_coordinator: false,
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      scout: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      architect: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      reviewer: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      worker_mode: 'inherit',
+    }},
+    orchestration: {{
+      harness: 'agy', agy_mode: 'subagents', worker_mode: 'inherit', profiles: {{}},
+    }},
+    council: {{
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'high'}},
+      scout: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+      members: [
+        {{
+          label: 'council-1', kind: 'pi', model: 'openai/gpt-6.1-sol',
+          effort: 'high', enabled: true, order: 0,
+        }},
+        {{
+          label: 'council-2', kind: 'agy', model: 'gemini-3.8-flash-high',
+          effort: null, enabled: true, order: 1,
+        }},
+      ],
+    }},
+    herdr_master: {{
+      custom_coordinator: false,
+      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
+    }},
+    available: {{
+      local: null,
+      effective: {{herdr: {{}}, native: {{}}, coders: {{}}}},
+      source: 'none',
+    }},
+    evaluation: {{billing: {{}}, effective_billing: {{pi: 'api', agy: 'subscription'}}}},
+    ratings: {{effective: {{}}, local: {{}}}},
+    harnesses: {{}},
+    effective_harnesses: {{pi: true, agy: true}},
+  }},
+  catalog: {{
+    herdr_harnesses: [{{value: 'pi', label: 'Pi'}}, {{value: 'agy', label: 'Antigravity'}}],
+    native_harnesses: [{{value: 'agy', label: 'Antigravity'}}],
+    herdr_models: {{
+      pi: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}],
+      agy: [{{value: 'gemini-3.8-flash-high', label: 'gemini-3.8-flash-high'}}],
+    }},
+    native_models: {{agy: [{{value: 'pro', label: 'pro'}}]}},
+    efforts_by_harness: {{
+      pi: {{herdr: ['low', 'medium', 'high']}},
+      agy: {{herdr: ['low', 'medium', 'high'], flash_base: ['low', 'medium', 'high']}},
+    }},
+    flash_base: 'gemini-3-flash',
+    encoded_effort_suffixes: ['-low', '-medium', '-high', '-max', '-xhigh'],
+    routing_profiles: ['balanced', 'quality', 'fast', 'frugal'],
+    worker_modes: ['inherit', 'balanced', 'quality', 'fast', 'frugal'],
+    billing_tiers: ['api', 'subscription', 'free'],
+    default_orchestration_models: {{}},
+  }},
+}};
+
+let loadAiheadCalls = 0;
+function simulateLoadAihead() {{
+  loadAiheadCalls += 1;
+  const panel = document.querySelector('#aihead-status');
+  assert.ok(panel, 'expected #aihead-status to remain in document for loadAihead()');
+  panel.replaceChildren(new FakeNode('span'));
+}}
+
+const ctrl = createSettingsController({{
+  api: async (url) => {{
+    if (url === '/api/settings') return JSON.parse(JSON.stringify(sampleSnap));
+    if (url === '/api/settings/discover-models') {{
+      return {{
+        refreshed_at: 1700000000,
+        total_live_count: 1,
+        results: {{
+          pi: {{
+            status: 'ok',
+            live_count: 1,
+            herdr_models: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}],
+            native_models: [],
+          }},
+        }},
+      }};
+    }}
+    return {{}};
+  }},
+  notice: () => {{}},
+  onModelsRefreshed: async () => {{
+    simulateLoadAihead();
+  }},
+}});
+
+ctrl.init();
+
+// 1st open of Settings
+await ctrl.load();
+assert.ok(document.querySelector('#settings-aihead-status-slot'));
+assert.ok(document.querySelector('#aihead-status'));
+assert.equal(document.querySelector('#settings-aihead-status-slot').parentNode, panelAihead);
+simulateLoadAihead();
+
+// 2nd open of Settings (previously detached #settings-aihead-status-slot and #aihead-status!)
+await ctrl.load();
+assert.ok(
+  document.querySelector('#settings-aihead-status-slot'),
+  'status slot detached on 2nd load',
+);
+assert.ok(document.querySelector('#aihead-status'), '#aihead-status detached on 2nd load');
+assert.equal(document.querySelector('#settings-aihead-status-slot').parentNode, panelAihead);
+simulateLoadAihead();
+
+// Refresh Models triggers renderAll() + onModelsRefreshed -> loadAihead()
+await ctrl.refreshModels({{all: true}});
+assert.ok(
+  document.querySelector('#settings-aihead-status-slot'),
+  'status slot detached after refreshModels',
+);
+assert.ok(document.querySelector('#aihead-status'), '#aihead-status detached after refreshModels');
+assert.equal(loadAiheadCalls, 3);
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
