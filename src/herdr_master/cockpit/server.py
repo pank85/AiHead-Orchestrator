@@ -738,7 +738,40 @@ class CockpitServer:
                 if path == "/api/route/validate":
                     return s.validate_route_plan(data), 200
                 if path == "/api/settings/discover-models":
-                    return await s.discover_settings_models(harness=required("harness", str)), 200
+                    harness_val = data.get("harness")
+                    harnesses_val = data.get("harnesses")
+                    all_val = data.get("all", False)
+                    include_disabled_val = data.get("include_disabled", False)
+                    if harness_val is not None and not isinstance(harness_val, str):
+                        raise HTTPError(400, "harness must be a string")
+                    if harnesses_val is not None and (
+                        not isinstance(harnesses_val, list)
+                        or not all(isinstance(item, str) for item in harnesses_val)
+                    ):
+                        raise HTTPError(400, "harnesses must be a list of strings")
+                    if not isinstance(all_val, bool):
+                        raise HTTPError(400, "all must be a boolean")
+                    if not isinstance(include_disabled_val, bool):
+                        raise HTTPError(400, "include_disabled must be a boolean")
+                    modes = (
+                        int(harness_val is not None)
+                        + int(harnesses_val is not None)
+                        + int(bool(all_val))
+                    )
+                    if modes == 0:
+                        raise HTTPError(
+                            400, "Provide one of 'harness', 'harnesses', or 'all': true"
+                        )
+                    if modes > 1:
+                        raise HTTPError(
+                            400, "Provide only one of 'harness', 'harnesses', or 'all': true"
+                        )
+                    return await s.discover_settings_models(
+                        harness=harness_val,
+                        harnesses=harnesses_val,
+                        all_harnesses=all_val,
+                        include_disabled=include_disabled_val,
+                    ), 200
                 if path == "/api/settings/evaluate-models":
                     return await s.evaluate_settings_models(data), 200
                 if path == "/api/settings/coder-scope-preview":

@@ -352,8 +352,9 @@ async def test_terminal_launcher_markup_is_served(server):
     assert kinds.count(b"<option ") == 3
     assert b'<option value="" disabled selected>' in kinds
     assert b'<option value="shell">Shell</option>' in kinds
-    assert b'<option value="agent">Agent</option>' in kinds
+    assert b'<option value="agent">Harness</option>' in kinds
     assert b'<fieldset id="spawn-agent" hidden disabled>' in dialog
+    assert b'<legend>Harness options</legend>' in dialog
     assert b'id="spawn-merge-requests" class="check" hidden' in dialog
     assert b'name="use_merge_requests" type="checkbox" checked> Use Merge Requests' in dialog
     assert b'<option value="">No skill</option>' in dialog
@@ -407,6 +408,14 @@ CASES = [
     ("GET", "/api/settings", None, 200, "get_settings"),
     ("PUT", "/api/settings", {"values": {"harnesses": {"pi": True}}}, 200, "save_settings"),
     ("POST", "/api/settings/discover-models", {"harness": "pi"}, 200, "discover_settings_models"),
+    (
+        "POST",
+        "/api/settings/discover-models",
+        {"harnesses": ["pi", "agy"]},
+        200,
+        "discover_settings_models",
+    ),
+    ("POST", "/api/settings/discover-models", {"all": True}, 200, "discover_settings_models"),
     ("POST", "/api/settings/evaluate-models", {}, 200, "evaluate_settings_models"),
     (
         "POST",
@@ -1068,7 +1077,9 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="send-mic-cancel"',
         b'id="stt-status"',
         b'id="settings-panel-stt"',
-        b"styles.css?v=11",
-        b"app.js?v=11",
+        b'id="close-idle-tabs"',
+        b'aria-label="Close idle tabs (none idle)"',
+        b"styles.css?v=14",
+        b"app.js?v=14",
     ):
         assert marker in page

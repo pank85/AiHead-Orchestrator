@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import tempfile
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
@@ -1610,11 +1616,18 @@ def save_project_config(
     """Save HerdrMasterConfig to TOML format atomically.
 
     Writes to a temporary file in the same directory and replaces the target file atomically.
+    Falls back to an in-place locked overwrite when ``os.replace`` raises ``EBUSY`` on an
+    existing regular file (e.g. a single-file Docker bind mount).
     Preserves existing known settings and prevents partial/corrupt writes.
     """
-    target_path = Path(
+    raw_target = Path(
         path or find_project_config_path() or (Path.cwd() / ".herdr-master.toml")
-    ).resolve()
+    ).expanduser()
+    target_path = (
+        raw_target.parent.resolve() / raw_target.name
+        if raw_target.name
+        else raw_target.resolve()
+    )
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     dumped = config.model_dump(exclude_none=True)
@@ -1640,12 +1653,34 @@ def save_project_config(
             f.flush()
             os.fsync(f.fileno())
 
-        os.replace(temp_path, target_path)
-        temp_path = None
+        try:
+            os.replace(temp_path, target_path)
+            temp_path = None
+        except OSError as exc:
+            if (
+                exc.errno == errno.EBUSY
+                and target_path.exists()
+                and not target_path.is_symlink()
+                and target_path.is_file()
+            ):
+                with open(target_path, "r+", encoding="utf-8") as target_file:
+                    if fcntl is not None:
+                        fcntl.flock(target_file.fileno(), fcntl.LOCK_EX)
+                    try:
+                        target_file.seek(0)
+                        target_file.write(toml_str)
+                        target_file.truncate()
+                        target_file.flush()
+                        os.fsync(target_file.fileno())
+                    finally:
+                        if fcntl is not None:
+                            fcntl.flock(target_file.fileno(), fcntl.LOCK_UN)
+            else:
+                raise
     finally:
-        if temp_path is not None and temp_path.exists():
+        if temp_path is not None:
             try:
-                temp_path.unlink()
+                temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
 

@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=11">
+  <link rel="stylesheet" href="/static/styles.css?v=14">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=11"></script>
+  <script type="module" src="/static/app.js?v=14"></script>
 </head>
 <body>
 <div class="shell">
@@ -21,9 +21,8 @@
     <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings and Persona" title="Skills, Settings &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
   </nav>
   <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command">&gt;_</button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal">+</button></div></div>
-  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health">Connecting to Core...</div>
-  <label class="search-label" for="fleet-search">FILTER <kbd>/</kbd></label><input id="fleet-search" type="search" placeholder="Name, status, path...">
-  <label class="check"><input id="show-finished" type="checkbox"> Show finished <span id="hidden-count"></span></label>
+  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label">Connecting…</span><span class="health-meta"></span></div>
+  <div class="fleet-filter-row"><label class="sr-only" for="fleet-search">Filter terminals</label><input id="fleet-search" type="search" placeholder="Filter… (/)" aria-keyshortcuts="/"><label class="fleet-finished-toggle" title="Show finished terminals"><input id="show-finished" type="checkbox" aria-label="Show finished terminals"><span>Fin</span><span id="hidden-count"></span></label></div>
   <div id="fleet-list" class="fleet-list"></div>
   <details class="events"><summary>EVENT STREAM <span class="live-dot"></span></summary><div class="event-actions"><button id="events-pause">Pause</button><button id="events-clear">Clear</button></div><ol id="event-list"></ol></details>
 </aside>
@@ -42,6 +41,7 @@
         <button id="terminal-font-increase" type="button" aria-label="Increase terminal font size" title="Increase terminal font size">+</button>
       </div>
       <button id="layout-toggle" type="button">Split view</button>
+      <button id="close-idle-tabs" type="button" disabled aria-label="Close idle tabs (none idle)" title="Close idle tabs (sessions keep running in the fleet)">Close idle tabs</button>
     </div></div>
     <div id="terminal-help-panel" class="help terminal-help-panel" hidden><p>Live terminals stream an interactive PTY: click inside to type directly. Use Quick Controls for Send, Force, Keys, Interrupt and Kill, or Spawn a terminal. Switch between Focus and Split for two panes. Shortcuts: Esc and Alt+1..5.</p></div><div id="terminal-tabs" class="tabs" role="tablist" aria-label="Open terminals"></div><div id="terminal-panes" class="panes"><div class="empty">Select a terminal from the fleet to begin.</div></div>
     <div id="terminal-controls" class="card" hidden><form id="send-form" class="composer"><label class="sr-only" for="send-text">Message to terminal</label><input id="send-text" placeholder="Send a message to this terminal" required><button id="send-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="send-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><label class="check"><input id="send-force" type="checkbox"> Force</label><button class="primary">Send</button></form><div class="control-row" id="quick-keys"><span class="eyebrow">QUICK KEYS</span><button id="attach-file" type="button">Attach</button><input id="attachment-input" type="file" hidden><button data-keys="enter">Enter</button><button data-keys="esc">Esc</button><button data-keys="ctrl+c">Ctrl+C</button><button data-keys="tab">Tab</button><button data-keys="up">Up</button><button data-keys="down">Down</button><button data-keys="y,enter">y + Enter</button><button id="interrupt">Interrupt</button><button id="keep">Keep</button><button id="labels">Labels</button><button id="kill" class="danger">Kill</button><button id="remove">Remove</button></div></div>
@@ -95,7 +95,7 @@
           <h3>Harnesses (Enable/Disable &amp; Host Install/Update)</h3>
           <p id="host-harnesses-meta" class="harness-meta">Toggle harnesses for model/worker selection (<code>[models.harnesses]</code>) and install or update CLIs on the connected <code>hc</code> host.</p>
         </div>
-        <div class="button-row"><button type="button" id="host-harnesses-refresh">Refresh</button></div>
+        <div class="button-row"><button type="button" id="host-harnesses-refresh-models" aria-label="Refresh models for all enabled harnesses">Refresh All Models</button><button type="button" id="host-harnesses-refresh">Refresh</button></div>
       </div>
       <div class="settings-harnesses-quick">
         <span class="eyebrow">CONFIG SELECTION TOGGLES ([models.harnesses])</span>
@@ -143,7 +143,7 @@
       <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent">
         <option value="" disabled selected>Choose terminal type</option>
         <option value="shell">Shell</option>
-        <option value="agent">Agent</option>
+        <option value="agent">Harness</option>
       </select>
     </label>
     <div id="spawn-folder" hidden>
@@ -158,7 +158,7 @@
       <label class="check"><input name="keep" type="checkbox"> Keep after exit</label>
     </div>
     <fieldset id="spawn-agent" hidden disabled>
-      <legend>Agent options</legend>
+      <legend>Harness options</legend>
       <label>Skill (optional)<select name="skill" aria-label="Skill (optional)" aria-controls="spawn-skill"><option value="">No skill</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="herdr-master">/herdr-master — Parallel Multi-Job Coordinator</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label>
       <p id="spawn-defaults" class="chip" hidden></p>
       <div class="spawn-agent-options">

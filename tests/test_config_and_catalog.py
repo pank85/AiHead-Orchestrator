@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from pathlib import Path
 
 import pytest
@@ -189,3 +191,97 @@ def test_delegation_binding_defaults_and_roundtrip(
     save_project_config(cfg, path)
 
     assert load_project_config(path).delegation.model == "litellm/subq-savant-latest"
+
+
+def test_save_project_config_ebusy_falls_back_in_place_and_truncates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EBUSY on os.replace falls back to locked in-place write preserving inode and truncating."""
+    target = tmp_path / ".herdr-master.toml"
+
+    initial_cfg = HerdrMasterConfig()
+    initial_cfg.ai_head.automode = False
+    initial_cfg.projects.default_folder = "/very/long/initial/path/" + ("x" * 200)
+    save_project_config(initial_cfg, target)
+
+    original_stat = target.stat()
+    original_inode = original_stat.st_ino
+    original_size = original_stat.st_size
+
+    def _raise_ebusy(src: object, dst: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", _raise_ebusy)
+
+    updated_cfg = HerdrMasterConfig()
+    updated_cfg.ai_head.automode = True
+    updated_cfg.ai_head.routing_profile = "fast"
+
+    saved_path = save_project_config(updated_cfg, target)
+
+    assert saved_path == target
+    new_stat = target.stat()
+    assert new_stat.st_ino == original_inode
+    assert new_stat.st_size < original_size
+
+    raw_text = target.read_text(encoding="utf-8")
+    assert "xxxx" not in raw_text
+
+    loaded = load_project_config(target)
+    assert loaded.ai_head.automode is True
+    assert loaded.ai_head.routing_profile == "fast"
+    assert loaded.projects.default_folder is None
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+@pytest.mark.parametrize("err_no", [errno.EACCES, errno.EIO])
+def test_save_project_config_non_ebusy_oserror_propagates_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int
+) -> None:
+    """Non-EBUSY OSError from os.replace is re-raised and leaves no temporary file."""
+    target = tmp_path / ".herdr-master.toml"
+    original_text = "[ai_head]\nautomode = false\n"
+    target.write_text(original_text, encoding="utf-8")
+
+    def _raise_oserror(src: object, dst: object) -> None:
+        raise OSError(err_no, os.strerror(err_no))
+
+    monkeypatch.setattr(os, "replace", _raise_oserror)
+
+    cfg = HerdrMasterConfig()
+    cfg.ai_head.automode = True
+
+    with pytest.raises(OSError) as exc_info:
+        save_project_config(cfg, target)
+
+    assert exc_info.value.errno == err_no
+    assert target.read_text(encoding="utf-8") == original_text
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_save_project_config_ebusy_does_not_overwrite_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EBUSY on a symlink target re-raises instead of overwriting the symlink target in place."""
+    real_file = tmp_path / "real-config.toml"
+    original_text = "[ai_head]\nautomode = false\n"
+    real_file.write_text(original_text, encoding="utf-8")
+
+    link_path = tmp_path / ".herdr-master.toml"
+    link_path.symlink_to(real_file)
+
+    def _raise_ebusy(src: object, dst: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", _raise_ebusy)
+
+    cfg = HerdrMasterConfig()
+    cfg.ai_head.automode = True
+
+    with pytest.raises(OSError) as exc_info:
+        save_project_config(cfg, link_path)
+
+    assert exc_info.value.errno == errno.EBUSY
+    assert link_path.is_symlink()
+    assert real_file.read_text(encoding="utf-8") == original_text
+    assert list(tmp_path.glob(".*.tmp")) == []

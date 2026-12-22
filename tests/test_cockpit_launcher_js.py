@@ -584,3 +584,693 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
             pytrace=False,
         )
     assert result.returncode == 0, result.stderr
+
+
+def _extract_tab_management_js() -> str:
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    addr_label = source[
+        source.index("const addr = t =>") : source.index("const HARNESS_ICONS = {")
+    ]
+    status_finished = source[
+        source.index("const status = t =>") : source.index("const text = ")
+    ]
+    tab_mgmt = source[
+        source.index("function paneOf(address) {") : source.index(
+            "async function terminalAction("
+        )
+    ]
+    return "\n".join([addr_label, status_finished, tab_mgmt])
+
+
+def test_cockpit_tab_reconcile_and_close_idle_tabs():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit tab management JavaScript")
+
+    tab_js = _extract_tab_management_js()
+    script = (
+        """
+const assert = require('node:assert/strict');
+
+function makeElement(tag = 'div') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    tag,
+    type: '',
+    value: '',
+    disabled: false,
+    hidden: false,
+    className: '',
+    textContent: '',
+    title: '',
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.set.has(c)) this.set.delete(c); else this.set.add(c);
+        } else if (force) this.set.add(c);
+        else this.set.delete(c);
+      },
+      contains(c) { return this.set.has(c); },
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener() {},
+  };
+  return el;
+}
+
+const dom = {};
+const $ = key => dom[key] ??= makeElement('div');
+const $$ = () => [];
+for (const id of [
+  '#terminal-tabs', '#terminal-panes', '#terminal-controls',
+  '#layout-toggle', '#remove', '#keep', '#close-idle-tabs',
+]) {
+  dom[id] = makeElement('button');
+}
+dom['#close-idle-tabs'].disabled = true;
+dom['#close-idle-tabs'].setAttribute('aria-label', 'Close idle tabs (none idle)');
+
+const document = {
+  createElement: tag => makeElement(tag),
+};
+const requestAnimationFrame = () => {};
+const fontSize = 14;
+class TerminalPane {
+  constructor(pane, address) {
+    this.pane = pane;
+    this.address = address;
+    this.destroyed = false;
+  }
+  resize() {}
+  destroy() { this.destroyed = true; }
+}
+const text = (tag, value, className = '') => {
+  const el = makeElement(tag);
+  el.textContent = String(value ?? '');
+  if (className) el.className = className;
+  return el;
+};
+
+const state = {
+  terminals: [],
+  selected: null,
+  open: [],
+  openedFinished: new Set(),
+  split: false,
+  panes: {left: [], right: []},
+  active: {left: null, right: null},
+  activePane: 'left',
+  views: new Map(),
+};
+
+let fleetRenders = 0;
+const renderFleet = () => { fleetRenders += 1; };
+const switchView = () => {};
+const notices = [];
+const notice = msg => { notices.push(msg); };
+"""
+        + tab_js
+        + """
+// --- Part 1: reconcileOpenTabs() ---
+state.terminals = [
+  {address: 't1', name: 'worker-1', status: {state: 'working'}},
+  {address: 't2', name: 'worker-2', status: {state: 'working'}},
+  {address: 't3', name: 'worker-3', status: {state: 'working'}},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+openTerminal('t1');
+openTerminal('t2');
+openTerminal('t3');
+openTerminal('t4');
+assert.deepEqual(state.open, ['t1', 't2', 't3', 't4']);
+assert.equal(state.openedFinished.has('t4'), true);
+assert.equal(state.openedFinished.has('t1'), false);
+
+// t2 finishes naturally, t3 disappears, t4 stays finished (explicitly opened)
+state.terminals = [
+  {address: 't1', name: 'worker-1', status: {state: 'working'}},
+  {address: 't2', name: 'worker-2', state: 'finished', exit_code: 0},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, ['t1', 't4']);
+assert.equal(state.openedFinished.has('t4'), true);
+assert.equal(notices.at(-1), 'Closed 2 finished tabs');
+
+// Single finished tab closure announces its label
+state.terminals = [
+  {address: 't1', name: 'worker-1', state: 'finished', exit_code: 0},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, ['t4']);
+assert.equal(notices.at(-1), 'Closed finished tab: worker-1');
+
+// Disappeared tab is closed even if it was explicitly opened while finished
+state.terminals = [];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, []);
+assert.equal(state.openedFinished.has('t4'), false);
+assert.equal(notices.at(-1), 'Closed finished tab: t4');
+
+// --- Part 2: isIdleTab() and #close-idle-tabs ---
+state.terminals = [
+  {address: 'active', name: 'active-idle', status: {state: 'idle'}},
+  {address: 'bg-idle', name: 'bg-idle', status: {state: 'idle'}},
+  {address: 'bg-done', name: 'bg-done', status: {state: 'done'}},
+  {address: 'bg-head', name: 'aihead', status: {state: 'idle'}, labels: {'aihead.role': 'head'}},
+  {address: 'bg-working', name: 'working', status: {state: 'working'}},
+  {address: 'bg-blocked', name: 'blocked', status: {state: 'blocked'}},
+  {address: 'bg-fin', name: 'finished', state: 'finished', exit_code: 0},
+];
+for (const t of state.terminals) openTerminal(t.address);
+// Make 'active' the selected tab
+openTerminal('active');
+assert.equal(state.selected, 'active');
+
+assert.equal(isIdleTab('active'), false);
+assert.equal(isIdleTab('bg-idle'), true);
+assert.equal(isIdleTab('bg-done'), true);
+assert.equal(isIdleTab('bg-head'), false);
+assert.equal(isIdleTab('bg-working'), false);
+assert.equal(isIdleTab('bg-blocked'), false);
+assert.equal(isIdleTab('bg-fin'), false);
+assert.equal($('#close-idle-tabs').disabled, false);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close 2 idle tabs');
+
+// Split mode protects both active.left and active.right
+state.split = true;
+moveTab('bg-done', 'right');
+state.selected = 'active';
+state.activePane = 'left';
+state.active.left = 'active';
+state.active.right = 'bg-done';
+renderTerminals();
+assert.equal(isIdleTab('active'), false);
+assert.equal(isIdleTab('bg-done'), false);
+assert.equal(isIdleTab('bg-idle'), true);
+assert.equal($('#close-idle-tabs').disabled, false);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close 1 idle tab');
+
+// Return to focus mode and click #close-idle-tabs
+state.split = false;
+state.selected = 'active';
+renderTerminals();
+notices.length = 0;
+$('#close-idle-tabs').onclick();
+assert.deepEqual(state.open, ['active', 'bg-head', 'bg-working', 'bg-blocked', 'bg-fin']);
+assert.equal($('#close-idle-tabs').disabled, true);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close idle tabs (none idle)');
+assert.equal(notices.at(-1), 'Closed 2 idle tabs (sessions still running in fleet)');
+"""
+    )
+
+    timeout = 60
+    try:
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"Node.js did not finish the Cockpit tab management JS checks within {timeout}s",
+            pytrace=False,
+        )
+    assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_refresh_fleet_preserves_terminal_pane_and_focus():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit focus preservation JavaScript")
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    refresh_fleet = source[
+        source.index("async function refreshFleet() {") : source.index(
+            "$('#fleet-search').addEventListener"
+        )
+    ]
+    tab_js = _extract_tab_management_js()
+    script = (
+        """
+const assert = require('node:assert/strict');
+
+const document = {
+  body: null,
+  activeElement: null,
+  createElement: tag => makeElement(tag),
+};
+
+function makeElement(tag = 'div') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    tag,
+    type: '',
+    value: '',
+    checked: false,
+    disabled: false,
+    hidden: false,
+    className: '',
+    textContent: '',
+    title: '',
+    parentNode: null,
+    dataset: {},
+    attrs: {},
+    children: [],
+    replaceChildrenCalls: 0,
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.set.has(c)) this.set.delete(c); else this.set.add(c);
+        } else if (force) this.set.add(c);
+        else this.set.delete(c);
+      },
+      contains(c) { return this.set.has(c); },
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    focus() { document.activeElement = this; },
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node && typeof node === 'object') {
+          if (node.parentNode && node.parentNode !== this) {
+            const idx = node.parentNode.children.indexOf(node);
+            if (idx !== -1) node.parentNode.children.splice(idx, 1);
+            if (node.contains && node.contains(document.activeElement)) {
+              document.activeElement = document.body;
+            }
+          }
+          node.parentNode = this;
+        }
+        this.children.push(node);
+      }
+    },
+    replaceChildren(...nodes) {
+      this.replaceChildrenCalls += 1;
+      for (const child of this.children) {
+        if (child && typeof child === 'object') {
+          if (child.contains && child.contains(document.activeElement)) {
+            document.activeElement = document.body;
+          }
+          child.parentNode = null;
+        }
+      }
+      this.children = [];
+      this.append(...nodes);
+    },
+    addEventListener() {},
+  };
+  return el;
+}
+
+document.body = makeElement('body');
+document.activeElement = document.body;
+
+const dom = {};
+const $ = key => dom[key] ??= makeElement('div');
+const $$ = () => [];
+for (const id of [
+  '#terminal-tabs', '#terminal-panes', '#terminal-controls',
+  '#layout-toggle', '#remove', '#keep', '#close-idle-tabs',
+  '#show-finished', '#hidden-count',
+]) {
+  dom[id] = makeElement('div');
+}
+
+const requestAnimationFrame = () => {};
+const fontSize = 14;
+class TerminalPane {
+  constructor(pane, address) {
+    this.pane = pane;
+    this.address = address;
+    this.destroyed = false;
+    this.textarea = makeElement('textarea');
+    this.textarea.className = 'xterm-helper-textarea';
+    pane.append(this.textarea);
+    this.term = {
+      focusCalls: 0,
+      focus: () => {
+        this.term.focusCalls += 1;
+        this.textarea.focus();
+      },
+    };
+  }
+  resize() {}
+  destroy() { this.destroyed = true; }
+}
+const text = (tag, value, className = '') => {
+  const el = makeElement(tag);
+  el.textContent = String(value ?? '');
+  if (className) el.className = className;
+  return el;
+};
+
+const state = {
+  terminals: [],
+  selected: null,
+  open: [],
+  openedFinished: new Set(),
+  split: false,
+  panes: {left: [], right: []},
+  active: {left: null, right: null},
+  activePane: 'left',
+  views: new Map(),
+};
+
+let fleetTerminalsResponse = [];
+const api = async () => ({terminals: fleetTerminalsResponse, hidden_finished: 0});
+const renderFleet = () => {};
+const switchView = () => {};
+const notice = () => {};
+"""
+        + tab_js
+        + "\n"
+        + refresh_fleet
+        + """
+async function run() {
+  // 1. Focus mode: background refreshFleet() must NOT detach #terminal-panes or blur xterm
+  fleetTerminalsResponse = [
+    {address: 't1', name: 'worker-1', status: {state: 'working'}, keep: false},
+    {address: 't2', name: 'worker-2', status: {state: 'working'}, keep: false},
+  ];
+  await refreshFleet();
+  openTerminal('t2');
+  openTerminal('t1');
+  const panes = $('#terminal-panes');
+  const mountedPane = state.views.get('t1').pane;
+  const xtermTextarea = state.views.get('t1').textarea;
+  xtermTextarea.focus();
+  assert.equal(document.activeElement, xtermTextarea);
+
+  const callsBefore = panes.replaceChildrenCalls;
+
+  // Simulate background fleet poll / WS event with status, keep, and label updates
+  fleetTerminalsResponse = [
+    {address: 't1', name: 'worker-1-renamed', status: {state: 'working'}, keep: true},
+    {address: 't2', name: 'worker-2', status: {state: 'idle'}, keep: false},
+  ];
+  await refreshFleet();
+  await refreshFleet();
+
+  assert.equal(panes.replaceChildrenCalls, callsBefore);
+  assert.equal(panes.children[0], mountedPane);
+  assert.equal(document.activeElement, xtermTextarea);
+  assert.equal(state.views.get('t1').term.focusCalls, 0);
+  assert.equal($('#keep').textContent, 'Unkeep');
+  assert.equal($('#close-idle-tabs').disabled, false);
+  assert.equal(state.views.get('t1').nameEl.textContent, 'worker-1-renamed');
+
+  // 2. Focus inside #terminal-tabs is preserved across background refreshFleet()
+  const t1TabBtn = $('#terminal-tabs').children.find(b => b.dataset.address === 't1');
+  t1TabBtn.focus();
+  assert.equal(document.activeElement, t1TabBtn);
+  await refreshFleet();
+  assert.equal(document.activeElement.dataset.address, 't1');
+  assert.equal($('#terminal-tabs').contains(document.activeElement), true);
+
+  // 3. Split mode: background refreshFleet() preserves both panes and xterm focus
+  state.split = true;
+  moveTab('t2', 'right');
+  state.selected = 't1';
+  state.activePane = 'left';
+  renderTerminals();
+  const splitLeftPane = state.views.get('t1').pane;
+  const splitTextarea = state.views.get('t1').textarea;
+  splitTextarea.focus();
+  const splitCallsBefore = panes.replaceChildrenCalls;
+
+  await refreshFleet();
+  assert.equal(panes.replaceChildrenCalls, splitCallsBefore);
+  assert.equal(state.views.get('t1').pane, splitLeftPane);
+  assert.equal(document.activeElement, splitTextarea);
+
+  // 4. Split mode: when the other pane finishes, layout rebuilds and restores active focus
+  fleetTerminalsResponse = [
+    {address: 't1', name: 'worker-1-renamed', status: {state: 'working'}, keep: true},
+    {address: 't2', name: 'worker-2', state: 'finished', exit_code: 0},
+  ];
+  await refreshFleet();
+  assert.equal(panes.replaceChildrenCalls, splitCallsBefore + 1);
+  assert.equal(document.activeElement, splitTextarea);
+  assert.equal(state.views.get('t1').term.focusCalls, 1);
+
+  // 5. Rebuilding a pane must not steal focus from an input the user is typing in.
+  state.split = false;
+  state.selected = 't1';
+  renderedPanesLayout = 'stale';
+  const composer = makeElement('input');
+  const origReplace = panes.replaceChildren.bind(panes);
+  panes.replaceChildren = function(...nodes) {
+    origReplace(...nodes);
+    if (document.activeElement === document.body) composer.focus();
+  };
+  state.views.get('t1').textarea.focus();
+  const focusCallsBeforeSteal = state.views.get('t1').term.focusCalls;
+  renderTerminals();
+  assert.equal(document.activeElement, composer);
+  assert.equal(state.views.get('t1').term.focusCalls, focusCallsBeforeSteal);
+  panes.replaceChildren = origReplace;
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    )
+
+    timeout = 60
+    try:
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"Node.js did not finish the Cockpit focus preservation checks within {timeout}s",
+            pytrace=False,
+        )
+    assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_send_reenables_and_refresh_is_single_flight():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit send and refresh JavaScript")
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    api_js = source[source.index("const apiTimeoutMs"): source.index("function action(")]
+    action_js = source[source.index("function action("): source.index("$('#attach-file')")]
+    refresh_fleet = source[
+        source.index("async function refreshFleet() {") : source.index("$('#fleet-search').addEventListener")
+    ]
+    refresh_inbox = source[
+        source.index("async function refreshInbox() {") : source.index("function buildInboxReplyForm")
+    ]
+    refresh_plans = source[
+        source.index("async function refreshPlans() {") : source.index("function renderPlanList")
+    ]
+    refresh_centers = source[
+        source.index("function refreshCenters() {") : source.index("$$('.navigation")
+    ]
+    send_js = source[
+        source.index("$('#send-form').onsubmit") : source.index("$('#quick-keys')")
+    ]
+    inbox_form = source[
+        source.index("function buildInboxReplyForm") : source.index("// Construct Markdown")
+    ]
+    script = (
+        """
+const assert = require('node:assert/strict');
+const notices = [];
+const notice = message => notices.push(message);
+const state = {selected: 'sess:1', terminals: [{address: 'sess:1', name: 'worker'}]};
+const centers = {items: [], plans: [], inboxKey: '', plansKey: ''};
+const path = address => `/api/terminals/${encodeURIComponent(address)}`;
+const addr = t => t.address;
+const label = t => t.name || t.address;
+const countBadge = () => {};
+let renderInbox = () => {};
+let renderPlanList = () => {};
+let renderFleet = () => {};
+const reconcileOpenTabs = () => {};
+const text = (tag, value, className) => ({
+  tag, value, className, type: '', disabled: false, textContent: String(value ?? ''),
+});
+const sendText = {value: 'hello'};
+const sendButton = {disabled: false, className: 'primary'};
+const sendForm = {
+  querySelector(sel) { return sel === 'button.primary' ? sendButton : null; },
+};
+const $ = id => {
+  if (id === '#send-text') return sendText;
+  if (id === '#send-force') return {checked: false};
+  if (id === '#show-finished') return {checked: false};
+  if (id === '#hidden-count') return {textContent: ''};
+  if (id === '#send-form') return sendForm;
+  return {checked: false, textContent: ''};
+};
+let apiCalls = [];
+function hang(url) {
+  apiCalls.push(url);
+  return new Promise(() => {});
+}
+const document = {
+  createElement(tag) {
+    return {
+      tag, className: '', value: '', disabled: false, children: [],
+      setAttribute() {},
+      addEventListener() {},
+      append(...nodes) { this.children.push(...nodes); },
+    };
+  },
+};
+global.document = document;
+async function run() {
+"""
+        + api_js
+        + action_js
+        + """
+const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = () => AbortSignal.abort(new Error('timed out'));
+global.fetch = (url, options) => {
+  if (options?.signal?.aborted) return Promise.reject(options.signal.reason || new Error('timed out'));
+  return hang(url);
+};
+
+"""
+        + "async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); }\n"
+        + send_js
+        + inbox_form
+        + """
+await $('#send-form').onsubmit({
+  preventDefault() {},
+  currentTarget: sendForm,
+  submitter: sendButton,
+});
+assert.equal(sendButton.disabled, false);
+assert.equal(sendText.value, 'hello');
+assert.ok(notices.some(message => /timed out/.test(String(message))));
+
+const item = {id: 'q1', title: 'Question'};
+const form = buildInboxReplyForm(item);
+const replyButton = form.children.find(node => node.textContent === 'Send Reply');
+const replyInput = form.children.find(node => node.tag === 'textarea');
+replyInput.value = 'answer';
+await form.onsubmit({preventDefault() {}, currentTarget: form});
+assert.equal(replyButton.disabled, false);
+
+AbortSignal.timeout = realTimeout;
+apiCalls = [];
+global.fetch = async url => {
+  apiCalls.push(url);
+  return {
+    ok: true,
+    json: async () => ({terminals: [], hidden_finished: 0, items: [], plans: [], unread_count: 0, pending_count: 0}),
+  };
+};
+"""
+        + refresh_fleet
+        + refresh_inbox
+        + refresh_plans
+        + refresh_centers
+        + """
+const fleetCalls = () => apiCalls.filter(url => String(url).startsWith('/api/terminals')).length;
+const fleetBefore = fleetCalls();
+const fleetFlights = [refreshFleet(), refreshFleet(), refreshFleet()];
+assert.equal(fleetCalls() - fleetBefore, 1);
+await Promise.all(fleetFlights);
+assert.equal(fleetCalls() - fleetBefore, 2);
+
+// A render throw after an overlap set again must not leave again=true with no flight.
+const realRenderFleet = renderFleet;
+let fleetRenders = 0;
+renderFleet = () => {
+  fleetRenders += 1;
+  if (fleetRenders === 1) throw new Error('render boom');
+};
+const thrownBefore = fleetCalls();
+const first = refreshFleet();
+const overlapped = refreshFleet();
+assert.equal(refreshFleet.again, true);
+await Promise.allSettled([first, overlapped]);
+assert.equal(refreshFleet.flight, null);
+assert.equal(refreshFleet.again, false);
+assert.equal(fleetCalls() - thrownBefore, 2, 'coalesced refresh must run after the render throw');
+await refreshFleet();
+assert.equal(fleetCalls() - thrownBefore, 3);
+renderFleet = realRenderFleet;
+
+const realRenderInbox = renderInbox;
+let inboxRenders = 0;
+renderInbox = () => {
+  inboxRenders += 1;
+  if (inboxRenders === 1) throw new Error('inbox boom');
+};
+const inboxCalls = () => apiCalls.filter(url => url === '/api/inbox').length;
+const inboxBefore = inboxCalls();
+const inboxFirst = refreshInbox();
+const inboxOverlap = refreshInbox();
+await Promise.allSettled([inboxFirst, inboxOverlap]);
+assert.equal(refreshInbox.flight, null);
+assert.equal(refreshInbox.again, false);
+assert.equal(inboxCalls() - inboxBefore, 2);
+renderInbox = realRenderInbox;
+
+const realRenderPlanList = renderPlanList;
+let planRenders = 0;
+renderPlanList = () => {
+  planRenders += 1;
+  if (planRenders === 1) throw new Error('plans boom');
+};
+const planCalls = () => apiCalls.filter(url => url === '/api/plans').length;
+const planBefore = planCalls();
+const planFirst = refreshPlans();
+const planOverlap = refreshPlans();
+await Promise.allSettled([planFirst, planOverlap]);
+assert.equal(refreshPlans.flight, null);
+assert.equal(refreshPlans.again, false);
+assert.equal(planCalls() - planBefore, 2);
+renderPlanList = realRenderPlanList;
+
+const centerCalls = () => apiCalls.filter(url => url === '/api/inbox' || url === '/api/plans').length;
+const centerBefore = centerCalls();
+const centerFlights = [refreshCenters(), refreshCenters(), refreshCenters()];
+assert.equal(centerCalls() - centerBefore, 2);
+await Promise.all(centerFlights);
+assert.ok(centerCalls() - centerBefore <= 4);
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    )
+    timeout = 60
+    try:
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"Node.js did not finish the Cockpit send/refresh checks within {timeout}s",
+            pytrace=False,
+        )
+    assert result.returncode == 0, result.stderr

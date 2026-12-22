@@ -4,7 +4,7 @@ import {createSTTController} from './stt.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
-const state = {terminals:[], selected:null, open:[], split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
+const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
   const custom=String(t.labels?.['aihead.name'] || '').trim(); if(custom) return custom;
@@ -98,8 +98,10 @@ function notice(message) {
   clearTimeout(noticeTimer);
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
+const apiTimeoutMs = 30000;
 async function api(url, method='GET', body) {
-  const options={method, headers:{}}; if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
+  const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
+  if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
   if(!response.ok) { const err=new Error(result.error?.message || `${response.status} ${response.statusText}`); err.code=result.error?.code; err.field_errors=result.error?.field_errors; throw err; } return result;
 }
@@ -214,7 +216,7 @@ function renderFleet() {
     const section=document.createElement(name==='Finished'?'details':'section');
     section.append(text(name==='Finished'?'summary':'div',`${name}  ${visible.length}`,'group-title'));
     for(const [t,depth] of visible) {
-      const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.55+Math.min(depth,5)*.8}rem`;
+      const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
       const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
       const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
       heading.append(text('span',role,'fleet-badge')); button.append(heading);
@@ -230,9 +232,80 @@ function renderFleet() {
   if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
   $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
 }
-async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished} hidden)`:''; renderFleet(); }
+async function refreshFleet() {
+  if (refreshFleet.flight) { refreshFleet.again = true; return refreshFleet.flight; }
+  refreshFleet.flight = (async () => {
+    try {
+      do {
+        refreshFleet.again = false;
+        try {
+          const data=await api(`/api/terminals?all=${$('#show-finished').checked}`);
+          state.terminals=data.terminals||[];
+          $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:'';
+          renderFleet();
+          reconcileOpenTabs();
+        } catch (error) {
+          // A caller that overlapped this flight already set again. Swallowing
+          // the render error here would drop that coalesced refresh forever.
+          if (!refreshFleet.again) throw error;
+        }
+      } while (refreshFleet.again);
+    } finally {
+      refreshFleet.flight = null;
+    }
+  })();
+  return refreshFleet.flight;
+}
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
-async function health() { try { const h=await api('/api/health'); if(h.stt) sttController.updateStatus(h.stt); const core=h.core||{}; const live=state.terminals.filter(t=>!finished(t)).length; $('#health').textContent=`${core.name||'HERDR CORE'}  ${core.version||''}\nUptime: ${core.uptime ?? core.uptime_seconds ?? '—'}  |  Live: ${live}  Finished: ${state.terminals.length-live}\n${(core.machines || []).length || 0} connected machines`; } catch(e) { $('#health').textContent=`Core unavailable: ${e.message}`; } }
+async function health() {
+  // Drop-on-overlap is intentional: a second caller returns the in-flight request
+  // and does not schedule another pass. Status is polled again on the next interval.
+  if (health.flight) return health.flight;
+  health.flight = healthRequest().finally(() => { health.flight = null; });
+  return health.flight;
+}
+async function healthRequest() {
+  const el = $('#health');
+  try {
+    const h = await api('/api/health');
+    if (h.stt) sttController.updateStatus(h.stt);
+    const core = h.core || {};
+    const name = core.name || 'Herdr Core';
+    const version = core.version || '';
+    const uptime = core.uptime ?? core.uptime_seconds ?? '—';
+    const live = state.terminals.filter(t => !finished(t)).length;
+    const done = state.terminals.length - live;
+    const machines = (core.machines || []).length || 0;
+    const hostLabel = `${machines} ${machines === 1 ? 'host' : 'hosts'}`;
+    const summary = `${name}${version ? ` ${version}` : ''} — Uptime: ${uptime} · Live: ${live} · Finished: ${done} · ${machines} connected ${machines === 1 ? 'machine' : 'machines'}`;
+    el.classList.add('is-ok');
+    el.classList.remove('is-error');
+    el.title = summary;
+    el.setAttribute('aria-label', summary);
+    const dot = document.createElement('span');
+    dot.className = 'health-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    el.replaceChildren(
+      dot,
+      text('span', name, 'health-label'),
+      text('span', `${live} live · ${hostLabel}`, 'health-meta'),
+    );
+  } catch (e) {
+    const msg = `Core unavailable: ${e.message}`;
+    el.classList.remove('is-ok');
+    el.classList.add('is-error');
+    el.title = msg;
+    el.setAttribute('aria-label', msg);
+    const dot = document.createElement('span');
+    dot.className = 'health-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    el.replaceChildren(
+      dot,
+      text('span', 'Core offline', 'health-label'),
+      text('span', 'err', 'health-meta'),
+    );
+  }
+}
 function paneOf(address) {
   if (state.panes.left.includes(address)) return 'left';
   if (state.panes.right.includes(address)) return 'right';
@@ -254,6 +327,7 @@ function syncSplitPanes() {
   }
 }
 function closeTab(address) {
+  state.openedFinished.delete(address);
   for (const side of ['left', 'right']) {
     const idx = state.panes[side].indexOf(address);
     if (idx !== -1) {
@@ -263,6 +337,30 @@ function closeTab(address) {
   }
   if (state.selected === address) state.selected = state.active[state.activePane] || state.active.left || state.active.right || null;
   syncSplitPanes();
+}
+function isIdleTab(address) {
+  if (address === state.selected) return false;
+  if (state.split && (address === state.active.left || address === state.active.right)) return false;
+  if (state.openedFinished.has(address)) return false;
+  const t = state.terminals.find(x => addr(x) === address);
+  if (!t || finished(t)) return false;
+  if (t.labels?.['aihead.role'] === 'head') return false;
+  const s = status(t);
+  return s === 'idle' || s === 'done';
+}
+function reconcileOpenTabs() {
+  const closedLabels = [];
+  for (const address of [...state.open]) {
+    const t = state.terminals.find(x => addr(x) === address);
+    if (!t || (finished(t) && !state.openedFinished.has(address))) {
+      closedLabels.push(t ? label(t) : address);
+      closeTab(address);
+    }
+  }
+  if (closedLabels.length) renderFleet();
+  if (closedLabels.length || state.open.length > 0) renderTerminals();
+  if (closedLabels.length === 1) notice(`Closed finished tab: ${closedLabels[0]}`);
+  else if (closedLabels.length > 1) notice(`Closed ${closedLabels.length} finished tabs`);
 }
 function moveTab(address, targetSide) {
   const fromSide = paneOf(address);
@@ -291,6 +389,7 @@ function makeTabButton(address, side) {
   const isSelected = side ? address === state.active[side] : address === state.selected;
   button.setAttribute('role', 'tab');
   button.setAttribute('aria-selected', String(isSelected));
+  button.dataset.address = address;
   if (side && address === state.selected && state.activePane === side) button.classList.add('focused-tab');
   button.append(text('span', label(t || {address})));
   if (side === 'left') {
@@ -344,15 +443,21 @@ function ensureTerminalView(address, hostContainer) {
     hostContainer.append(pane);
     view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize);
     view.pane = pane;
+    view.nameEl = name;
     state.views.set(address, view);
   } else {
-    hostContainer.append(view.pane);
+    const terminal = state.terminals.find(t => addr(t) === address);
+    if (view.nameEl) view.nameEl.textContent = label(terminal || {address});
+    if (view.pane.parentNode !== hostContainer) hostContainer.append(view.pane);
   }
   requestAnimationFrame(() => view.resize());
   return view;
 }
 function openTerminal(address) {
   if(!address) return;
+  const t = state.terminals.find(x => addr(x) === address);
+  if (t && finished(t)) state.openedFinished.add(address);
+  else state.openedFinished.delete(address);
   let side = paneOf(address);
   if (!side) {
     side = state.split && !state.panes.right.length && state.panes.left.length ? 'right' : (state.split ? state.activePane : 'left');
@@ -363,48 +468,166 @@ function openTerminal(address) {
   state.selected = address;
   switchView('terminals'); renderFleet(); renderTerminals();
 }
+let renderedPanesLayout = null;
+const splitPaneRefs = {left: null, right: null};
+function nodeContains(container, target) {
+  if (!container || !target) return false;
+  if (container === target) return true;
+  if (typeof container.contains === 'function') return container.contains(target);
+  return false;
+}
+function findFocusedTab(container, activeEl) {
+  if (!activeEl || !nodeContains(container, activeEl)) return null;
+  if (typeof activeEl.closest === 'function') {
+    const tab = activeEl.closest('[role="tab"]');
+    if (tab?.dataset?.address) return tab.dataset.address;
+  }
+  for (const child of container?.children || []) {
+    if (nodeContains(child, activeEl) && child.dataset?.address) return child.dataset.address;
+  }
+  return null;
+}
+function updateTabBar(container, addresses, side, focusedTab) {
+  container.replaceChildren();
+  let restoreButton = null;
+  for (const address of addresses) {
+    const btn = makeTabButton(address, side);
+    container.append(btn);
+    if (focusedTab && focusedTab.side === side && address === focusedTab.address) restoreButton = btn;
+  }
+  if (focusedTab && focusedTab.side === side) {
+    return restoreButton || (container.children || []).find(b => b.getAttribute?.('aria-selected') === 'true') || null;
+  }
+  return null;
+}
+function isExternalTypingTarget(node, pane) {
+  if (!node || node === document.body || node === document.documentElement) return false;
+  if (pane && nodeContains(pane, node)) return false;
+  if (node.isConnected === false) return false;
+  const tag = String(node.tagName || '');
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || node.isContentEditable === true;
+}
 function renderTerminals() {
   syncSplitPanes();
-  const tabs=$('#terminal-tabs'); tabs.replaceChildren();
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  let focusedTerminalAddr = null;
+  let focusedTab = null;
+  const tabs=$('#terminal-tabs');
   const panes=$('#terminal-panes');
+  if (activeEl) {
+    for (const [address, view] of state.views) {
+      if (nodeContains(view.pane, activeEl)) {
+        focusedTerminalAddr = address;
+        break;
+      }
+    }
+    if (!focusedTerminalAddr) {
+      const focusAddr = findFocusedTab(tabs, activeEl);
+      if (focusAddr) focusedTab = {side: null, address: focusAddr};
+      else {
+        for (const side of ['left', 'right']) {
+          const sideAddr = findFocusedTab(splitPaneRefs[side]?.paneTabs, activeEl);
+          if (sideAddr) { focusedTab = {side, address: sideAddr}; break; }
+        }
+      }
+    }
+  }
   const shown = state.split ? [state.active.left, state.active.right].filter(Boolean) : (state.selected ? [state.selected] : []);
   for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);}
-  panes.replaceChildren(); panes.classList.toggle('split',state.split);
+  const layoutKey = state.split
+    ? `split:${state.active.left || ''}|${state.active.right || ''}`
+    : `focus:${state.selected || ''}`;
+  const layoutMounted = renderedPanesLayout === layoutKey
+    && shown.every(a => state.views.has(a))
+    && (!state.split || (splitPaneRefs.left && splitPaneRefs.right));
   $('#terminal-controls').hidden=!state.selected;
+  let tabFocusTarget = null;
   if (state.split) {
     tabs.hidden = true;
-    for (const side of ['left', 'right']) {
-      const col = document.createElement('div');
-      col.className = `split-column${state.activePane === side ? ' focused' : ''}`;
-      col.dataset.pane = side;
-      const paneTabs = document.createElement('div');
-      paneTabs.className = 'tabs pane-tabs';
-      paneTabs.setAttribute('role', 'tablist');
-      paneTabs.setAttribute('aria-label', side === 'left' ? 'Left pane terminals' : 'Right pane terminals');
-      for (const address of state.panes[side]) paneTabs.append(makeTabButton(address, side));
-      col.append(paneTabs);
-      const activeAddr = state.active[side];
-      if (activeAddr) {
-        const view = ensureTerminalView(activeAddr, col);
-        view.pane.onpointerdown = () => {
-          if (state.activePane !== side || state.selected !== activeAddr) {
-            state.activePane = side; state.selected = activeAddr;
-            $$('.split-column').forEach(el => el.classList.toggle('focused', el.dataset.pane === side));
-            renderFleet();
-          }
-        };
-      } else {
-        col.append(text('div', side === 'right' ? 'Move a tab here with → or select a terminal from the fleet.' : 'Select a terminal from the fleet or move a tab here with ←.', 'empty'));
+    tabs.replaceChildren();
+    if (layoutMounted) {
+      for (const side of ['left', 'right']) {
+        const ref = splitPaneRefs[side];
+        ref.col.classList.toggle('focused', state.activePane === side);
+        tabFocusTarget = updateTabBar(ref.paneTabs, state.panes[side], side, focusedTab) || tabFocusTarget;
       }
-      panes.append(col);
+      for (const address of shown) {
+        const view = state.views.get(address);
+        const terminal = state.terminals.find(t => addr(t) === address);
+        if (view?.nameEl) view.nameEl.textContent = label(terminal || {address});
+      }
+    } else {
+      panes.replaceChildren();
+      panes.classList.toggle('split', true);
+      for (const side of ['left', 'right']) {
+        const col = document.createElement('div');
+        col.className = `split-column${state.activePane === side ? ' focused' : ''}`;
+        col.dataset.pane = side;
+        const paneTabs = document.createElement('div');
+        paneTabs.className = 'tabs pane-tabs';
+        paneTabs.setAttribute('role', 'tablist');
+        paneTabs.setAttribute('aria-label', side === 'left' ? 'Left pane terminals' : 'Right pane terminals');
+        tabFocusTarget = updateTabBar(paneTabs, state.panes[side], side, focusedTab) || tabFocusTarget;
+        col.append(paneTabs);
+        const activeAddr = state.active[side];
+        if (activeAddr) {
+          const view = ensureTerminalView(activeAddr, col);
+          view.pane.onpointerdown = () => {
+            if (state.activePane !== side || state.selected !== activeAddr) {
+              state.activePane = side; state.selected = activeAddr;
+              $$('.split-column').forEach(el => el.classList.toggle('focused', el.dataset.pane === side));
+              renderFleet();
+            }
+          };
+        } else {
+          col.append(text('div', side === 'right' ? 'Move a tab here with → or select a terminal from the fleet.' : 'Select a terminal from the fleet or move a tab here with ←.', 'empty'));
+        }
+        splitPaneRefs[side] = {col, paneTabs};
+        panes.append(col);
+      }
+      renderedPanesLayout = layoutKey;
     }
   } else {
     tabs.hidden = false;
-    for(const address of state.open) tabs.append(makeTabButton(address, null));
-    if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
-    else ensureTerminalView(shown[0], panes);
+    tabFocusTarget = updateTabBar(tabs, state.open, null, focusedTab);
+    if (layoutMounted) {
+      if (shown.length) {
+        const view = state.views.get(shown[0]);
+        const terminal = state.terminals.find(t => addr(t) === shown[0]);
+        if (view?.nameEl) view.nameEl.textContent = label(terminal || {address: shown[0]});
+      }
+    } else {
+      splitPaneRefs.left = null;
+      splitPaneRefs.right = null;
+      panes.replaceChildren();
+      panes.classList.toggle('split', false);
+      if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
+      else ensureTerminalView(shown[0], panes);
+      renderedPanesLayout = layoutKey;
+    }
+  }
+  const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+  if (focusedTerminalAddr && state.views.has(focusedTerminalAddr)) {
+    const view = state.views.get(focusedTerminalAddr);
+    const previousInside = activeEl && nodeContains(view.pane, activeEl);
+    const focusLeftPane = !nodeContains(view.pane, currentActive);
+    if (previousInside && focusLeftPane && !isExternalTypingTarget(currentActive, view.pane)) {
+      if (typeof view.term?.focus === 'function') view.term.focus();
+      else if (typeof activeEl?.focus === 'function' && nodeContains(view.pane, activeEl)) activeEl.focus({preventScroll: true});
+    }
+  } else if (tabFocusTarget && typeof tabFocusTarget.focus === 'function' && !isExternalTypingTarget(currentActive, null)) {
+    tabFocusTarget.focus({preventScroll: true});
   }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
+  const closeIdleBtn = $('#close-idle-tabs');
+  if (closeIdleBtn) {
+    const idleTabs = state.open.filter(isIdleTab);
+    closeIdleBtn.disabled = idleTabs.length === 0;
+    closeIdleBtn.setAttribute(
+      'aria-label',
+      idleTabs.length ? `Close ${idleTabs.length} idle ${idleTabs.length === 1 ? 'tab' : 'tabs'}` : 'Close idle tabs (none idle)',
+    );
+  }
 }
 $('#layout-toggle').onclick=()=>{
   state.split=!state.split;
@@ -418,6 +641,17 @@ $('#layout-toggle').onclick=()=>{
   }
   renderTerminals();
 };
+const closeIdleTabsBtn = $('#close-idle-tabs');
+if (closeIdleTabsBtn) {
+  closeIdleTabsBtn.onclick = () => {
+    const idleTabs = state.open.filter(isIdleTab);
+    if (!idleTabs.length) return;
+    for (const address of idleTabs) closeTab(address);
+    renderFleet();
+    renderTerminals();
+    notice(`Closed ${idleTabs.length} idle ${idleTabs.length === 1 ? 'tab' : 'tabs'} (sessions still running in fleet)`);
+  };
+}
 async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); const terminal=state.terminals.find(x=>addr(x)===state.selected); notice(`${endpoint} sent to ${terminal ? label(terminal) : state.selected}`); await refreshFleet(); }
 $('#send-text').addEventListener('paste', action(async event => {
   const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
@@ -441,7 +675,17 @@ $('#send-text').addEventListener('paste', action(async event => {
   input.selectionStart = input.selectionEnd = start + insert.length;
   notice(`Attached ${result.filename} -> ${result.path}`);
 }));
-$('#send-form').onsubmit=action(async e=>{e.preventDefault();await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});$('#send-text').value='';});
+$('#send-form').onsubmit=action(async e=>{
+  e.preventDefault();
+  const submit=e.submitter || e.currentTarget?.querySelector?.('button.primary');
+  if(submit) submit.disabled=true;
+  try {
+    await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});
+    $('#send-text').value='';
+  } finally {
+    if(submit) submit.disabled=false;
+  }
+});
 $('#quick-keys').onclick=action(async e=>{const b=e.target.closest('[data-keys]');if(b) await terminalAction('keys',{keys:b.dataset.keys.split(',')});});
 $('#interrupt').onclick=action(()=>terminalAction('interrupt'));
 $('#keep').onclick=action(()=>{const t=state.terminals.find(x=>addr(x)===state.selected); return terminalAction('keep',{keep:!t?.keep});});
@@ -449,7 +693,7 @@ function addLabelRow(key='', value='') { const row=document.createElement('div')
 $('#label-add').onclick=()=>addLabelRow();
 $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.selected);$('#label-rows').replaceChildren(); for(const [k,v] of Object.entries(t?.labels||{})) addLabelRow(k,v); openDialog('#labels-dialog');};
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
-$('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{await terminalAction('kill');$('#kill-dialog').close();});
+$('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{if(state.selected) state.openedFinished.delete(state.selected);await terminalAction('kill');$('#kill-dialog').close();});
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
 async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
@@ -1055,8 +1299,9 @@ $('#spawn-form').elements.template.onchange=e=>{try {const argv=JSON.parse(e.tar
 
 async function loadDevices() {
   const data=await api('/api/auth/devices');
-  $('#totp-status').replaceChildren(text('span',data.totp_enabled?'Bitwarden / TOTP Enabled':'Not Configured - run: aihead cockpit auth setup-totp',`chip ${data.totp_enabled?'good':'warning'}`));
-  const list=$('#devices-list'); list.replaceChildren();
+  const totpStatus=$('#totp-status');
+  if(totpStatus) totpStatus.replaceChildren(text('span',data.totp_enabled?'Bitwarden / TOTP Enabled':'Not Configured - run: aihead cockpit auth setup-totp',`chip ${data.totp_enabled?'good':'warning'}`));
+  const list=$('#devices-list'); if(!list) return; list.replaceChildren();
   const date=value=>value==null?'Never':new Date(value).toLocaleString();
   for(const device of data.devices||[]) {
     const row=document.createElement('div'); row.className='device-row';
@@ -1072,9 +1317,9 @@ $('#auth-logout').onclick=action(async()=>{await api('/api/auth/logout','POST',{
 
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
-function renderModels(data) { const node=$('#models'); node.replaceChildren(text('h4','Models & ratings')); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); const list=$('#model-options'); list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } }
+function renderModels(data) { const node=$('#models'); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; if(node) { node.replaceChildren(text('h4','Models & ratings')); for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); } const list=$('#model-options'); if(list) { list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } } }
 async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
-async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;const panel=$('#aihead-status');panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); renderModels(data);$('#settings-form').elements.automode.checked=!!data.automode;$('#settings-form').elements.routing_profile.value=data.routing_profile||'balanced'; const list=$('#inspectors');list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } catch(e){notice(e.message);} }
+async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;state.models=data.harness_models||data.available_models?.core||data.available_models?.herdr||{};const panel=$('#aihead-status');if(panel) { panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); } renderModels(data);const settingsForm=$('#settings-form');if(settingsForm?.elements) { if(settingsForm.elements.automode) settingsForm.elements.automode.checked=!!data.automode; if(settingsForm.elements.routing_profile) settingsForm.elements.routing_profile.value=data.routing_profile||'balanced'; } const list=$('#inspectors');if(list) { list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});
 $('#settings-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/settings','PATCH',{automode:e.currentTarget.elements.automode.checked,routing_profile:e.currentTarget.elements.routing_profile.value});notice('Settings saved.');await loadAihead();});
@@ -1082,8 +1327,8 @@ function renderProposal(result) { const node=$('#proposal-result'); node.replace
 for(const [id,url] of [['proposal-submit','/api/proposal'],['route-submit','/api/route/validate']]) $(`#${id}`).onclick=action(async()=>{const override=$('#proposal-input').value.trim(); const plan={workflow:$('#proposal-workflow').value,worker_mode:$('#proposal-mode').value}; for(const role of ['scout','architect','reviewer']) {const value=$(`#proposal-${role}`).value.trim();if(value) plan[role]=value;} const reason=$('#proposal-reason').value.trim(), reasons={}; if(reason) for(const key of ['workflow','worker_mode','scout','architect','reviewer']) reasons[key]=reason; const payload=override?JSON.parse(override):id==='proposal-submit'?{plan,planning_only:plan.workflow==='council',trivial:plan.workflow==='direct',reasons}:plan; renderProposal(await api(url,'POST',payload));});
 $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path($('#reply-target').value)}/send`,'POST',{text:$('#reply-text').value,force:false});$('#reply-text').value='';notice('Reply sent.');});
 
-function renderSquad(data) { const node=$('#squad');node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
-async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');tbody.replaceChildren();const select=$('#skill-harness');const previous=select.value;select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {select.add(new Option(name,name));const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);}select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
+function renderSquad(data) { const node=$('#squad');if(!node)return;node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
+async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');if(buttons) { buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} } const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');if(tbody) tbody.replaceChildren();const select=$('#skill-harness');const previous=select?select.value:'';if(select) select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {if(select) select.add(new Option(name,name));if(tbody) { const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);} }if(select) select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
 function renderTerminalSkillWarning(data) {
   const harnesses = Object.keys(data?.missing_skills || {});
   $('#terminal-skills-message').textContent = harnesses.length
@@ -1264,6 +1509,13 @@ function renderHostHarnessLogs() {
 }
 
 function renderHostHarnesses() {
+  const refreshAllModelsBtn = $('#host-harnesses-refresh-models');
+  if (refreshAllModelsBtn) {
+    const refreshingAll = settingsController.isRefreshingAllModels();
+    refreshAllModelsBtn.disabled = settingsController.isRefreshingModels();
+    refreshAllModelsBtn.textContent = refreshingAll ? 'Refreshing...' : 'Refresh All Models';
+    refreshAllModelsBtn.setAttribute('aria-busy', String(refreshingAll));
+  }
   const tbody = $('#host-harnesses-body');
   const metaEl = $('#host-harnesses-meta');
   const data = hostHarnessesState.data;
@@ -1392,6 +1644,16 @@ function renderHostHarnesses() {
         installBtn.onclick = action(() => runHostHarnessOperation(item, 'install'));
       }
       actions.append(installBtn);
+    }
+    if (settingsController.isHarnessEnabled(item.kind)) {
+      const refreshingRow = settingsController.isRefreshingModels(item.kind);
+      const refreshModelsBtn = text('button', refreshingRow ? 'Refreshing...' : 'Refresh Models');
+      refreshModelsBtn.type = 'button';
+      refreshModelsBtn.setAttribute('aria-label', `Refresh models for ${item.label || item.kind}`);
+      refreshModelsBtn.setAttribute('aria-busy', String(refreshingRow));
+      refreshModelsBtn.disabled = refreshingRow || settingsController.isRefreshingAllModels();
+      refreshModelsBtn.onclick = action(() => settingsController.refreshModels({harness: item.kind}));
+      actions.append(refreshModelsBtn);
     }
     const refJob = activeJob || lastJob;
     if (refJob) {
@@ -1533,6 +1795,7 @@ async function cancelHostHarnessJob(jobId) {
   await refreshFleet().catch(() => {});
 }
 
+$('#host-harnesses-refresh-models')?.addEventListener('click', action(() => settingsController.refreshModels({all: true})));
 $('#host-harnesses-refresh')?.addEventListener('click', action(() => loadHostHarnesses(true)));
 $('#host-harness-sync-dismiss')?.addEventListener('click', hideHarnessSyncBanner);
 $('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
@@ -1579,6 +1842,10 @@ const settingsController = createSettingsController({
     renderHostHarnesses();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
+  onModelsRefreshed: async () => {
+    await loadAihead();
+    renderHostHarnesses();
+  },
 });
 
 function setupViews() {
@@ -1636,8 +1903,26 @@ async function clearCenter(kind) {if(!await confirmDeletion(`Delete all non-pend
 $('#inbox-clear').onclick=action(()=>clearCenter('inbox'));
 $('#plans-clear').onclick=action(()=>clearCenter('plans'));
 async function refreshInbox() {
-  const data=await api('/api/inbox'); centers.items=data.items||[]; countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
-  const key=JSON.stringify(centers.items); if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+  if (refreshInbox.flight) { refreshInbox.again = true; return refreshInbox.flight; }
+  refreshInbox.flight = (async () => {
+    try {
+      do {
+        refreshInbox.again = false;
+        try {
+          const data=await api('/api/inbox');
+          centers.items=data.items||[];
+          countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
+          const key=JSON.stringify(centers.items);
+          if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+        } catch (error) {
+          if (!refreshInbox.again) throw error;
+        }
+      } while (refreshInbox.again);
+    } finally {
+      refreshInbox.flight = null;
+    }
+  })();
+  return refreshInbox.flight;
 }
 function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl+Enter to send)', followUp=false}={}) {
   const form=document.createElement('form'); form.className='composer';
@@ -1709,8 +1994,26 @@ function renderInbox() {
 $('#inbox-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.filter=button.dataset.filter;$$('#inbox-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderInbox();};
 $('#inbox-refresh').onclick=action(refreshInbox);
 async function refreshPlans() {
-  const data=await api('/api/plans');centers.plans=data.plans||[];countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
-  const key=JSON.stringify(centers.plans);if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+  if (refreshPlans.flight) { refreshPlans.again = true; return refreshPlans.flight; }
+  refreshPlans.flight = (async () => {
+    try {
+      do {
+        refreshPlans.again = false;
+        try {
+          const data=await api('/api/plans');
+          centers.plans=data.plans||[];
+          countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
+          const key=JSON.stringify(centers.plans);
+          if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+        } catch (error) {
+          if (!refreshPlans.again) throw error;
+        }
+      } while (refreshPlans.again);
+    } finally {
+      refreshPlans.flight = null;
+    }
+  })();
+  return refreshPlans.flight;
 }
 function renderPlanList() {
   const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p','No plans found in this view.'));return;}
@@ -1748,7 +2051,24 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
-function refreshCenters() {refreshInbox().catch(()=>{});refreshPlans().catch(()=>{});}
+function refreshCenters() {
+  if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
+  refreshCenters.flight = (async () => {
+    try {
+      do {
+        refreshCenters.again = false;
+        try {
+          await Promise.allSettled([refreshInbox(), refreshPlans()]);
+        } catch (error) {
+          if (!refreshCenters.again) throw error;
+        }
+      } while (refreshCenters.again);
+    } finally {
+      refreshCenters.flight = null;
+    }
+  })();
+  return refreshCenters.flight;
+}
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
 setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);
