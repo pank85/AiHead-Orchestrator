@@ -584,3 +584,228 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
             pytrace=False,
         )
     assert result.returncode == 0, result.stderr
+
+
+def _extract_tab_management_js() -> str:
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    addr_label = source[
+        source.index("const addr = t =>") : source.index("const HARNESS_ICONS = {")
+    ]
+    status_finished = source[
+        source.index("const status = t =>") : source.index("const text = ")
+    ]
+    tab_mgmt = source[
+        source.index("function paneOf(address) {") : source.index(
+            "async function terminalAction("
+        )
+    ]
+    return "\n".join([addr_label, status_finished, tab_mgmt])
+
+
+def test_cockpit_tab_reconcile_and_close_idle_tabs():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit tab management JavaScript")
+
+    tab_js = _extract_tab_management_js()
+    script = (
+        """
+const assert = require('node:assert/strict');
+
+function makeElement(tag = 'div') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    tag,
+    type: '',
+    value: '',
+    disabled: false,
+    hidden: false,
+    className: '',
+    textContent: '',
+    title: '',
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.set.has(c)) this.set.delete(c); else this.set.add(c);
+        } else if (force) this.set.add(c);
+        else this.set.delete(c);
+      },
+      contains(c) { return this.set.has(c); },
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener() {},
+  };
+  return el;
+}
+
+const dom = {};
+const $ = key => dom[key] ??= makeElement('div');
+const $$ = () => [];
+for (const id of [
+  '#terminal-tabs', '#terminal-panes', '#terminal-controls',
+  '#layout-toggle', '#remove', '#keep', '#close-idle-tabs',
+]) {
+  dom[id] = makeElement('button');
+}
+dom['#close-idle-tabs'].disabled = true;
+dom['#close-idle-tabs'].setAttribute('aria-label', 'Close idle tabs (none idle)');
+
+const document = {
+  createElement: tag => makeElement(tag),
+};
+const requestAnimationFrame = () => {};
+const fontSize = 14;
+class TerminalPane {
+  constructor(pane, address) {
+    this.pane = pane;
+    this.address = address;
+    this.destroyed = false;
+  }
+  resize() {}
+  destroy() { this.destroyed = true; }
+}
+const text = (tag, value, className = '') => {
+  const el = makeElement(tag);
+  el.textContent = String(value ?? '');
+  if (className) el.className = className;
+  return el;
+};
+
+const state = {
+  terminals: [],
+  selected: null,
+  open: [],
+  openedFinished: new Set(),
+  split: false,
+  panes: {left: [], right: []},
+  active: {left: null, right: null},
+  activePane: 'left',
+  views: new Map(),
+};
+
+let fleetRenders = 0;
+const renderFleet = () => { fleetRenders += 1; };
+const switchView = () => {};
+const notices = [];
+const notice = msg => { notices.push(msg); };
+"""
+        + tab_js
+        + """
+// --- Part 1: reconcileOpenTabs() ---
+state.terminals = [
+  {address: 't1', name: 'worker-1', status: {state: 'working'}},
+  {address: 't2', name: 'worker-2', status: {state: 'working'}},
+  {address: 't3', name: 'worker-3', status: {state: 'working'}},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+openTerminal('t1');
+openTerminal('t2');
+openTerminal('t3');
+openTerminal('t4');
+assert.deepEqual(state.open, ['t1', 't2', 't3', 't4']);
+assert.equal(state.openedFinished.has('t4'), true);
+assert.equal(state.openedFinished.has('t1'), false);
+
+// t2 finishes naturally, t3 disappears, t4 stays finished (explicitly opened)
+state.terminals = [
+  {address: 't1', name: 'worker-1', status: {state: 'working'}},
+  {address: 't2', name: 'worker-2', state: 'finished', exit_code: 0},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, ['t1', 't4']);
+assert.equal(state.openedFinished.has('t4'), true);
+assert.equal(notices.at(-1), 'Closed 2 finished tabs');
+
+// Single finished tab closure announces its label
+state.terminals = [
+  {address: 't1', name: 'worker-1', state: 'finished', exit_code: 0},
+  {address: 't4', name: 'old-finished', state: 'finished', exit_code: 0},
+];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, ['t4']);
+assert.equal(notices.at(-1), 'Closed finished tab: worker-1');
+
+// Disappeared tab is closed even if it was explicitly opened while finished
+state.terminals = [];
+notices.length = 0;
+reconcileOpenTabs();
+assert.deepEqual(state.open, []);
+assert.equal(state.openedFinished.has('t4'), false);
+assert.equal(notices.at(-1), 'Closed finished tab: t4');
+
+// --- Part 2: isIdleTab() and #close-idle-tabs ---
+state.terminals = [
+  {address: 'active', name: 'active-idle', status: {state: 'idle'}},
+  {address: 'bg-idle', name: 'bg-idle', status: {state: 'idle'}},
+  {address: 'bg-done', name: 'bg-done', status: {state: 'done'}},
+  {address: 'bg-head', name: 'aihead', status: {state: 'idle'}, labels: {'aihead.role': 'head'}},
+  {address: 'bg-working', name: 'working', status: {state: 'working'}},
+  {address: 'bg-blocked', name: 'blocked', status: {state: 'blocked'}},
+  {address: 'bg-fin', name: 'finished', state: 'finished', exit_code: 0},
+];
+for (const t of state.terminals) openTerminal(t.address);
+// Make 'active' the selected tab
+openTerminal('active');
+assert.equal(state.selected, 'active');
+
+assert.equal(isIdleTab('active'), false);
+assert.equal(isIdleTab('bg-idle'), true);
+assert.equal(isIdleTab('bg-done'), true);
+assert.equal(isIdleTab('bg-head'), false);
+assert.equal(isIdleTab('bg-working'), false);
+assert.equal(isIdleTab('bg-blocked'), false);
+assert.equal(isIdleTab('bg-fin'), false);
+assert.equal($('#close-idle-tabs').disabled, false);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close 2 idle tabs');
+
+// Split mode protects both active.left and active.right
+state.split = true;
+moveTab('bg-done', 'right');
+state.selected = 'active';
+state.activePane = 'left';
+state.active.left = 'active';
+state.active.right = 'bg-done';
+renderTerminals();
+assert.equal(isIdleTab('active'), false);
+assert.equal(isIdleTab('bg-done'), false);
+assert.equal(isIdleTab('bg-idle'), true);
+assert.equal($('#close-idle-tabs').disabled, false);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close 1 idle tab');
+
+// Return to focus mode and click #close-idle-tabs
+state.split = false;
+state.selected = 'active';
+renderTerminals();
+notices.length = 0;
+$('#close-idle-tabs').onclick();
+assert.deepEqual(state.open, ['active', 'bg-head', 'bg-working', 'bg-blocked', 'bg-fin']);
+assert.equal($('#close-idle-tabs').disabled, true);
+assert.equal($('#close-idle-tabs').getAttribute('aria-label'), 'Close idle tabs (none idle)');
+assert.equal(notices.at(-1), 'Closed 2 idle tabs (sessions still running in fleet)');
+"""
+    )
+
+    timeout = 60
+    try:
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"Node.js did not finish the Cockpit tab management JS checks within {timeout}s",
+            pytrace=False,
+        )
+    assert result.returncode == 0, result.stderr

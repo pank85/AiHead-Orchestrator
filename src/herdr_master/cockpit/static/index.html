@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=12">
+  <link rel="stylesheet" href="/static/styles.css?v=13">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=12"></script>
+  <script type="module" src="/static/app.js?v=13"></script>
 </head>
 <body>
 <div class="shell">
@@ -41,6 +41,7 @@
         <button id="terminal-font-increase" type="button" aria-label="Increase terminal font size" title="Increase terminal font size">+</button>
       </div>
       <button id="layout-toggle" type="button">Split view</button>
+      <button id="close-idle-tabs" type="button" disabled aria-label="Close idle tabs (none idle)" title="Close idle tabs (sessions keep running in the fleet)">Close idle tabs</button>
     </div></div>
     <div id="terminal-help-panel" class="help terminal-help-panel" hidden><p>Live terminals stream an interactive PTY: click inside to type directly. Use Quick Controls for Send, Force, Keys, Interrupt and Kill, or Spawn a terminal. Switch between Focus and Split for two panes. Shortcuts: Esc and Alt+1..5.</p></div><div id="terminal-tabs" class="tabs" role="tablist" aria-label="Open terminals"></div><div id="terminal-panes" class="panes"><div class="empty">Select a terminal from the fleet to begin.</div></div>
     <div id="terminal-controls" class="card" hidden><form id="send-form" class="composer"><label class="sr-only" for="send-text">Message to terminal</label><input id="send-text" placeholder="Send a message to this terminal" required><button id="send-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="send-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><label class="check"><input id="send-force" type="checkbox"> Force</label><button class="primary">Send</button></form><div class="control-row" id="quick-keys"><span class="eyebrow">QUICK KEYS</span><button id="attach-file" type="button">Attach</button><input id="attachment-input" type="file" hidden><button data-keys="enter">Enter</button><button data-keys="esc">Esc</button><button data-keys="ctrl+c">Ctrl+C</button><button data-keys="tab">Tab</button><button data-keys="up">Up</button><button data-keys="down">Down</button><button data-keys="y,enter">y + Enter</button><button id="interrupt">Interrupt</button><button id="keep">Keep</button><button id="labels">Labels</button><button id="kill" class="danger">Kill</button><button id="remove">Remove</button></div></div>

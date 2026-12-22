@@ -4,7 +4,7 @@ import {createSTTController} from './stt.js';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
-const state = {terminals:[], selected:null, open:[], split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
+const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
   const custom=String(t.labels?.['aihead.name'] || '').trim(); if(custom) return custom;
@@ -230,7 +230,7 @@ function renderFleet() {
   if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
   $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
 }
-async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:''; renderFleet(); }
+async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:''; renderFleet(); reconcileOpenTabs(); }
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
 async function health() {
   const el = $('#health');
@@ -295,6 +295,7 @@ function syncSplitPanes() {
   }
 }
 function closeTab(address) {
+  state.openedFinished.delete(address);
   for (const side of ['left', 'right']) {
     const idx = state.panes[side].indexOf(address);
     if (idx !== -1) {
@@ -304,6 +305,30 @@ function closeTab(address) {
   }
   if (state.selected === address) state.selected = state.active[state.activePane] || state.active.left || state.active.right || null;
   syncSplitPanes();
+}
+function isIdleTab(address) {
+  if (address === state.selected) return false;
+  if (state.split && (address === state.active.left || address === state.active.right)) return false;
+  if (state.openedFinished.has(address)) return false;
+  const t = state.terminals.find(x => addr(x) === address);
+  if (!t || finished(t)) return false;
+  if (t.labels?.['aihead.role'] === 'head') return false;
+  const s = status(t);
+  return s === 'idle' || s === 'done';
+}
+function reconcileOpenTabs() {
+  const closedLabels = [];
+  for (const address of [...state.open]) {
+    const t = state.terminals.find(x => addr(x) === address);
+    if (!t || (finished(t) && !state.openedFinished.has(address))) {
+      closedLabels.push(t ? label(t) : address);
+      closeTab(address);
+    }
+  }
+  if (closedLabels.length) renderFleet();
+  if (closedLabels.length || state.open.length > 0) renderTerminals();
+  if (closedLabels.length === 1) notice(`Closed finished tab: ${closedLabels[0]}`);
+  else if (closedLabels.length > 1) notice(`Closed ${closedLabels.length} finished tabs`);
 }
 function moveTab(address, targetSide) {
   const fromSide = paneOf(address);
@@ -394,6 +419,9 @@ function ensureTerminalView(address, hostContainer) {
 }
 function openTerminal(address) {
   if(!address) return;
+  const t = state.terminals.find(x => addr(x) === address);
+  if (t && finished(t)) state.openedFinished.add(address);
+  else state.openedFinished.delete(address);
   let side = paneOf(address);
   if (!side) {
     side = state.split && !state.panes.right.length && state.panes.left.length ? 'right' : (state.split ? state.activePane : 'left');
@@ -446,6 +474,15 @@ function renderTerminals() {
     else ensureTerminalView(shown[0], panes);
   }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
+  const closeIdleBtn = $('#close-idle-tabs');
+  if (closeIdleBtn) {
+    const idleTabs = state.open.filter(isIdleTab);
+    closeIdleBtn.disabled = idleTabs.length === 0;
+    closeIdleBtn.setAttribute(
+      'aria-label',
+      idleTabs.length ? `Close ${idleTabs.length} idle ${idleTabs.length === 1 ? 'tab' : 'tabs'}` : 'Close idle tabs (none idle)',
+    );
+  }
 }
 $('#layout-toggle').onclick=()=>{
   state.split=!state.split;
@@ -459,6 +496,17 @@ $('#layout-toggle').onclick=()=>{
   }
   renderTerminals();
 };
+const closeIdleTabsBtn = $('#close-idle-tabs');
+if (closeIdleTabsBtn) {
+  closeIdleTabsBtn.onclick = () => {
+    const idleTabs = state.open.filter(isIdleTab);
+    if (!idleTabs.length) return;
+    for (const address of idleTabs) closeTab(address);
+    renderFleet();
+    renderTerminals();
+    notice(`Closed ${idleTabs.length} idle ${idleTabs.length === 1 ? 'tab' : 'tabs'} (sessions still running in fleet)`);
+  };
+}
 async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); const terminal=state.terminals.find(x=>addr(x)===state.selected); notice(`${endpoint} sent to ${terminal ? label(terminal) : state.selected}`); await refreshFleet(); }
 $('#send-text').addEventListener('paste', action(async event => {
   const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
@@ -490,7 +538,7 @@ function addLabelRow(key='', value='') { const row=document.createElement('div')
 $('#label-add').onclick=()=>addLabelRow();
 $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.selected);$('#label-rows').replaceChildren(); for(const [k,v] of Object.entries(t?.labels||{})) addLabelRow(k,v); openDialog('#labels-dialog');};
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
-$('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{await terminalAction('kill');$('#kill-dialog').close();});
+$('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{if(state.selected) state.openedFinished.delete(state.selected);await terminalAction('kill');$('#kill-dialog').close();});
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
 async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
