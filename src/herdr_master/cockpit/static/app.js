@@ -98,8 +98,10 @@ function notice(message) {
   clearTimeout(noticeTimer);
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
+const apiTimeoutMs = 30000;
 async function api(url, method='GET', body) {
-  const options={method, headers:{}}; if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
+  const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
+  if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
   if(!response.ok) { const err=new Error(result.error?.message || `${response.status} ${response.statusText}`); err.code=result.error?.code; err.field_errors=result.error?.field_errors; throw err; } return result;
 }
@@ -230,9 +232,31 @@ function renderFleet() {
   if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
   $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
 }
-async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:''; renderFleet(); reconcileOpenTabs(); }
+async function refreshFleet() {
+  if (refreshFleet.flight) { refreshFleet.again = true; return refreshFleet.flight; }
+  refreshFleet.flight = (async () => {
+    try {
+      do {
+        refreshFleet.again = false;
+        const data=await api(`/api/terminals?all=${$('#show-finished').checked}`);
+        state.terminals=data.terminals||[];
+        $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:'';
+        renderFleet();
+        reconcileOpenTabs();
+      } while (refreshFleet.again);
+    } finally {
+      refreshFleet.flight = null;
+    }
+  })();
+  return refreshFleet.flight;
+}
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
 async function health() {
+  if (health.flight) return health.flight;
+  health.flight = healthRequest().finally(() => { health.flight = null; });
+  return health.flight;
+}
+async function healthRequest() {
   const el = $('#health');
   try {
     const h = await api('/api/health');
@@ -468,6 +492,13 @@ function updateTabBar(container, addresses, side, focusedTab) {
   }
   return null;
 }
+function isExternalTypingTarget(node, pane) {
+  if (!node || node === document.body || node === document.documentElement) return false;
+  if (pane && nodeContains(pane, node)) return false;
+  if (node.isConnected === false) return false;
+  const tag = String(node.tagName || '');
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || node.isContentEditable === true;
+}
 function renderTerminals() {
   syncSplitPanes();
   const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -567,14 +598,16 @@ function renderTerminals() {
       renderedPanesLayout = layoutKey;
     }
   }
+  const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
   if (focusedTerminalAddr && state.views.has(focusedTerminalAddr)) {
     const view = state.views.get(focusedTerminalAddr);
-    const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
-    if (!nodeContains(view.pane, currentActive)) {
+    const previousInside = activeEl && nodeContains(view.pane, activeEl);
+    const focusLeftPane = !nodeContains(view.pane, currentActive);
+    if (previousInside && focusLeftPane && !isExternalTypingTarget(currentActive, view.pane)) {
       if (typeof view.term?.focus === 'function') view.term.focus();
-      else if (typeof activeEl?.focus === 'function') activeEl.focus({preventScroll: true});
+      else if (typeof activeEl?.focus === 'function' && nodeContains(view.pane, activeEl)) activeEl.focus({preventScroll: true});
     }
-  } else if (tabFocusTarget && typeof tabFocusTarget.focus === 'function') {
+  } else if (tabFocusTarget && typeof tabFocusTarget.focus === 'function' && !isExternalTypingTarget(currentActive, null)) {
     tabFocusTarget.focus({preventScroll: true});
   }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
@@ -634,7 +667,17 @@ $('#send-text').addEventListener('paste', action(async event => {
   input.selectionStart = input.selectionEnd = start + insert.length;
   notice(`Attached ${result.filename} -> ${result.path}`);
 }));
-$('#send-form').onsubmit=action(async e=>{e.preventDefault();await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});$('#send-text').value='';});
+$('#send-form').onsubmit=action(async e=>{
+  e.preventDefault();
+  const submit=e.submitter || e.currentTarget?.querySelector?.('button.primary');
+  if(submit) submit.disabled=true;
+  try {
+    await terminalAction('send',{text:$('#send-text').value,force:$('#send-force').checked});
+    $('#send-text').value='';
+  } finally {
+    if(submit) submit.disabled=false;
+  }
+});
 $('#quick-keys').onclick=action(async e=>{const b=e.target.closest('[data-keys]');if(b) await terminalAction('keys',{keys:b.dataset.keys.split(',')});});
 $('#interrupt').onclick=action(()=>terminalAction('interrupt'));
 $('#keep').onclick=action(()=>{const t=state.terminals.find(x=>addr(x)===state.selected); return terminalAction('keep',{keep:!t?.keep});});
@@ -1852,8 +1895,22 @@ async function clearCenter(kind) {if(!await confirmDeletion(`Delete all non-pend
 $('#inbox-clear').onclick=action(()=>clearCenter('inbox'));
 $('#plans-clear').onclick=action(()=>clearCenter('plans'));
 async function refreshInbox() {
-  const data=await api('/api/inbox'); centers.items=data.items||[]; countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
-  const key=JSON.stringify(centers.items); if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+  if (refreshInbox.flight) { refreshInbox.again = true; return refreshInbox.flight; }
+  refreshInbox.flight = (async () => {
+    try {
+      do {
+        refreshInbox.again = false;
+        const data=await api('/api/inbox');
+        centers.items=data.items||[];
+        countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
+        const key=JSON.stringify(centers.items);
+        if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+      } while (refreshInbox.again);
+    } finally {
+      refreshInbox.flight = null;
+    }
+  })();
+  return refreshInbox.flight;
 }
 function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl+Enter to send)', followUp=false}={}) {
   const form=document.createElement('form'); form.className='composer';
@@ -1925,8 +1982,22 @@ function renderInbox() {
 $('#inbox-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.filter=button.dataset.filter;$$('#inbox-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderInbox();};
 $('#inbox-refresh').onclick=action(refreshInbox);
 async function refreshPlans() {
-  const data=await api('/api/plans');centers.plans=data.plans||[];countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
-  const key=JSON.stringify(centers.plans);if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+  if (refreshPlans.flight) { refreshPlans.again = true; return refreshPlans.flight; }
+  refreshPlans.flight = (async () => {
+    try {
+      do {
+        refreshPlans.again = false;
+        const data=await api('/api/plans');
+        centers.plans=data.plans||[];
+        countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
+        const key=JSON.stringify(centers.plans);
+        if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+      } while (refreshPlans.again);
+    } finally {
+      refreshPlans.flight = null;
+    }
+  })();
+  return refreshPlans.flight;
 }
 function renderPlanList() {
   const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p','No plans found in this view.'));return;}
@@ -1964,7 +2035,20 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
-function refreshCenters() {refreshInbox().catch(()=>{});refreshPlans().catch(()=>{});}
+function refreshCenters() {
+  if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
+  refreshCenters.flight = (async () => {
+    try {
+      do {
+        refreshCenters.again = false;
+        await Promise.allSettled([refreshInbox(), refreshPlans()]);
+      } while (refreshCenters.again);
+    } finally {
+      refreshCenters.flight = null;
+    }
+  })();
+  return refreshCenters.flight;
+}
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
 setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);

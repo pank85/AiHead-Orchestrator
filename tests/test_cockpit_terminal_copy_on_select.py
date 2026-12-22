@@ -385,6 +385,57 @@ assert.equal(pane.term._keyHandler(ctrlShiftVEvent), false);
 await new Promise(resolve => setTimeout(resolve, 0));
 assert.deepEqual(pane.term.pasted, ['pasted-v']);
 
+// 10. Range copy never focuses a hidden textarea. execCommand runs against the previous focus.
+document.createRange = () => ({{ selectNodeContents() {{}} }});
+execCommandCalls.length = 0;
+focusCalls = [];
+clipboardImpl = undefined;
+execCommandResult = true;
+document.activeElement = previousFocus;
+pane.term._setSelection('range copy');
+assert.equal(execCommandCalls.length, 1);
+assert.equal(execCommandCalls[0].activeTag, 'DIV');
+assert.notEqual(execCommandCalls[0].activeValue, 'range copy');
+assert.equal(document.activeElement, previousFocus);
+assert.equal(focusCalls.some(call => call.el.tagName === 'TEXTAREA'), false);
+delete document.createRange;
+
+// 11. Textarea fallback restores the xterm helper explicitly after the temporary focus.
+const helper = makeElement('textarea');
+helper.className = 'xterm-helper-textarea';
+pane.term.textarea = helper;
+pane.term.focused = 0;
+execCommandCalls.length = 0;
+focusCalls = [];
+document.activeElement = helper;
+pane.term._setSelection('restore helper');
+assert.equal(execCommandCalls.length, 1);
+assert.equal(execCommandCalls[0].activeTag, 'TEXTAREA');
+assert.equal(execCommandCalls[0].activeValue, 'restore helper');
+assert.equal(document.activeElement, helper);
+assert.ok(pane.term.focused >= 1);
+assert.equal(bodyEl.children.length, 0);
+
+// 12. PTY writes suppress selection-copy until term.write's callback, then copy works again.
+clipboardWrites = [];
+clipboardImpl = {{
+  writeText: async text => {{ clipboardWrites.push(text); }},
+  readText: async () => 'pasted',
+}};
+const origWrite = pane.term.write.bind(pane.term);
+pane.term.write = (data, cb) => {{
+  origWrite(data);
+  pane.term._setSelection('during-pty');
+  if (typeof cb === 'function') cb();
+}};
+pane.socket.onmessage({{ data: JSON.stringify({{ type: 'output', data: btoa('hi') }}) }});
+await Promise.resolve();
+assert.deepEqual(clipboardWrites, []);
+pane.term.write = origWrite;
+pane.term._setSelection('after pty');
+await Promise.resolve();
+assert.deepEqual(clipboardWrites, ['after pty']);
+
 // 9. destroy() disposes selection listener, removes DOM listeners, and ignores later selections.
 clipboardWrites = [];
 pane.destroy();

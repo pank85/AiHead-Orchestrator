@@ -1037,6 +1037,23 @@ async function run() {
   assert.equal(panes.replaceChildrenCalls, splitCallsBefore + 1);
   assert.equal(document.activeElement, splitTextarea);
   assert.equal(state.views.get('t1').term.focusCalls, 1);
+
+  // 5. Rebuilding a pane must not steal focus from an input the user is typing in.
+  state.split = false;
+  state.selected = 't1';
+  renderedPanesLayout = 'stale';
+  const composer = makeElement('input');
+  const origReplace = panes.replaceChildren.bind(panes);
+  panes.replaceChildren = function(...nodes) {
+    origReplace(...nodes);
+    if (document.activeElement === document.body) composer.focus();
+  };
+  state.views.get('t1').textarea.focus();
+  const focusCallsBeforeSteal = state.views.get('t1').term.focusCalls;
+  renderTerminals();
+  assert.equal(document.activeElement, composer);
+  assert.equal(state.views.get('t1').term.focusCalls, focusCallsBeforeSteal);
+  panes.replaceChildren = origReplace;
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -1050,6 +1067,159 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"Node.js did not finish the Cockpit focus preservation checks within {timeout}s",
+            pytrace=False,
+        )
+    assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_send_reenables_and_refresh_is_single_flight():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Cockpit send and refresh JavaScript")
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    api_js = source[source.index("const apiTimeoutMs"): source.index("function action(")]
+    action_js = source[source.index("function action("): source.index("$('#attach-file')")]
+    refresh_fleet = source[
+        source.index("async function refreshFleet() {") : source.index("$('#fleet-search').addEventListener")
+    ]
+    refresh_inbox = source[
+        source.index("async function refreshInbox() {") : source.index("function buildInboxReplyForm")
+    ]
+    refresh_plans = source[
+        source.index("async function refreshPlans() {") : source.index("function renderPlanList")
+    ]
+    refresh_centers = source[
+        source.index("function refreshCenters() {") : source.index("$$('.navigation")
+    ]
+    send_js = source[
+        source.index("$('#send-form').onsubmit") : source.index("$('#quick-keys')")
+    ]
+    inbox_form = source[
+        source.index("function buildInboxReplyForm") : source.index("// Construct Markdown")
+    ]
+    script = (
+        """
+const assert = require('node:assert/strict');
+const notices = [];
+const notice = message => notices.push(message);
+const state = {selected: 'sess:1', terminals: [{address: 'sess:1', name: 'worker'}]};
+const centers = {items: [], plans: [], inboxKey: '', plansKey: ''};
+const path = address => `/api/terminals/${encodeURIComponent(address)}`;
+const addr = t => t.address;
+const label = t => t.name || t.address;
+const countBadge = () => {};
+const renderInbox = () => {};
+const renderPlanList = () => {};
+const renderFleet = () => {};
+const reconcileOpenTabs = () => {};
+const text = (tag, value, className) => ({
+  tag, value, className, type: '', disabled: false, textContent: String(value ?? ''),
+});
+const sendText = {value: 'hello'};
+const sendButton = {disabled: false, className: 'primary'};
+const sendForm = {
+  querySelector(sel) { return sel === 'button.primary' ? sendButton : null; },
+};
+const $ = id => {
+  if (id === '#send-text') return sendText;
+  if (id === '#send-force') return {checked: false};
+  if (id === '#show-finished') return {checked: false};
+  if (id === '#hidden-count') return {textContent: ''};
+  if (id === '#send-form') return sendForm;
+  return {checked: false, textContent: ''};
+};
+let apiCalls = [];
+function hang(url) {
+  apiCalls.push(url);
+  return new Promise(() => {});
+}
+const document = {
+  createElement(tag) {
+    return {
+      tag, className: '', value: '', disabled: false, children: [],
+      setAttribute() {},
+      addEventListener() {},
+      append(...nodes) { this.children.push(...nodes); },
+    };
+  },
+};
+global.document = document;
+async function run() {
+"""
+        + api_js
+        + action_js
+        + """
+const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = () => AbortSignal.abort(new Error('timed out'));
+global.fetch = (url, options) => {
+  if (options?.signal?.aborted) return Promise.reject(options.signal.reason || new Error('timed out'));
+  return hang(url);
+};
+
+"""
+        + "async function terminalAction(endpoint,body={}) { if(!state.selected) return; await api(`${path(state.selected)}/${endpoint}`,'POST',body); }\n"
+        + send_js
+        + inbox_form
+        + """
+await $('#send-form').onsubmit({
+  preventDefault() {},
+  currentTarget: sendForm,
+  submitter: sendButton,
+});
+assert.equal(sendButton.disabled, false);
+assert.equal(sendText.value, 'hello');
+assert.ok(notices.some(message => /timed out/.test(String(message))));
+
+const item = {id: 'q1', title: 'Question'};
+const form = buildInboxReplyForm(item);
+const replyButton = form.children.find(node => node.textContent === 'Send Reply');
+const replyInput = form.children.find(node => node.tag === 'textarea');
+replyInput.value = 'answer';
+await form.onsubmit({preventDefault() {}, currentTarget: form});
+assert.equal(replyButton.disabled, false);
+
+AbortSignal.timeout = realTimeout;
+apiCalls = [];
+global.fetch = async url => {
+  apiCalls.push(url);
+  return {
+    ok: true,
+    json: async () => ({terminals: [], hidden_finished: 0, items: [], plans: [], unread_count: 0, pending_count: 0}),
+  };
+};
+"""
+        + refresh_fleet
+        + refresh_inbox
+        + refresh_plans
+        + refresh_centers
+        + """
+const fleetCalls = () => apiCalls.filter(url => String(url).startsWith('/api/terminals')).length;
+const fleetBefore = fleetCalls();
+const fleetFlights = [refreshFleet(), refreshFleet(), refreshFleet()];
+assert.equal(fleetCalls() - fleetBefore, 1);
+await Promise.all(fleetFlights);
+assert.equal(fleetCalls() - fleetBefore, 2);
+
+const centerCalls = () => apiCalls.filter(url => url === '/api/inbox' || url === '/api/plans').length;
+const centerBefore = centerCalls();
+const centerFlights = [refreshCenters(), refreshCenters(), refreshCenters()];
+assert.equal(centerCalls() - centerBefore, 2);
+await Promise.all(centerFlights);
+assert.ok(centerCalls() - centerBefore <= 4);
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    )
+    timeout = 60
+    try:
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"Node.js did not finish the Cockpit send/refresh checks within {timeout}s",
             pytrace=False,
         )
     assert result.returncode == 0, result.stderr

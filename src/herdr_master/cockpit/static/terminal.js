@@ -151,6 +151,46 @@ export class TerminalPane {
         savedRanges.push(typeof range?.cloneRange === 'function' ? range.cloneRange() : range);
       }
     }
+    let copied = false;
+    try {
+      copied = this.copyWithRange(text) || this.copyWithTextarea(text);
+      return copied;
+    } finally {
+      if (selection) {
+        try {
+          selection.removeAllRanges?.();
+          for (const range of savedRanges) selection.addRange?.(range);
+        } catch { /* Selection may no longer be restorable. */ }
+      }
+      if (document.activeElement !== activeElement) this.restoreCopyFocus(activeElement);
+    }
+  }
+  copyWithRange(text) {
+    if (typeof document.createRange !== 'function') return false;
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (!selection?.removeAllRanges || !selection?.addRange) return false;
+    const holder = document.createElement('span');
+    holder.textContent = text;
+    holder.setAttribute('aria-hidden', 'true');
+    holder.style.position = 'fixed';
+    holder.style.left = '-9999px';
+    holder.style.top = '0';
+    holder.style.opacity = '0';
+    holder.style.whiteSpace = 'pre';
+    document.body.append(holder);
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(holder);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return Boolean(document.execCommand('copy'));
+    } catch {
+      return false;
+    } finally {
+      holder.remove();
+    }
+  }
+  copyWithTextarea(text) {
     const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
@@ -169,18 +209,42 @@ export class TerminalPane {
       return false;
     } finally {
       textarea.remove();
-      if (selection) {
-        try {
-          selection.removeAllRanges?.();
-          for (const range of savedRanges) selection.addRange?.(range);
-        } catch { /* Selection may no longer be restorable. */ }
-      }
-      if (activeElement && activeElement !== textarea && typeof activeElement.focus === 'function') {
-        try {
-          activeElement.focus({preventScroll: true});
-        } catch { /* Element may have been detached. */ }
-      }
     }
+  }
+  restoreCopyFocus(previous) {
+    const helper = this.term?.textarea;
+    const insideTerminal = previous && (previous === helper || this.host?.contains?.(previous) || this.screen?.contains?.(previous));
+    if (insideTerminal && typeof this.term?.focus === 'function') {
+      try { this.term.focus(); } catch { /* Terminal may already be closed. */ }
+    }
+    const target = insideTerminal && helper && typeof helper.focus === 'function' ? helper : previous;
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({preventScroll: true}); } catch { /* Element may have been detached. */ }
+    }
+  }
+  beginOutputGuard() {
+    this.outputGuard = (this.outputGuard || 0) + 1;
+    this.suppressSelectionCopy = true;
+  }
+  endOutputGuard() {
+    this.outputGuard = Math.max(0, (this.outputGuard || 1) - 1);
+    if (!this.outputGuard) this.suppressSelectionCopy = false;
+  }
+  writePty(data) {
+    this.beginOutputGuard();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.endOutputGuard();
+    };
+    try {
+      this.term.write(data, release);
+    } catch {
+      release();
+      return;
+    }
+    if (!released) setTimeout(release, 2000);
   }
   async readClipboard() {
     try {
@@ -221,7 +285,7 @@ export class TerminalPane {
         if (msg.mode === 'snapshot') this.startPolling();
         else { clearInterval(this.poller); this.poller = null; this.resize(true); }
       }
-      if (msg.type === 'output') { try { this.term.write(Uint8Array.from(atob(msg.data || ''), c => c.charCodeAt(0))); } catch {} }
+      if (msg.type === 'output') { try { this.writePty(Uint8Array.from(atob(msg.data || ''), c => c.charCodeAt(0))); } catch {} }
       if (msg.type === 'snapshot') this.replace(msg.text || '');
       if (msg.type === 'closed') this.startPolling();
     };
@@ -260,12 +324,12 @@ export class TerminalPane {
   }
   send(data) { if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(data)); }
   replace(text) {
-    this.suppressSelectionCopy = true;
+    this.beginOutputGuard();
     try {
       this.term.reset();
       this.term.write(text.replace(/\r?\n/g, '\r\n'));
     } finally {
-      this.suppressSelectionCopy = false;
+      this.endOutputGuard();
     }
   }
   destroy() {
