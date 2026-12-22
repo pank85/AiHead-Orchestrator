@@ -171,7 +171,7 @@ const windowObj = {{
       this._selection = '';
       this._emitSelectionChange();
     }}
-    write(data) {{ this.written.push(data); }}
+    write(data, cb) {{ this.written.push(data); if (typeof cb === 'function') cb(); }}
     paste(text) {{ this.pasted.push(text); }}
     focus() {{ this.focused += 1; }}
     dispose() {{ this._disposed = true; }}
@@ -422,7 +422,7 @@ clipboardImpl = {{
   writeText: async text => {{ clipboardWrites.push(text); }},
   readText: async () => 'pasted',
 }};
-const origWrite = pane.term.write.bind(pane.term);
+const origWrite = (data, cb) => {{ pane.term.written.push(data); if (typeof cb === 'function') cb(); }};
 pane.term.write = (data, cb) => {{
   origWrite(data);
   pane.term._setSelection('during-pty');
@@ -435,6 +435,70 @@ pane.term.write = origWrite;
 pane.term._setSelection('after pty');
 await Promise.resolve();
 assert.deepEqual(clipboardWrites, ['after pty']);
+
+// 13. A deferred write callback must release the guard without a timeout.
+// xterm WriteBuffer.write queues _innerWrite and only then invokes the callback.
+clipboardWrites = [];
+let deferredWrite = null;
+pane.term.write = (data, cb) => {{
+  origWrite(data);
+  deferredWrite = cb;
+}};
+const pendingTimers = [];
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {{
+  if (ms >= 1000) {{
+    pendingTimers.push({{fn, ms}});
+    return 0;
+  }}
+  return origSetTimeout(fn, ms, ...args);
+}};
+try {{
+  pane.writePty('chunk');
+  assert.equal(typeof deferredWrite, 'function');
+  pane.term._setSelection('stale-before-callback');
+  await Promise.resolve();
+  assert.deepEqual(clipboardWrites, [], 'selection-copy must stay suppressed until the write callback');
+  deferredWrite();
+  assert.equal(pendingTimers.length, 0, 'must not arm a timeout to release the copy guard');
+  pane.term._setSelection('fresh-after-callback');
+  await Promise.resolve();
+  assert.deepEqual(clipboardWrites, ['fresh-after-callback']);
+}} finally {{
+  globalThis.setTimeout = origSetTimeout;
+  pane.term.write = origWrite;
+}}
+
+// 14. replace() and a queued write share one refcount. reset()'s synchronous
+// selection-change must not copy, and replace must not drop a guard that the
+// still-queued write needs.
+clipboardWrites = [];
+const queued = [];
+pane.term.write = (data, cb) => {{
+  origWrite(data);
+  queued.push(cb);
+}};
+const beforeReplace = pane.outputGuard || 0;
+pane.writePty('still-queued');
+pane.replace('line a\\nline b');
+assert.equal(queued.length, 2);
+assert.ok((pane.outputGuard || 0) > beforeReplace);
+pane.term._setSelection('stale-during-replace');
+await Promise.resolve();
+assert.deepEqual(clipboardWrites, []);
+queued[1]();
+assert.ok(pane.suppressSelectionCopy, 'replace callback must not clear a guard a queued write still holds');
+assert.ok((pane.outputGuard || 0) > 0);
+pane.term._setSelection('still-stale');
+await Promise.resolve();
+assert.deepEqual(clipboardWrites, []);
+queued[0]();
+assert.equal(pane.outputGuard || 0, 0);
+assert.equal(pane.suppressSelectionCopy, false);
+pane.term._setSelection('after both callbacks');
+await Promise.resolve();
+assert.deepEqual(clipboardWrites, ['after both callbacks']);
+pane.term.write = origWrite;
 
 // 9. destroy() disposes selection listener, removes DOM listeners, and ignores later selections.
 clipboardWrites = [];

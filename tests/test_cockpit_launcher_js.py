@@ -1110,9 +1110,9 @@ const path = address => `/api/terminals/${encodeURIComponent(address)}`;
 const addr = t => t.address;
 const label = t => t.name || t.address;
 const countBadge = () => {};
-const renderInbox = () => {};
-const renderPlanList = () => {};
-const renderFleet = () => {};
+let renderInbox = () => {};
+let renderPlanList = () => {};
+let renderFleet = () => {};
 const reconcileOpenTabs = () => {};
 const text = (tag, value, className) => ({
   tag, value, className, type: '', disabled: false, textContent: String(value ?? ''),
@@ -1201,6 +1201,57 @@ const fleetFlights = [refreshFleet(), refreshFleet(), refreshFleet()];
 assert.equal(fleetCalls() - fleetBefore, 1);
 await Promise.all(fleetFlights);
 assert.equal(fleetCalls() - fleetBefore, 2);
+
+// A render throw after an overlap set again must not leave again=true with no flight.
+const realRenderFleet = renderFleet;
+let fleetRenders = 0;
+renderFleet = () => {
+  fleetRenders += 1;
+  if (fleetRenders === 1) throw new Error('render boom');
+};
+const thrownBefore = fleetCalls();
+const first = refreshFleet();
+const overlapped = refreshFleet();
+assert.equal(refreshFleet.again, true);
+await Promise.allSettled([first, overlapped]);
+assert.equal(refreshFleet.flight, null);
+assert.equal(refreshFleet.again, false);
+assert.equal(fleetCalls() - thrownBefore, 2, 'coalesced refresh must run after the render throw');
+await refreshFleet();
+assert.equal(fleetCalls() - thrownBefore, 3);
+renderFleet = realRenderFleet;
+
+const realRenderInbox = renderInbox;
+let inboxRenders = 0;
+renderInbox = () => {
+  inboxRenders += 1;
+  if (inboxRenders === 1) throw new Error('inbox boom');
+};
+const inboxCalls = () => apiCalls.filter(url => url === '/api/inbox').length;
+const inboxBefore = inboxCalls();
+const inboxFirst = refreshInbox();
+const inboxOverlap = refreshInbox();
+await Promise.allSettled([inboxFirst, inboxOverlap]);
+assert.equal(refreshInbox.flight, null);
+assert.equal(refreshInbox.again, false);
+assert.equal(inboxCalls() - inboxBefore, 2);
+renderInbox = realRenderInbox;
+
+const realRenderPlanList = renderPlanList;
+let planRenders = 0;
+renderPlanList = () => {
+  planRenders += 1;
+  if (planRenders === 1) throw new Error('plans boom');
+};
+const planCalls = () => apiCalls.filter(url => url === '/api/plans').length;
+const planBefore = planCalls();
+const planFirst = refreshPlans();
+const planOverlap = refreshPlans();
+await Promise.allSettled([planFirst, planOverlap]);
+assert.equal(refreshPlans.flight, null);
+assert.equal(refreshPlans.again, false);
+assert.equal(planCalls() - planBefore, 2);
+renderPlanList = realRenderPlanList;
 
 const centerCalls = () => apiCalls.filter(url => url === '/api/inbox' || url === '/api/plans').length;
 const centerBefore = centerCalls();

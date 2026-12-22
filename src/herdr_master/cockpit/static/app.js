@@ -238,11 +238,17 @@ async function refreshFleet() {
     try {
       do {
         refreshFleet.again = false;
-        const data=await api(`/api/terminals?all=${$('#show-finished').checked}`);
-        state.terminals=data.terminals||[];
-        $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:'';
-        renderFleet();
-        reconcileOpenTabs();
+        try {
+          const data=await api(`/api/terminals?all=${$('#show-finished').checked}`);
+          state.terminals=data.terminals||[];
+          $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:'';
+          renderFleet();
+          reconcileOpenTabs();
+        } catch (error) {
+          // A caller that overlapped this flight already set again. Swallowing
+          // the render error here would drop that coalesced refresh forever.
+          if (!refreshFleet.again) throw error;
+        }
       } while (refreshFleet.again);
     } finally {
       refreshFleet.flight = null;
@@ -252,6 +258,8 @@ async function refreshFleet() {
 }
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
 async function health() {
+  // Drop-on-overlap is intentional: a second caller returns the in-flight request
+  // and does not schedule another pass. Status is polled again on the next interval.
   if (health.flight) return health.flight;
   health.flight = healthRequest().finally(() => { health.flight = null; });
   return health.flight;
@@ -1900,11 +1908,15 @@ async function refreshInbox() {
     try {
       do {
         refreshInbox.again = false;
-        const data=await api('/api/inbox');
-        centers.items=data.items||[];
-        countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
-        const key=JSON.stringify(centers.items);
-        if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+        try {
+          const data=await api('/api/inbox');
+          centers.items=data.items||[];
+          countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
+          const key=JSON.stringify(centers.items);
+          if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
+        } catch (error) {
+          if (!refreshInbox.again) throw error;
+        }
       } while (refreshInbox.again);
     } finally {
       refreshInbox.flight = null;
@@ -1987,11 +1999,15 @@ async function refreshPlans() {
     try {
       do {
         refreshPlans.again = false;
-        const data=await api('/api/plans');
-        centers.plans=data.plans||[];
-        countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
-        const key=JSON.stringify(centers.plans);
-        if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+        try {
+          const data=await api('/api/plans');
+          centers.plans=data.plans||[];
+          countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
+          const key=JSON.stringify(centers.plans);
+          if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
+        } catch (error) {
+          if (!refreshPlans.again) throw error;
+        }
       } while (refreshPlans.again);
     } finally {
       refreshPlans.flight = null;
@@ -2041,7 +2057,11 @@ function refreshCenters() {
     try {
       do {
         refreshCenters.again = false;
-        await Promise.allSettled([refreshInbox(), refreshPlans()]);
+        try {
+          await Promise.allSettled([refreshInbox(), refreshPlans()]);
+        } catch (error) {
+          if (!refreshCenters.again) throw error;
+        }
       } while (refreshCenters.again);
     } finally {
       refreshCenters.flight = null;

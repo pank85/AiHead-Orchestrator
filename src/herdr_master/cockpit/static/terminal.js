@@ -231,6 +231,9 @@ export class TerminalPane {
     if (!this.outputGuard) this.suppressSelectionCopy = false;
   }
   writePty(data) {
+    // xterm WriteBuffer.write queues the chunk and defers _innerWrite (and this
+    // callback) with setTimeout. The callback is the only release: a timeout
+    // would leave selection-copy suppressed after the write had already landed.
     this.beginOutputGuard();
     let released = false;
     const release = () => {
@@ -242,9 +245,7 @@ export class TerminalPane {
       this.term.write(data, release);
     } catch {
       release();
-      return;
     }
-    if (!released) setTimeout(release, 2000);
   }
   async readClipboard() {
     try {
@@ -324,12 +325,22 @@ export class TerminalPane {
   }
   send(data) { if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(data)); }
   replace(text) {
+    // reset() emits selection-change synchronously; the queued write emits again
+    // only when its callback runs. Keep the refcount until that callback so a
+    // stale selection cannot be copied, and so this release cannot drop a guard
+    // that an earlier queued writePty still needs.
     this.beginOutputGuard();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.endOutputGuard();
+    };
     try {
       this.term.reset();
-      this.term.write(text.replace(/\r?\n/g, '\r\n'));
-    } finally {
-      this.endOutputGuard();
+      this.term.write(text.replace(/\r?\n/g, '\r\n'), release);
+    } catch {
+      release();
     }
   }
   destroy() {
