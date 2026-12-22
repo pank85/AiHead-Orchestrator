@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=11">
+  <link rel="stylesheet" href="/static/styles.css?v=12">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=11"></script>
+  <script type="module" src="/static/app.js?v=12"></script>
 </head>
 <body>
 <div class="shell">
@@ -21,9 +21,8 @@
     <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings and Persona" title="Skills, Settings &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
   </nav>
   <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command">&gt;_</button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal">+</button></div></div>
-  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health">Connecting to Core...</div>
-  <label class="search-label" for="fleet-search">FILTER <kbd>/</kbd></label><input id="fleet-search" type="search" placeholder="Name, status, path...">
-  <label class="check"><input id="show-finished" type="checkbox"> Show finished <span id="hidden-count"></span></label>
+  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label">Connecting…</span><span class="health-meta"></span></div>
+  <div class="fleet-filter-row"><label class="sr-only" for="fleet-search">Filter terminals</label><input id="fleet-search" type="search" placeholder="Filter… (/)" aria-keyshortcuts="/"><label class="fleet-finished-toggle" title="Show finished terminals"><input id="show-finished" type="checkbox" aria-label="Show finished terminals"><span>Fin</span><span id="hidden-count"></span></label></div>
   <div id="fleet-list" class="fleet-list"></div>
   <details class="events"><summary>EVENT STREAM <span class="live-dot"></span></summary><div class="event-actions"><button id="events-pause">Pause</button><button id="events-clear">Clear</button></div><ol id="event-list"></ol></details>
 </aside>

@@ -214,7 +214,7 @@ function renderFleet() {
     const section=document.createElement(name==='Finished'?'details':'section');
     section.append(text(name==='Finished'?'summary':'div',`${name}  ${visible.length}`,'group-title'));
     for(const [t,depth] of visible) {
-      const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.55+Math.min(depth,5)*.8}rem`;
+      const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
       const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
       const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
       heading.append(text('span',role,'fleet-badge')); button.append(heading);
@@ -230,9 +230,50 @@ function renderFleet() {
   if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
   $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
 }
-async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished} hidden)`:''; renderFleet(); }
+async function refreshFleet() { const data=await api(`/api/terminals?all=${$('#show-finished').checked}`); state.terminals=data.terminals||[]; $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:''; renderFleet(); }
 $('#fleet-search').addEventListener('input',renderFleet); $('#show-finished').addEventListener('change',action(refreshFleet));
-async function health() { try { const h=await api('/api/health'); if(h.stt) sttController.updateStatus(h.stt); const core=h.core||{}; const live=state.terminals.filter(t=>!finished(t)).length; $('#health').textContent=`${core.name||'HERDR CORE'}  ${core.version||''}\nUptime: ${core.uptime ?? core.uptime_seconds ?? '—'}  |  Live: ${live}  Finished: ${state.terminals.length-live}\n${(core.machines || []).length || 0} connected machines`; } catch(e) { $('#health').textContent=`Core unavailable: ${e.message}`; } }
+async function health() {
+  const el = $('#health');
+  try {
+    const h = await api('/api/health');
+    if (h.stt) sttController.updateStatus(h.stt);
+    const core = h.core || {};
+    const name = core.name || 'Herdr Core';
+    const version = core.version || '';
+    const uptime = core.uptime ?? core.uptime_seconds ?? '—';
+    const live = state.terminals.filter(t => !finished(t)).length;
+    const done = state.terminals.length - live;
+    const machines = (core.machines || []).length || 0;
+    const hostLabel = `${machines} ${machines === 1 ? 'host' : 'hosts'}`;
+    const summary = `${name}${version ? ` ${version}` : ''} — Uptime: ${uptime} · Live: ${live} · Finished: ${done} · ${machines} connected ${machines === 1 ? 'machine' : 'machines'}`;
+    el.classList.add('is-ok');
+    el.classList.remove('is-error');
+    el.title = summary;
+    el.setAttribute('aria-label', summary);
+    const dot = document.createElement('span');
+    dot.className = 'health-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    el.replaceChildren(
+      dot,
+      text('span', name, 'health-label'),
+      text('span', `${live} live · ${hostLabel}`, 'health-meta'),
+    );
+  } catch (e) {
+    const msg = `Core unavailable: ${e.message}`;
+    el.classList.remove('is-ok');
+    el.classList.add('is-error');
+    el.title = msg;
+    el.setAttribute('aria-label', msg);
+    const dot = document.createElement('span');
+    dot.className = 'health-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    el.replaceChildren(
+      dot,
+      text('span', 'Core offline', 'health-label'),
+      text('span', 'err', 'health-meta'),
+    );
+  }
+}
 function paneOf(address) {
   if (state.panes.left.includes(address)) return 'left';
   if (state.panes.right.includes(address)) return 'right';

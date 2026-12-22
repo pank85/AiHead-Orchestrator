@@ -1077,7 +1077,7 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="send-mic-cancel"',
         b'id="stt-status"',
         b'id="settings-panel-stt"',
-        b"styles.css?v=11",
-        b"app.js?v=11",
+        b"styles.css?v=12",
+        b"app.js?v=12",
     ):
         assert marker in page
