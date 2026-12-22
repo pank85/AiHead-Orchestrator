@@ -357,6 +357,7 @@ function makeTabButton(address, side) {
   const isSelected = side ? address === state.active[side] : address === state.selected;
   button.setAttribute('role', 'tab');
   button.setAttribute('aria-selected', String(isSelected));
+  button.dataset.address = address;
   if (side && address === state.selected && state.activePane === side) button.classList.add('focused-tab');
   button.append(text('span', label(t || {address})));
   if (side === 'left') {
@@ -410,9 +411,12 @@ function ensureTerminalView(address, hostContainer) {
     hostContainer.append(pane);
     view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize);
     view.pane = pane;
+    view.nameEl = name;
     state.views.set(address, view);
   } else {
-    hostContainer.append(view.pane);
+    const terminal = state.terminals.find(t => addr(t) === address);
+    if (view.nameEl) view.nameEl.textContent = label(terminal || {address});
+    if (view.pane.parentNode !== hostContainer) hostContainer.append(view.pane);
   }
   requestAnimationFrame(() => view.resize());
   return view;
@@ -432,46 +436,146 @@ function openTerminal(address) {
   state.selected = address;
   switchView('terminals'); renderFleet(); renderTerminals();
 }
+let renderedPanesLayout = null;
+const splitPaneRefs = {left: null, right: null};
+function nodeContains(container, target) {
+  if (!container || !target) return false;
+  if (container === target) return true;
+  if (typeof container.contains === 'function') return container.contains(target);
+  return false;
+}
+function findFocusedTab(container, activeEl) {
+  if (!activeEl || !nodeContains(container, activeEl)) return null;
+  if (typeof activeEl.closest === 'function') {
+    const tab = activeEl.closest('[role="tab"]');
+    if (tab?.dataset?.address) return tab.dataset.address;
+  }
+  for (const child of container?.children || []) {
+    if (nodeContains(child, activeEl) && child.dataset?.address) return child.dataset.address;
+  }
+  return null;
+}
+function updateTabBar(container, addresses, side, focusedTab) {
+  container.replaceChildren();
+  let restoreButton = null;
+  for (const address of addresses) {
+    const btn = makeTabButton(address, side);
+    container.append(btn);
+    if (focusedTab && focusedTab.side === side && address === focusedTab.address) restoreButton = btn;
+  }
+  if (focusedTab && focusedTab.side === side) {
+    return restoreButton || (container.children || []).find(b => b.getAttribute?.('aria-selected') === 'true') || null;
+  }
+  return null;
+}
 function renderTerminals() {
   syncSplitPanes();
-  const tabs=$('#terminal-tabs'); tabs.replaceChildren();
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  let focusedTerminalAddr = null;
+  let focusedTab = null;
+  const tabs=$('#terminal-tabs');
   const panes=$('#terminal-panes');
+  if (activeEl) {
+    for (const [address, view] of state.views) {
+      if (nodeContains(view.pane, activeEl)) {
+        focusedTerminalAddr = address;
+        break;
+      }
+    }
+    if (!focusedTerminalAddr) {
+      const focusAddr = findFocusedTab(tabs, activeEl);
+      if (focusAddr) focusedTab = {side: null, address: focusAddr};
+      else {
+        for (const side of ['left', 'right']) {
+          const sideAddr = findFocusedTab(splitPaneRefs[side]?.paneTabs, activeEl);
+          if (sideAddr) { focusedTab = {side, address: sideAddr}; break; }
+        }
+      }
+    }
+  }
   const shown = state.split ? [state.active.left, state.active.right].filter(Boolean) : (state.selected ? [state.selected] : []);
   for(const [a,view] of state.views) if(!shown.includes(a)) {view.destroy();state.views.delete(a);}
-  panes.replaceChildren(); panes.classList.toggle('split',state.split);
+  const layoutKey = state.split
+    ? `split:${state.active.left || ''}|${state.active.right || ''}`
+    : `focus:${state.selected || ''}`;
+  const layoutMounted = renderedPanesLayout === layoutKey
+    && shown.every(a => state.views.has(a))
+    && (!state.split || (splitPaneRefs.left && splitPaneRefs.right));
   $('#terminal-controls').hidden=!state.selected;
+  let tabFocusTarget = null;
   if (state.split) {
     tabs.hidden = true;
-    for (const side of ['left', 'right']) {
-      const col = document.createElement('div');
-      col.className = `split-column${state.activePane === side ? ' focused' : ''}`;
-      col.dataset.pane = side;
-      const paneTabs = document.createElement('div');
-      paneTabs.className = 'tabs pane-tabs';
-      paneTabs.setAttribute('role', 'tablist');
-      paneTabs.setAttribute('aria-label', side === 'left' ? 'Left pane terminals' : 'Right pane terminals');
-      for (const address of state.panes[side]) paneTabs.append(makeTabButton(address, side));
-      col.append(paneTabs);
-      const activeAddr = state.active[side];
-      if (activeAddr) {
-        const view = ensureTerminalView(activeAddr, col);
-        view.pane.onpointerdown = () => {
-          if (state.activePane !== side || state.selected !== activeAddr) {
-            state.activePane = side; state.selected = activeAddr;
-            $$('.split-column').forEach(el => el.classList.toggle('focused', el.dataset.pane === side));
-            renderFleet();
-          }
-        };
-      } else {
-        col.append(text('div', side === 'right' ? 'Move a tab here with → or select a terminal from the fleet.' : 'Select a terminal from the fleet or move a tab here with ←.', 'empty'));
+    tabs.replaceChildren();
+    if (layoutMounted) {
+      for (const side of ['left', 'right']) {
+        const ref = splitPaneRefs[side];
+        ref.col.classList.toggle('focused', state.activePane === side);
+        tabFocusTarget = updateTabBar(ref.paneTabs, state.panes[side], side, focusedTab) || tabFocusTarget;
       }
-      panes.append(col);
+      for (const address of shown) {
+        const view = state.views.get(address);
+        const terminal = state.terminals.find(t => addr(t) === address);
+        if (view?.nameEl) view.nameEl.textContent = label(terminal || {address});
+      }
+    } else {
+      panes.replaceChildren();
+      panes.classList.toggle('split', true);
+      for (const side of ['left', 'right']) {
+        const col = document.createElement('div');
+        col.className = `split-column${state.activePane === side ? ' focused' : ''}`;
+        col.dataset.pane = side;
+        const paneTabs = document.createElement('div');
+        paneTabs.className = 'tabs pane-tabs';
+        paneTabs.setAttribute('role', 'tablist');
+        paneTabs.setAttribute('aria-label', side === 'left' ? 'Left pane terminals' : 'Right pane terminals');
+        tabFocusTarget = updateTabBar(paneTabs, state.panes[side], side, focusedTab) || tabFocusTarget;
+        col.append(paneTabs);
+        const activeAddr = state.active[side];
+        if (activeAddr) {
+          const view = ensureTerminalView(activeAddr, col);
+          view.pane.onpointerdown = () => {
+            if (state.activePane !== side || state.selected !== activeAddr) {
+              state.activePane = side; state.selected = activeAddr;
+              $$('.split-column').forEach(el => el.classList.toggle('focused', el.dataset.pane === side));
+              renderFleet();
+            }
+          };
+        } else {
+          col.append(text('div', side === 'right' ? 'Move a tab here with → or select a terminal from the fleet.' : 'Select a terminal from the fleet or move a tab here with ←.', 'empty'));
+        }
+        splitPaneRefs[side] = {col, paneTabs};
+        panes.append(col);
+      }
+      renderedPanesLayout = layoutKey;
     }
   } else {
     tabs.hidden = false;
-    for(const address of state.open) tabs.append(makeTabButton(address, null));
-    if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
-    else ensureTerminalView(shown[0], panes);
+    tabFocusTarget = updateTabBar(tabs, state.open, null, focusedTab);
+    if (layoutMounted) {
+      if (shown.length) {
+        const view = state.views.get(shown[0]);
+        const terminal = state.terminals.find(t => addr(t) === shown[0]);
+        if (view?.nameEl) view.nameEl.textContent = label(terminal || {address: shown[0]});
+      }
+    } else {
+      splitPaneRefs.left = null;
+      splitPaneRefs.right = null;
+      panes.replaceChildren();
+      panes.classList.toggle('split', false);
+      if(!shown.length) panes.append(text('div','Select a terminal from the fleet to begin.','empty'));
+      else ensureTerminalView(shown[0], panes);
+      renderedPanesLayout = layoutKey;
+    }
+  }
+  if (focusedTerminalAddr && state.views.has(focusedTerminalAddr)) {
+    const view = state.views.get(focusedTerminalAddr);
+    const currentActive = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!nodeContains(view.pane, currentActive)) {
+      if (typeof view.term?.focus === 'function') view.term.focus();
+      else if (typeof activeEl?.focus === 'function') activeEl.focus({preventScroll: true});
+    }
+  } else if (tabFocusTarget && typeof tabFocusTarget.focus === 'function') {
+    tabFocusTarget.focus({preventScroll: true});
   }
   $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
   const closeIdleBtn = $('#close-idle-tabs');
