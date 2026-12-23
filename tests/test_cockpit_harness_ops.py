@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from typing import Any
 
 import pytest
@@ -63,6 +64,29 @@ class FakeHarnessBridge:
             self.logs[address] = output
         self.terminals[address]["state"] = "finished"
         self.terminals[address]["exit_code"] = exit_code
+
+
+def test_host_path_initializes_nvm_default(tmp_path):
+    nvm_dir = tmp_path / ".nvm"
+    node_bin = nvm_dir / "versions" / "node" / "v24.22.2" / "bin"
+    node_bin.mkdir(parents=True)
+    codex = node_bin / "codex"
+    codex.write_text('#!/bin/sh\necho "codex-cli 0.180.0"\n')
+    codex.chmod(0o755)
+    (nvm_dir / "nvm.sh").write_text(
+        'nvm() {\n'
+        '  [ "$*" = "use --silent default" ] || return 1\n'
+        '  export PATH="$NVM_DIR/versions/node/v24.22.2/bin:$PATH"\n'
+        '}\n'
+    )
+    result = subprocess.run(
+        ["sh", "-c", f"{HOST_PATH_PREFIX}; command -v codex; codex --version"],
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.splitlines() == [str(codex), "codex-cli 0.180.0"]
 
 
 def test_allowlist_covers_all_catalog_harnesses_and_rejects_invalid_inputs():
