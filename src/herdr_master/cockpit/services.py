@@ -110,6 +110,7 @@ from herdr_master.pipeline.proposal import ProposalRequest, build_proposal
 from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
+from .agent_chat import AgentChat
 from .core_bridge import CockpitError, CoreBridge, _resolve_executable
 from .harness_ops import (
     HOST_PATH_PREFIX,
@@ -182,6 +183,7 @@ class CockpitServices:
             else (Path.home() / ".herdr-master" / "cockpit")
         )
         self.stt_secrets = STTSecretsStore(auth_dir)
+        self.agent_chat = AgentChat(self.bridge, self.stt_secrets.auth_dir)
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
@@ -201,7 +203,11 @@ class CockpitServices:
     def _on_harness_job_complete(self, _job: HarnessJob) -> None:
         self._host_capabilities = None
 
+    def start(self) -> None:
+        self.agent_chat.start()
+
     async def aclose(self) -> None:
+        await self.agent_chat.aclose()
         await self._harness_jobs.aclose()
 
     def get_persona(self) -> dict[str, Any]:

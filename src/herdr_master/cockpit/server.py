@@ -114,6 +114,8 @@ class CockpitServer:
         except BaseException:
             await self.bridge.stop()
             raise
+        if callable(getattr(type(self.services), "start", None)):
+            self.services.start()
         return self
 
     async def stop(self):
@@ -559,6 +561,12 @@ class CockpitServer:
             return await s.browse_folders(q("path")), 200
 
         try:
+            if path == "/api/agent-chat" and method == "GET":
+                if q("refresh", "false").lower() == "true":
+                    return await s.agent_chat.list(refresh=True), 200
+                return await s.agent_chat.list(), 200
+            if path == "/api/agent-chat/send" and method == "POST":
+                return await s.agent_chat.send(data.get("session_id"), data.get("text")), 200
             if path == "/api/inbox":
                 if method == "GET":
                     return await s.list_inbox(), 200
