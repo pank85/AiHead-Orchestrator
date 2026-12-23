@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=16">
+  <link rel="stylesheet" href="/static/styles.css?v=17">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=16"></script>
+  <script type="module" src="/static/app.js?v=17"></script>
 </head>
 <body>
 <div class="shell">
@@ -57,7 +57,7 @@
   <div class="page-heading"><div><h2>AgentChat</h2><p>Completed responses from your sessions.</p></div><button id="agent-chat-refresh" type="button">Refresh</button></div>
   <div id="agent-chat-filters" class="button-row filters" aria-label="Filter by session"></div>
   <p id="agent-chat-status" class="center-hint" role="status" hidden></p>
-  <div id="agent-chat-list" class="agent-chat-list" aria-live="polite"></div>
+  <div id="agent-chat-list" class="agent-chat-list" role="region" aria-label="AgentChat message history" tabindex="0" aria-live="polite"></div>
   <div class="card agent-chat-composer">
     <label id="agent-chat-target" for="agent-chat-text">Reply to: choose an active session</label>
     <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" required maxlength="12000" disabled></textarea><button id="agent-chat-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="agent-chat-stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="agent-chat-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><button id="agent-chat-send" class="primary" type="submit" disabled>Send</button></form>

@@ -2067,7 +2067,7 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
-const agentChat = {messages: [], sessions: [], selected: '', defaultSession: null, error: '', flight: null, sending: false, key: '', seen: new Set()};
+const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, sending: false, key: '', seen: new Set()};
 try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
   if (Array.isArray(stored)) agentChat.seen = new Set(stored);
@@ -2097,10 +2097,15 @@ function renderAgentChat() {
     return button;
   }));
   const list = $('#agent-chat-list');
-  const messages = agentChat.messages.filter(message => !agentChat.selected || message.session_id === agentChat.selected).slice(0,40);
+  const previousScroll = agentChat.renderedSelection === agentChat.selected ? list.scrollTop : 0;
+  const anchor = previousScroll > 0 ? [...list.children].find(card =>
+    card.dataset.messageId && card.offsetTop + card.offsetHeight > previousScroll) : null;
+  const anchorOffset = anchor ? anchor.offsetTop - previousScroll : 0;
+  const messages = agentChat.messages.filter(message => !agentChat.selected || message.session_id === agentChat.selected);
   list.replaceChildren();
   for (const message of messages) {
     const card = document.createElement('article'); card.className = 'card agent-chat-message';
+    card.dataset.messageId = message.id;
     const header = document.createElement('div'); header.className = 'center-meta agent-chat-message-header';
     header.append(harnessIcon(message.harness), text('strong', message.session_name));
     const time = text('time', new Date(message.timestamp).toLocaleString());
@@ -2114,6 +2119,11 @@ function renderAgentChat() {
   }
   const current = sessions.find(session => session.id === agentChat.selected);
   if (!messages.length) list.append(text('p', current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.', 'empty'));
+  // New responses arrive above the reader. Restore the visible message after a
+  // refresh, while keeping the newest response at the top for readers at the top.
+  const restored = anchor ? [...list.children].find(card => card.dataset.messageId === anchor.dataset.messageId) : null;
+  list.scrollTop = restored ? restored.offsetTop - anchorOffset : previousScroll;
+  agentChat.renderedSelection = agentChat.selected;
   const target = agentChatTarget();
   $('#agent-chat-target').textContent = `Reply to: ${target?.name || 'choose an active session'}`;
   $('#agent-chat-text').disabled = !target || agentChat.sending;
