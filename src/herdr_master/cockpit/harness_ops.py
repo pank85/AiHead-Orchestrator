@@ -27,7 +27,11 @@ MAX_LOG_CHARS = 16_000
 # find freshly installed binaries without mutating system files.
 HOST_PATH_PREFIX = (
     'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:'
-    '$HOME/.pi/agent/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$PATH"'
+    '$HOME/.pi/agent/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$PATH"; '
+    'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; '
+    'if [ -s "$NVM_DIR/nvm.sh" ]; then '
+    '. "$NVM_DIR/nvm.sh" --no-use; '
+    'nvm use --silent default >/dev/null 2>&1 || true; fi'
 )
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
