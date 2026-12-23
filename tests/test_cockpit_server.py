@@ -1079,7 +1079,40 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=14",
-        b"app.js?v=14",
+        b"styles.css?v=15",
+        b"app.js?v=15",
     ):
+        assert marker in page
+
+
+@pytest.mark.asyncio
+async def test_agent_chat_routes_require_auth_and_preserve_target(server):
+    calls = []
+
+    async def listing():
+        return {"messages": [], "sessions": [], "default_session": None}
+
+    async def send(session_id, text):
+        calls.append((session_id, text))
+        return {"sent": True}
+
+    server.services.agent_chat = SimpleNamespace(list=listing, send=send)
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    body = json.dumps({"session_id": "t1:123:456", "text": "Hello"}).encode()
+    assert b"401 Unauthorized" in await request(server, "/api/agent-chat")
+    assert b"401 Unauthorized" in await request(
+        server, "/api/agent-chat/send", method="POST", body=body
+    )
+    assert b"403 Forbidden" in await request(
+        server, "/api/agent-chat/send", method="POST", body=body,
+        headers={**headers, "Origin": "https://evil.example"},
+    )
+    assert b"200 OK" in await request(server, "/api/agent-chat", headers=headers)
+    assert b"200 OK" in await request(
+        server, "/api/agent-chat/send", method="POST", body=body, headers=headers,
+    )
+    assert calls == [("t1:123:456", "Hello")]
+    page = await request(server, "/", headers=headers)
+    for marker in (b'id="tab-agent-chat"', b'id="agent-chat-badge"',
+                   b'id="agent-chat-filters"', b'id="agent-chat-form"'):
         assert marker in page

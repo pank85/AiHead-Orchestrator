@@ -110,7 +110,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -2051,6 +2051,95 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
+const agentChat = {messages: [], sessions: [], selected: '', defaultSession: null, error: '', flight: null, sending: false, key: '', seen: new Set()};
+try {
+  const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
+  if (Array.isArray(stored)) agentChat.seen = new Set(stored);
+} catch { /* Storage can be unavailable in private browsing. */ }
+function agentChatBadge() {
+  countBadge('#agent-chat-badge', agentChat.messages.filter(message => !agentChat.seen.has(message.id)).length);
+}
+function markAgentChatRead() {
+  agentChat.seen = new Set(agentChat.messages.map(message => message.id));
+  try { localStorage.setItem('aihead.agentChat.seen', JSON.stringify([...agentChat.seen])); } catch { /* Optional persistence. */ }
+  agentChatBadge();
+}
+function agentChatTarget() {
+  const targetId = agentChat.selected || agentChat.defaultSession;
+  return agentChat.sessions.find(session => session.id === targetId && session.live);
+}
+function renderAgentChat() {
+  const filters = $('#agent-chat-filters');
+  const sessions = [...agentChat.sessions].sort((a,b) => Number(b.live)-Number(a.live) || a.name.localeCompare(b.name));
+  if (agentChat.selected && !sessions.some(session => session.id === agentChat.selected)) agentChat.selected = '';
+  const choices = [{id:'', name:'All'}, ...sessions];
+  filters.replaceChildren(...choices.map(session => {
+    const button = text('button', session.name + (session.id && !session.live ? ' (closed)' : ''));
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
+    button.onclick = () => {agentChat.selected = session.id; renderAgentChat();};
+    return button;
+  }));
+  const list = $('#agent-chat-list');
+  const messages = agentChat.messages.filter(message => !agentChat.selected || message.session_id === agentChat.selected).slice(0,40);
+  list.replaceChildren();
+  for (const message of messages) {
+    const card = document.createElement('article'); card.className = 'card agent-chat-message';
+    const header = document.createElement('div'); header.className = 'center-meta agent-chat-message-header';
+    header.append(harnessIcon(message.harness), text('strong', message.session_name));
+    const time = text('time', new Date(message.timestamp).toLocaleString());
+    time.dateTime = new Date(message.timestamp).toISOString(); header.append(time);
+    card.append(header);
+    if (message.user_text) {
+      const prompt = document.createElement('div'); prompt.className = 'agent-chat-prompt';
+      prompt.append(text('strong','You'), renderCenterMarkdown(message.user_text)); card.append(prompt);
+    }
+    card.append(renderCenterMarkdown(message.text)); list.append(card);
+  }
+  const current = sessions.find(session => session.id === agentChat.selected);
+  if (!messages.length) list.append(text('p', current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.', 'empty'));
+  const target = agentChatTarget();
+  $('#agent-chat-target').textContent = `Reply to: ${target?.name || 'choose an active session'}`;
+  $('#agent-chat-text').disabled = !target || agentChat.sending;
+  $('#agent-chat-send').disabled = !target || agentChat.sending;
+  const status = $('#agent-chat-status');
+  status.textContent = agentChat.error;
+  status.hidden = !agentChat.error;
+}
+async function refreshAgentChat(force = false) {
+  if (agentChat.flight) return agentChat.flight;
+  agentChat.flight = (async () => {
+    try {
+      const data = await api(force ? '/api/agent-chat?refresh=true' : '/api/agent-chat');
+      agentChat.messages = data.messages || [];
+      agentChat.sessions = data.sessions || [];
+      agentChat.defaultSession = data.default_session;
+      agentChat.error = data.error || '';
+      if (!$('#view-agent-chat').hidden) markAgentChatRead(); else agentChatBadge();
+      const key = JSON.stringify(data);
+      if (key !== agentChat.key) {agentChat.key = key; renderAgentChat();}
+    } catch (error) {
+      agentChat.error = error.message; renderAgentChat();
+    } finally {agentChat.flight = null;}
+  })();
+  return agentChat.flight;
+}
+$('#agent-chat-refresh').onclick = action(() => refreshAgentChat(true));
+$('#agent-chat-text').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault(); $('#agent-chat-form').requestSubmit();
+  }
+});
+$('#agent-chat-form').onsubmit = action(async event => {
+  event.preventDefault();
+  const target = agentChatTarget(); const input = $('#agent-chat-text');
+  if (!target || agentChat.sending || !input.value.trim()) return;
+  agentChat.sending = true; renderAgentChat();
+  try {
+    await api('/api/agent-chat/send', 'POST', {session_id:target.id, text:input.value});
+    input.value = ''; notice(`Message sent to ${target.name}`);
+  } finally {agentChat.sending = false; renderAgentChat(); input.focus();}
+});
 function refreshCenters() {
   if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
   refreshCenters.flight = (async () => {
@@ -2071,7 +2160,7 @@ function refreshCenters() {
 }
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
-setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();},15000);
+setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
 
 // Keep the other editor intact when saving only one part of the persona.
 let personaLoaded=false, personaDecisionsSaved='';

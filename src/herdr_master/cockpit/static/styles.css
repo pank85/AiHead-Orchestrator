@@ -1654,3 +1654,16 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
     animation: none !important;
   }
 }
+
+/* AgentChat conversation feed */
+.agent-chat-list { display: grid; gap: .75rem; margin-bottom: 1rem; }
+.agent-chat-message { min-width: 0; }
+.agent-chat-message-header { font-size: .85rem; }
+.agent-chat-message-header time { margin-left: auto; }
+.agent-chat-prompt { margin-top: .75rem; padding: .6rem .8rem; border-left: 2px solid var(--accent); background: var(--bg-elevated); border-radius: 0 5px 5px 0; }
+.agent-chat-prompt > strong { color: var(--accent); font-size: .75rem; }
+.agent-chat-prompt .center-markdown > :last-child { margin-bottom: 0; }
+.agent-chat-composer { position: sticky; bottom: 0; z-index: 1; background: var(--bg-panel, #141e2e); }
+.agent-chat-composer .composer { margin-top: .5rem; align-items: flex-end; }
+.agent-chat-composer textarea { flex: 1; min-width: 0; resize: vertical; }
+#agent-chat-filters { max-height: 7rem; overflow-y: auto; }

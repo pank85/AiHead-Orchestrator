@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=14">
+  <link rel="stylesheet" href="/static/styles.css?v=15">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=14"></script>
+  <script type="module" src="/static/app.js?v=15"></script>
 </head>
 <body>
 <div class="shell">
@@ -17,6 +17,7 @@
   <nav aria-label="Primary views" class="fleet-nav navigation" role="tablist">
     <button id="tab-terminals" role="tab" aria-controls="view-terminals" data-view="terminals">Terminals</button>
     <button id="tab-inbox" role="tab" aria-controls="view-inbox" data-view="inbox">Inbox <span id="inbox-badge" class="count-badge" hidden></span></button>
+    <button id="tab-agent-chat" role="tab" aria-controls="view-agent-chat" data-view="agent-chat">AgentChat <span id="agent-chat-badge" class="count-badge" hidden></span></button>
     <button id="tab-plans" role="tab" aria-controls="view-plans" data-view="plans">Plans <span id="plans-badge" class="count-badge" hidden></span></button>
     <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings and Persona" title="Skills, Settings &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
   </nav>
@@ -51,6 +52,16 @@
   <div class="page-heading"><div><span class="eyebrow">ATTENTION CENTER</span><h2>Inbox</h2><p>Questions, blockers and updates in one place.</p></div><div class="button-row"><button id="inbox-clear">Clear non-pending</button><button id="inbox-refresh">Refresh</button></div></div>
   <details class="help"><summary>? Inbox help</summary><p>AiHeads and Herdr-Masters send questions, blockers, and completed-work updates here. Reply directly to send your answer back to the waiting session.</p></details>
   <div id="inbox-filters" class="button-row filters" aria-label="Inbox filters"><button data-filter="pending" aria-pressed="true">Pending</button><button data-filter="questions" aria-pressed="false">Questions</button><button data-filter="updates" aria-pressed="false">Updates</button><button data-filter="all" aria-pressed="false">All</button></div><div id="inbox-list" class="inbox-list" aria-live="polite"></div>
+</section>
+<section id="view-agent-chat" class="view" role="tabpanel" aria-labelledby="tab-agent-chat" hidden>
+  <div class="page-heading"><div><h2>AgentChat</h2><p>Completed responses from your sessions.</p></div><button id="agent-chat-refresh" type="button">Refresh</button></div>
+  <div id="agent-chat-filters" class="button-row filters" aria-label="Filter by session"></div>
+  <p id="agent-chat-status" class="center-hint" role="status" hidden></p>
+  <div id="agent-chat-list" class="agent-chat-list" aria-live="polite"></div>
+  <div class="card agent-chat-composer">
+    <label id="agent-chat-target" for="agent-chat-text">Reply to: choose an active session</label>
+    <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" required maxlength="12000" disabled></textarea><button id="agent-chat-send" class="primary" type="submit" disabled>Send</button></form>
+  </div>
 </section>
 <section id="view-plans" class="view" role="tabpanel" aria-labelledby="tab-plans" hidden>
   <div class="page-heading"><div><span class="eyebrow">DECISION CENTER</span><h2>Plans</h2><p>Review the work and make the next decision.</p></div><div class="button-row"><button id="plans-clear">Clear non-pending</button><button id="plans-refresh">Refresh</button></div></div>
