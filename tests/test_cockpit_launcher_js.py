@@ -1276,20 +1276,21 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
     assert result.returncode == 0, result.stderr
 
 
-def test_agent_chat_filters_only_live_sessions_and_retains_closed_history():
+def test_agent_chat_live_history_status_and_chronological_scroll():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise AgentChat JavaScript")
     app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
     source = app.read_text()
     render = source[
-        source.index("function agentChatTarget()") :
+        source.index("function agentChatLiveMessages()") :
         source.index("async function refreshAgentChat(")
     ]
     script = """
 const assert = require('node:assert/strict');
 function element(value='') {
   return {textContent:value, children:[], dataset:{}, scrollTop:0, offsetTop:0, offsetHeight:100,
+    clientHeight:300, get scrollHeight(){return this.children.length*100;},
     setAttribute(){},
     append(...items){for(const item of items){item.offsetTop=this.children.length*100;
       this.children.push(item);}},
@@ -1301,8 +1302,9 @@ const text = (tag, value) => element(value);
 const document = {createElement: tag => element()};
 const harnessIcon = () => element();
 const renderCenterMarkdown = value => element(value);
+const status = session => session.status || 'idle';
 const agentChat = {
-  sessions: [{id:'live',name:'Active',live:true}, {id:'closed',name:'Closed',live:false}],
+  sessions: [{id:'live',name:'Active',live:true,status:'working'}, {id:'closed',name:'Closed',live:false}],
   messages: [{id:'one',session_id:'live',session_name:'Active',text:'Latest',timestamp:1},
              {id:'two',session_id:'closed',session_name:'Closed',text:'Previous',timestamp:0}],
   selected:'', defaultSession:'live', error:'', sending:false,
@@ -1311,7 +1313,9 @@ const agentChat = {
 renderAgentChat();
 assert.deepEqual($('#agent-chat-filters').children.map(button=>button.textContent),
   ['All','Active']);
-assert.equal($('#agent-chat-list').children.length, 2);
+assert.equal($('#agent-chat-list').children.length, 1);
+assert.equal($('#agent-chat-filters').children[1].children[0].textContent, 'working');
+assert.equal($('#agent-chat-list').children[0].children[0].children[2].textContent, 'working');
 assert.equal($('#agent-chat-target').textContent, 'Reply to: Active');
 $('#agent-chat-filters').children[1].onclick();
 assert.equal($('#agent-chat-list').children.length, 1);
@@ -1319,23 +1323,33 @@ agentChat.sessions[0].live = false;
 renderAgentChat();
 assert.equal(agentChat.selected, '');
 assert.deepEqual($('#agent-chat-filters').children.map(button=>button.textContent), ['All']);
-assert.equal($('#agent-chat-list').children.length, 2);
+assert.equal($('#agent-chat-list').children.length, 1); // Empty state, no closed messages.
+assert.equal($('#agent-chat-list').children[0].textContent,'No completed responses yet.');
 assert.equal($('#agent-chat-send').disabled, true);
-// All retained history is accessible, including responses beyond the former 40-item cap.
-agentChat.messages = Array.from({length:65}, (_,index)=>({id:String(index),session_id:'closed',
-  session_name:'Closed',text:`Message ${index}`,timestamp:1000-index}));
+// The live session exposes all its retained responses in chronological order.
+agentChat.sessions[0].live = true;
+agentChat.messages = Array.from({length:65}, (_,index)=>({id:String(index),session_id:'live',
+  session_name:'Active',text:`Message ${index}`,timestamp:1000-index}));
 renderAgentChat();
 const list = $('#agent-chat-list');
 assert.equal(list.children.length,65);
+assert.equal(list.children[0].dataset.messageId,'64');
+assert.equal(list.children.at(-1).dataset.messageId,'0');
+assert.equal(list.scrollTop,list.scrollHeight);
 list.scrollTop = 1234;
-agentChat.messages.unshift({id:'new',session_id:'closed',session_name:'Closed',text:'New',timestamp:1001});
+agentChat.messages.unshift({id:'new',session_id:'live',session_name:'Active',text:'New',timestamp:1001});
 renderAgentChat();
-assert.equal(list.scrollTop,1334);
-list.scrollTop=0;
-agentChat.messages.unshift({id:'newer',session_id:'closed',session_name:'Closed',text:'Newer',
+assert.equal(list.scrollTop,1234);
+assert.equal(list.children.at(-1).dataset.messageId,'new');
+list.scrollTop=list.scrollHeight-list.clientHeight;
+agentChat.messages.unshift({id:'newer',session_id:'live',session_name:'Active',text:'Newer',
   timestamp:1002});
+agentChat.sessions[0].status = 'idle';
 renderAgentChat();
-assert.equal(list.scrollTop,0);
+assert.equal(list.scrollTop,list.scrollHeight);
+assert.equal(list.children.at(-1).dataset.messageId,'newer');
+assert.equal($('#agent-chat-filters').children[1].children[0].textContent,'idle');
+assert.equal(list.children.at(-1).children[0].children[2].textContent,'idle');
 """
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

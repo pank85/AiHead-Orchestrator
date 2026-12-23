@@ -176,6 +176,7 @@ class Bridge:
             "foreground": {"name": "codex", "pid": 100, "cwd": "/work"},
             "name": "Main",
             "labels": {"aihead.role": "head"},
+            "status": {"state": "working", "app": "codex"},
         }
         self.calls = []
         self.scan_count = 0
@@ -222,6 +223,7 @@ async def test_history_retained_cached_and_reply_target_verified(tmp_path):
     assert len(listing["messages"]) == 150
     assert listing["messages"][0]["text"] == "Response 159"
     assert listing["sessions"][0]["linked"]
+    assert listing["sessions"][0]["status"] == "working"
     await chat.list()
     assert bridge.scan_count == 1
     assert (await chat.send(key, "Reply"))["sent"]
@@ -230,12 +232,14 @@ async def test_history_retained_cached_and_reply_target_verified(tmp_path):
     with pytest.raises(CockpitError, match="Session changed"):
         await chat.send(key, "Do not send")
     assert len(bridge.calls) == 1
-    bridge.term = None
+    bridge.term["state"] = "finished"
     restored = AgentChat(bridge, tmp_path)
     archived = await restored.list()
-    assert len(archived["messages"]) == 150
+    assert len(restored.messages) == 150  # Keep captured history locally, outside the live feed.
+    assert archived["messages"] == []
+    assert archived["sessions"] == []
     assert archived["default_session"] is None
-    assert not archived["sessions"][0]["live"]
+    assert bridge.scan_count == 1
     with pytest.raises(CockpitError, match="active session"):
         await restored.send(key, "Do not send")
 
