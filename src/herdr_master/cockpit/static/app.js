@@ -110,7 +110,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -2072,17 +2072,25 @@ try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
   if (Array.isArray(stored)) agentChat.seen = new Set(stored);
 } catch { /* Storage can be unavailable in private browsing. */ }
+function agentChatLiveMessages() {
+  const active = new Set(agentChat.sessions.filter(session => session.live).map(session => session.id));
+  return agentChat.messages.filter(message => active.has(message.session_id));
+}
 function agentChatBadge() {
-  countBadge('#agent-chat-badge', agentChat.messages.filter(message => !agentChat.seen.has(message.id)).length);
+  countBadge('#agent-chat-badge', agentChatLiveMessages().filter(message => !agentChat.seen.has(message.id)).length);
 }
 function markAgentChatRead() {
-  agentChat.seen = new Set(agentChat.messages.map(message => message.id));
+  agentChat.seen = new Set(agentChatLiveMessages().map(message => message.id));
   try { localStorage.setItem('aihead.agentChat.seen', JSON.stringify([...agentChat.seen])); } catch { /* Optional persistence. */ }
   agentChatBadge();
 }
 function agentChatTarget() {
   const targetId = agentChat.selected || agentChat.defaultSession;
   return agentChat.sessions.find(session => session.id === targetId && session.live);
+}
+function agentChatStatus(session) {
+  const value = status(session);
+  return text('span', value, `status ${value.replace(/[^a-z]/g,'')}`);
 }
 function renderAgentChat() {
   const filters = $('#agent-chat-filters');
@@ -2092,22 +2100,29 @@ function renderAgentChat() {
   filters.replaceChildren(...choices.map(session => {
     const button = text('button', session.name);
     button.type = 'button';
+    button.dataset.sessionId = session.id;
+    if (session.id) button.append(agentChatStatus(session));
     button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
     button.onclick = () => {agentChat.selected = session.id; renderAgentChat();};
     return button;
   }));
   const list = $('#agent-chat-list');
-  const previousScroll = agentChat.renderedSelection === agentChat.selected ? list.scrollTop : 0;
-  const anchor = previousScroll > 0 ? [...list.children].find(card =>
+  const previousScroll = list.scrollTop;
+  const followLatest = agentChat.renderedSelection !== agentChat.selected ||
+    list.scrollHeight - list.clientHeight - previousScroll <= 24;
+  const anchor = !followLatest ? [...list.children].find(card =>
     card.dataset.messageId && card.offsetTop + card.offsetHeight > previousScroll) : null;
   const anchorOffset = anchor ? anchor.offsetTop - previousScroll : 0;
-  const messages = agentChat.messages.filter(message => !agentChat.selected || message.session_id === agentChat.selected);
+  const messages = agentChatLiveMessages()
+    .filter(message => !agentChat.selected || message.session_id === agentChat.selected)
+    .sort((a,b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id));
   list.replaceChildren();
   for (const message of messages) {
     const card = document.createElement('article'); card.className = 'card agent-chat-message';
     card.dataset.messageId = message.id;
     const header = document.createElement('div'); header.className = 'center-meta agent-chat-message-header';
-    header.append(harnessIcon(message.harness), text('strong', message.session_name));
+    const session = sessions.find(session => session.id === message.session_id);
+    header.append(harnessIcon(message.harness), text('strong', message.session_name), agentChatStatus(session));
     const time = text('time', new Date(message.timestamp).toLocaleString());
     time.dateTime = new Date(message.timestamp).toISOString(); header.append(time);
     card.append(header);
@@ -2119,10 +2134,10 @@ function renderAgentChat() {
   }
   const current = sessions.find(session => session.id === agentChat.selected);
   if (!messages.length) list.append(text('p', current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.', 'empty'));
-  // New responses arrive above the reader. Restore the visible message after a
-  // refresh, while keeping the newest response at the top for readers at the top.
+  // Follow new replies when already at the bottom, or when changing sessions.
+  // Readers browsing older messages keep their visible message on refresh.
   const restored = anchor ? [...list.children].find(card => card.dataset.messageId === anchor.dataset.messageId) : null;
-  list.scrollTop = restored ? restored.offsetTop - anchorOffset : previousScroll;
+  list.scrollTop = followLatest ? list.scrollHeight : restored ? restored.offsetTop - anchorOffset : previousScroll;
   agentChat.renderedSelection = agentChat.selected;
   const target = agentChatTarget();
   $('#agent-chat-target').textContent = `Reply to: ${target?.name || 'choose an active session'}`;

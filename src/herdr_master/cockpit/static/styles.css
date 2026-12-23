@@ -1692,3 +1692,5 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 .agent-chat-composer .composer { margin-top: .5rem; align-items: flex-end; flex-wrap: wrap; }
 .agent-chat-composer textarea { flex: 1 1 12rem; min-width: 0; max-height: 25dvh; resize: vertical; }
 #agent-chat-filters { margin: 0; max-height: 7rem; overflow-y: auto; }
+#agent-chat-filters button { display: inline-flex; align-items: center; gap: .45rem; }
+#agent-chat-filters .status, .agent-chat-message-header .status { margin-right: 0; }

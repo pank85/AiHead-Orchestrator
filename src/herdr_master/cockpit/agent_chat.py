@@ -51,6 +51,8 @@ def terminal_session(term):
     if labels.get("aihead.probe") or labels.get("aihead.role") == "harness-ops":
         return None
     pid = foreground.get("pid") or term.get("pid")
+    raw_status = term.get("status")
+    state = raw_status.get("state") if isinstance(raw_status, dict) else raw_status
     return {
         "id": f"{address}:{created}:{pid or 0}",
         "address": address,
@@ -63,6 +65,7 @@ def terminal_session(term):
         "pid": pid,
         "finished": term.get("finished_ms"),
         "live": term.get("state") == "live" and term.get("exit_code") is None,
+        "status": str(state or term.get("state") or "idle").lower(),
         "head": labels.get("aihead.role") == "head"
         or str(term.get("name") or "").startswith("aihead-"),
         "parent": bool(term.get("parent")),
@@ -118,17 +121,13 @@ class AgentChat:
                 os.unlink(temporary)
 
     async def _discover_sessions(self):
-        listing = await self.bridge.list_terminals(all_terminals=True)
+        listing = await self.bridge.list_terminals(all_terminals=False)
         terms = listing.get("terminals", [])
         # Core's RPC list includes the full terminal metadata. Older bridges may
         # supply only summaries, in which case fetch details for those records.
         live = [term for term in terms if term.get("state") == "live"]
-        finished = sorted(
-            (term for term in terms if term.get("state") == "finished"),
-            key=lambda term: term.get("finished_ms") or 0,
-        )[-40:]
         sessions = {}
-        for term in live + finished:
+        for term in live:
             if not term.get("address"):
                 continue
             if not term.get("created_ms"):
@@ -140,7 +139,7 @@ class AgentChat:
                     raise
                 term = {**term, **detail.get("terminal", detail)}
             session = terminal_session(term)
-            if session:
+            if session and session["live"]:
                 sessions[session["id"]] = session
         return sessions
 
@@ -149,8 +148,7 @@ class AgentChat:
         previous = {
             key: link["transcript"]
             for key, link in self.links.items()
-            if key in self.sessions
-            and (not self.sessions[key]["live"] or link.get("pid") == self.sessions[key]["pid"])
+            if key in self.sessions and link.get("pid") == self.sessions[key]["pid"]
         }
         if not self.sessions:
             return
@@ -170,7 +168,13 @@ class AgentChat:
         merged = {message["id"]: message for message in old_messages}
         merged.update((message["id"], message) for message in scanned["messages"])
         self.messages = sorted(
-            merged.values(), key=lambda message: (message["timestamp"], message["id"]), reverse=True
+            merged.values(),
+            key=lambda message: (
+                message["session_id"] in self.sessions,
+                message["timestamp"],
+                message["id"],
+            ),
+            reverse=True,
         )[: agent_chat_host.MAX_MESSAGES]
         self.links = {
             key: {"transcript": transcript, "pid": self.sessions[key]["pid"]}
@@ -181,34 +185,24 @@ class AgentChat:
             await asyncio.to_thread(self._save)
 
     def _payload(self):
-        sessions = {}
-        for message in self.messages:
-            key = message["session_id"]
-            sessions.setdefault(
-                key,
-                {
-                    "id": key,
-                    "name": message["session_name"],
-                    "kind": message["harness"],
-                    "live": False,
-                    "linked": True,
-                },
-            )
-        for key, session in self.sessions.items():
-            if not session["live"] and key not in sessions and key not in self.links:
-                continue
-            sessions[key] = {
-                field: session[field] for field in ("id", "address", "name", "kind", "live")
-            }
-            sessions[key]["linked"] = key in self.links
         live = [session for session in self.sessions.values() if session["live"]]
+        sessions = {
+            session["id"]: {
+                **{
+                    field: session[field]
+                    for field in ("id", "address", "name", "kind", "live", "status")
+                },
+                "linked": session["id"] in self.links,
+            }
+            for session in live
+        }
         heads = [session for session in live if session["head"]]
         roots = [session for session in live if not session["parent"]]
         default = (
             heads[0] if len(heads) == 1 else roots[0] if not heads and len(roots) == 1 else None
         )
         return {
-            "messages": self.messages,
+            "messages": [message for message in self.messages if message["session_id"] in sessions],
             "sessions": list(sessions.values()),
             "default_session": default["id"] if default else None,
             "error": self.error,
