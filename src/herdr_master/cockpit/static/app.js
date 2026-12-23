@@ -1,6 +1,6 @@
 import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize} from './terminal.js';
 import {createSettingsController} from './settings.js';
-import {createSTTController} from './stt.js';
+import {createSTTController} from './stt.js?v=16';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -110,7 +110,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -129,7 +129,7 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && !$('#view-terminals').hidden && state.selected) { e.preventDefault(); sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
 function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
 if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
@@ -268,7 +268,7 @@ async function healthRequest() {
   const el = $('#health');
   try {
     const h = await api('/api/health');
-    if (h.stt) sttController.updateStatus(h.stt);
+    if (h.stt) { sttController.updateStatus(h.stt); agentChatSTTController.updateStatus(h.stt); }
     const core = h.core || {};
     const name = core.name || 'Herdr Core';
     const version = core.version || '';
@@ -1834,11 +1834,27 @@ const sttController = createSTTController({
   fetchStatus: () => api('/api/stt/status'),
   getSelectedTerminal: () => state.selected,
 });
+const agentChatSTTController = createSTTController({
+  micButton: $('#agent-chat-mic'),
+  cancelButton: $('#agent-chat-mic-cancel'),
+  statusEl: $('#agent-chat-stt-status'),
+  input: $('#agent-chat-text'),
+  sendAction: async (transcript, sessionId) => {
+    const target = agentChatTarget();
+    if (!target || target.id !== sessionId) throw new Error('AgentChat session changed. Choose the recipient again.');
+    await sendAgentChatMessage(transcript, target);
+  },
+  notice,
+  getSelectedTerminal: () => $('#view-agent-chat').hidden ? null : agentChatTarget()?.id,
+});
+async function refreshSTTStatus() {
+  agentChatSTTController.updateStatus(await sttController.refreshStatus());
+}
 const settingsController = createSettingsController({
   api,
   notice,
   onSaved: async () => {
-    await Promise.all([loadAihead(), loadSkills(), sttController.refreshStatus()]);
+    await Promise.all([loadAihead(), loadSkills(), refreshSTTStatus()]);
     renderHostHarnesses();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
@@ -2070,11 +2086,11 @@ function agentChatTarget() {
 }
 function renderAgentChat() {
   const filters = $('#agent-chat-filters');
-  const sessions = [...agentChat.sessions].sort((a,b) => Number(b.live)-Number(a.live) || a.name.localeCompare(b.name));
+  const sessions = agentChat.sessions.filter(session => session.live).sort((a,b) => a.name.localeCompare(b.name));
   if (agentChat.selected && !sessions.some(session => session.id === agentChat.selected)) agentChat.selected = '';
   const choices = [{id:'', name:'All'}, ...sessions];
   filters.replaceChildren(...choices.map(session => {
-    const button = text('button', session.name + (session.id && !session.live ? ' (closed)' : ''));
+    const button = text('button', session.name);
     button.type = 'button';
     button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
     button.onclick = () => {agentChat.selected = session.id; renderAgentChat();};
@@ -2130,15 +2146,19 @@ $('#agent-chat-text').addEventListener('keydown', event => {
     event.preventDefault(); $('#agent-chat-form').requestSubmit();
   }
 });
-$('#agent-chat-form').onsubmit = action(async event => {
-  event.preventDefault();
-  const target = agentChatTarget(); const input = $('#agent-chat-text');
-  if (!target || agentChat.sending || !input.value.trim()) return;
+async function sendAgentChatMessage(value, target) {
+  if (!target || agentChat.sending || !value.trim()) return false;
   agentChat.sending = true; renderAgentChat();
   try {
-    await api('/api/agent-chat/send', 'POST', {session_id:target.id, text:input.value});
-    input.value = ''; notice(`Message sent to ${target.name}`);
-  } finally {agentChat.sending = false; renderAgentChat(); input.focus();}
+    await api('/api/agent-chat/send', 'POST', {session_id:target.id, text:value});
+    notice(`Message sent to ${target.name}`);
+    return true;
+  } finally {agentChat.sending = false; renderAgentChat();}
+}
+$('#agent-chat-form').onsubmit = action(async event => {
+  event.preventDefault();
+  const input = $('#agent-chat-text');
+  if (await sendAgentChatMessage(input.value, agentChatTarget())) {input.value = ''; input.focus();}
 });
 function refreshCenters() {
   if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
@@ -2160,7 +2180,7 @@ function refreshCenters() {
 }
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
-setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();sttController.refreshStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
+setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();refreshSTTStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
 
 // Keep the other editor intact when saving only one part of the persona.
 let personaLoaded=false, personaDecisionsSaved='';

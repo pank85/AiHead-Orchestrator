@@ -1079,8 +1079,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=15",
-        b"app.js?v=15",
+        b"styles.css?v=16",
+        b"app.js?v=16",
     ):
         assert marker in page
 
@@ -1114,5 +1114,6 @@ async def test_agent_chat_routes_require_auth_and_preserve_target(server):
     assert calls == [("t1:123:456", "Hello")]
     page = await request(server, "/", headers=headers)
     for marker in (b'id="tab-agent-chat"', b'id="agent-chat-badge"',
-                   b'id="agent-chat-filters"', b'id="agent-chat-form"'):
+                   b'id="agent-chat-filters"', b'id="agent-chat-form"',
+                   b'id="agent-chat-mic"', b'id="agent-chat-mic-cancel"'):
         assert marker in page

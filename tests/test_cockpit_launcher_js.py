@@ -1274,3 +1274,51 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
             pytrace=False,
         )
     assert result.returncode == 0, result.stderr
+
+
+def test_agent_chat_filters_only_live_sessions_and_retains_closed_history():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise AgentChat JavaScript")
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    render = source[
+        source.index("function agentChatTarget()") :
+        source.index("async function refreshAgentChat(")
+    ]
+    script = """
+const assert = require('node:assert/strict');
+function element(value='') {
+  return {textContent:value, children:[], setAttribute(){},
+    append(...items){this.children.push(...items);},
+    replaceChildren(...items){this.children=items;}};
+}
+const dom = {};
+const $ = key => dom[key] ??= element();
+const text = (tag, value) => element(value);
+const document = {createElement: tag => element()};
+const harnessIcon = () => element();
+const renderCenterMarkdown = value => element(value);
+const agentChat = {
+  sessions: [{id:'live',name:'Active',live:true}, {id:'closed',name:'Closed',live:false}],
+  messages: [{session_id:'live',session_name:'Active',text:'Latest',timestamp:1},
+             {session_id:'closed',session_name:'Closed',text:'Previous',timestamp:0}],
+  selected:'', defaultSession:'live', error:'', sending:false,
+};
+""" + render + """
+renderAgentChat();
+assert.deepEqual($('#agent-chat-filters').children.map(button=>button.textContent),
+  ['All','Active']);
+assert.equal($('#agent-chat-list').children.length, 2);
+assert.equal($('#agent-chat-target').textContent, 'Reply to: Active');
+$('#agent-chat-filters').children[1].onclick();
+assert.equal($('#agent-chat-list').children.length, 1);
+agentChat.sessions[0].live = false;
+renderAgentChat();
+assert.equal(agentChat.selected, '');
+assert.deepEqual($('#agent-chat-filters').children.map(button=>button.textContent), ['All']);
+assert.equal($('#agent-chat-list').children.length, 2);
+assert.equal($('#agent-chat-send').disabled, true);
+"""
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
