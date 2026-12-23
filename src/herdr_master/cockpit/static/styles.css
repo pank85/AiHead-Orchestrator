@@ -1664,6 +1664,6 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 .agent-chat-prompt > strong { color: var(--accent); font-size: .75rem; }
 .agent-chat-prompt .center-markdown > :last-child { margin-bottom: 0; }
 .agent-chat-composer { position: sticky; bottom: 0; z-index: 1; background: var(--bg-panel, #141e2e); }
-.agent-chat-composer .composer { margin-top: .5rem; align-items: flex-end; }
-.agent-chat-composer textarea { flex: 1; min-width: 0; resize: vertical; }
+.agent-chat-composer .composer { margin-top: .5rem; align-items: flex-end; flex-wrap: wrap; }
+.agent-chat-composer textarea { flex: 1 1 12rem; min-width: 0; resize: vertical; }
 #agent-chat-filters { max-height: 7rem; overflow-y: auto; }

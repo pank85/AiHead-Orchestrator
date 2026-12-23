@@ -616,3 +616,73 @@ def test_herdr_master_config_has_stt_defaults():
     assert cfg.stt.timeout_seconds == 60.0
     assert cfg.stt.max_seconds == 120
     assert cfg.stt.auto_send is False
+
+
+def test_stt_controller_inserts_draft_and_pins_auto_send_to_original_session():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise STT controller delivery")
+    stt_js = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/stt.js"
+    script = f"import {{createSTTController}} from {json.dumps(stt_js.as_uri())};\n" + """
+import assert from 'node:assert/strict';
+let target = 'main';
+const sent = [], notices = [];
+let stopped = 0;
+const stream = {getTracks: () => [{stop: () => stopped++}]};
+Object.defineProperty(globalThis, 'navigator', {configurable:true, value:{mediaDevices:{
+  getUserMedia: async () => stream,
+}}});
+globalThis.MediaRecorder = class {
+  static isTypeSupported() {return true;}
+  constructor() {this.state='inactive'; this.mimeType='audio/webm'; this.events={};}
+  addEventListener(name, callback) {this.events[name]=callback;}
+  start() {this.state='recording';}
+  stop() {
+    this.state='inactive';
+    this.events.dataavailable({data:new Blob(['audio'],{type:'audio/webm'})});
+    this.events.stop();
+  }
+};
+let resolveFetch;
+globalThis.fetch = () => new Promise(resolve => {resolveFetch = resolve;});
+const input = {value:'Draft', selectionStart:5, selectionEnd:5, focus(){}, setSelectionRange(){}};
+const controller = createSTTController({input, notice:value=>notices.push(value),
+  sendAction: async (value, session) => sent.push([value,session]),
+  getSelectedTerminal: () => target});
+const until = async predicate => {
+  for(let i=0;i<100;i++){if(predicate()) return; await new Promise(r=>setImmediate(r));}
+  throw new Error('Timed out waiting for STT state');
+};
+const settings={enabled:true,provider:'openai',resolved_provider:'openai',auto_send:false};
+controller.updateStatus(settings);
+async function record() {
+  resolveFetch=undefined;
+  controller.toggle();
+  await until(()=>controller.getState().phase==='recording');
+  controller.toggle();
+  await until(()=>typeof resolveFetch==='function');
+}
+const complete=()=>resolveFetch({ok:true,json:async()=>({text:'hello',provider:'openai'})});
+await record(); complete(); await until(()=>!controller.isActive());
+assert.equal(input.value,'Draft hello');
+assert.equal(sent.length,0);
+controller.updateStatus({...settings,auto_send:true});
+await record(); complete(); await until(()=>!controller.isActive());
+assert.deepEqual(sent,[['hello','main']]);
+await record(); target='worker'; complete(); await until(()=>!controller.isActive());
+assert.deepEqual(sent,[['hello','main']]);
+assert.ok(notices.includes('Session changed. Voice input cancelled.'));
+let resolvePermission;
+navigator.mediaDevices.getUserMedia=()=>new Promise(resolve=>{resolvePermission=resolve;});
+controller.toggle();
+assert.equal(controller.getState().phase,'requesting');
+assert.equal(controller.cancel(),true);
+resolvePermission(stream);
+await until(()=>stopped===4);
+assert.equal(controller.getState().phase,'idle');
+assert.deepEqual(sent,[['hello','main']]);
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr

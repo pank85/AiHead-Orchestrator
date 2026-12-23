@@ -245,7 +245,8 @@ export function createSTTController({
       language: 'auto',
       max_seconds: 120,
     },
-    phase: 'idle', // 'idle' | 'recording' | 'transcribing'
+    phase: 'idle', // 'idle' | 'requesting' | 'recording' | 'transcribing'
+    permissionRequest: null,
     stream: null,
     recorder: null,
     chunks: [],
@@ -291,13 +292,15 @@ export function createSTTController({
     micButton.classList.toggle('recording', ctx.phase === 'recording');
     micButton.classList.toggle('transcribing', ctx.phase === 'transcribing');
     micButton.setAttribute('aria-pressed', String(ctx.phase === 'recording'));
-    micButton.disabled = ctx.phase === 'transcribing';
+    micButton.disabled = ctx.phase === 'transcribing' || ctx.phase === 'requesting';
 
     const label = ctx.phase === 'recording'
       ? 'Stop recording (Alt+M)'
       : ctx.phase === 'transcribing'
         ? 'Transcribing audio...'
-        : 'Voice input (Alt+M)';
+        : ctx.phase === 'requesting'
+          ? 'Waiting for microphone permission…'
+          : 'Voice input (Alt+M)';
     micButton.setAttribute('aria-label', label);
     micButton.title = label;
     micButton.replaceChildren(createMicSvg(ctx.phase));
@@ -307,10 +310,10 @@ export function createSTTController({
         statusEl.hidden = false;
         statusEl.className = 'stt-status recording';
         statusEl.textContent = formatDuration(ctx.elapsedSeconds);
-      } else if (ctx.phase === 'transcribing') {
+      } else if (ctx.phase === 'transcribing' || ctx.phase === 'requesting') {
         statusEl.hidden = false;
         statusEl.className = 'stt-status transcribing';
-        statusEl.textContent = 'Transcribing...';
+        statusEl.textContent = ctx.phase === 'requesting' ? 'Microphone permission…' : 'Transcribing...';
       } else {
         statusEl.hidden = true;
         statusEl.className = 'stt-status';
@@ -330,12 +333,13 @@ export function createSTTController({
     ctx.recorder = null;
     ctx.chunks = [];
     ctx.abortController = null;
+    ctx.permissionRequest = null;
     ctx.elapsedSeconds = 0;
     ctx.phase = 'idle';
     render();
   }
 
-  async function uploadAndDeliver(blob) {
+  async function uploadAndDeliver(blob, target) {
     ctx.phase = 'transcribing';
     // Register the abort controller before the async WAV decode so Esc/cancel
     // during decoding aborts the whole operation and never starts the fetch.
@@ -394,7 +398,16 @@ export function createSTTController({
       }
 
       const transcript = String(data.text || '').trim();
+      if (controller.signal.aborted || ctx.cancelled) {
+        resetToIdle();
+        notice('Transcription cancelled.');
+        return;
+      }
       resetToIdle();
+      if (typeof getSelectedTerminal === 'function' && target !== getSelectedTerminal()) {
+        notice('Session changed. Voice input cancelled.');
+        return;
+      }
       if (!transcript) {
         notice('No speech detected.');
         return;
@@ -402,7 +415,7 @@ export function createSTTController({
 
       if (ctx.status.auto_send) {
         if (typeof sendAction === 'function') {
-          await sendAction(transcript);
+          await sendAction(transcript, target);
         }
       } else if (input) {
         const {value, cursor} = insertTranscriptText(
@@ -427,7 +440,8 @@ export function createSTTController({
 
   async function startRecording() {
     if (!ctx.status.enabled) return;
-    if (typeof getSelectedTerminal === 'function' && !getSelectedTerminal()) {
+    const target = typeof getSelectedTerminal === 'function' ? getSelectedTerminal() : null;
+    if (typeof getSelectedTerminal === 'function' && !target) {
       notice('Select a terminal before using voice input.');
       return;
     }
@@ -442,13 +456,27 @@ export function createSTTController({
       return;
     }
 
+    const permissionRequest = Symbol();
+    ctx.permissionRequest = permissionRequest;
+    ctx.phase = 'requesting';
+    render();
     let stream;
     try {
       stream = await globalThis.navigator.mediaDevices.getUserMedia({audio: true});
     } catch (err) {
-      notice(`Microphone permission denied or unavailable: ${err?.message || 'access denied'}`);
+      if (ctx.permissionRequest === permissionRequest) {
+        resetToIdle();
+        notice(`Microphone permission denied or unavailable: ${err?.message || 'access denied'}`);
+      }
       return;
     }
+    if (ctx.permissionRequest !== permissionRequest ||
+        (typeof getSelectedTerminal === 'function' && getSelectedTerminal() !== target)) {
+      for (const track of stream.getTracks()) track.stop();
+      if (ctx.permissionRequest === permissionRequest) resetToIdle();
+      return;
+    }
+    ctx.permissionRequest = null;
 
     const mimeType = pickRecorderMimeType();
     let recorder;
@@ -458,6 +486,7 @@ export function createSTTController({
         : new globalThis.MediaRecorder(stream);
     } catch (err) {
       for (const track of stream.getTracks()) track.stop();
+      resetToIdle();
       notice(`Could not initialize audio recorder: ${err?.message || 'unsupported'}`);
       return;
     }
@@ -498,7 +527,7 @@ export function createSTTController({
         return;
       }
       const blob = new Blob(chunks, {type: blobType});
-      uploadAndDeliver(blob);
+      uploadAndDeliver(blob, target);
     });
 
     try {
@@ -542,6 +571,11 @@ export function createSTTController({
   }
 
   function cancel() {
+    if (ctx.phase === 'requesting') {
+      resetToIdle();
+      notice('Voice recording cancelled.');
+      return true;
+    }
     if (ctx.phase === 'recording') {
       ctx.cancelled = true;
       clearTimers();

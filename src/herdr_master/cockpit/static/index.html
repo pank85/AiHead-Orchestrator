@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AiHead Cockpit</title>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=15">
+  <link rel="stylesheet" href="/static/styles.css?v=16">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=15"></script>
+  <script type="module" src="/static/app.js?v=16"></script>
 </head>
 <body>
 <div class="shell">
@@ -60,7 +60,7 @@
   <div id="agent-chat-list" class="agent-chat-list" aria-live="polite"></div>
   <div class="card agent-chat-composer">
     <label id="agent-chat-target" for="agent-chat-text">Reply to: choose an active session</label>
-    <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" required maxlength="12000" disabled></textarea><button id="agent-chat-send" class="primary" type="submit" disabled>Send</button></form>
+    <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" required maxlength="12000" disabled></textarea><button id="agent-chat-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="agent-chat-stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="agent-chat-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><button id="agent-chat-send" class="primary" type="submit" disabled>Send</button></form>
   </div>
 </section>
 <section id="view-plans" class="view" role="tabpanel" aria-labelledby="tab-plans" hidden>
