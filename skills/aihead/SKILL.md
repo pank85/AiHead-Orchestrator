@@ -623,6 +623,8 @@ Every 600 seconds the watcher checks only confirmed registered children. Positiv
 
 ## Persona Checker (`persona-human-architect`)
 
+Read the selected route with `aihead persona config human-architect --json`. For one-shot, invoke `aihead persona run human-architect --task-file PATH --json`. For native, invoke `aihead persona run human-architect --prepare-native --parent-harness KIND --parent-model ID --task-file PATH --json` (add `--parent-effort E` when known), using the actual calling runtime context. Invoke only the returned native adapter with its composed task. Context is routing information, not authorization. If resolution or invocation fails, report and escalate; never substitute an inline review that appears independent.
+
 Consult the read-only persona from `~/.herdr-master/persona/human-architect.md`, falling back to the packaged `cockpit/personas/human-architect.md`, and read `~/.herdr-master/persona/decisions.md`. In /aihead, check plans and diffs before approval: with `automode=true`, AiHead makes the final decision using the persona verdict and escalates ALWAYS ASK or unresolved issues to the human via Cockpit Inbox/Plans; with `automode=false`, the human approves. In /ergo and /herdr-master, use the persona to check plans, diffs, and sub-session questions before escalating to the human.
 
 

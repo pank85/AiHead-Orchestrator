@@ -79,65 +79,201 @@
       <p id="settings-config-path" class="settings-config-path">Loading configuration...</p>
     </div>
   </div>
-  <details class="help"><summary>? Settings help</summary><p>Full parity with <code>aihead --setup</code>: configure AiHead, Ergo, Orchestration, Council, Herdr-Master, Available Models &amp; Ratings, Harnesses, Devices, and Diagnostics. Edits stay in a draft until you click Save Changes (Ctrl+S).</p></details>
+  <details class="help"><summary>? Settings help</summary><p>Persistent defaults are grouped under <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> and share one revisioned draft (Ctrl+S). Immediate host maintenance, authentication, and read-only diagnostics live under <strong>System</strong>.</p></details>
+  <nav id="settings-tabs" class="settings-nav settings-tabs" aria-label="Settings destinations"></nav>
   <div id="settings-save-bar" class="settings-save-bar" role="region" aria-label="Settings save controls">
     <div class="settings-save-meta">
       <span id="settings-dirty-chip" class="chip good">Saved</span>
+      <span id="settings-dirty-sections" class="settings-dirty-sections" hidden></span>
       <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite"></span>
     </div>
     <div class="button-row">
-      <button type="button" id="settings-reload-btn">Reload</button>
-      <button type="button" id="settings-reset-btn" disabled>Reset</button>
-      <button type="button" id="settings-save-btn" class="primary" disabled>Save Changes</button>
+      <button type="button" id="settings-reload-btn">Reload from disk</button>
+      <button type="button" id="settings-reset-btn" disabled>Discard unsaved edits</button>
+      <button type="button" id="settings-save-btn" class="primary" disabled>Save all settings changes</button>
     </div>
   </div>
-  <p id="settings-error-banner" class="field-error settings-error-banner" role="alert" hidden></p>
-  <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings sections"></div>
-  <div id="settings-panel-aihead" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-aihead"></div>
-  <div id="settings-panel-ergo" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-ergo" hidden></div>
-  <div id="settings-panel-orchestration" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-orchestration" hidden></div>
-  <div id="settings-panel-council" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-council" hidden></div>
-  <div id="settings-panel-herdr-master" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-herdr-master" hidden></div>
-  <div id="settings-panel-available" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-available" hidden></div>
-  <div id="settings-panel-harnesses" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-harnesses" hidden>
-    <article class="card wide" id="host-harnesses-card">
-      <div class="harness-card-head">
-        <div>
-          <h3>Harnesses (Enable/Disable &amp; Host Install/Update)</h3>
-          <p id="host-harnesses-meta" class="harness-meta">Toggle harnesses for model/worker selection (<code>[models.harnesses]</code>) and install or update CLIs on the connected <code>hc</code> host.</p>
-        </div>
-        <div class="button-row"><button type="button" id="host-harnesses-refresh-models" aria-label="Refresh models for all enabled harnesses">Refresh All Models</button><button type="button" id="host-harnesses-refresh">Refresh</button></div>
-      </div>
-      <div class="settings-harnesses-quick">
-        <span class="eyebrow">CONFIG SELECTION TOGGLES ([models.harnesses])</span>
+  <div id="settings-error-banner" class="field-error settings-error-banner" role="alert" tabindex="-1" hidden></div>
+  <section id="settings-dest-aihead" class="settings-dest" aria-label="AiHead settings">
+    <div id="settings-panel-aihead" class="settings-panel"></div>
+  </section>
+  <section id="settings-dest-workflows" class="settings-dest" aria-label="Workflow settings" hidden>
+    <div id="settings-workflow-selector" class="settings-subnav" role="tablist" aria-label="Workflow editors"></div>
+    <div id="settings-panel-ergo" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-ergo"></div>
+    <div id="settings-panel-orchestration" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-orchestration" hidden></div>
+    <div id="settings-panel-council" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-council" hidden></div>
+    <div id="settings-panel-herdr-master" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-herdr-master" hidden></div>
+    <div id="settings-panel-delegation" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-delegation" hidden></div>
+  </section>
+  <section id="settings-dest-models" class="settings-dest" aria-label="Models settings" hidden>
+    <div id="settings-models-harnesses" class="settings-panel">
+      <fieldset class="settings-group">
+        <legend>Enabled harnesses (<code>[models.harnesses]</code>)</legend>
+        <p class="settings-hint">Toggle which harnesses are enabled for model and worker selection. Changes are part of your settings draft until you click Save all settings changes.</p>
         <div id="settings-harnesses-config-list" class="settings-harnesses-config-list" role="group" aria-label="Enabled harnesses in configuration"></div>
+      </fieldset>
+    </div>
+    <div id="settings-panel-available" class="settings-panel"></div>
+    <div id="settings-models-catalog-slot" class="settings-panel">
+      <fieldset class="settings-group">
+        <legend>Catalog actions (immediate host probe)</legend>
+        <p class="settings-hint">Refreshing live models probes the connected host immediately and updates the cached catalog; it does not save your settings draft.</p>
+        <div class="button-row">
+          <button type="button" id="host-harnesses-refresh-models" aria-label="Refresh models for all enabled harnesses">Refresh All Models</button>
+        </div>
+      </fieldset>
+    </div>
+  </section>
+  <section id="settings-dest-voice" class="settings-dest" aria-label="Voice settings" hidden>
+    <div id="settings-panel-stt" class="settings-panel"></div>
+  </section>
+  <section id="settings-dest-system" class="settings-dest" aria-label="System tools and diagnostics" hidden>
+    <div class="settings-immediate-notice" role="note">
+      <strong>Immediate host &amp; auth actions:</strong> Operations on this page run right away and are separate from your persistent settings draft.
+      <div id="settings-system-dirty-note" class="settings-system-dirty-note" hidden></div>
+    </div>
+    <div id="settings-system-selector" class="settings-subnav" role="tablist" aria-label="System sections"></div>
+    <div id="settings-panel-harnesses" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-harnesses">
+      <article class="card wide" id="host-harnesses-card">
+        <div class="harness-card-head">
+          <div>
+            <h3>Host maintenance (install, update &amp; skill sync)</h3>
+            <p id="host-harnesses-meta" class="harness-meta">Inspect, install, or update harness CLIs on the connected <code>hc</code> host.</p>
+          </div>
+          <div class="button-row">
+            <button type="button" id="host-harnesses-goto-models">Manage enabled harnesses &amp; models</button>
+            <button type="button" id="host-harnesses-refresh">Refresh host</button>
+          </div>
+        </div>
+        <div id="host-harness-sync-banner" class="harness-sync-banner" role="status" aria-live="polite" hidden><span id="host-harness-sync-text"></span><div class="button-row"><button type="button" id="host-harness-sync-btn" class="primary">Sync Skills</button><button type="button" id="host-harness-sync-dismiss">Dismiss</button></div></div>
+        <p id="host-harnesses-status" role="status" aria-live="polite"></p>
+        <div class="table-wrap"><table aria-label="Host harnesses"><thead><tr><th scope="col">Config</th><th scope="col">Harness</th><th scope="col">Status</th><th scope="col">Version</th><th scope="col">Actions</th></tr></thead><tbody id="host-harnesses-body"><tr><td colspan="5">Loading host harnesses...</td></tr></tbody></table></div>
+        <details id="host-harness-logs" class="harness-logs" hidden><summary id="host-harness-logs-summary">Operation logs</summary><div id="host-harness-logs-list" class="harness-logs-list"></div></details>
+      </article>
+    </div>
+    <div id="settings-panel-devices" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-devices" hidden>
+      <article class="card" id="devices-card"><h3>Devices &amp; Auth</h3><p class="settings-hint">Pairing codes, device revocation, and sign-out take effect immediately.</p><div id="totp-status" role="status"></div><div id="devices-list"></div><div class="button-row"><button type="button" id="pair-code-generate">Generate Pairing Code</button><button type="button" id="auth-logout">Sign Out</button></div><p id="pair-code" class="pair-code" role="status" hidden></p></article>
+    </div>
+    <div id="settings-panel-diagnostics" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-diagnostics" hidden>
+      <div class="button-row settings-diag-links">
+        <button type="button" id="diag-goto-aihead">Open AiHead settings</button>
+        <button type="button" id="diag-goto-persona-launch">Open Persona launch settings</button>
       </div>
-      <div id="host-harness-sync-banner" class="harness-sync-banner" role="status" aria-live="polite" hidden><span id="host-harness-sync-text"></span><div class="button-row"><button type="button" id="host-harness-sync-btn" class="primary">Sync Skills</button><button type="button" id="host-harness-sync-dismiss">Dismiss</button></div></div>
-      <p id="host-harnesses-status" role="status" aria-live="polite"></p>
-      <div class="table-wrap"><table aria-label="Host harnesses"><thead><tr><th scope="col">Enabled</th><th scope="col">Harness</th><th scope="col">Status</th><th scope="col">Version</th><th scope="col">Actions</th></tr></thead><tbody id="host-harnesses-body"><tr><td colspan="5">Loading host harnesses...</td></tr></tbody></table></div>
-      <details id="host-harness-logs" class="harness-logs" hidden><summary id="host-harness-logs-summary">Operation logs</summary><div id="host-harness-logs-list" class="harness-logs-list"></div></details>
-    </article>
-  </div>
-  <div id="settings-panel-stt" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-stt" hidden></div>
-  <div id="settings-panel-devices" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-devices" hidden>
-    <article class="card" id="devices-card"><h3>Devices &amp; Auth</h3><div id="totp-status" role="status"></div><div id="devices-list"></div><div class="button-row"><button type="button" id="pair-code-generate">Generate Pairing Code</button><button type="button" id="auth-logout">Sign Out</button></div><p id="pair-code" class="pair-code" role="status" hidden></p></article>
-  </div>
-  <div id="settings-panel-diagnostics" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-diagnostics" hidden>
-    <div id="settings-grid" class="grid two"></div>
-  </div>
+      <div id="settings-grid" class="grid two"></div>
+    </div>
+  </section>
   <div id="settings-aihead-status-slot" class="card settings-status-strip"></div>
 </section>
 <section id="view-persona" class="view persona-view" role="tabpanel" aria-labelledby="tab-persona" hidden>
   <div class="persona-content">
-    <header class="persona-heading"><span class="eyebrow">HUMAN ARCHITECT PERSONA</span><h1>Persona: human-architect</h1><details class="help"><summary>? Persona help</summary><p><code>persona-human-architect</code> is the read-only reviewer that checks AiHead, /ergo, and /herdr-master plans, diffs, and sub-session questions before they reach you.</p><p>With <code>automode=false</code>, it advises and you approve. With <code>automode=true</code>, AiHead consults it before deciding and escalates ALWAYS ASK items to your Inbox/Plans.</p></details></header>
-    <p id="persona-status" role="status" aria-live="polite"></p>
-    <article class="persona-card"><div class="persona-card-heading"><div><h2>Persona Prompt <small>human-architect.md</small></h2><p id="persona-prompt-path" class="persona-path"></p></div><span id="persona-kind" class="persona-chip"></span></div>
+    <header class="persona-heading">
+      <div class="persona-heading-row">
+        <div>
+          <span class="eyebrow">HUMAN ARCHITECT PERSONA</span>
+          <h1>Persona: human-architect</h1>
+        </div>
+        <button type="button" id="persona-reload">Reload all from disk</button>
+      </div>
+      <details class="help"><summary>? Persona help</summary><p><code>persona-human-architect</code> is the read-only reviewer that checks AiHead, /ergo, and /herdr-master plans, diffs, and sub-session questions before they reach you.</p><p>Each section below — <strong>Prompt</strong>, <strong>Decisions</strong>, and <strong>Launch settings</strong> — saves independently and keeps its own unsaved draft state.</p></details>
+    </header>
+    <p id="persona-status" class="persona-global-status" role="status" aria-live="polite"></p>
+    <article class="persona-card" id="persona-prompt-card">
+      <div class="persona-card-heading">
+        <div><h2>Prompt <small>human-architect.md</small></h2><p id="persona-prompt-path" class="persona-path"></p></div>
+        <div class="persona-chip-row"><span id="persona-kind" class="persona-chip"></span><span id="persona-prompt-dirty" class="chip good">Saved</span></div>
+      </div>
+      <p id="persona-prompt-status" class="persona-section-status" role="status" aria-live="polite"></p>
       <label for="persona-prompt">Prompt</label><textarea id="persona-prompt" spellcheck="false"></textarea>
-      <div class="button-row"><button type="button" id="persona-save-prompt">Save Prompt</button><button type="button" id="persona-reset">Reset to Default</button><button type="button" id="persona-reload">Reload</button></div>
+      <div class="button-row">
+        <button type="button" id="persona-save-prompt" class="primary">Save Prompt</button>
+        <button type="button" id="persona-discard-prompt" disabled>Discard edits</button>
+        <button type="button" id="persona-reset">Reset to Default</button>
+      </div>
     </article>
-    <article class="persona-card"><h2>Personal Decisions Log <small>decisions.md</small></h2><p id="persona-decisions-path" class="persona-path"></p>
-      <details class="persona-add"><summary>+ Add Decision</summary><form id="persona-add-form"><label>Topic<input name="topic" required></label><label>Decision<textarea name="decision" rows="2" required></textarea></label><label>Rationale (optional)<textarea name="rationale" rows="2"></textarea></label><button type="submit">Add Decision</button></form></details>
-      <label for="persona-decisions">Decisions log</label><textarea id="persona-decisions" spellcheck="false"></textarea><div class="button-row"><button type="button" id="persona-save-decisions">Save Decisions</button></div>
+    <article class="persona-card" id="persona-decisions-card">
+      <div class="persona-card-heading">
+        <div><h2>Decisions <small>decisions.md</small></h2><p id="persona-decisions-path" class="persona-path"></p></div>
+        <span id="persona-decisions-dirty" class="chip good">Saved</span>
+      </div>
+      <p id="persona-decisions-status" class="persona-section-status" role="status" aria-live="polite"></p>
+      <details class="persona-add" open><summary>+ Add Decision</summary><form id="persona-add-form"><label>Topic<input name="topic" required></label><label>Decision<textarea name="decision" rows="2" required></textarea></label><label>Rationale (optional)<textarea name="rationale" rows="2"></textarea></label><button type="submit">Add Decision</button></form></details>
+      <label for="persona-decisions">Decisions log (raw)</label><textarea id="persona-decisions" spellcheck="false"></textarea>
+      <div class="button-row">
+        <button type="button" id="persona-save-decisions" class="primary">Save Decisions</button>
+        <button type="button" id="persona-discard-decisions" disabled>Discard edits</button>
+      </div>
+    </article>
+    <article class="persona-card" id="persona-launch-card">
+      <div class="persona-card-heading">
+        <div>
+          <h2>Launch settings <small>human-architect.launch.json</small></h2>
+          <p id="persona-launch-summary" class="persona-path">Saved route: loading...</p>
+        </div>
+        <span id="persona-launch-dirty" class="chip good">Saved</span>
+      </div>
+      <p class="settings-hint">This editor configures how <code>human-architect</code> is launched by the CLI and workflows. Reviews are not executed from the browser.</p>
+      <p id="persona-launch-error" class="field-error" role="alert" hidden></p>
+      <p id="persona-launch-status" class="persona-section-status" role="status" aria-live="polite"></p>
+      <form id="persona-launch-form" novalidate>
+        <fieldset class="settings-group persona-launch-fieldset">
+          <legend>Execution route</legend>
+          <div class="persona-launch-grid">
+            <div class="persona-field">
+              <label for="persona-launch-mode">Run as</label>
+              <select id="persona-launch-mode" name="mode" aria-describedby="persona-launch-mode-hint">
+                <option value="subagent">Subagent in parent harness</option>
+                <option value="oneshot">One-shot CLI (no HC session)</option>
+              </select>
+              <p id="persona-launch-mode-hint" class="settings-hint"></p>
+              <p id="persona-launch-err-mode" class="field-error" role="alert" hidden></p>
+            </div>
+            <div class="persona-field">
+              <label for="persona-launch-model-source">Model selection</label>
+              <select id="persona-launch-model-source" name="model_source" aria-describedby="persona-launch-source-hint">
+                <option value="inherit">Inherit parent harness, model, and effort</option>
+                <option value="explicit">Use explicit settings</option>
+              </select>
+              <p id="persona-launch-source-hint" class="settings-hint"></p>
+              <p id="persona-launch-err-model_source" class="field-error" role="alert" hidden></p>
+            </div>
+          </div>
+        </fieldset>
+        <fieldset id="persona-launch-explicit-fields" class="settings-group persona-launch-fieldset" hidden disabled>
+          <legend>Explicit harness, model &amp; effort</legend>
+          <div class="persona-launch-grid">
+            <div class="persona-field">
+              <label for="persona-launch-harness">Harness</label>
+              <select id="persona-launch-harness" name="harness" aria-describedby="persona-launch-harness-hint">
+                <option value="">Select a harness…</option>
+              </select>
+              <p id="persona-launch-harness-hint" class="settings-hint"></p>
+              <p id="persona-launch-err-harness" class="field-error" role="alert" hidden></p>
+            </div>
+            <div class="persona-field" id="persona-launch-model-wrap">
+              <label id="persona-launch-model-label" for="persona-launch-model-input">Model</label>
+              <select id="persona-launch-model-select" name="model_select" aria-describedby="persona-launch-model-hint" hidden disabled>
+                <option value="">Select a model…</option>
+              </select>
+              <input id="persona-launch-model-input" name="model_input" type="text" autocomplete="off" placeholder="Exact model ID" aria-describedby="persona-launch-model-hint">
+              <p id="persona-launch-model-hint" class="settings-hint"></p>
+              <p id="persona-launch-err-model" class="field-error" role="alert" hidden></p>
+            </div>
+            <div class="persona-field">
+              <label for="persona-launch-effort">Reasoning effort</label>
+              <select id="persona-launch-effort" name="effort" aria-describedby="persona-launch-effort-hint">
+                <option value="">Harness default</option>
+              </select>
+              <p id="persona-launch-effort-hint" class="settings-hint"></p>
+              <p id="persona-launch-err-effort" class="field-error" role="alert" hidden></p>
+            </div>
+          </div>
+        </fieldset>
+        <div class="button-row persona-launch-actions">
+          <button type="submit" id="persona-save-launch" class="primary">Save launch settings</button>
+          <button type="button" id="persona-discard-launch" disabled>Discard edits</button>
+          <button type="button" id="persona-restore-launch">Restore launch defaults</button>
+        </div>
+      </form>
     </article>
   </div>
 </section>
@@ -237,7 +373,8 @@
 <dialog id="kill-dialog" aria-labelledby="kill-title"><h2 id="kill-title">Kill terminal?</h2><p>This interrupts the process. This action cannot be undone.</p><div class="button-row"><button data-close>Cancel</button><button id="kill-confirm" class="danger">Kill terminal</button></div></dialog>
 <dialog id="labels-dialog" aria-labelledby="labels-title"><form id="labels-form"><h2 id="labels-title">Edit labels</h2><div id="label-rows"></div><button type="button" id="label-add">+ Add row</button><div class="button-row"><button type="button" data-close>Cancel</button><button class="primary">Save labels</button></div></form></dialog>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><form method="dialog"><h2 id="confirm-title">Confirm deletion</h2><p id="confirm-message"></p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="delete" class="danger">Delete</button></div></form></dialog>
-<dialog id="persona-reset-dialog" aria-labelledby="persona-reset-title"><form method="dialog"><h2 id="persona-reset-title">Reset persona prompt?</h2><p>This removes the custom override and restores the repository default.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="reset" class="danger">Reset to Default</button></div></form></dialog>
+<dialog id="persona-reset-dialog" aria-labelledby="persona-reset-title"><form method="dialog"><h2 id="persona-reset-title">Reset persona prompt?</h2><p>This removes the custom override and restores the repository default. Decisions and launch settings are not changed.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="reset" class="danger">Reset to Default</button></div></form></dialog>
+<dialog id="persona-launch-reset-dialog" aria-labelledby="persona-launch-reset-title"><form method="dialog"><h2 id="persona-launch-reset-title">Restore launch defaults?</h2><p>This clears saved launch settings and restores inheriting the parent harness, model, and effort. Prompt and decisions are not changed.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="restore" class="danger">Restore launch defaults</button></div></form></dialog>
 <dialog id="harness-op-dialog" aria-labelledby="harness-op-title" aria-describedby="harness-op-desc"><form method="dialog"><h2 id="harness-op-title">Run host harness operation?</h2><p id="harness-op-desc"></p><p class="harness-op-cmd-label">Allowlisted host command:</p><pre id="harness-op-command" class="harness-op-cmd"></pre><p class="harness-op-note">Runs inside a host Herdr Core terminal with a 300s timeout. You can open the live terminal or cancel at any time.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button id="harness-op-confirm" value="confirm" class="primary">Confirm</button></div></form></dialog>
 <dialog id="rating-inspector-dialog" aria-labelledby="rating-inspector-title"><form method="dialog"><h2 id="rating-inspector-title">Model Rating Details</h2><div id="rating-inspector-body"></div><div class="button-row"><button value="close" class="primary" autofocus>Close</button></div></form></dialog>
 <datalist id="model-options"></datalist>

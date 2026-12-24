@@ -39,6 +39,7 @@ from herdr_master.core import skill_resources
 from herdr_master.core.available_models import (
     AvailableModels,
     coder_model_ids,
+    enabled_model_ids,
     resolve_effective_coder_scope,
 )
 from herdr_master.core.catalog import (
@@ -87,7 +88,14 @@ from herdr_master.core.model_ratings import (
     merge_ratings,
     validate_ratings_map,
 )
-from herdr_master.core.models import HarnessBinding
+from herdr_master.core.models import HarnessBinding, PersonaLaunchSpec
+from herdr_master.core.persona import (
+    PersonaLaunchError,
+    get_persona_launch,
+    reset_persona_launch,
+    resolve_persona_launch,
+    save_persona_launch,
+)
 from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS, parse_run_config
 from herdr_master.core.setup_state import (
     ENCODED_EFFORT_SUFFIXES,
@@ -128,6 +136,7 @@ from .stt import (
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
+UNSET: Any = object()
 _BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
 _CONTAINER_BROWSE_TREES = (Path("/app"), Path("/data/home"))
 # Verify the physical cwd before listing it. Use NUL records and retain one
@@ -210,13 +219,193 @@ class CockpitServices:
         await self.agent_chat.aclose()
         await self._harness_jobs.aclose()
 
+    def _effective_config_for_persona(self) -> HerdrMasterConfig:
+        if self._explicit_config_path:
+            return (
+                load_project_config(self.config_path)
+                if self.config_path.is_file()
+                else HerdrMasterConfig()
+            )
+        return load_effective_project_config(self.project_root)
+
+    def _persona_launch_options(self, cfg: HerdrMasterConfig) -> dict[str, Any]:
+        native_supported = {"agy", "pi", "claude", "opencode"}
+        oneshot_no_effort = {"opencode", "kilo", "codex"}
+        model_hints = {
+            ("subagent", "agy"): "Use a native tier ID: flash_lite, flash, or pro.",
+            ("subagent", "pi"): "Exact provider/model ID.",
+            ("oneshot", "pi"): "Format: provider/model (do not encode effort suffix in model ID).",
+            ("oneshot", "opencode"): "Format: provider/model.",
+            ("oneshot", "kilo"): "Format: provider/model.",
+            ("oneshot", "agy"): (
+                f"For {_FLASH_BASE}, choose a reasoning effort; "
+                "variant-suffixed slugs encode effort."
+            ),
+        }
+
+        def build_mode(mode: str) -> dict[str, Any]:
+            allow_mode = "native" if mode == "subagent" else "herdr"
+            harnesses: list[dict[str, Any]] = []
+            for kind in HarnessKind:
+                hs = get_harness(kind.value)
+                policy_enabled = bool(cfg.models.harnesses.get(hs.kind, True))
+                if mode == "subagent":
+                    supported = hs.kind in native_supported
+                    blocked_reason = (
+                        None
+                        if supported
+                        else "Harness has no native reviewer adapter."
+                    )
+                else:
+                    supported = hs.kind != "gemini"
+                    blocked_reason = (
+                        None
+                        if supported
+                        else "Gemini one-shot route is unavailable."
+                    )
+                if supported and not policy_enabled:
+                    blocked_reason = "Harness is disabled by project policy."
+                allowed = enabled_model_ids(cfg.models.available, allow_mode, hs.kind)
+                if not supported:
+                    efforts: list[str] = []
+                    effort_hint: str | None = blocked_reason
+                elif mode == "oneshot" and hs.kind in oneshot_no_effort:
+                    efforts = []
+                    effort_hint = "Explicit effort is unsupported for this one-shot route."
+                else:
+                    efforts = _allowed_efforts(hs.kind, "", mode=allow_mode)
+                    effort_hint = None
+                harnesses.append(
+                    {
+                        "id": hs.kind,
+                        "label": hs.label,
+                        "supported": supported,
+                        "enabled": policy_enabled,
+                        "blocked_reason": blocked_reason,
+                        "allowed_models": allowed,
+                        "supported_efforts": efforts,
+                        "effort_hint": effort_hint,
+                        "model_hint": model_hints.get((mode, hs.kind)),
+                        "route_verified": False,
+                    }
+                )
+            return {
+                "harnesses": harnesses,
+                "flash_base": _FLASH_BASE,
+                "encoded_effort_suffixes": list(ENCODED_EFFORT_SUFFIXES),
+            }
+
+        return {
+            "subagent": build_mode("subagent"),
+            "oneshot": build_mode("oneshot"),
+        }
+
+    def _validate_persona_launch_input(
+        self, raw: Any, *, cfg: HerdrMasterConfig
+    ) -> PersonaLaunchSpec:
+        if not isinstance(raw, dict):
+            raise PersonaLaunchError(
+                "launch_spec must be an object or null",
+                field="launch_spec",
+            )
+        allowed_keys = {"mode", "model_source", "harness", "model", "effort"}
+        unknown = sorted(set(raw) - allowed_keys)
+        if unknown:
+            raise PersonaLaunchError(
+                f"Unknown launch_spec field(s): {', '.join(unknown)}",
+                field="launch_spec",
+            )
+        mode = raw.get("mode", "subagent")
+        if mode not in {"subagent", "oneshot"}:
+            raise PersonaLaunchError(
+                "mode must be 'subagent' or 'oneshot'",
+                field="launch_spec.mode",
+            )
+        model_source = raw.get("model_source", "inherit")
+        if model_source not in {"inherit", "explicit"}:
+            raise PersonaLaunchError(
+                "model_source must be 'inherit' or 'explicit'",
+                field="launch_spec.model_source",
+            )
+        if model_source == "inherit":
+            for key in ("harness", "model", "effort"):
+                if raw.get(key) is not None:
+                    raise PersonaLaunchError(
+                        f"Inherited launch settings cannot specify {key}",
+                        field=f"launch_spec.{key}",
+                    )
+            if mode == "oneshot":
+                raise PersonaLaunchError(
+                    "One-shot launches require explicit settings",
+                    field="launch_spec.model_source",
+                )
+        else:
+            if not raw.get("harness"):
+                raise PersonaLaunchError(
+                    "Explicit launch settings require a harness",
+                    field="launch_spec.harness",
+                )
+            model_val = raw.get("model")
+            if not isinstance(model_val, str) or not model_val.strip():
+                raise PersonaLaunchError(
+                    "Explicit launch settings require a nonblank model",
+                    field="launch_spec.model",
+                )
+            effort_val = raw.get("effort")
+            if effort_val is not None and not isinstance(effort_val, str):
+                raise PersonaLaunchError(
+                    "effort must be a string or null",
+                    field="launch_spec.effort",
+                )
+        try:
+            parsed = PersonaLaunchSpec.model_validate(raw)
+        except ValidationError as exc:
+            err = exc.errors()[0] if exc.errors() else {}
+            loc = err.get("loc") or ()
+            field = f"launch_spec.{loc[0]}" if loc else "launch_spec"
+            msg = str(err.get("msg") or exc)
+            raise PersonaLaunchError(msg, field=field) from exc
+        except (CatalogError, ValueError) as exc:
+            field = "launch_spec.effort" if "effort" in str(exc).lower() else "launch_spec"
+            raise PersonaLaunchError(str(exc), field=field) from exc
+
+        if parsed.model_source == "explicit":
+            parent_harness = parsed.harness if parsed.mode == "subagent" else None
+            try:
+                resolve_persona_launch(
+                    "human-architect",
+                    spec=parsed,
+                    config=cfg,
+                    parent_harness=parent_harness,
+                )
+            except PersonaLaunchError as exc:
+                field = exc.field
+                if (
+                    field == "launch_spec.model"
+                    and parsed.harness is not None
+                    and parsed.harness.value == "agy"
+                    and parsed.model == _FLASH_BASE
+                    and "effort" in str(exc).lower()
+                ):
+                    field = "launch_spec.effort"
+                raise PersonaLaunchError(
+                    str(exc),
+                    field=field,
+                    code="invalid_persona_launch",
+                ) from exc
+        return parsed
+
     def get_persona(self) -> dict[str, Any]:
         default_path = Path(__file__).resolve().parent / "personas" / "human-architect.md"
         prompt_path = self.persona_dir / "human-architect.md"
         decisions_path = self.persona_dir / "decisions.md"
         default_prompt = default_path.read_text(encoding="utf-8")
         is_custom = prompt_path.is_file()
+        launch_state = get_persona_launch("human-architect", persona_dir=self.persona_dir)
+        launch_spec = launch_state["launch_spec"]
+        cfg = self._effective_config_for_persona()
         return {
+            "id": "human-architect",
             "name": "persona-human-architect",
             "prompt": prompt_path.read_text(encoding="utf-8") if is_custom else default_prompt,
             "default_prompt": default_prompt,
@@ -226,6 +415,11 @@ class CockpitServices:
                 decisions_path.read_text(encoding="utf-8") if decisions_path.is_file() else ""
             ),
             "decisions_path": str(decisions_path),
+            "launch_spec": (
+                launch_spec.model_dump(mode="json") if launch_spec is not None else None
+            ),
+            "launch_error": launch_state["launch_error"],
+            "launch_options": self._persona_launch_options(cfg),
         }
 
     def _write_persona_file(self, name: str, content: str) -> None:
@@ -240,15 +434,33 @@ class CockpitServices:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def save_persona(self, *, prompt: str | None = None, decisions: str | None = None) -> dict:
+    def save_persona(
+        self,
+        *,
+        prompt: str | None = None,
+        decisions: str | None = None,
+        launch_spec: Any = UNSET,
+    ) -> dict[str, Any]:
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
         if decisions is not None and not isinstance(decisions, str):
             raise ValueError("decisions must be a string")
+        validated_launch: PersonaLaunchSpec | None = None
+        if launch_spec is not UNSET and launch_spec is not None:
+            cfg = self._effective_config_for_persona()
+            validated_launch = self._validate_persona_launch_input(launch_spec, cfg=cfg)
         if prompt is not None:
             self._write_persona_file("human-architect.md", prompt)
         if decisions is not None:
             self._write_persona_file("decisions.md", decisions)
+        if launch_spec is None:
+            reset_persona_launch("human-architect", persona_dir=self.persona_dir)
+        elif validated_launch is not None:
+            save_persona_launch(
+                "human-architect",
+                validated_launch,
+                persona_dir=self.persona_dir,
+            )
         return self.get_persona()
 
     def reset_persona(self) -> dict:

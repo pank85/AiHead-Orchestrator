@@ -514,3 +514,192 @@ def test_aihead_and_herdr_master_restrict_user_tabs_to_questions_plans_and_summa
         assert "Plan:/Update:/Info:" not in doc
         assert "Info: <short>" not in doc
         assert "essential-info" not in doc
+
+
+@pytest.mark.parametrize("entrypoint", ["app", "aihead_app"])
+def test_persona_registration_and_configuration(monkeypatch, tmp_path, entrypoint):
+    from herdr_master.cli import main
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    root = getattr(main, entrypoint)
+    assert runner.invoke(root, ["persona", "--help"]).exit_code == 0
+    result = runner.invoke(root, ["persona", "config", "human-architect", "--mode", "oneshot", "--model-source", "explicit", "--harness", "pi", "--model", "provider/model", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["launch_spec"]["mode"] == "oneshot"
+    result = runner.invoke(root, ["persona", "config", "human-architect", "--mode", "subagent", "--model-source", "inherit", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["launch_spec"]["model"] is None
+
+
+@pytest.mark.parametrize("status,child,code", [("completed", 0, 0), ("failed", 7, 7), ("failed", -9, 137), ("timeout", None, 124), ("unavailable", None, 127)])
+def test_persona_run_exit_and_streams(monkeypatch, tmp_path, status, child, code):
+    from herdr_master.cli import persona
+    from herdr_master.core.models import PersonaLaunchSpec
+
+    spec = PersonaLaunchSpec(mode="oneshot", model_source="explicit", harness="pi", model="provider/model")
+    monkeypatch.setattr(persona, "get_persona_launch", lambda _: {"launch_spec": spec, "launch_error": None})
+    runner_mock = AsyncMock(return_value={"status": status, "exit_code": child, "stdout": "out", "stderr": "err"})
+    monkeypatch.setattr(persona, "run_persona_oneshot", runner_mock)
+    runner = CliRunner()
+    args = ["persona", "run", "human-architect", "--task", "review", "--cwd", str(tmp_path)]
+    result = runner.invoke(aihead_app, args)
+    assert result.exit_code == code, result.output
+    assert result.stdout == "out"
+    assert result.stderr == "err"
+    result = runner.invoke(aihead_app, args + ["--json"])
+    assert result.exit_code == code
+    assert json.loads(result.stdout)["status"] == status
+    assert result.stderr == ""
+
+
+def test_persona_native_descriptor_only(monkeypatch, tmp_path):
+    from herdr_master.cli import persona
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(persona, "resolve_persona_launch", lambda *a, **k: {"kind": "pi"})
+    run = AsyncMock()
+    monkeypatch.setattr(persona, "run_persona_oneshot", run)
+    args = ["persona", "run", "human-architect", "--task", "check", "--prepare-native", "--parent-harness", "pi", "--parent-model", "provider/model", "--json"]
+    result = CliRunner().invoke(aihead_app, args)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "native_required"
+    assert payload["descriptor"] == {"kind": "pi"}
+    assert "check" in payload["task"]
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("skill", ["aihead", "ergo", "herdr-master"])
+def test_persona_route_in_composed_skills(skill):
+    text = render_skill_for_harness(skill, "pi")
+    assert "aihead persona config human-architect --json" in text
+    assert "aihead persona run human-architect" in text
+    assert "--prepare-native" in text
+
+
+def test_persona_config_validates_explicit_saves_against_project_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    runner = CliRunner()
+    launch_file = tmp_path / ".herdr-master" / "persona" / "human-architect.launch.json"
+
+    # Unsupported oneshot route rejected with exit 2 and nothing persisted
+    res = runner.invoke(
+        aihead_app,
+        [
+            "persona", "config", "human-architect",
+            "--mode", "oneshot", "--model-source", "explicit",
+            "--harness", "gemini", "--model", "gemini-2.5-pro", "--json",
+        ],
+    )
+    assert res.exit_code == 2
+    assert json.loads(res.stdout)["code"] == "persona_route_unavailable"
+    assert not launch_file.exists()
+
+    # Policy-blocked harness rejected with exit 2 and nothing persisted
+    cfg = HerdrMasterConfig()
+    cfg.models.harnesses["pi"] = False
+    save_project_config(cfg, project / ".herdr-master.toml")
+    res = runner.invoke(
+        aihead_app,
+        [
+            "persona", "config", "human-architect",
+            "--mode", "oneshot", "--model-source", "explicit",
+            "--harness", "pi", "--model", "provider/model", "--json",
+        ],
+    )
+    assert res.exit_code == 2
+    assert "disabled" in json.loads(res.stdout)["error"].lower()
+    assert not launch_file.exists()
+
+    # Explicit subagent save validates native adapter rules
+    cfg = HerdrMasterConfig()
+    save_project_config(cfg, project / ".herdr-master.toml")
+    res = runner.invoke(
+        aihead_app,
+        [
+            "persona", "config", "human-architect",
+            "--mode", "subagent", "--model-source", "explicit",
+            "--harness", "gemini", "--model", "m", "--json",
+        ],
+    )
+    assert res.exit_code == 2
+    assert "native reviewer adapter" in json.loads(res.stdout)["error"].lower()
+    res = runner.invoke(
+        aihead_app,
+        [
+            "persona", "config", "human-architect",
+            "--mode", "subagent", "--model-source", "explicit",
+            "--harness", "agy", "--model", "gemini-3.8-flash-medium", "--json",
+        ],
+    )
+    assert res.exit_code == 2
+    assert not launch_file.exists()
+    res = runner.invoke(
+        aihead_app,
+        [
+            "persona", "config", "human-architect",
+            "--mode", "subagent", "--model-source", "explicit",
+            "--harness", "pi", "--model", "provider/model", "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["launch_spec"]["model"] == "provider/model"
+
+
+def test_persona_run_task_file_reads_at_most_65537_bytes(monkeypatch, tmp_path):
+    from herdr_master.cli import persona
+    from herdr_master.core.persona import PersonaLaunchError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    oversized = tmp_path / "big.txt"
+    oversized.write_bytes(b"a" * 70000)
+    runner = CliRunner()
+    res = runner.invoke(
+        aihead_app,
+        ["persona", "run", "human-architect", "--task-file", str(oversized), "--cwd", str(tmp_path), "--json"],
+    )
+    assert res.exit_code == 2
+    assert "64 KiB" in json.loads(res.stdout)["error"]
+
+    read_sizes: list[int | None] = []
+
+    class _BoundedBuffer:
+        def read(self, n: int = -1) -> bytes:
+            read_sizes.append(n)
+            return b"b" * (n if n >= 0 else 70000)
+
+    class _FakeStdin:
+        buffer = _BoundedBuffer()
+
+    monkeypatch.setattr(persona.sys, "stdin", _FakeStdin())
+    with pytest.raises(PersonaLaunchError, match="64 KiB"):
+        persona._read_task_file("-")
+    assert read_sizes == [65537]
+
+    res = runner.invoke(
+        aihead_app,
+        ["persona", "run", "human-architect", "--task-file", "-", "--cwd", str(tmp_path), "--json"],
+        input=b"b" * 70000,
+    )
+    assert res.exit_code == 2
+    assert "64 KiB" in json.loads(res.stdout)["error"]
+
+
+def test_persona_native_reuses_shared_composer(monkeypatch, tmp_path):
+    from herdr_master.cli import persona
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(persona, "resolve_persona_launch", lambda *a, **k: {"kind": "pi"})
+    monkeypatch.setattr(persona, "compose_persona_request", lambda pid, task: f"SHARED:{pid}:{task}")
+    args = [
+        "persona", "run", "human-architect", "--task", "check",
+        "--prepare-native", "--parent-harness", "pi", "--parent-model", "provider/model", "--json",
+    ]
+    res = CliRunner().invoke(aihead_app, args)
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["task"] == "SHARED:human-architect:check"

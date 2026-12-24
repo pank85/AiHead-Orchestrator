@@ -144,7 +144,9 @@ In Docker, **Browse roots** opens the Herdr Core host user's home directory (for
 
 Set `[projects].default_folder` and `[[projects.favorites]]` to absolute host paths or `~/` paths (expanded against the Core host home). These settings and recent terminal folders remain launcher shortcuts, not browse roots. The launcher leaves its working folder blank unless a host default is configured.
 - **Settings:** Configure Automode, Routing Profile, Models & Ratings, Squad Preview, and eight-harness capabilities; inspect connected devices.
-- **Persona:** Edit the `persona-human-architect` prompt and `decisions.md`.
+- **Persona:** Edit the `persona-human-architect` prompt and `decisions.md`. The shared CLI reads launch settings with `aihead persona config human-architect --json`; replace them with `aihead persona config human-architect --mode oneshot --model-source explicit --harness pi --model PROVIDER/ID --effort medium`, or clear launch settings with `--reset`. Run a review with `aihead persona run human-architect --task-file PATH --json` (use `--task TEXT` or `--task-file -` for stdin). For native routing, use `--prepare-native --parent-harness KIND --parent-model ID` with the actual parent context; the returned descriptor and composed task must be invoked by the calling harness. It does not launch an agent.
+
+  To share persona settings between Docker and the host, bind the whole host `~/.herdr-master/persona` directory to the container's `$HOME/.herdr-master/persona`, not individual files: atomic replacement of launch metadata requires a directory mount. Both sides must have appropriate permissions. Routes are subject to model policy, installed binaries, harness capabilities, and actual parent context. Gemini one-shot is unavailable; routes are not live-verified merely because configuration resolves. Persona advice is not approval.
 
 Use `Alt+1` through `Alt+6` to change sections, `/` for search, and `Escape` to dismiss the active overlay.
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from herdr_master.core.persona import PersonaLaunchError
 from herdr_master.herdr.core_aihead import CoreAiHeadError
 from herdr_master.herdr.core_delegation import CoreDelegationError
 
@@ -427,11 +428,22 @@ class CockpitServer:
             else:
                 try:
                     result, status = await self._dispatch(method, path, query, self._body(body))
+                except PersonaLaunchError:
+                    raise
                 except (KeyError, TypeError, ValueError) as exc:
                     raise HTTPError(400, str(exc)) from exc
                 await self._json(writer, status, result)
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
             pass
+        except PersonaLaunchError as exc:
+            try:
+                await self._json(
+                    writer,
+                    400,
+                    {"error": str(exc), "code": exc.code, "field": exc.field},
+                )
+            except ConnectionError:
+                pass
         except Exception as exc:
             status = getattr(exc, "status_code", 500)
             code = getattr(exc, "code", "internal_error")
@@ -533,7 +545,20 @@ class CockpitServer:
         if path == "/api/persona" and method == "GET":
             return s.get_persona(), 200
         if path == "/api/persona" and method == "PUT":
-            return s.save_persona(**data), 200
+            allowed_keys = {"prompt", "decisions", "launch_spec"}
+            unknown = set(data) - allowed_keys
+            if unknown:
+                raise HTTPError(400, f"Unknown persona field(s): {', '.join(sorted(unknown))}")
+            for field_name in ("prompt", "decisions"):
+                if field_name in data and data[field_name] is None:
+                    raise HTTPError(400, f"{field_name} must be a string")
+            from .services import UNSET
+
+            return s.save_persona(
+                prompt=data["prompt"] if "prompt" in data else None,
+                decisions=data["decisions"] if "decisions" in data else None,
+                launch_spec=data["launch_spec"] if "launch_spec" in data else UNSET,
+            ), 200
         if path == "/api/persona/reset" and method == "POST":
             return s.reset_persona(), 200
         if path == "/api/persona/decisions" and method == "POST":

@@ -27,6 +27,7 @@ from rich.console import Console
 
 from herdr_master.cli.aihead_setup import run_aihead_setup
 from herdr_master.cli.catalog import catalog_app, inherit_backend
+from herdr_master.cli.persona import persona_app
 from herdr_master.cli.cockpit import cockpit_app
 from herdr_master.cli.ergo_core import app as ergo_core_app
 from herdr_master.cli.skills import install_skills as run_install_skills
@@ -110,11 +111,13 @@ app.add_typer(master_app, name="master")
 app.add_typer(pipeline_app, name="pipeline")
 app.add_typer(skills_app, name="skills")
 app.add_typer(catalog_app, name="catalog")
+app.add_typer(persona_app, name="persona")
 app.add_typer(worker_app, name="worker")
 aihead_app.add_typer(master_app, name="master")
 aihead_app.add_typer(pipeline_app, name="pipeline")
 aihead_app.add_typer(skills_app, name="skills")
 aihead_app.add_typer(catalog_app, name="catalog")
+aihead_app.add_typer(persona_app, name="persona")
 aihead_app.add_typer(worker_app, name="worker")
 aihead_app.add_typer(core_app, name="core")
 core_app.add_typer(ergo_core_app, name="ergo")

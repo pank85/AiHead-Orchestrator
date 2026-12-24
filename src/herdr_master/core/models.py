@@ -2,9 +2,9 @@
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from herdr_master.core.catalog import HarnessKind, default_squad_data
 
@@ -28,6 +28,36 @@ class EffortLevel(str, Enum):
     MEDIUM = "medium"
     HIGH = "high"
     MAX = "max"
+
+
+class PersonaLaunchSpec(BaseModel):
+    """Explicit persona route; inherited bindings never carry overrides."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["subagent", "oneshot"] = "subagent"
+    model_source: Literal["inherit", "explicit"] = "inherit"
+    harness: Optional[HarnessKind] = None
+    model: Optional[str] = None
+    effort: Optional[EffortLevel] = None
+
+    @field_validator("effort", mode="before")
+    @classmethod
+    def normalize_persona_effort(cls, value: Any) -> Any:
+        from herdr_master.core.catalog import normalize_effort
+
+        return normalize_effort(value.value if isinstance(value, EffortLevel) else value)
+
+    @model_validator(mode="after")
+    def validate_route(self) -> "PersonaLaunchSpec":
+        if self.model_source == "inherit":
+            if self.harness is not None or self.model is not None or self.effort is not None:
+                raise ValueError("Inherited launch settings cannot specify overrides")
+            if self.mode == "oneshot":
+                raise ValueError("One-shot launches require explicit settings")
+        elif self.harness is None or self.model is None or not self.model.strip():
+            raise ValueError("Explicit launch settings require a harness and nonblank model")
+        return self
 
 
 class HarnessBinding(BaseModel):
