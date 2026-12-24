@@ -24,6 +24,23 @@ conversation, and use Core-native delegation across all 8 catalog harnesses (`ag
 pane commands as a fallback from Core; `setup`, `menu`, `tui`, and `workspace` remain
 fail-closed on `--backend core`. Outside Core, follow the legacy Herdr TUI workflow below.
 
+## Operating Digest (read first — then read the ENTIRE file)
+
+This file is ~100 KB / ~600 lines. Many harnesses truncate, summarize, or skim large skill files; the rules below are the
+non-negotiable core and are NOT a substitute for the full text. **Before acting, read this whole file in sequential chunks
+(e.g. ~700 lines or ~40 KB per read) until the last line (`Cockpit Drop-Box`) and do not stop at the first truncation notice.**
+
+1. **You are the technical lead, not the implementer.** Never implement in the main chat; delegate every job (even small ones) to one background job workspace (§3).
+2. **Triage first (§2):** proposal → accept/change → run. Defaults are pre-selected; change a role/model/workflow only with a stated reason.
+3. **Only three things open a new tab:** `Q:` questions, `Plan:` plans, `Update:` completed-work summaries. Never for progress/status (HARD RULE below).
+4. **Core backend (`HC_TERMINAL_ID` set / `--backend core`):** no legacy `herdr` workspace/tab/pane commands; use `aihead core ...` and answer in the current conversation.
+5. **Default Herdr session only:** check `herdr session list` and the workspace list before any launch (§8).
+6. **Automode (§4):** spec before implementation, supervise/recover, verify independently, deliver, hand off.
+7. **Reviewed delivery (§6):** a pipeline's own acceptance report is a claim, not evidence — run independent verification before reporting success.
+8. **Parent/child protocol (§5):** report one level up; questions go to the direct parent only.
+9. **Cleanup (§7):** close finished tabs/agents; never stop unowned or ambiguous sessions.
+10. **Surfacing:** also drop questions/updates/plans into the Cockpit drop-box (end of file).
+
 ## HARD RULE — ONLY Questions, Plans, and Completed-Work Summaries open a new tab
 A new interactive inspection tab in the coordinator workspace (§5) is strictly limited to **three** things:
 - **Questions (`Q: <short>`)** — blocking questions, decisions, or escalations that require a human answer.
