@@ -1406,25 +1406,32 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   color: #fcd34d;
   overflow-wrap: anywhere;
 }
-.settings-immediate-notice {
-  padding: 0.65rem 0.85rem;
-  border: 1px solid #33425a;
-  border-left: 3px solid #38bdf8;
-  border-radius: 6px;
-  background: #101d2d;
-  color: #dbeafe;
-  font-size: 0.82rem;
+.settings-models-filters {
+  margin-bottom: 0;
 }
-.settings-system-dirty-note {
-  margin-top: 0.45rem;
+.system-panel {
+  min-width: 0;
+}
+.system-inline-row {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-  color: #fde68a;
+  gap: 0.65rem;
+  align-items: flex-end;
+  margin: 0.5rem 0 0.65rem;
 }
-.settings-diag-links {
-  flex-wrap: wrap;
+.system-inline-row label {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.system-inline-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem 0.85rem;
+  margin: 0.5rem 0 0.75rem;
+}
+.settings-custom-model input {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .settings-disclosure,
 .settings-role-disclosure {
@@ -1537,9 +1544,7 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   gap: 0.5rem;
   align-items: center;
   margin-top: 0.65rem;
-}
-.settings-custom-model input {
-  flex: 1 1 auto;
+  min-width: 0;
 }
 .settings-custom-model button {
   white-space: nowrap;
@@ -1675,11 +1680,19 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   }
   .settings-binding-grid,
   .settings-filter-grid,
-  .settings-toggle-grid {
+  .settings-toggle-grid,
+  .system-inline-grid {
     grid-template-columns: 1fr;
   }
   .settings-custom-model {
     flex-wrap: wrap;
+  }
+  .settings-models-toolbar {
+    gap: 0.5rem;
+  }
+  .settings-models-toolbar input[type="search"] {
+    flex: 1 1 100%;
+    min-width: 0;
   }
   .rating-score-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

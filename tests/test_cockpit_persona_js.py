@@ -450,14 +450,13 @@ const ids = [
   'view-settings', 'settings-tabs', 'settings-save-bar', 'settings-dirty-chip',
   'settings-dirty-sections', 'settings-save-status', 'settings-reload-btn',
   'settings-reset-btn', 'settings-save-btn', 'settings-error-banner',
-  'settings-system-dirty-note', 'settings-config-path',
+  'settings-config-path',
   'settings-dest-aihead', 'settings-dest-workflows', 'settings-dest-models',
-  'settings-dest-voice', 'settings-dest-system',
-  'settings-workflow-selector', 'settings-system-selector',
+  'settings-dest-voice',
+  'settings-workflow-selector',
   'settings-panel-aihead', 'settings-panel-ergo', 'settings-panel-orchestration',
   'settings-panel-council', 'settings-panel-herdr-master', 'settings-panel-delegation',
-  'settings-panel-available', 'settings-panel-harnesses', 'settings-panel-stt',
-  'settings-panel-devices', 'settings-panel-diagnostics', 'settings-harnesses-config-list',
+  'settings-panel-available', 'settings-panel-stt', 'settings-harnesses-config-list',
 ];
 const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode('div', id)]));
 for (const n of Object.values(nodes)) root.append(n);
@@ -524,6 +523,7 @@ const snap = {{
   }},
 }};
 
+const openedSystemTabs = [];
 const ctrl = createSettingsController({{
   api: async (url, method) => {{
     if (url === '/api/settings' && (!method || method === 'GET')) return JSON.parse(JSON.stringify(snap));
@@ -535,21 +535,22 @@ const ctrl = createSettingsController({{
     return {{}};
   }},
   notice: () => {{}},
+  onOpenSystem: subtab => openedSystemTabs.push(subtab),
 }});
 ctrl.init();
 await ctrl.load();
 
-// 1. Exactly 5 focused destinations with aria-current="page"
+// 1. Exactly 4 TOML-only destinations with aria-current="page"
 const destButtons = nodes['settings-tabs'].children;
-assert.deepEqual(destButtons.map(b => b.dataset.settingsTab), ['aihead', 'workflows', 'models', 'voice', 'system']);
+assert.deepEqual(destButtons.map(b => b.dataset.settingsTab), ['aihead', 'workflows', 'models', 'voice']);
 assert.equal(destButtons[0].getAttribute('aria-current'), 'page');
 assert.equal(nodes['settings-save-bar'].hidden, false);
 
 // 2. Keyboard navigation wraps & updates aria-current
 nodes['settings-tabs'].dispatch('keydown', {{key: 'ArrowLeft'}});
-assert.equal(ctrl.getState().activeTab, 'system');
-assert.equal(nodes['settings-save-bar'].hidden, true);
-assert.equal(destButtons[4].getAttribute('aria-current'), 'page');
+assert.equal(ctrl.getState().activeTab, 'voice');
+assert.equal(nodes['settings-save-bar'].hidden, false);
+assert.equal(destButtons[3].getAttribute('aria-current'), 'page');
 nodes['settings-tabs'].dispatch('keydown', {{key: 'Home'}});
 assert.equal(ctrl.getState().activeTab, 'aihead');
 assert.equal(nodes['settings-save-bar'].hidden, false);
@@ -562,7 +563,7 @@ nodes['settings-workflow-selector'].dispatch('keydown', {{key: 'ArrowRight'}});
 assert.equal(nodes['settings-panel-ergo'].hidden, true);
 assert.equal(nodes['settings-panel-orchestration'].hidden, false);
 
-// 4. Honest button labels & accessible dirty indicator on System & tabs
+// 4. Honest button labels & accessible dirty indicator on tabs + legacy system redirect
 ctrl.setHarnessEnabled('pi', false);
 assert.equal(nodes['settings-save-btn'].textContent, 'Save all settings changes');
 assert.equal(nodes['settings-reset-btn'].textContent, 'Discard unsaved edits');
@@ -576,8 +577,7 @@ assert.equal(modelsTabBtn.children[2].className, 'sr-only');
 assert.equal(modelsTabBtn.children[2].textContent, ' (unsaved)');
 assert.equal(modelsTabBtn.textContent.includes('•'), false);
 ctrl.switchTab('system');
-assert.equal(nodes['settings-save-bar'].hidden, true);
-assert.equal(nodes['settings-system-dirty-note'].hidden, false);
+assert.deepEqual(openedSystemTabs, ['harnesses']);
 
 // 5. Failed save focuses error summary and links back to collapsed workflow field
 await ctrl.save();

@@ -19,7 +19,7 @@
     <button id="tab-inbox" role="tab" aria-controls="view-inbox" data-view="inbox">Inbox <span id="inbox-badge" class="count-badge" hidden></span></button>
     <button id="tab-agent-chat" role="tab" aria-controls="view-agent-chat" data-view="agent-chat">AgentChat <span id="agent-chat-badge" class="count-badge" hidden></span></button>
     <button id="tab-plans" role="tab" aria-controls="view-plans" data-view="plans">Plans <span id="plans-badge" class="count-badge" hidden></span></button>
-    <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings and Persona" title="Skills, Settings &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
+    <div class="fleet-settings-wrap"><button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Skills, Settings, System and Persona" title="Skills, Settings, System &amp; Persona">&#9881;</button><div id="fleet-settings-menu" class="fleet-settings-menu"><button id="tab-skills" role="tab" aria-controls="view-skills" data-view="skills">Skills</button><button id="tab-settings" role="tab" aria-controls="view-settings" data-view="settings">Settings</button><button id="tab-system" role="tab" aria-controls="view-system" data-view="system">System / Tools</button><button id="tab-persona" role="tab" aria-controls="view-persona" data-view="persona">Persona</button></div></div>
   </nav>
   <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command">&gt;_</button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal">+</button></div></div>
   <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label">Connecting…</span><span class="health-meta"></span></div>
@@ -79,7 +79,7 @@
       <p id="settings-config-path" class="settings-config-path">Loading configuration...</p>
     </div>
   </div>
-  <details class="help"><summary>? Settings help</summary><p>Persistent defaults are grouped under <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> and share one revisioned draft (Ctrl+S). Immediate host maintenance, authentication, and read-only diagnostics live under <strong>System</strong>.</p></details>
+  <details class="help"><summary>? Settings help</summary><p>Every field in <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> maps to <code>.herdr-master.toml</code> and shares one revisioned draft (Ctrl+S). Host maintenance, secrets, auth, and diagnostics live under <strong>System / Tools</strong> in the gear menu.</p></details>
   <nav id="settings-tabs" class="settings-nav settings-tabs" aria-label="Settings destinations"></nav>
   <div id="settings-save-bar" class="settings-save-bar" role="region" aria-label="Settings save controls">
     <div class="settings-save-meta">
@@ -109,60 +109,162 @@
     <div id="settings-models-harnesses" class="settings-panel">
       <fieldset class="settings-group">
         <legend>Enabled harnesses (<code>[models.harnesses]</code>)</legend>
-        <p class="settings-hint">Toggle which harnesses are enabled for model and worker selection. Changes are part of your settings draft until you click Save all settings changes.</p>
         <div id="settings-harnesses-config-list" class="settings-harnesses-config-list" role="group" aria-label="Enabled harnesses in configuration"></div>
       </fieldset>
     </div>
     <div id="settings-panel-available" class="settings-panel"></div>
-    <div id="settings-models-catalog-slot" class="settings-panel">
-      <fieldset class="settings-group">
-        <legend>Catalog actions (immediate host probe)</legend>
-        <p class="settings-hint">Refreshing live models probes the connected host immediately and updates the cached catalog; it does not save your settings draft.</p>
-        <div class="button-row">
-          <button type="button" id="host-harnesses-refresh-models" aria-label="Refresh models for all enabled harnesses">Refresh All Models</button>
-        </div>
-      </fieldset>
-    </div>
   </section>
   <section id="settings-dest-voice" class="settings-dest" aria-label="Voice settings" hidden>
     <div id="settings-panel-stt" class="settings-panel"></div>
   </section>
-  <section id="settings-dest-system" class="settings-dest" aria-label="System tools and diagnostics" hidden>
-    <div class="settings-immediate-notice" role="note">
-      <strong>Immediate host &amp; auth actions:</strong> Operations on this page run right away and are separate from your persistent settings draft.
-      <div id="settings-system-dirty-note" class="settings-system-dirty-note" hidden></div>
+</section>
+<section id="view-system" class="view" role="tabpanel" aria-labelledby="tab-system" aria-label="System / Tools" hidden>
+  <div class="page-heading">
+    <div>
+      <span class="eyebrow">TOOLS &amp; MAINTENANCE</span>
+      <h2>System / Tools</h2>
+      <p class="settings-config-path">Immediate host actions, separate credential stores (<code>stt_secrets.json</code>, <code>auth.json</code>), and read-only diagnostics. Changes here do not edit <code>.herdr-master.toml</code> unless explicitly noted.</p>
     </div>
-    <div id="settings-system-selector" class="settings-subnav" role="tablist" aria-label="System sections"></div>
-    <div id="settings-panel-harnesses" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-harnesses">
-      <article class="card wide" id="host-harnesses-card">
-        <div class="harness-card-head">
-          <div>
-            <h3>Host maintenance (install, update &amp; skill sync)</h3>
-            <p id="host-harnesses-meta" class="harness-meta">Inspect, install, or update harness CLIs on the connected <code>hc</code> host.</p>
-          </div>
-          <div class="button-row">
-            <button type="button" id="host-harnesses-goto-models">Manage enabled harnesses &amp; models</button>
-            <button type="button" id="host-harnesses-refresh">Refresh host</button>
-          </div>
+  </div>
+  <nav id="system-tabs" class="settings-nav settings-tabs" role="tablist" aria-label="System tools sections">
+    <button type="button" id="system-tab-harnesses" role="tab" aria-controls="system-panel-harnesses" aria-selected="true" data-system-view-tab="harnesses" tabindex="0">Host maintenance</button>
+    <button type="button" id="system-tab-catalog" role="tab" aria-controls="system-panel-catalog" aria-selected="false" data-system-view-tab="catalog" tabindex="-1">Catalog &amp; Ratings</button>
+    <button type="button" id="system-tab-voice" role="tab" aria-controls="system-panel-voice" aria-selected="false" data-system-view-tab="voice" tabindex="-1">Voice secrets &amp; test</button>
+    <button type="button" id="system-tab-devices" role="tab" aria-controls="system-panel-devices" aria-selected="false" data-system-view-tab="devices" tabindex="-1">Devices &amp; auth</button>
+    <button type="button" id="system-tab-diagnostics" role="tab" aria-controls="system-panel-diagnostics" aria-selected="false" data-system-view-tab="diagnostics" tabindex="-1">Diagnostics</button>
+  </nav>
+  <div id="system-panel-harnesses" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-harnesses">
+    <article class="card wide" id="host-harnesses-card">
+      <div class="harness-card-head">
+        <div>
+          <h3>Host maintenance (install, update &amp; skill sync)</h3>
+          <p id="host-harnesses-meta" class="harness-meta">Inspect, install, or update harness CLIs on the connected <code>hc</code> host.</p>
         </div>
-        <div id="host-harness-sync-banner" class="harness-sync-banner" role="status" aria-live="polite" hidden><span id="host-harness-sync-text"></span><div class="button-row"><button type="button" id="host-harness-sync-btn" class="primary">Sync Skills</button><button type="button" id="host-harness-sync-dismiss">Dismiss</button></div></div>
-        <p id="host-harnesses-status" role="status" aria-live="polite"></p>
-        <div class="table-wrap"><table aria-label="Host harnesses"><thead><tr><th scope="col">Config</th><th scope="col">Harness</th><th scope="col">Status</th><th scope="col">Version</th><th scope="col">Actions</th></tr></thead><tbody id="host-harnesses-body"><tr><td colspan="5">Loading host harnesses...</td></tr></tbody></table></div>
-        <details id="host-harness-logs" class="harness-logs" hidden><summary id="host-harness-logs-summary">Operation logs</summary><div id="host-harness-logs-list" class="harness-logs-list"></div></details>
+        <div class="button-row">
+          <button type="button" id="host-harnesses-refresh">Refresh host</button>
+        </div>
+      </div>
+      <div id="host-harness-sync-banner" class="harness-sync-banner" role="status" aria-live="polite" hidden><span id="host-harness-sync-text"></span><div class="button-row"><button type="button" id="host-harness-sync-btn" class="primary">Sync Skills</button><button type="button" id="host-harness-sync-dismiss">Dismiss</button></div></div>
+      <p id="host-harnesses-status" role="status" aria-live="polite"></p>
+      <div class="table-wrap"><table aria-label="Host harnesses"><thead><tr><th scope="col">Config</th><th scope="col">Harness</th><th scope="col">Status</th><th scope="col">Version</th><th scope="col">Actions</th></tr></thead><tbody id="host-harnesses-body"><tr><td colspan="5">Open Host maintenance to inspect host harnesses.</td></tr></tbody></table></div>
+      <details id="host-harness-logs" class="harness-logs" hidden><summary id="host-harness-logs-summary">Operation logs</summary><div id="host-harness-logs-list" class="harness-logs-list"></div></details>
+    </article>
+  </div>
+  <div id="system-panel-catalog" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-catalog" hidden>
+    <div class="grid two">
+      <article class="card">
+        <h3>Live Model Catalog Refresh</h3>
+        <p class="settings-hint">Probes the connected host immediately and updates the in-memory catalog cache (cleared on restart).</p>
+        <div class="system-inline-row">
+          <label for="system-catalog-harness">Harness
+            <select id="system-catalog-harness" aria-label="Harness to refresh"></select>
+          </label>
+        </div>
+        <div class="button-row">
+          <button type="button" id="system-refresh-all-models" class="primary" aria-label="Refresh models for all enabled harnesses">Refresh All Models</button>
+          <button type="button" id="system-refresh-harness-models" aria-label="Refresh models for selected harness">Refresh Harness Models</button>
+        </div>
+        <p id="system-models-refresh-status" class="settings-hint settings-refresh-status" role="status" aria-live="polite"></p>
+      </article>
+      <article class="card">
+        <h3>Evaluate Unrated Models</h3>
+        <p class="settings-hint">Runs a dry-run rating evaluation and stages newly resolved ratings into your Settings draft (save in Settings &gt; Models to persist).</p>
+        <div class="button-row">
+          <button type="button" id="system-evaluate-models">Evaluate Unrated</button>
+        </div>
+        <p id="system-evaluate-status" class="settings-hint" role="status" aria-live="polite"></p>
+      </article>
+      <article class="card" id="system-models-summary-slot">
+        <h3>Models &amp; Ratings Summary</h3>
+      </article>
+      <article class="card">
+        <h3>Coder Scope Diagnostics</h3>
+        <p class="settings-hint">Read-only resolution preview from <code>POST /api/settings/coder-scope-preview</code>.</p>
+        <div class="system-inline-grid">
+          <label for="system-coder-mode">Mode
+            <select id="system-coder-mode" aria-label="Coder diagnostics mode">
+              <option value="herdr">herdr</option>
+              <option value="native">native</option>
+              <option value="core">core</option>
+            </select>
+          </label>
+          <label for="system-coder-harness">Harness
+            <select id="system-coder-harness" aria-label="Coder diagnostics harness"></select>
+          </label>
+        </div>
+        <div id="system-coder-diagnostics"></div>
+      </article>
+      <article class="card wide">
+        <h3>Model Ratings Inspector</h3>
+        <div class="settings-models-toolbar">
+          <input type="search" id="system-ratings-filter" placeholder="Filter by harness or model..." aria-label="Filter model ratings">
+        </div>
+        <div class="table-wrap">
+          <table aria-label="Model ratings">
+            <thead>
+              <tr>
+                <th scope="col">Harness</th>
+                <th scope="col">Model</th>
+                <th scope="col">Rating</th>
+                <th scope="col">Tier</th>
+                <th scope="col">Details</th>
+              </tr>
+            </thead>
+            <tbody id="system-ratings-body">
+              <tr><td colspan="5">Open Catalog &amp; Ratings to inspect model ratings.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </article>
     </div>
-    <div id="settings-panel-devices" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-devices" hidden>
-      <article class="card" id="devices-card"><h3>Devices &amp; Auth</h3><p class="settings-hint">Pairing codes, device revocation, and sign-out take effect immediately.</p><div id="totp-status" role="status"></div><div id="devices-list"></div><div class="button-row"><button type="button" id="pair-code-generate">Generate Pairing Code</button><button type="button" id="auth-logout">Sign Out</button></div><p id="pair-code" class="pair-code" role="status" hidden></p></article>
+  </div>
+  <div id="system-panel-voice" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-voice" hidden>
+    <div class="grid two">
+      <article class="card">
+        <h3>API Key (<code>stt_secrets.json</code>, write-only)</h3>
+        <p class="settings-hint">Stored separately in <code>stt_secrets.json</code> (mode <code>0600</code>). Never written to <code>.herdr-master.toml</code> and never returned to the browser. Environment variables take precedence.</p>
+        <div class="settings-info-row">
+          <span id="system-stt-key-status" class="chip muted" role="status">Status: unknown</span>
+        </div>
+        <div class="settings-custom-model">
+          <input type="password" id="system-stt-api-key" autocomplete="new-password" placeholder="Paste OpenAI-compatible API key" aria-label="STT API key">
+          <button type="button" id="system-stt-key-set" class="primary">Set Key</button>
+          <button type="button" id="system-stt-key-clear" class="danger">Clear Stored Key</button>
+        </div>
+        <p id="system-stt-key-message" class="settings-hint" role="status" aria-live="polite"></p>
+      </article>
+      <article class="card">
+        <h3>Connectivity Test</h3>
+        <p class="settings-hint">Tests the current Voice settings (plus any key typed in the API Key box) immediately without saving TOML changes.</p>
+        <div class="button-row">
+          <button type="button" id="system-stt-test-btn">Test Connection</button>
+        </div>
+        <p id="system-stt-test-result" class="stt-test-result" role="status" aria-live="polite" hidden></p>
+      </article>
     </div>
-    <div id="settings-panel-diagnostics" class="settings-panel" role="tabpanel" aria-labelledby="settings-subtab-diagnostics" hidden>
-      <div class="button-row settings-diag-links">
-        <button type="button" id="diag-goto-aihead">Open AiHead settings</button>
-        <button type="button" id="diag-goto-persona-launch">Open Persona launch settings</button>
-      </div>
-      <div id="settings-grid" class="grid two"></div>
+  </div>
+  <div id="system-panel-devices" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-devices" hidden>
+    <article class="card" id="devices-card">
+      <h3>Devices &amp; Auth</h3>
+      <p class="settings-hint">Backed by <code>auth.json</code>. Pairing codes, device revocation, and sign-out take effect immediately.</p>
+      <div id="totp-status" role="status"></div>
+      <div id="devices-list"></div>
+      <div class="button-row"><button type="button" id="pair-code-generate">Generate Pairing Code</button><button type="button" id="auth-logout">Sign Out</button></div>
+      <p id="pair-code" class="pair-code" role="status" hidden></p>
+    </article>
+  </div>
+  <div id="system-panel-diagnostics" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-diagnostics" hidden>
+    <div id="system-grid" class="grid two">
+      <article class="card" id="system-aihead-status-slot">
+        <h3>AiHead Runtime Status</h3>
+      </article>
+      <article class="card" id="system-orch-profile-card">
+        <h3>Orchestration Role Profile</h3>
+        <p class="settings-hint">Read-only preview of <code>[orchestration.harnesses.&lt;harness&gt;]</code>.</p>
+        <div id="system-orch-profile"></div>
+      </article>
     </div>
-  </section>
-  <div id="settings-aihead-status-slot" class="card settings-status-strip"></div>
+  </div>
 </section>
 <section id="view-persona" class="view persona-view" role="tabpanel" aria-labelledby="tab-persona" hidden>
   <div class="persona-content">
