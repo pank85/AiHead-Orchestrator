@@ -317,7 +317,7 @@ def test_cli_catalog_commands_enforce_per_run_config(
         workflow="direct",
         confidence="high",
         rationale="Trivial edit.",
-        target_mode="herdr",
+        target_mode="core",
         worker_mode="balanced",
         direct_binding="pi:openai/gpt-6.1-sol:medium",
     ).model_dump_json()

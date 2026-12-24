@@ -19,28 +19,21 @@ from herdr_master.core.skill_resources import load_skill_body, render_skill_for_
 
 
 @pytest.mark.parametrize("flag,expected", [("--merge-requests", True), ("--no-merge-requests", False)])
-@pytest.mark.parametrize("route", ["head", "legacy", "core"])
-def test_cli_forwards_merge_request_override(monkeypatch, flag, expected, route):
-    from herdr_master.cli import main
+def test_cli_forwards_merge_request_override(monkeypatch, flag, expected):
     from herdr_master.herdr import core_aihead
 
-    launch = AsyncMock(return_value={})
     ensure = AsyncMock(return_value=SimpleNamespace(state="live", created=True, address="core:head"))
-    monkeypatch.setattr(main, "launch_ai_head", launch)
     monkeypatch.setattr(core_aihead, "ensure_core_aihead", ensure)
-    monkeypatch.setattr(main, "HerdrClient", lambda **kwargs: object())
-    monkeypatch.setattr(main, "resolve_launch_context", lambda _: SimpleNamespace(
-        session_name="test", socket_path="/tmp/test.sock", is_inside_herdr=True,
-    ))
-    monkeypatch.setattr(main, "_probe_selected_session", AsyncMock(return_value=(True, "workspace")))
-    if route == "head":
-        args = ["--backend", "legacy", "head", flag]
-    else:
-        args = ["--backend", route, "--no-attach", flag]
-    result = CliRunner().invoke(aihead_app, args)
+    result = CliRunner().invoke(aihead_app, ["--backend", "core", "--no-attach", flag])
     assert result.exit_code == 0, (result.output, result.exception)
-    target = ensure if route == "core" else launch
-    assert target.await_args.kwargs["use_merge_requests"] is expected
+    assert ensure.await_args.kwargs["use_merge_requests"] is expected
+
+
+@pytest.mark.parametrize("backend", ["legacy", "herdr"])
+def test_cli_rejects_removed_legacy_backends(backend: str) -> None:
+    res = CliRunner().invoke(aihead_app, ["--backend", backend, "--no-attach"])
+    assert res.exit_code != 0
+    assert "must be core" in res.output.lower()
 
 
 def test_cli_help_and_core_backend_guard(monkeypatch) -> None:
@@ -54,11 +47,14 @@ def test_cli_help_and_core_backend_guard(monkeypatch) -> None:
         res = runner.invoke(aihead_app, args)
         assert res.exit_code == 0, f"{args} failed: {res.output}"
 
-    # Inside a Core terminal, implicit legacy launch must fail closed
+    # Legacy/non-core backends and unsupported legacy subcommands must fail closed
     monkeypatch.setenv("HC_TERMINAL_SOCKET", "/tmp/core-test.sock")
-    res = runner.invoke(aihead_app, ["--no-attach"])
+    res = runner.invoke(aihead_app, ["--backend", "herdr", "--no-attach"])
     assert res.exit_code != 0
-    assert "backend core" in res.output.lower()
+    assert "must be core" in res.output.lower()
+    res_head = runner.invoke(aihead_app, ["head"])
+    assert res_head.exit_code != 0
+    assert "does not support" in res_head.output.lower()
 
 
 def test_catalog_rate_worker_tier_cli_and_mutual_exclusion(isolated_home: Path) -> None:
@@ -369,7 +365,7 @@ def _default_plan(**overrides) -> dict:
     squad = Squad()
     plan = {
         "workflow": "ergo",
-        "target_mode": "herdr",
+        "target_mode": "core",
         "scout": squad.scout.to_slug(),
         "architect": squad.architect.to_slug(),
         "reviewer": squad.reviewer.to_slug(),
@@ -464,7 +460,7 @@ def test_catalog_proposal_human_output_escapes_control_characters(
     doc = {
         "plan": {
             "workflow": "direct",
-            "target_mode": "herdr",
+            "target_mode": "core",
             "direct_binding": "agy:gemini-4-neon-medium\x1b[31mred",
         },
         "trivial": True,

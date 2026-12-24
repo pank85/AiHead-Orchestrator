@@ -185,7 +185,7 @@ async def _preflight(
     if not hc:
         raise ValueError("Core CLI helper 'hc' is not on PATH")
 
-    snapshot = resolve_squad(project, mode="herdr", run_squad_path=squad).to_dict()
+    snapshot = resolve_squad(project, mode="core", run_squad_path=squad).to_dict()
     binding: dict = {}
     launch: dict = {}
     for role in ROLES:

@@ -245,6 +245,7 @@ class CockpitServices:
 
         def build_mode(mode: str) -> dict[str, Any]:
             allow_mode = "native" if mode == "subagent" else "herdr"
+            effort_mode = "native" if mode == "subagent" else "core"
             harnesses: list[dict[str, Any]] = []
             for kind in HarnessKind:
                 hs = get_harness(kind.value)
@@ -273,7 +274,7 @@ class CockpitServices:
                     efforts = []
                     effort_hint = "Explicit effort is unsupported for this one-shot route."
                 else:
-                    efforts = _allowed_efforts(hs.kind, "", mode=allow_mode)
+                    efforts = _allowed_efforts(hs.kind, "", mode=effort_mode)
                     effort_hint = None
                 harnesses.append(
                     {
@@ -904,7 +905,7 @@ class CockpitServices:
             return {k: ts for k, (_opts, ts) in self._live_models_cache.items()}
 
     def _effective_harness_models(self, state: Any) -> dict[str, list[str]]:
-        """Resolve suggested models per harness (core -> herdr -> ratings/live fallback)."""
+        """Resolve suggested models per harness (core -> ratings/live fallback)."""
         result: dict[str, list[str]] = {}
         for kind in HarnessKind:
             harness = kind.value
@@ -930,7 +931,7 @@ class CockpitServices:
             seen: set[str] = set()
             models: list[str] = []
             for model_id in (
-                *(opt.value for opt in catalog.models(harness, mode="herdr")),
+                *(opt.value for opt in catalog.models(harness, mode="core")),
                 *(core_allowlist_for_harness(state.available, harness) or ()),
                 *sorted((state.ratings.get(harness) or {}).keys()),
             ):
@@ -1028,7 +1029,7 @@ class CockpitServices:
     def _reconcile_orchestration(cfg: HerdrMasterConfig, catalog: ModelCatalog) -> None:
         orch = cfg.orchestration
         host = orch.harness.value
-        model_mode = "herdr" if (host == "agy" and orch.agy_mode == "swarm") else "native"
+        model_mode = "core" if (host == "agy" and orch.agy_mode == "swarm") else "native"
         models = catalog.models(host, mode=model_mode, current=None)
         valid_values = {str(opt.value) for opt in models}
         defaults = DEFAULT_ORCHESTRATION_MODELS.get(host, {})
@@ -1175,7 +1176,7 @@ class CockpitServices:
                 "label": str(opt.detail or opt.label),
                 "installed": _is_installed(str(opt.value)),
             }
-            for opt in catalog.harnesses(mode="herdr")
+            for opt in catalog.harnesses(mode="core")
         ]
         native_harnesses = [
             {"value": str(opt.value), "label": str(opt.detail or opt.label)}
@@ -1184,14 +1185,14 @@ class CockpitServices:
 
         herdr_models: dict[str, list[dict[str, Any]]] = {}
         efforts_by_harness: dict[str, dict[str, list[str]]] = {}
-        for kind in supported_harnesses(mode="herdr"):
+        for kind in supported_harnesses(mode="core"):
             herdr_models[kind] = self._serialize_model_options(
-                catalog.models(kind, mode="herdr", current=None)
+                catalog.models(kind, mode="core", current=None)
             )
             efforts_by_harness[kind] = {
-                "herdr": list(_allowed_efforts(kind, "", mode="herdr")),
+                "herdr": list(_allowed_efforts(kind, "", mode="core")),
                 "native": list(_allowed_efforts(kind, "", mode="native")),
-                "flash_base": list(_allowed_efforts(kind, _FLASH_BASE, mode="herdr"))
+                "flash_base": list(_allowed_efforts(kind, _FLASH_BASE, mode="core"))
                 if kind == "agy"
                 else [],
             }
@@ -1243,7 +1244,7 @@ class CockpitServices:
         harnesses_map = dict(cfg.models.harnesses)
         effective_harnesses_map = {
             kind: is_harness_enabled(effective.harnesses, kind)
-            for kind in supported_harnesses(mode="herdr")
+            for kind in supported_harnesses(mode="core")
         }
 
         effective_ratings_json: dict[str, dict[str, Any]] = {}
@@ -1255,7 +1256,7 @@ class CockpitServices:
         local_billing = dict(cfg.models.evaluation.billing) if cfg.models.evaluation else {}
         effective_billing = {
             kind: effective.evaluation.billing_for(kind)
-            for kind in supported_harnesses(mode="herdr")
+            for kind in supported_harnesses(mode="core")
         }
 
         eff_full_cfg = load_effective_project_config(target)
@@ -1275,11 +1276,8 @@ class CockpitServices:
                 "aihead": {
                     "binding": self._binding_dict(cfg.ai_head.binding),
                     "enabled": bool(cfg.ai_head.enabled),
-                    "mode": cfg.ai_head.mode,
-                    "split": bool(cfg.ai_head.split),
                     "autonomy": cfg.ai_head.autonomy,
                     "brief_before_action": bool(cfg.ai_head.brief_before_action),
-                    "close_foreign_tabs": bool(cfg.ai_head.close_foreign_tabs),
                     "dangerously_skip_permissions": bool(cfg.ai_head.dangerously_skip_permissions),
                     "automode": bool(cfg.ai_head.automode),
                     "use_merge_requests": bool(cfg.ai_head.use_merge_requests),
@@ -1422,11 +1420,20 @@ class CockpitServices:
                         cfg.ai_head.binding = self._parse_binding_input(
                             ah_in["binding"], field_key="aihead.binding", label="ai-head"
                         )
+                    for legacy_key in ("split", "close_foreign_tabs"):
+                        if legacy_key in ah_in:
+                            raise SetupValidationError(
+                                f"Legacy setting 'aihead.{legacy_key}' has been removed; "
+                                "Herdr Core is the only supported backend.",
+                                field_errors={
+                                    f"aihead.{legacy_key}": (
+                                        "Removed legacy Herdr workspace/pane/tab setting."
+                                    )
+                                },
+                            )
                     for bool_key in (
                         "enabled",
-                        "split",
                         "brief_before_action",
-                        "close_foreign_tabs",
                         "dangerously_skip_permissions",
                         "automode",
                         "use_merge_requests",
@@ -1444,10 +1451,21 @@ class CockpitServices:
                             cfg.ai_head.mode = None
                         else:
                             mode_str = str(raw_mode).strip().lower()
-                            if mode_str not in ("herdr", "cli"):
+                            if mode_str == "herdr":
+                                raise SetupValidationError(
+                                    "Legacy 'herdr' execution mode has been removed; "
+                                    "Herdr Core is the only supported backend.",
+                                    field_errors={
+                                        "aihead.mode": (
+                                            "Legacy 'herdr' mode is no longer supported; "
+                                            "use auto or cli."
+                                        )
+                                    },
+                                )
+                            if mode_str != "cli":
                                 raise SetupValidationError(
                                     f"Unsupported execution mode '{raw_mode}'.",
-                                    field_errors={"aihead.mode": "Expected auto, herdr, or cli."},
+                                    field_errors={"aihead.mode": "Expected auto or cli."},
                                 )
                             cfg.ai_head.mode = mode_str
                     if "autonomy" in ah_in:
@@ -1653,7 +1671,7 @@ class CockpitServices:
                             if cfg.models.evaluation is None:
                                 cfg.models.evaluation = ModelEvaluationConfig()
                             cleaned_billing: dict[str, Any] = {}
-                            valid_harnesses = set(supported_harnesses(mode="herdr"))
+                            valid_harnesses = set(supported_harnesses(mode="core"))
                             for h_key, tier_val in billing_in.items():
                                 h_norm = str(h_key).strip().lower()
                                 t_norm = str(tier_val).strip().lower()
@@ -1699,7 +1717,7 @@ class CockpitServices:
                         h_key = str(item.get("harness") or "").strip().lower()
                         mid = str(item.get("model_id") or "").strip()
                         tier_val = item.get("tier")
-                        mode_val = str(item.get("mode") or "herdr").strip().lower()
+                        mode_val = str(item.get("mode") or "core").strip().lower()
                         if not h_key or not mid:
                             continue
                         existing = lookup_rating(eff_state.ratings, h_key, mid)
@@ -1725,7 +1743,7 @@ class CockpitServices:
                             "harnesses must be a mapping.",
                             field_errors={"harnesses": "Expected harness -> bool mapping."},
                         )
-                    valid_harnesses = set(supported_harnesses(mode="herdr"))
+                    valid_harnesses = set(supported_harnesses(mode="core"))
                     for h_key, enabled_val in h_in.items():
                         h_norm = str(h_key).strip().lower()
                         if h_norm not in valid_harnesses:
@@ -2051,7 +2069,7 @@ class CockpitServices:
                 "status": st,
                 "error": err,
                 "herdr_models": self._serialize_model_options(
-                    catalog.models(kind_key, mode="herdr", current=None)
+                    catalog.models(kind_key, mode="core", current=None)
                 ),
                 "native_models": (
                     self._serialize_model_options(
@@ -2137,13 +2155,13 @@ class CockpitServices:
         """Compute effective coder scope and advisories for the Available Models tab."""
         if not isinstance(payload, dict):
             raise CockpitError("Expected a JSON object.", status_code=400, code="bad_request")
-        mode = str(payload.get("mode") or "herdr").strip().lower()
+        mode = str(payload.get("mode") or "core").strip().lower()
         if mode not in ("herdr", "native", "core"):
             raise CockpitError(
                 f"Unsupported mode '{mode}'.", status_code=400, code="bad_request"
             )
         harness = str(payload.get("harness") or "").strip().lower()
-        if harness not in supported_harnesses(mode="herdr"):
+        if harness not in supported_harnesses(mode="core"):
             raise CockpitError(
                 f"Unknown harness '{harness}'.", status_code=400, code="bad_request"
             )
@@ -2770,7 +2788,14 @@ class CockpitServices:
         return {"catalog": catalog_document(), "core_capabilities": core_capability_matrix()}
 
     def get_squad_preview(self, *, mode="core", worker_mode=None):
-        squad = resolve_squad(self.project_root, mode=mode, worker_mode=worker_mode)
+        mode_key = str(mode or "core").strip().lower()
+        if mode_key == "herdr":
+            raise CockpitError(
+                "Legacy 'herdr' mode is no longer supported; use 'core' or 'native'.",
+                status_code=400,
+                code="bad_request",
+            )
+        squad = resolve_squad(self.project_root, mode=mode_key, worker_mode=worker_mode)
         result = squad.to_dict()
         result["worker_pool"] = result["squad"]["worker_pool"]
         result["effective_profile"] = squad.worker_mode

@@ -1,6 +1,8 @@
 # `/ergo` — user guide
 
-Phased pipeline for **one major job**, run inside Herdr as cross-harness agent tabs:
+> **Breaking change — Core-only backend:** The legacy non-Core Herdr TUI backend (`--backend herdr`, `--backend legacy`, `herdr workspace`/`tab`/`pane` launches) has been removed. Ergo runs via **Herdr Core (`hc`)** or explicit `--native` host subagents.
+
+Phased pipeline for **one major job**, run inside Herdr Core as cross-harness agent terminals (or via `--native` host subagents):
 Scout → Architect → parallel specialist Coders → blind Reviewer → single squash commit.
 
 - Skill source: [`skills/ergo/SKILL.md`](../../skills/ergo/SKILL.md)
@@ -54,18 +56,16 @@ Useful flags: `--models` (compact `role:binding` list), `--scout` / `--architect
 
 ## Execution modes
 
-- **Default — Herdr cross-harness.** Every role runs as an interactive Herdr agent tab in one
-  workspace. `--herdr` is an explicit alias for this default.
-- **`--native` — host subagents.** Roles run through the parent harness's own subagent tool
-  (`invoke_subagent` in agy, `subagent` in pi/opencode, `Agent` in claude). Because the product
-  squad mixes agy and Pi, `--native` requires compatible role overrides or a run snapshot; an
-  incompatible inherited binding is rejected rather than rewritten.
-- **Core (`HC_TERMINAL_ID` or `--backend core`).** Read `skills/ergo/backends/core.md` or run
+- **Default — Herdr Core cross-harness (`--backend core`).** Read `skills/ergo/backends/core.md` or run
   `aihead core ergo instructions`. For a Core launch with inline role pins, use
   `aihead --backend core ergo "<intent>" --architect <harness:model[:effort]>`
   (optionally `--worker-mode balanced`; the root `--ergo` form does not accept role pins).
   Use Core-only commands; `aihead core ergo preflight` requires `--project` and `--squad` and fails closed when required Core controls are incomplete.
-  Do not fall back to Herdr workspaces, legacy launch commands, or native subagents.
+  The legacy non-Core Herdr TUI workspace backend has been removed and must not be used as a fallback.
+- **`--native` — host subagents.** Roles run through the parent harness's own subagent tool
+  (`invoke_subagent` in agy, `subagent` in pi/opencode, `Agent` in claude). Because the product
+  squad mixes agy and Pi, `--native` requires compatible role overrides or a run snapshot; an
+  incompatible inherited binding is rejected rather than rewritten.
 
 If you want the pipeline with no Herdr at all and no overrides to manage, use
 [`/orchestration`](orchestration.md) instead.
@@ -190,7 +190,7 @@ Everything the run produces is under `RUN_DIR` — inspect those files if a stag
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | "actionable installation prerequisite error" | `aihead` not found | Install/activate the package, then re-run |
-| Binding rejected in `--native` | Product squad mixes harnesses | Pass compatible `--scout/--architect/--reviewer/--workers` or use default Herdr mode |
+| Binding rejected in `--native` | Product squad mixes harnesses | Pass compatible `--scout/--architect/--reviewer/--workers` or use Core cross-harness mode |
 | Plan sent back | Missing persona, overlap, or a model outside the shortlist | Let the Architect fix it — do not hand-edit `plan.md` |
 | "Pinned … is Tier 3, which conflicts with frugal mode" | An explicit role pin outranks `frugal`'s frontier exclusion | Pin a Tier 1/Tier 2 binding, or switch `worker_mode` |
 | "Frugal mode excludes Tier 3 models and no Tier 1 or Tier 2 coder model is rated." (`CatalogError`, non-zero exit) | The rated catalog only has frontier models, so `aihead catalog squad` fails instead of returning a pool | Rate or enable a Tier 1/Tier 2 model, or use `balanced`/`quality` |

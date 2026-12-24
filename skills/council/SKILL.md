@@ -9,7 +9,7 @@ metadata:
 
 # /council — Multi-Agent AI Council Planning & Consensus Protocol
 
-**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, follow [`backends/core.md`](backends/core.md) for capability-gated Core Council coordination (`aihead council-state` + Core terminals, direct-parent `hc send`, owned-only cleanup). Do not launch or use legacy Herdr operations as a fallback. Outside Core, follow the legacy Herdr TUI Council workflow below.
+**Core boundary (Core-only runtime):** Council runs on **Herdr Core (`hc`, `HC_TERMINAL_ID` / `--backend core`) only**. Follow [`backends/core.md`](backends/core.md) for capability-gated Core Council coordination (`aihead council-state` + Core terminals, direct-parent `hc send`, owned-only cleanup). The legacy non-Core Herdr TUI backend has been removed as a breaking change; do not invoke legacy `herdr workspace` or `herdr tab` commands.
 
 Launch with `aihead --council "<intent>"`; `herdm` is deprecated.
 

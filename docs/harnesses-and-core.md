@@ -1,8 +1,10 @@
 # Supported Harnesses & Herdr Core Capability Matrix
 
+> **Core-only runtime (breaking change):** Legacy non-Core Herdr TUI launching has been removed; all harness execution runs through Herdr Core (`hc`) or host-native subagents where supported (`supports_native=True`).
+
 ## Supported Harnesses & Skill Install Destinations
 
-| Harness | Herdr Cross-Harness | Native Subagents (`/orchestration` & Triage) | Skill Install Destination |
+| Harness | Herdr Core | Native Subagents (`/orchestration` & Triage) | Skill Install Destination |
 | :--- | :---: | :---: | :--- |
 | **Antigravity (`agy`)** | ✅ | ✅ (`invoke_subagent` / `swarm`) | `~/.gemini/antigravity-cli/skills/<skill>/SKILL.md` |
 | **Pi (`pi`)** | ✅ | ✅ (`subagent`) | `~/.pi/agent/skills/<skill>/SKILL.md` |

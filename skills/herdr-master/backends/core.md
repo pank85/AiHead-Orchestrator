@@ -1,6 +1,6 @@
 ## Herdr-Master Core Backend Notes
 
-Use these notes only when `HC_TERMINAL_ID` is set or `--backend core` is selected. Outside Core, follow the legacy Herdr TUI workflow in `SKILL.md`.
+Herdr-Master is **Core-only** (`HC_TERMINAL_ID` / `--backend core`). The legacy non-Core Herdr TUI backend has been removed as a breaking change.
 
 - Core Herdr-Master is capability-gated across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `gemini`, `kilo`), keeping `route_verified=False` until live-verified.
 - Run each delegated job in an isolated git worktree and launch Core child terminals with direct-parent `$HC_TERMINAL_ID` reporting. Do not invoke legacy `herdr workspace` or `herdr tab` commands.

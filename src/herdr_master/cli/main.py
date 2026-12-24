@@ -3,11 +3,8 @@
 import asyncio
 import json
 import os
-import shutil
 import signal
-import subprocess
 import sys
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -35,31 +32,14 @@ from herdr_master.cli.skills import skills_app
 from herdr_master.cli.worker import worker_app
 from herdr_master.core.catalog import CatalogError, supported_harnesses
 from herdr_master.core.config import (
-    CouncilConfig,
     find_project_config_path,
     load_effective_project_config,
     load_project_config,
 )
-from herdr_master.core.context import HerdrContext
 from herdr_master.core.slug import InvalidBindingSlugError
-from herdr_master.herdr.aihead_discovery import discover_aihead, focus_aihead
-from herdr_master.herdr.client import HerdrClient
-from herdr_master.herdr.socket import HerdrConnectionError
 from herdr_master.pipeline.council import CouncilError
 from herdr_master.pipeline.launcher import (
-    LaunchContextError,
-    ensure_herdr_server,
-    launch_ai_head,
-    launch_council,
-    launch_ergo,
-    launch_master,
-    launch_orchestration,
-    live_operator_boundary,
     resolve_coordinator_binding,
-    resolve_ergo_coordinator,
-    resolve_launch_context,
-    resolve_master_binding,
-    resolve_mixed_authority_squad,
 )
 from herdr_master.pipeline.squad import SquadValidationError
 
@@ -349,20 +329,17 @@ def core_work(
 PLUGIN_ID = "pank85.aihead-cockpit"
 _HARNESS_HELP = (
     "Coordinator harness ("
-    + ", ".join(supported_harnesses(mode="herdr"))
+    + ", ".join(supported_harnesses(mode="core"))
     + "). An explicit --model is required. There is no catalog Scout default."
 )
 _MODEL_HELP = "Model slug. Required. There is no product-default model."
 _EFFORT_HELP = "Reasoning effort: low, medium, high, or max (xhigh aliases to max)."
-_SESSION_HELP = (
-    "Herdr session name. Omit to adopt the inherited session and socket, "
-    "or to provision an isolated session outside Herdr."
-)
+_SESSION_HELP = "Core session name (select with HC_SESSION or HC_SOCKET)."
 _RESOLVE_ERRORS = (
     CatalogError,
     SquadValidationError,
     InvalidBindingSlugError,
-    LaunchContextError,
+    ValueError,
     FileNotFoundError,
     CouncilError,
     ValueError,
@@ -539,15 +516,18 @@ def init(
 @app.command()
 @aihead_app.command()
 def status():
-    """Show current active masters, workers, and pipelines."""
-    from herdr_master.core.context import resolve_herdr_context
-
+    """Show current Core environment status."""
     console.print("[bold cyan]Herdr-Master Status Snapshot[/bold cyan]")
-    ctx = resolve_herdr_context()
-    env_status = "Active (inside Herdr)" if ctx.is_inside_herdr else "Outside Herdr"
-    console.print(f"  • Herdr Environment: {env_status}")
-    console.print(f"  • Socket: [cyan]{ctx.socket_path}[/cyan]")
-    console.print("Run [yellow]aihead tui[/yellow] to launch the interactive terminal dashboard.")
+    term_id = os.environ.get("HC_TERMINAL_ID")
+    socket = os.environ.get("HC_SOCKET") or os.environ.get("HC_TERMINAL_SOCKET")
+    session = os.environ.get("HC_SESSION")
+    env_status = f"Active (Core terminal {term_id})" if term_id else "Outside Core terminal"
+    console.print(f"  • Core Environment: {env_status}")
+    if session:
+        console.print(f"  • Session: [cyan]{session}[/cyan]")
+    if socket:
+        console.print(f"  • Socket: [cyan]{socket}[/cyan]")
+    console.print("Run [yellow]aihead core terminals[/yellow] to inspect active Core terminals.")
 
 
 @master_app.command("start")
@@ -568,94 +548,15 @@ def master_start(
 ):
     """Launch a new Herdr Master orchestrator for multiple jobs."""
     carried = _carried_frozen_run(frozen_run_reference)
-    if _ctx_backend(ctx) == "core":
-        _launch_core_workflow_cli(
-            skill="herdr-master",
-            intent=task or "",
-            harness=harness,
-            model=model,
-            effort=effort,
-            session=session,
-            attach=attach,
-            frozen_run=carried,
-        )
-        return
-    try:
-        kind, model_slug, effort_level = resolve_master_binding(harness, model, effort)
-        launch_ctx = resolve_launch_context(session)
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
-    client = HerdrClient(session=launch_ctx.session_name, socket_path=launch_ctx.socket_path)
-
-    async def _run():
-        return await launch_master(
-            client=client,
-            name=name,
-            harness=kind,
-            model=model_slug,
-            initial_task=task,
-            session=session,
-            frozen_run=carried,
-            effort=effort_level,
-            fresh_workspace=True,
-        )
-
-    shown = f"{kind.value} {model_slug}"
-    if effort_level is not None:
-        shown = f"{shown} effort {effort_level.value}"
-    console.print(f"[bold cyan]👑 Launching Herdr Master[/bold cyan] ({name} on {shown})...")
-    res = asyncio.run(_run())
-    _print_child_watch_dir(res)
-    ws_id = res.get("workspace_id")
-    pane_id = res.get("pane_id")
-    target_session = res.get("session", launch_ctx.session_name)
-    console.print(
-        f"[green]✓[/green] Master active in session [cyan]{target_session}[/cyan], "
-        f"workspace [cyan]{ws_id}[/cyan], pane [cyan]{pane_id}[/cyan]"
-    )
-
-    if not launch_ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to isolated Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
-
-
-def _bound_operator_resolution(resolved: Any) -> Any:
-    """Reject a serialized pin claim before launch. Do not rebuild a boundary."""
-    try:
-        live_operator_boundary(resolved)
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
-    return resolved
-
-
-def _resolve_launch_squad(
-    *,
-    mode: str,
-    models: Optional[str],
-    scout: Optional[str],
-    architect: Optional[str],
-    workers: Optional[str],
-    coder: Optional[str],
-    reviewer: Optional[str],
-    run_squad: Optional[Path],
-    project_path: Optional[Path] = None,
-    native_harness: Optional[str] = None,
-    worker_mode: Optional[str] = None,
-):
-    """Resolve a launch squad. ``--models`` is not pin authority."""
-    if coder is not None and workers is not None and workers != coder:
-        _abort("--workers and --coder disagree. Pass only one worker override.")
-    return resolve_mixed_authority_squad(
-        project_path,
-        mode=mode,
-        native_harness=native_harness,
-        run_squad_path=run_squad,
-        models=models,
-        scout=scout,
-        architect=architect,
-        workers=workers or coder,
-        reviewer=reviewer,
-        worker_mode=worker_mode,
+    _launch_core_workflow_cli(
+        skill="herdr-master",
+        intent=task or "",
+        harness=harness,
+        model=model,
+        effort=effort,
+        session=session,
+        attach=attach,
+        frozen_run=carried,
     )
 
 
@@ -707,99 +608,48 @@ def run_ergo(
 ):
     """Launch an Ergo orchestrator for a single major job."""
     carried = _carried_frozen_run(frozen_run_reference)
-    if _ctx_backend(ctx) == "core":
-        _reject_core_options(
-            "ergo",
-            label=label,
-            run_squad=run_squad,
-            ai_head=ai_head,
-        )
-        if any(
-            value is not None
-            for value in (models, scout, architect, workers, coder, reviewer, worker_mode)
-        ):
-            _abort(
-                "Core ergo does not accept squad overrides. This command is not the operator "
-                "and will not resolve a Core squad."
-            )
-        coord_harness = None
-        coord_model = None
-        coord_effort = None
-        if coordinator:
-            parts = [p.strip() for p in coordinator.split(":")]
-            if parts and parts[0]:
-                coord_harness = parts[0]
-            if len(parts) >= 2 and parts[1]:
-                coord_model = parts[1]
-            if len(parts) >= 3 and parts[2]:
-                coord_effort = parts[2]
-        if coordinator and (not coord_harness or not coord_model):
-            _abort("Core ergo coordinator requires harness:model. Refusing to invent a model.")
-        if not coordinator and carried is None:
-            _abort(
-                "Core ergo does not resolve a squad. Pass --coordinator harness:model "
-                "or --frozen-run-reference from operator enrollment."
-            )
-        _launch_core_workflow_cli(
-            skill="ergo",
-            intent=intent,
-            harness=coord_harness,
-            model=coord_model,
-            effort=coord_effort,
-            session=session,
-            attach=attach,
-            frozen_run=carried,
-        )
-        return
-    try:
-        resolved = _bound_operator_resolution(
-            _resolve_launch_squad(
-                mode="herdr",
-                models=models,
-                scout=scout,
-                architect=architect,
-                workers=workers,
-                coder=coder,
-                reviewer=reviewer,
-                run_squad=Path(run_squad) if run_squad else None,
-                worker_mode=worker_mode,
-            )
-        )
-        launch_ctx = resolve_launch_context(session)
-        coordinator_binding = resolve_ergo_coordinator(coordinator)
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
-    client = HerdrClient(session=launch_ctx.session_name, socket_path=launch_ctx.socket_path)
-    ws_label = label or f"ergo-{datetime.now().strftime('%Y%m%d-%H%M')}"
-
-    async def _run():
-        return await launch_ergo(
-            client=client,
-            intent=intent,
-            workspace_label=ws_label,
-            squad=resolved.squad,
-            resolved=resolved,
-            session=session,
-            ai_head=ai_head,
-            coordinator=coordinator_binding,
-            fresh_workspace=True,
-            frozen_run=carried,
-        )
-
-    console.print(f"[bold magenta]⚡ Launching Ergo orchestrator[/bold magenta] ('{intent}')...")
-    res = asyncio.run(_run())
-    _print_child_watch_dir(res)
-    ws_id = res.get("workspace_id")
-    pane_id = res.get("pane_id") or res.get("orchestrator_pane_id") or res.get("scout_pane_id")
-    target_session = res.get("session", launch_ctx.session_name)
-    console.print(
-        f"[green]✓[/green] Ergo orchestrator started in session [cyan]{target_session}[/cyan], "
-        f"workspace [cyan]{ws_id}[/cyan], pane [cyan]{pane_id}[/cyan]"
+    _reject_core_options(
+        "ergo",
+        label=label,
+        run_squad=run_squad,
+        ai_head=ai_head,
     )
-
-    if not launch_ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to isolated Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
+    if any(
+        value is not None
+        for value in (models, scout, architect, workers, coder, reviewer, worker_mode)
+    ):
+        _abort(
+            "Core ergo does not accept squad overrides. This command is not the operator "
+            "and will not resolve a Core squad."
+        )
+    coord_harness = None
+    coord_model = None
+    coord_effort = None
+    if coordinator:
+        parts = [p.strip() for p in coordinator.split(":")]
+        if parts and parts[0]:
+            coord_harness = parts[0]
+        if len(parts) >= 2 and parts[1]:
+            coord_model = parts[1]
+        if len(parts) >= 3 and parts[2]:
+            coord_effort = parts[2]
+    if coordinator and (not coord_harness or not coord_model):
+        _abort("Core ergo coordinator requires harness:model. Refusing to invent a model.")
+    if not coordinator and carried is None:
+        _abort(
+            "Core ergo does not resolve a squad. Pass --coordinator harness:model "
+            "or --frozen-run-reference from operator enrollment."
+        )
+    _launch_core_workflow_cli(
+        skill="ergo",
+        intent=intent,
+        harness=coord_harness,
+        model=coord_model,
+        effort=coord_effort,
+        session=session,
+        attach=attach,
+        frozen_run=carried,
+    )
 
 
 @pipeline_app.command("orchestration")
@@ -849,84 +699,30 @@ def run_orchestration(
 ):
     """Launch a self-contained native orchestration pipeline in a single harness."""
     carried = _carried_frozen_run(frozen_run_reference)
-    if _ctx_backend(ctx) == "core":
-        _reject_core_options(
-            "orchestration",
-            label=label,
-            ai_head=ai_head,
-        )
-        if any(value is not None for value in (models, scout, architect, workers, coder, reviewer)):
-            _abort(
-                "Core orchestration does not accept squad overrides. This command is not "
-                "the operator and will not resolve a Core squad."
-            )
-        if carried is None and (not harness or not model):
-            _abort(
-                "Core orchestration does not resolve a squad. Pass --harness and --model, "
-                "or --frozen-run-reference from operator enrollment."
-            )
-        _launch_core_workflow_cli(
-            skill="orchestration",
-            intent=intent,
-            harness=harness,
-            model=model,
-            session=session,
-            attach=attach,
-            frozen_run=carried,
-        )
-        return
-    if not harness:
-        _abort(
-            "Native orchestration requires an explicit --harness. There is no native default squad."
-        )
-    try:
-        launch_ctx = resolve_launch_context(session)
-        resolved = _bound_operator_resolution(
-            _resolve_launch_squad(
-                mode="native",
-                native_harness=harness,
-                models=models,
-                scout=scout,
-                architect=architect,
-                workers=workers,
-                coder=coder,
-                reviewer=reviewer,
-                run_squad=None,
-            )
-        )
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
-
-    client = HerdrClient(session=launch_ctx.session_name, socket_path=launch_ctx.socket_path)
-    ws_label = label or f"orchestration-{datetime.now().strftime('%Y%m%d-%H%M')}"
-
-    async def _run():
-        return await launch_orchestration(
-            client=client,
-            intent=intent,
-            workspace_label=ws_label,
-            resolved=resolved,
-            session=session,
-            ai_head=ai_head,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            fresh_workspace=True,
-            frozen_run=carried,
-        )
-
-    console.print(f"[bold cyan]🚀 Launching native orchestration[/bold cyan] ('{intent}')...")
-    res = asyncio.run(_run())
-    _print_child_watch_dir(res)
-    ws_id = res.get("workspace_id")
-    pane_id = res.get("pane_id") or res.get("orchestrator_pane_id")
-    target_session = res.get("session", launch_ctx.session_name)
-    console.print(
-        f"[green]✓[/green] Orchestration started in session [cyan]{target_session}[/cyan], "
-        f"workspace [cyan]{ws_id}[/cyan], pane [cyan]{pane_id}[/cyan]"
+    _reject_core_options(
+        "orchestration",
+        label=label,
+        ai_head=ai_head,
     )
-
-    if not launch_ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to isolated Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
+    if any(value is not None for value in (models, scout, architect, workers, coder, reviewer)):
+        _abort(
+            "Core orchestration does not accept squad overrides. This command is not "
+            "the operator and will not resolve a Core squad."
+        )
+    if carried is None and (not harness or not model):
+        _abort(
+            "Core orchestration does not resolve a squad. Pass --harness and --model, "
+            "or --frozen-run-reference from operator enrollment."
+        )
+    _launch_core_workflow_cli(
+        skill="orchestration",
+        intent=intent,
+        harness=harness,
+        model=model,
+        session=session,
+        attach=attach,
+        frozen_run=carried,
+    )
 
 
 @pipeline_app.command("council")
@@ -956,61 +752,14 @@ def run_council(
 ):
     """Launch an AI Council deliberation session hosted by the coordinator."""
     carried = _carried_frozen_run(frozen_run_reference)
-    if _ctx_backend(ctx) == "core":
-        _reject_core_options("council", label=label, roster=roster, ai_head=ai_head)
-        _launch_core_workflow_cli(
-            skill="council",
-            intent=intent,
-            session=session,
-            attach=attach,
-            frozen_run=carried,
-        )
-        return
-    try:
-        launch_ctx = resolve_launch_context(session)
-        project_cfg = load_project_config()
-        council_cfg = project_cfg.council
-
-        if roster:
-            members = [s.strip() for s in roster.split(",") if s.strip()]
-            if len(members) < 2:
-                _abort("Council requires at least 2 members.")
-            council_cfg = CouncilConfig.model_validate(
-                {**council_cfg.model_dump(), "members": members}
-            )
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
-
-    client = HerdrClient(session=launch_ctx.session_name, socket_path=launch_ctx.socket_path)
-    ws_label = label or f"council-{datetime.now().strftime('%Y%m%d-%H%M')}"
-
-    async def _run():
-        return await launch_council(
-            client=client,
-            intent=intent,
-            workspace_label=ws_label,
-            council=council_cfg,
-            session=session,
-            ai_head=ai_head,
-            fresh_workspace=True,
-            frozen_run=carried,
-        )
-
-    console.print(f"[bold cyan]🏛️ Launching AI Council[/bold cyan] ('{intent}')...")
-    res = asyncio.run(_run())
-    _print_child_watch_dir(res)
-    ws_id = res.get("workspace_id")
-    pane_id = res.get("pane_id") or res.get("coordinator_pane_id")
-    target_session = res.get("session", launch_ctx.session_name)
-    console.print(
-        f"[green]✓[/green] AI Council coordinator started in session "
-        f"[cyan]{target_session}[/cyan], "
-        f"workspace [cyan]{ws_id}[/cyan], pane [cyan]{pane_id}[/cyan]"
+    _reject_core_options("council", label=label, roster=roster, ai_head=ai_head)
+    _launch_core_workflow_cli(
+        skill="council",
+        intent=intent,
+        session=session,
+        attach=attach,
+        frozen_run=carried,
     )
-
-    if not launch_ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to isolated Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
 
 
 @app.command("aihead")
@@ -1098,11 +847,12 @@ def run_aihead(
         None, "--frozen-run-reference", help=_FROZEN_REF_HELP
     ),
 ):
-    """Launch an interactive AiHead terminal session."""
+    """Launch an interactive AiHead terminal session via Herdr Core."""
+    del split, secondary, workspace, session
     carried = _carried_frozen_run(frozen_run_reference)
+    del carried
     try:
-        ctx = resolve_launch_context(session)
-        project_cfg = load_effective_project_config(config)
+        project_cfg = load_effective_project_config(config if config is not None else cwd)
         head_cfg = project_cfg.ai_head
 
         eff_harness = (
@@ -1124,80 +874,52 @@ def run_aihead(
                 else None
             )
         )
-
-        if secondary:
-            effective_split = True
-        elif split is not None:
-            effective_split = split
-        else:
-            effective_split = head_cfg.split if head_cfg is not None else True
-
         kind, model_slug, effort_level = resolve_coordinator_binding(
             eff_harness, eff_model, eff_effort
         )
+        eff_skip = (
+            dangerously_skip_permissions
+            if dangerously_skip_permissions is not None
+            else head_cfg.dangerously_skip_permissions
+        )
+        effective_cwd = _effective_aihead_cwd(cwd, head_cfg.cwd if head_cfg else None)
     except _RESOLVE_ERRORS as err:
         _abort(str(err))
 
-    eff_skip = (
-        dangerously_skip_permissions
-        if dangerously_skip_permissions is not None
-        else head_cfg.dangerously_skip_permissions
-    )
-    client = HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path)
+    from herdr_master.herdr.core_aihead import ensure_core_aihead
 
-    async def _run():
-        return await launch_ai_head(
-            client=client,
-            harness=kind,
-            model=model_slug,
-            effort=effort_level,
-            dangerously_skip_permissions=eff_skip,
-            split=effective_split,
-            workspace=workspace,
-            initial_task=task,
-            session=session,
-            cwd=str(cwd.resolve()) if cwd else None,
-            config_path=config,
-            automode=automode,
-            use_merge_requests=use_merge_requests,
-            frozen_run=carried,
+    config_path = _config_path_for_launch(config, cwd)
+    try:
+        result = asyncio.run(
+            ensure_core_aihead(
+                backend="core",
+                config_path=config_path,
+                cwd=str(effective_cwd),
+                kind=kind,
+                model=model_slug,
+                effort=effort_level,
+                dangerously_skip_permissions=eff_skip,
+                task=task,
+                automode=automode,
+                use_merge_requests=use_merge_requests,
+            )
         )
-
-    shown = f"{kind.value} {model_slug}"
-    if effort_level is not None:
-        shown = f"{shown} effort {effort_level.value}"
-    console.print(f"[bold cyan]🤖 Launching AiHead[/bold cyan] ({shown})...")
-    res = asyncio.run(_run())
-    _print_child_watch_dir(res)
-
-    if isinstance(res, dict):
-        ws_id = res.get("workspace_id")
-        pane_id = res.get("pane_id")
-        target_session = res.get("session", ctx.session_name)
-        is_split = res.get("split", False)
-        sec_pane = res.get("secondary_pane_id")
-    else:
-        ws_id = None
-        pane_id = None
-        target_session = ctx.session_name
-        is_split = False
-        sec_pane = None
-
-    if is_split and sec_pane:
-        console.print(
-            f"[green]✓[/green] AiHead active in session [cyan]{target_session}[/cyan], "
-            f"workspace [cyan]{ws_id}[/cyan], primary pane [cyan]{pane_id}[/cyan] "
-            f"(split layout, secondary pane [cyan]{sec_pane}[/cyan])"
+    except Exception as err:
+        _abort(f"Core AiHead launch failed: {err}")
+    if result.state != "live":
+        _abort(
+            f"Core AiHead terminal {result.address} is {result.state}; "
+            "inspect it before retrying."
         )
-    else:
-        console.print(
-            f"[green]✓[/green] AiHead active in session [cyan]{target_session}[/cyan], "
-            f"workspace [cyan]{ws_id}[/cyan], pane [cyan]{pane_id}[/cyan]"
-        )
-
-    if not ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to isolated Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
+    verb = "Started" if result.created else "Found"
+    typer.echo(f"{verb} Core AiHead terminal: {result.address}")
+    if result.created:
+        typer.echo("The initial prompt was passed to the harness; delivery is not yet verified.")
+    if attach:
+        try:
+            os.execvp("hc", ["hc", "attach", result.address])
+        except OSError as err:
+            _abort(f"Cannot attach to Core terminal {result.address}: {err}")
 
 
 @app.command("aihead-setup")
@@ -1659,15 +1381,6 @@ def tui(
     raise typer.Exit(code=1)
 
 
-def _workspace_id(result: dict) -> Optional[str]:
-    workspace = result.get("workspace")
-    if isinstance(workspace, dict) and workspace.get("workspace_id"):
-        return str(workspace["workspace_id"])
-    if result.get("workspace_id"):
-        return str(result["workspace_id"])
-    return None
-
-
 @app.command("workspace")
 @aihead_app.command("workspace")
 def workspace_cmd(
@@ -1679,50 +1392,9 @@ def workspace_cmd(
     ),
     session: Optional[str] = typer.Option(None, "--session", help=_SESSION_HELP),
 ):
-    """Create a Herdr workspace and open AiHead. Does not launch Ergo."""
-    if cwd is None:
-        target_cwd = os.getcwd()
-    else:
-        path = Path(cwd)
-        if not path.is_absolute():
-            _abort("--cwd must be an absolute path.")
-        target_cwd = str(path)
-    try:
-        ctx = resolve_launch_context(session)
-    except LaunchContextError as err:
-        _abort(str(err))
-    client = HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path)
-    console.print(f"Creating new Herdr workspace: {label} at {target_cwd}")
-
-    async def _create() -> dict:
-        return await client.create_workspace(label=label, focus=True, cwd=target_cwd)
-
-    created = asyncio.run(_create())
-    ws_id = _workspace_id(created)
-    if not ws_id:
-        _abort("Workspace create returned no workspace_id. Refusing to open AiHead.")
-    console.print(f"Opening AiHead tab in workspace {ws_id}...")
-    completed = subprocess.run(
-        [
-            "herdr",
-            "plugin",
-            "pane",
-            "open",
-            "--plugin",
-            PLUGIN_ID,
-            "--entrypoint",
-            "head",
-            "--workspace",
-            ws_id,
-            "--placement",
-            "tab",
-            "--focus",
-        ],
-        check=False,
-    )
-    if completed.returncode != 0:
-        _abort("Failed to open the AiHead pane.")
-
+    """Removed legacy Herdr workspace command."""
+    del label, cwd, session
+    _abort("Legacy Herdr workspace command has been removed; use herdr-core (hc) instead.")
 
 @app.command("install")
 @aihead_app.command("install")
@@ -1745,118 +1417,6 @@ def install_cmd(
     run_install_skills(force=force, harness=harness)
 
 
-_AIHEAD_WORKSPACE_LABEL = "ai-head"
-_PROBE_TIMEOUT_SECONDS = 1.0
-_INHERITED_HERDR_KEYS = (
-    "HERDR_ENV",
-    "HERDR_SOCKET_PATH",
-    "HERDR_SOCKET",
-    "HERDR_WORKSPACE_ID",
-    "HERDR_PANE_ID",
-    "HERDR_TAB_ID",
-)
-_PROBE_ABSENCE = (HerdrConnectionError, TimeoutError, ConnectionError, OSError)
-
-
-@contextmanager
-def _present_selected_session(ctx: HerdrContext, workspace_id: Optional[str]):
-    """Present the selected session as inherited for one launch_ai_head call.
-
-    Outside Herdr, launch_ai_head provisions an isolated session. Standalone
-    aihead must open AiHead in the already selected session, so that session is
-    visible as the inherited context only while the launcher runs.
-    """
-    if ctx.is_inside_herdr:
-        yield
-        return
-    saved = {key: os.environ.get(key) for key in _INHERITED_HERDR_KEYS}
-    os.environ["HERDR_ENV"] = "1"
-    os.environ["HERDR_SOCKET_PATH"] = str(ctx.socket_path)
-    os.environ.pop("HERDR_SOCKET", None)
-    if workspace_id:
-        os.environ["HERDR_WORKSPACE_ID"] = workspace_id
-    else:
-        os.environ.pop("HERDR_WORKSPACE_ID", None)
-    os.environ.pop("HERDR_PANE_ID", None)
-    os.environ.pop("HERDR_TAB_ID", None)
-    try:
-        yield
-    finally:
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-
-def _workspace_id_of(workspace: Any) -> Optional[str]:
-    workspace_id = getattr(workspace, "workspace_id", None)
-    if workspace_id is None and isinstance(workspace, dict):
-        workspace_id = workspace.get("workspace_id")
-    if workspace_id:
-        return str(workspace_id)
-    return None
-
-
-def _workspace_id_from_snapshot(ctx: HerdrContext, snapshot: Any) -> Optional[str]:
-    workspaces = getattr(snapshot, "workspaces", None)
-    if workspaces is None and isinstance(snapshot, dict):
-        workspaces = snapshot.get("workspaces")
-    ids = [wid for wid in (_workspace_id_of(item) for item in list(workspaces or [])) if wid]
-    if ctx.workspace_id and ctx.workspace_id in ids:
-        return str(ctx.workspace_id)
-    focused = getattr(snapshot, "focused_workspace_id", None)
-    if focused is None and isinstance(snapshot, dict):
-        focused = snapshot.get("focused_workspace_id")
-    if focused and str(focused) in ids:
-        return str(focused)
-    if ids:
-        return ids[0]
-    return None
-
-
-def _created_workspace_id(created: Any) -> Optional[str]:
-    if not isinstance(created, dict):
-        return None
-    nested = created.get("workspace")
-    if isinstance(nested, dict) and nested.get("workspace_id"):
-        return str(nested["workspace_id"])
-    if created.get("workspace_id"):
-        return str(created["workspace_id"])
-    return None
-
-
-async def _probe_selected_session(ctx: HerdrContext) -> tuple[bool, Optional[str]]:
-    """Return whether the selected daemon is live and which workspace to adopt.
-
-    Connection absence or timeout during ping means the daemon is not usable.
-    Snapshot failures propagate rather than being mistaken for an empty session.
-    """
-    socket_path = Path(ctx.socket_path)
-    if not ctx.is_inside_herdr and not socket_path.exists():
-        return False, None
-    client = HerdrClient(
-        session=ctx.session_name,
-        socket_path=socket_path,
-        timeout=_PROBE_TIMEOUT_SECONDS,
-    )
-    try:
-        await client.ping()
-    except _PROBE_ABSENCE:
-        return False, None
-    snapshot = await client.get_snapshot()
-    return True, _workspace_id_from_snapshot(ctx, snapshot)
-
-
-def _require_herdr_executable(purpose: str) -> None:
-    if shutil.which("herdr") is None:
-        _abort(
-            "The herdr executable is not on PATH; cannot "
-            f"{purpose}. Install Herdr and retry. "
-            "Refusing to allocate panes or fall back to a headless turn."
-        )
-
-
 def _effective_aihead_cwd(cli_cwd: Optional[Path], configured_cwd: Optional[str]) -> Path:
     if cli_cwd is not None:
         candidate = cli_cwd
@@ -1872,20 +1432,6 @@ def _effective_aihead_cwd(cli_cwd: Optional[Path], configured_cwd: Optional[str]
     return resolved
 
 
-def _effective_split(
-    secondary: bool,
-    split: Optional[bool],
-    configured_split: Optional[bool],
-) -> bool:
-    if secondary:
-        return True
-    if split is not None:
-        return split
-    if configured_split is not None:
-        return configured_split
-    return True
-
-
 def _config_path_for_launch(config: Optional[Path], cwd: Optional[Path]) -> Optional[Path]:
     if config is not None:
         return config
@@ -1894,265 +1440,10 @@ def _config_path_for_launch(config: Optional[Path], cwd: Optional[Path]) -> Opti
     return find_project_config_path()
 
 
-async def _dispatch_standalone_aihead(
-    *,
-    ctx: HerdrContext,
-    kind: Any,
-    model_slug: str,
-    effort_level: Any,
-    dangerously_skip_permissions: bool,
-    effective_split: bool,
-    workspace: Optional[str],
-    task: Optional[str],
-    session: Optional[str],
-    attach: bool,
-    effective_cwd: Path,
-    config_path: Optional[Path],
-    automode: Optional[bool] = None,
-    use_merge_requests: Optional[bool] = None,
-    default_launch: bool = False,
-    frozen_run: Any = None,
-) -> Any:
-    """Adopt or create one workspace, then launch interactive AiHead there.
-
-    This path never calls the headless decision executor and never starts
-    AiHeadDev.
-    """
-    daemon_live, existing_workspace = await _probe_selected_session(ctx)
-    must_start = not daemon_live
-    must_create = workspace is None and (default_launch or existing_workspace is None)
-    if must_start or (not ctx.is_inside_herdr and attach):
-        purpose = "start the Herdr server" if must_start else "attach to the Herdr session"
-        _require_herdr_executable(purpose)
-    if default_launch and daemon_live:
-        client = HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path)
-        existing = await discover_aihead(client, project=effective_cwd)
-        if existing is not None:
-            await focus_aihead(client, existing)
-            return {
-                "workspace_id": existing.workspace_id,
-                "pane_id": existing.pane_id,
-                "session": ctx.session_name,
-                "reused": True,
-            }
-    if must_start or (must_create and not default_launch):
-        await ensure_herdr_server(Path(ctx.socket_path), session_name=ctx.session_name)
-
-    adopted_workspace = existing_workspace
-    if must_create:
-        client = HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path)
-        created = await client.create_workspace(
-            label=_AIHEAD_WORKSPACE_LABEL,
-            focus=True,
-            cwd=str(effective_cwd),
-        )
-        adopted_workspace = _created_workspace_id(created)
-        if not adopted_workspace:
-            _abort("Herdr workspace create returned no workspace_id. Refusing to launch AiHead.")
-
-    if workspace is not None:
-        launch_workspace: Optional[str] = workspace
-    elif ctx.is_inside_herdr and not must_create:
-        # Keep the current pane so the existing split layout still applies.
-        launch_workspace = None
-    else:
-        launch_workspace = adopted_workspace
-    launch_session = session if ctx.is_inside_herdr else ctx.session_name
-    present_id = None if ctx.is_inside_herdr else (adopted_workspace or launch_workspace)
-
-    shown = f"{kind.value} {model_slug}"
-    if effort_level is not None:
-        shown = f"{shown} effort {effort_level.value}"
-    console.print(f"[bold cyan]🤖 Launching AiHead[/bold cyan] ({shown})...")
-    with _present_selected_session(ctx, present_id):
-        return await launch_ai_head(
-            client=HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path),
-            harness=kind,
-            model=model_slug,
-            effort=effort_level,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            split=effective_split,
-            workspace=launch_workspace,
-            initial_task=task,
-            session=launch_session,
-            cwd=str(effective_cwd),
-            config_path=config_path,
-            automode=automode,
-            use_merge_requests=use_merge_requests,
-            frozen_run=frozen_run,
-        )
-
-
-def _print_child_watch_dir(result: Any) -> None:
-    if isinstance(result, dict) and (run_dir := result.get("child_watch_run_dir")):
-        from shlex import quote
-
-        typer.echo(f"Child watcher run directory: {run_dir}")
-        typer.echo(
-            "Require the incoming HERDR TERMINAL REPORT and verify its receipt before marking "
-            "done. "
-            "Replace the message placeholder with the exact full received payload, including the "
-            "HERDR TERMINAL REPORT header, preserving all characters and newlines:\n"
-            f"{quote(sys.executable)} -m herdr_master.pipeline.parent_contract verify "
-            f'--run-dir {quote(str(run_dir))} --report-id "<id from incoming report>" '
-            "--message '<exact full received HERDR TERMINAL REPORT payload>'"
-        )
-
-
-def _print_standalone_launch_result(res: Any, fallback_session: str) -> str:
-    _print_child_watch_dir(res)
-    if isinstance(res, dict):
-        ws_id = res.get("workspace_id")
-        pane_id = res.get("pane_id")
-        target_session = res.get("session", fallback_session)
-        is_split = res.get("split", False)
-        sec_pane = res.get("secondary_pane_id")
-        reused = res.get("reused", False)
-    else:
-        ws_id = None
-        pane_id = None
-        target_session = fallback_session
-        is_split = False
-        sec_pane = None
-        reused = False
-
-    if reused:
-        console.print(
-            f"[green]AiHead reopened.[/green]\n"
-            f"  Session: {target_session}\n"
-            f"  Workspace: {ws_id}\n"
-            f"  Pane: {pane_id}"
-        )
-    elif is_split and sec_pane:
-        console.print(
-            f"[green]✓ AiHead launched in split layout![/green]\n"
-            f"  Session: {target_session}\n"
-            f"  Workspace: {ws_id}\n"
-            f"  Primary Pane (AiHead): {pane_id}\n"
-            f"  Secondary Pane (active): {sec_pane}"
-        )
-    else:
-        console.print(
-            f"[green]✓ AiHead launched successfully![/green]\n"
-            f"  Session: {target_session}\n"
-            f"  Workspace: {ws_id}\n"
-            f"  Pane: {pane_id}"
-        )
-    return str(target_session)
-
-
-def _launch_skill(
-    skill: str,
-    intent: Optional[str],
-    session: Optional[str],
-    cwd: Optional[Path],
-    config: Optional[Path],
-    harness: Optional[str],
-    model: Optional[str],
-    effort: Optional[str],
-    frozen_run: Any = None,
-) -> None:
-    """Start a skill in a new Herdr workspace and switch to it or attach."""
-    try:
-        ctx = resolve_launch_context(session)
-        if not ctx.is_inside_herdr:
-            _require_herdr_executable("start or attach to the Herdr session")
-        client = HerdrClient(session=ctx.session_name, socket_path=ctx.socket_path)
-        label = f"{skill}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-        common = dict(
-            client=client,
-            cwd=str(cwd.resolve()) if cwd else None,
-            session=session,
-            fresh_workspace=True,
-            focus=True,
-            frozen_run=frozen_run,
-        )
-        if skill == "ergo":
-            resolved = _bound_operator_resolution(
-                _resolve_launch_squad(
-                    mode="herdr",
-                    models=None,
-                    scout=None,
-                    architect=None,
-                    workers=None,
-                    coder=None,
-                    reviewer=None,
-                    run_squad=None,
-                    project_path=config or cwd,
-                )
-            )
-            operation = launch_ergo(
-                intent=intent or "",
-                workspace_label=label,
-                squad=resolved.squad,
-                resolved=resolved,
-                coordinator=resolve_ergo_coordinator(None, config_path=config or cwd),
-                **common,
-            )
-        elif skill == "council":
-            operation = launch_council(
-                intent=intent or "",
-                workspace_label=label,
-                council=load_effective_project_config(config or cwd).council,
-                **common,
-            )
-        elif skill == "orchestration":
-            if not harness:
-                _abort(
-                    "Native orchestration requires an explicit --harness. "
-                    "There is no native default squad."
-                )
-            if model is not None or effort is not None:
-                _abort(
-                    "Orchestration skill launch does not accept a bare --model or --effort. "
-                    "Pass role bindings on aihead orchestration."
-                )
-            resolved = _bound_operator_resolution(
-                _resolve_launch_squad(
-                    mode="native",
-                    native_harness=harness,
-                    models=None,
-                    scout=None,
-                    architect=None,
-                    workers=None,
-                    coder=None,
-                    reviewer=None,
-                    run_squad=None,
-                    project_path=config or cwd,
-                )
-            )
-            operation = launch_orchestration(
-                intent=intent or "",
-                workspace_label=label,
-                resolved=resolved,
-                **common,
-            )
-        else:
-            operation = launch_master(
-                name=label,
-                initial_task=intent,
-                config_path=config,
-                harness=harness,
-                model=model,
-                effort=effort,
-                **common,
-            )
-        result = asyncio.run(operation)
-        _print_child_watch_dir(result)
-        target_session = str((result or {}).get("session") or ctx.session_name)
-        typer.echo(
-            f"Started {skill}: workspace {result.get('workspace_id')}, pane {result.get('pane_id')}"
-        )
-        if not ctx.is_inside_herdr:
-            os.execvp("herdr", ["herdr", "--session", target_session])
-    except (*_RESOLVE_ERRORS, RuntimeError) as err:
-        _abort(str(err))
-
-
 @aihead_app.callback(invoke_without_command=True)
 def launch_standalone_aihead(
     ctx: typer.Context,
-    backend: str = typer.Option("legacy", "--backend", help="Runtime backend: legacy or core."),
+    backend: str = typer.Option("core", "--backend", help="Runtime backend: core."),
     setup: bool = typer.Option(False, "--setup", help="Open the settings TUI."),
     defaults: bool = typer.Option(
         False, "--defaults", help="Apply setup defaults without prompting."
@@ -2254,21 +1545,10 @@ def launch_standalone_aihead(
         None, "--frozen-run-reference", help=_FROZEN_REF_HELP
     ),
 ) -> None:
-    """Launch an interactive AiHead session in a Herdr workspace."""
-    if backend not in ("legacy", "core"):
-        _abort("--backend must be legacy or core.")
-    ctx.ensure_object(dict)["backend"] = backend
-    legacy_launch_commands = {
-        "head",
-        "ergo",
-        "council",
-        "orchestration",
-        "master",
-        "pipeline",
-        "tui",
-        "workspace",
-        "aihead-cli",
-    }
+    """Launch an interactive AiHead session via Herdr Core."""
+    if backend != "core":
+        _abort("--backend must be core. Legacy Herdr backend has been removed.")
+    ctx.ensure_object(dict)["backend"] = "core"
     core_unsupported_commands = {
         "head",
         "pipeline",
@@ -2278,25 +1558,10 @@ def launch_standalone_aihead(
         "setup",
         "aihead-setup",
     }
-    # HC_TERMINAL_SOCKET is set for Core terminals that predate HC_TERMINAL_ID.
-    if (
-        (os.environ.get("HC_TERMINAL_ID") or os.environ.get("HC_TERMINAL_SOCKET"))
-        and backend == "legacy"
-        and ctx.get_parameter_source("backend").name == "DEFAULT"
-        and (
-            ctx.invoked_subcommand in legacy_launch_commands
-            or (ctx.invoked_subcommand is None and not setup)
-        )
-    ):
-        _abort(
-            "Implicit legacy launch is disabled inside a Core terminal; "
-            "select --backend core or explicitly choose --backend legacy."
-        )
     if ctx.invoked_subcommand is not None:
-        if backend == "core" and ctx.invoked_subcommand in core_unsupported_commands:
+        if ctx.invoked_subcommand in core_unsupported_commands:
             _abort(
-                f"Core backend does not support the '{ctx.invoked_subcommand}' subcommand; "
-                "choose --backend legacy explicitly to use the legacy backend."
+                f"Core backend does not support the '{ctx.invoked_subcommand}' subcommand."
             )
         return
     skills: list[tuple[str, Optional[str]]] = [
@@ -2345,52 +1610,19 @@ def launch_standalone_aihead(
         return
     if skills:
         skill_name, skill_intent = skills[0]
-        if backend == "core":
-            _launch_core_workflow_cli(
-                skill=skill_name,
-                intent=skill_intent or "",
-                cwd=cwd,
-                config=config,
-                harness=harness,
-                model=model,
-                effort=effort,
-                session=session,
-                attach=attach,
-                frozen_run=_carried_frozen_run(frozen_run_reference),
-            )
-            return
-        if not attach:
-            _abort("--no-attach is not supported with skill launch flags.")
-        if skill_name in ("ergo", "council", "orchestration") and not (skill_intent or "").strip():
-            _abort(f"--{skill_name} requires a non-empty objective.")
-        if config is not None and not config.expanduser().exists():
-            _abort(f"Configuration file not found: {config}")
-        if skill_name != "herdr-master" and (model is not None or effort is not None):
-            _abort("--model and --effort apply to AiHead or Herdr Master only.")
-        if skill_name not in ("herdr-master", "orchestration") and harness is not None:
-            _abort("--harness is not supported for this skill; configure its bindings instead.")
-        _launch_skill(
-            skill_name,
-            skill_intent,
-            session,
-            cwd,
-            config.expanduser() if config else None,
-            harness,
-            model,
-            effort,
-            _carried_frozen_run(frozen_run_reference),
+        _launch_core_workflow_cli(
+            skill=skill_name,
+            intent=skill_intent or "",
+            cwd=cwd,
+            config=config,
+            harness=harness,
+            model=model,
+            effort=effort,
+            session=session,
+            attach=attach,
+            frozen_run=_carried_frozen_run(frozen_run_reference),
         )
         return
-    default_launch = all(
-        ctx.get_parameter_source(name).name == "DEFAULT"
-        for name in ctx.params
-        if name not in {"backend", "tui_flag", "session", "attach"}
-    )
-    if backend == "legacy":
-        try:
-            ctx = resolve_launch_context(session)
-        except _RESOLVE_ERRORS as err:
-            _abort(str(err))
 
     if config is not None and not Path(config).expanduser().exists():
         _abort(f"Configuration file not found: {config}")
@@ -2439,79 +1671,41 @@ def launch_standalone_aihead(
         _abort(str(err))
 
     config_path = _config_path_for_launch(config, cwd)
-    if backend == "core":
-        from herdr_master.herdr.core_aihead import ensure_core_aihead
+    from herdr_master.herdr.core_aihead import ensure_core_aihead
 
-        try:
-            result = asyncio.run(
-                ensure_core_aihead(
-                    backend="core",
-                    config_path=config_path,
-                    cwd=str(effective_cwd),
-                    kind=kind,
-                    model=model_slug,
-                    effort=effort_level,
-                    dangerously_skip_permissions=eff_skip,
-                    task=task,
-                    automode=automode,
-                    use_merge_requests=use_merge_requests,
-                )
-            )
-        except Exception as err:
-            _abort(f"Core AiHead launch failed: {err}")
-        if result.state != "live":
-            _abort(
-                f"Core AiHead terminal {result.address} is {result.state}; "
-                "inspect it before retrying."
-            )
-        verb = "Started" if result.created else "Found"
-        typer.echo(f"{verb} Core AiHead terminal: {result.address}")
-        if result.created:
-            typer.echo(
-                "The initial prompt was passed to the harness; delivery is not yet verified."
-            )
-        if attach:
-            try:
-                os.execvp("hc", ["hc", "attach", result.address])
-            except OSError as err:
-                _abort(f"Cannot attach to Core terminal {result.address}: {err}")
-        return
     try:
-        res = asyncio.run(
-            _dispatch_standalone_aihead(
-                ctx=ctx,
-                kind=kind,
-                model_slug=model_slug,
-                effort_level=effort_level,
-                dangerously_skip_permissions=eff_skip,
-                effective_split=_effective_split(
-                    secondary,
-                    split,
-                    head_cfg.split if head_cfg else None,
-                ),
-                workspace=workspace,
-                task=task,
-                session=session,
-                attach=attach,
-                effective_cwd=effective_cwd,
+        result = asyncio.run(
+            ensure_core_aihead(
+                backend="core",
                 config_path=config_path,
+                cwd=str(effective_cwd),
+                kind=kind,
+                model=model_slug,
+                effort=effort_level,
+                dangerously_skip_permissions=eff_skip,
+                task=task,
                 automode=automode,
                 use_merge_requests=use_merge_requests,
-                default_launch=default_launch,
-                frozen_run=_carried_frozen_run(frozen_run_reference),
             )
         )
-    except typer.Exit:
-        raise
-    except _RESOLVE_ERRORS as err:
-        _abort(str(err))
     except Exception as err:
-        _abort(f"AiHead launch failed: {err}")
-
-    target_session = _print_standalone_launch_result(res, ctx.session_name)
-    if not ctx.is_inside_herdr and attach:
-        console.print(f"[yellow]Attaching to Herdr session '{target_session}'...[/yellow]")
-        os.execvp("herdr", ["herdr", "--session", target_session])
+        _abort(f"Core AiHead launch failed: {err}")
+    if result.state != "live":
+        _abort(
+            f"Core AiHead terminal {result.address} is {result.state}; "
+            "inspect it before retrying."
+        )
+    verb = "Started" if result.created else "Found"
+    typer.echo(f"{verb} Core AiHead terminal: {result.address}")
+    if result.created:
+        typer.echo(
+            "The initial prompt was passed to the harness; delivery is not yet verified."
+        )
+    if attach:
+        try:
+            os.execvp("hc", ["hc", "attach", result.address])
+        except OSError as err:
+            _abort(f"Cannot attach to Core terminal {result.address}: {err}")
 
 
 @aihead_app.command("triage")
@@ -2534,7 +1728,7 @@ def triage_cmd(
         help="Routing profile override: balanced, quality, fast, or frugal.",
     ),
     backend: Optional[str] = typer.Option(
-        None, "--backend", help="Backend: herdr or core (defaults to the group --backend)."
+        None, "--backend", help="Backend: core (defaults to the group --backend)."
     ),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Do not write .orchestration/triage-* artifacts."

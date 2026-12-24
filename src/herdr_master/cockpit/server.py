@@ -673,8 +673,14 @@ class CockpitServer:
             if path == "/api/catalog":
                 return s.get_catalog(), 200
             if path == "/api/squad":
+                squad_mode = q("mode", "core").strip().lower()
+                if squad_mode == "herdr":
+                    raise HTTPError(
+                        400,
+                        "Legacy 'herdr' mode is no longer supported; use 'core' or 'native'.",
+                    )
                 return s.get_squad_preview(
-                    mode=q("mode", "core"), worker_mode=q("worker_mode")
+                    mode=squad_mode, worker_mode=q("worker_mode")
                 ), 200
             if path == "/api/runs":
                 return s.list_runs(), 200

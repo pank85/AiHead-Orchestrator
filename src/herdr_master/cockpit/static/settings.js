@@ -163,7 +163,7 @@ export function allowedEffortsFor(kind, model, catalog) {
 }
 
 export function groupAvailableModels(models, harness, mode, catalog) {
-  if (harness === 'agy' && mode === 'herdr') {
+  if (harness === 'agy' && (mode === 'herdr' || mode === 'core')) {
     const suffixes = catalog?.encoded_effort_suffixes || ['-low', '-medium', '-high', '-max', '-xhigh'];
     const map = new Map();
     for (const item of models) {
@@ -668,16 +668,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ]),
     );
 
-    const modeSelect = el('select', {'aria-label': 'AiHead execution mode', ...fieldErrorAttrs('aihead.mode')});
-    for (const [val, lbl] of [['', 'auto (unset)'], ['herdr', 'herdr — launch inside Herdr workspace'], ['cli', 'cli — direct CLI execution']]) {
-      modeSelect.append(el('option', {value: val, textContent: lbl, selected: (ah.mode || '') === val}));
-    }
-    modeSelect.value = ah.mode || '';
-    modeSelect.addEventListener('change', () => {
-      ah.mode = modeSelect.value || null;
-      markDirty('aihead.mode');
-    });
-
     panel.append(
       renderBindingTriplet({
         title: 'Runtime defaults — Coordinator Binding',
@@ -686,16 +676,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         onChange: () => renderAiHeadTab(panel),
         hint: 'Primary harness, model, and effort used when launching AiHead.',
       }),
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Runtime defaults — Launch behavior'}),
-        el('div', {className: 'form-grid'}, [
-          el('label', {}, ['Execution Mode', modeSelect]),
-        ]),
-        el('div', {className: 'settings-toggle-grid'}, [
-          renderCheckbox('Split Pane', ah.split, 'Split Herdr screen when launching AiHead', v => { ah.split = v; markDirty('aihead.split'); }),
-        ]),
-        renderFieldError('aihead.mode'),
-      ]),
     );
 
     const skipWarning = el('p', {
@@ -706,7 +686,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const advDetails = el('details', {className: 'settings-disclosure'}, [
       el('summary', {textContent: 'Advanced startup & safety'}),
       el('div', {className: 'settings-toggle-grid'}, [
-        renderCheckbox('Close Foreign Tabs', ah.close_foreign_tabs, 'Close unrelated tabs when AiHead starts', v => { ah.close_foreign_tabs = v; markDirty('aihead.close_foreign_tabs'); }),
         renderCheckbox('Skip Permissions', ah.dangerously_skip_permissions, 'Pass permission-skip flag to the harness CLI', v => { ah.dangerously_skip_permissions = v; skipWarning.hidden = !v; markDirty('aihead.dangerously_skip_permissions'); }),
       ]),
       skipWarning,
@@ -1325,7 +1304,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     });
 
     const modeSelect = el('select', {'aria-label': 'Allowlist mode'});
-    const modeOpts = [['herdr', 'herdr'], ['native', 'native']];
+    const modeOpts = [['herdr', 'herdr (shared allowlist)'], ['native', 'native']];
     if (coderView) modeOpts.push(['core', 'core']);
     for (const [val, lbl] of modeOpts) {
       modeSelect.append(el('option', {value: val, textContent: lbl, selected: mode === val}));
@@ -2208,8 +2187,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function buildSavePayload() {
+    const aiheadPayload = deepClone(ctx.draft.aihead || {});
+    delete aiheadPayload.mode;
+    delete aiheadPayload.split;
+    delete aiheadPayload.close_foreign_tabs;
     const values = {
-      aihead: deepClone(ctx.draft.aihead),
+      aihead: aiheadPayload,
       delegation: deepClone(ctx.draft.delegation),
       ergo: deepClone(ctx.draft.ergo),
       orchestration: {

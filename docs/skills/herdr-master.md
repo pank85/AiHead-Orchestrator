@@ -1,7 +1,9 @@
 # `/herdr-master` — user guide
 
-Root orchestrator for **multiple jobs at once** inside a Herdr workspace. You give it work; it
-opens one tab and one isolated git worktree per job, supervises each child, runs a mandatory final
+> **Breaking change — Core-only backend:** The legacy non-Core Herdr TUI backend (`HERDR_ENV=1`, `HERDR_WORKSPACE_ID`, `HERDR_PANE_ID`, `herdr workspace`/`tab` launches) has been removed. `/herdr-master` now runs via **Herdr Core (`hc`, `HC_TERMINAL_ID`, `--backend core`)** — see [`skills/herdr-master/backends/core.md`](../../skills/herdr-master/backends/core.md).
+
+Root orchestrator for **multiple jobs at once** inside Herdr Core. You give it work; it
+opens one Core child terminal and one isolated git worktree per job, supervises each child, runs a mandatory final
 review gate on the accumulated diff, and squash-merges only what passes into `develop`.
 
 - Skill source: [`skills/herdr-master/SKILL.md`](../../skills/herdr-master/SKILL.md)
@@ -19,13 +21,11 @@ review gate on the accumulated diff, and squash-merges only what passes into `de
 
 ## Prerequisites
 
-> **Herdr is a hard dependency.** This skill does nothing without it: it needs `HERDR_ENV=1`,
-> `HERDR_WORKSPACE_ID` and `HERDR_PANE_ID`, i.e. you must be inside a Herdr pane. There is no
-> degraded mode and no fallback — for a Herdr-free pipeline use
-> [`/orchestration`](orchestration.md).
+> **Herdr Core (`hc`) is a hard dependency.** This skill requires `HC_TERMINAL_ID` / `--backend core`
+> and a running Herdr Core server (`hc server status`). There is no legacy non-Core Herdr TUI fallback —
+> for a Core-free pipeline use [`/orchestration`](orchestration.md).
 
-1. **Herdr** — the skill refuses to run unless those three variables are present. It never creates a
-   server or takes over an unrelated workspace.
+1. **Herdr Core (`hc`)** — the skill coordinates child terminals via `hc send`, `hc wait`, and owned-only `hc kill`.
 2. **`aihead`** — the CLI from this repo, used for catalog resolution and skill installation.
 3. **A git repository** with a clean working tree. The integration branch is `develop`; if it does
    not exist it is created from the current `HEAD`.

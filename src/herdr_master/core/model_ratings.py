@@ -589,7 +589,7 @@ def infer_supported_efforts(
     """Return configurable effort levels for ``(harness, model_id)`` (empty if fixed)."""
     h_key = harness.value if isinstance(harness, HarnessKind) else str(harness).strip().lower()
     cleaned = model_id.strip()
-    if h_key == "agy" and mode == "herdr":
+    if h_key == "agy" and mode in ("herdr", "core"):
         _, encoded = split_effort_suffix(cleaned)
         if encoded is not None:
             return []
@@ -773,7 +773,7 @@ def apply_effort_calibration(
             "cost_efficiency": clamp_score(base.cost_efficiency + deltas["cost_efficiency"]),
             "context_handling": clamp_score(base.context_handling + deltas["context_handling"]),
             "supports_reasoning": True,
-            "supported_efforts": infer_supported_efforts(harness, model_id, mode="herdr"),
+            "supported_efforts": infer_supported_efforts(harness, model_id, mode="core"),
         }
     )
     calibrated.recommended_roles = derive_recommended_roles(calibrated)

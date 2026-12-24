@@ -101,9 +101,9 @@ def inherit_backend(ctx: typer.Context, backend: Optional[str]) -> str:
     cur: Optional[typer.Context] = ctx
     while cur is not None:
         if isinstance(cur.obj, dict) and "backend" in cur.obj:
-            return "core" if str(cur.obj["backend"]) == "core" else "herdr"
+            return "core"
         cur = cur.parent
-    return "herdr"
+    return "core"
 
 
 def _fail(message: str, code: int = 1) -> None:
@@ -721,7 +721,7 @@ def rate_cmd(
             supported_efforts=(
                 existing.supported_efforts
                 if existing
-                else infer_supported_efforts(harness_key, model_id, mode="herdr")
+                else infer_supported_efforts(harness_key, model_id, mode="core")
             ),
             notes=notes if notes is not None else (existing.notes if existing else "Manual rating"),
             source="manual" if not clear_override else (existing.source if existing else "manual"),

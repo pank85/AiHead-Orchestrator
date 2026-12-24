@@ -1,6 +1,6 @@
 ---
 name: ergo
-description: "Run the Ergo Scout -> Architect -> parallel specialist Coders -> Reviewer pipeline with worktree/branch isolation, Approval Gate, and single squash-commit landing (supports --models, --native, and default Herdr mode)."
+description: "Run the Ergo Scout -> Architect -> parallel specialist Coders -> Reviewer pipeline with worktree/branch isolation, Approval Gate, and single squash-commit landing (supports --models, --native, and Herdr Core mode)."
 argument-hint: "[--native] [--models ...] [--ai-head|--no-ai-head] [intent]"
 slash: false
 metadata:
@@ -9,7 +9,7 @@ metadata:
 
 # /ergo — Scout → Architect → Parallel Specialist Coders → Reviewer Loop
 
-**Core boundary:** If `HC_TERMINAL_ID` is set or `--backend core` is selected, use only the Core workflow documented by the installed AiHead CLI and its current capabilities. Do not assume the TUI/legacy `herdr` commands or flags apply to Core, and do not fall back to legacy operations or native subagents when Core launch fails. Verify `aihead --help`, `aihead ergo --help`, and `aihead core --help` separately; validate Core routing with `aihead catalog squad --mode core --json` before launch. If the installed CLI lacks a documented Core route for the requested workflow, stop and report that precise capability gap rather than guessing command placement or retrying incompatible forms.
+**Core boundary (Core-only runtime):** Ergo runs on **Herdr Core (`hc`, `HC_TERMINAL_ID` / `--backend core`)** or explicit `--native` host subagents. The legacy non-Core Herdr TUI backend has been removed as a breaking change. Read [`backends/core.md`](backends/core.md) and use only the Core workflow documented by the installed AiHead CLI and its current capabilities. Do not fall back to legacy `herdr workspace`/`tab` commands or native subagents when Core launch fails. Verify `aihead --help`, `aihead ergo --help`, and `aihead core --help` separately; validate Core routing with `aihead catalog squad --mode core --json` before launch. If the installed CLI lacks a documented Core route for the requested workflow, stop and report that precise capability gap rather than guessing command placement or retrying incompatible forms.
 
 Launch with `aihead ergo "<intent>"` (or `aihead --ergo "<intent>"`); `herdm` is deprecated.
 
@@ -24,10 +24,10 @@ You are the orchestrator. **Never implement code directly in the main conversati
 
 **Dependencies:** `aihead` is always required (legacy `herdm` remains supported), and Herdr is required for the default mode (`--native` runs on the host's own subagents and needs no Herdr). If either is missing, STOP and report it — never substitute an embedded model table or a degraded single-context pipeline.
 
-- **Default Mode (Herdr Cross-Harness)**: Plain `/ergo` defaults to Herdr mode. The mixed agy/Pi product default squad cannot run through a single host's native subagent tool, so every pipeline role runs as an interactive Herdr agent tab inside one Herdr workspace. `--herdr` is an explicit alias for this default.
+- **Default Mode (Herdr Core Cross-Harness)**: Plain `/ergo` runs via **Herdr Core (`--backend core`)** across all 8 catalog harnesses; see [`backends/core.md`](backends/core.md). The legacy non-Core Herdr TUI workspace backend has been removed.
 - **Explicit `--native` Mode**: When `--native` is explicitly passed (e.g. `/ergo --native ...`), the pipeline runs using the parent harness's native subagent tool (`invoke_subagent` in `agy`, `subagent` in `pi`/`opencode`, `Agent` in `claude`). There is no alternate native default squad; `--native` requires explicit compatible role/worker overrides or a compatible run snapshot, and any inherited product binding incompatible with the native host is rejected by the resolver.
 - **Herdr Core (`--backend core`)**: Use only workflow commands and harness routes that the installed CLI explicitly exposes. `aihead catalog squad --mode core --json` is a routing preflight, not proof that the Ergo launch path is usable; verify the exact Ergo invocation against `aihead --help` and `aihead ergo --help` before launching. Keep capability claims honest (`route_verified=False` until live-verified) and never invoke legacy Herdr or native execution as a fallback.
-- **`--models` Inline Role & Worker Overrides**: Overrides any role (`scout`, `architect`, `reviewer`) or worker pool (`workers` / `coders`). Works in both default Herdr mode and `--native` mode.
+- **`--models` Inline Role & Worker Overrides**: Overrides any role (`scout`, `architect`, `reviewer`) or worker pool (`workers` / `coders`). Works in both Core mode and `--native` mode.
 - **`--ai-head` / `--no-ai-head` AiHead Consultation**: Configures autonomous technical decision consultation via AiHead (see §3).
 
 ## Coordinator identity (in-session vs delegated launch)
@@ -215,7 +215,7 @@ pi auth check --provider <p> --json    # ready | not_ready | invalid  (exit 0 | 
 When `--native` is explicitly passed:
 - Native execution uses the active host's subagent tool as described by `aihead catalog agent --mode native --harness <host> ...`.
 - Native adapters preserve specific tool contracts:
-  - **Antigravity (`agy`)**: `invoke_subagent` accepts tier IDs (`flash_lite`, `flash`, `pro`) and effort phrases (`think`, `think hard`, `think harder`, `ultrathink`) on line 1 of `Prompt`. Exact CLI slugs (e.g. `gemini-3.8-flash-medium`) are rejected in native mode; run via default Herdr mode to use exact CLI slugs.
+  - **Antigravity (`agy`)**: `invoke_subagent` accepts tier IDs (`flash_lite`, `flash`, `pro`) and effort phrases (`think`, `think hard`, `think harder`, `ultrathink`) on line 1 of `Prompt`. Exact CLI slugs (e.g. `gemini-3.8-flash-medium`) are rejected in native mode; run via Core mode to use exact CLI slugs.
   - **Pi (`pi`)**: uses `subagent({ agent, model, task })` with model effort suffixes (e.g. `xai/grok-4.7:high`).
   - **Claude Code (`claude`)**: uses `Agent` tool with prompt effort phrases on line 1.
   - **OpenCode (`opencode`)**: uses `subagent` tool with prompt effort phrases on line 1.

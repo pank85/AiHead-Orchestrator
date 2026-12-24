@@ -485,6 +485,17 @@ async def test_bad_rest_payloads(server, path, body):
     assert "error" in json.loads(response.split(b"\r\n\r\n", 1)[1])
 
 
+async def test_squad_endpoint_rejects_legacy_herdr_mode(server):
+    response = await request(
+        server,
+        "/api/squad?mode=herdr",
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in response
+    payload = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert "herdr" in payload["error"]["message"].lower()
+
+
 async def stream_request(server, path, extra=""):
     reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
     writer.write(

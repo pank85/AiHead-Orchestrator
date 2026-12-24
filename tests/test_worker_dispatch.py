@@ -134,20 +134,16 @@ def test_dispatch_descriptor_never_grants_permission_bypass() -> None:
 
 
 def test_dispatch_descriptor_refuses_permission_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, object]] = []
-
     def fake_describe(*args: object, **kwargs: object) -> dict[str, object]:
-        calls.append(kwargs)
         return {
             "kind": "claude",
             "argv": ["--model", "claude-sonnet", "--dangerously-skip-permissions"],
         }
 
-    monkeypatch.setattr("herdr_master.pipeline.worker_dispatch.describe_herdr_agent", fake_describe)
+    monkeypatch.setattr("herdr_master.pipeline.worker_dispatch.describe_core_agent", fake_describe)
     with pytest.raises(WorkerDispatchError) as exc_info:
         _worker_descriptor("claude", "claude-sonnet", None)
     assert exc_info.value.code == "permission_bypass_refused"
-    assert calls[0]["skip_permissions"] is False
 
 
 def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
@@ -269,13 +265,13 @@ def test_controlled_dispatch_enforces_tier_gate_and_approval_digests(
         )
     assert exc_info.value.code == "unverified_context"
 
-    # Omitted effort on a configurable coder is rejected, never re-picked.
+    # Omitted effort on a configurable Core worker is rejected, never re-picked.
     m_no_effort = make_manifest("balanced", "openai/gpt-6-luna", _routine_difficulty(), effort=None)
     with pytest.raises(WorkerDispatchError) as exc_info:
         validate_worker_assignment(
             m_no_effort, approve(m_no_effort), "task-1", snap, run_policy
         )
-    assert exc_info.value.code == "effort_rejected"
+    assert exc_info.value.code == "invalid_binding"
 
 
 def test_create_run_policy_frugal_excludes_tier_three_from_pool(

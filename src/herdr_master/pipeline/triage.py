@@ -1102,7 +1102,7 @@ def _rated_models_map(
     ratings: Optional[ModelRatingsMap],
     catalog: ModelCatalog,
     *,
-    backend: str = "herdr",
+    backend: str = "core",
     disabled_harnesses: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
 ) -> Dict[str, List[str]]:
     models_by_harness: Dict[str, List[str]] = {}
@@ -1144,7 +1144,7 @@ def run_triage(
     project_path: Optional[Path] = None,
     host_harness: Optional[str] = None,
     routing_profile: Optional[str] = None,
-    backend: str = "herdr",
+    backend: str = "core",
     dry_run: bool = False,
     runner_fn: Optional[Callable[[str, Optional[str], str, str], str]] = None,
 ) -> TriageRunResult:

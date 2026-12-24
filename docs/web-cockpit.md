@@ -1,6 +1,8 @@
 # Web Cockpit (Herdr Core)
 
-The Web Cockpit is an optional browser interface for supervising AiHead and Herdr sessions. Its zero-dependency, pure-asyncio Python server serves vendored `xterm.js`; the `hc` Core bridge uses `PinnedCore`, `events.subscribe`, and PTY `hc attach` for live events and terminals. It also exposes the embedded `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master` skills. Keep Herdr Core running on the same host as the cockpit.
+The Web Cockpit is an optional browser interface for supervising AiHead and Herdr Core sessions. Its zero-dependency, pure-asyncio Python server serves vendored `xterm.js`; the `hc` Core bridge uses `PinnedCore`, `events.subscribe`, and PTY `hc attach` for live events and terminals. It also exposes the embedded `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master` skills. Keep Herdr Core running on the same host as the cockpit.
+
+> **Breaking change — Core-only backend:** The legacy non-Core Herdr TUI backend (`--backend herdr` / `--backend legacy`, workspace/tab/pane launchers) has been removed. All runtime launches target Herdr Core (`hc`).
 
 ## Install
 
