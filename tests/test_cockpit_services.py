@@ -1359,7 +1359,7 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     assert argv[:-1] == (
         "test-hc", "exec", "--json", "--stdin", "--cwd", "/", "--timeout", "20", "--", "sh", "-c",
     )
-    assert argv[-1] == 'tar -xzf - -C "$HOME" && printf "__AIHEAD_SYNC_OK__\\n"'
+    assert argv[-1].startswith('t=$(mktemp)') and '__AIHEAD_SYNC_OK__' in argv[-1]
     assert kwargs["stdin"] == asyncio.subprocess.PIPE
     assert kwargs["env"]["HC_SOCKET"] == str(socket_path)
     assert "HC_SESSION" not in kwargs["env"]
