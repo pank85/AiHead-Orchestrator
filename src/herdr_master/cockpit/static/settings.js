@@ -8,7 +8,6 @@ const SETTINGS_TABS = [
   {id: 'workflows', label: 'Workflows', kind: 'draft'},
   {id: 'models', label: 'Models', kind: 'draft'},
   {id: 'voice', label: 'Voice', kind: 'draft'},
-  {id: 'system', label: 'System', kind: 'immediate'},
 ];
 
 const WORKFLOW_SUBTABS = [
@@ -19,11 +18,13 @@ const WORKFLOW_SUBTABS = [
   {id: 'delegation', label: 'Direct delegation'},
 ];
 
-const SYSTEM_SUBTABS = [
-  {id: 'harnesses', label: 'Host maintenance'},
-  {id: 'devices', label: 'Devices & auth'},
-  {id: 'diagnostics', label: 'Diagnostics'},
-];
+const LEGACY_SYSTEM_TAB_MAP = {
+  system: 'harnesses',
+  harnesses: 'harnesses',
+  catalog: 'catalog',
+  devices: 'devices',
+  diagnostics: 'diagnostics',
+};
 
 const LEGACY_TAB_MAP = {
   aihead: {dest: 'aihead'},
@@ -37,10 +38,6 @@ const LEGACY_TAB_MAP = {
   available: {dest: 'models'},
   voice: {dest: 'voice'},
   stt: {dest: 'voice'},
-  system: {dest: 'system'},
-  harnesses: {dest: 'system', system: 'harnesses'},
-  devices: {dest: 'system', system: 'devices'},
-  diagnostics: {dest: 'system', system: 'diagnostics'},
 };
 
 function sectionForFieldKey(fieldKey) {
@@ -199,13 +196,58 @@ export function mergeAvailablePreview(effective, local) {
   return out;
 }
 
-export function createSettingsController({api, notice, onSaved, onHarnessesChanged, onModelsRefreshed}) {
+export function openRatingInspector(harness, modelId, rating) {
+  const dialog = document.querySelector('#rating-inspector-dialog');
+  if (!dialog) return;
+  const titleEl = document.querySelector('#rating-inspector-title');
+  if (titleEl) titleEl.textContent = `Model Rating — ${harness}:${modelId}`;
+  const body = document.querySelector('#rating-inspector-body');
+  if (!body) return;
+  body.replaceChildren();
+  if (!rating) {
+    body.append(
+      el('p', {className: 'warning', textContent: 'Status: Unrated'}),
+      el('p', {className: 'settings-hint', textContent: 'Run "Evaluate Unrated" in System / Tools > Catalog & Ratings or choose a manual Worker Tier in Settings > Models.'}),
+    );
+  } else {
+    const scores = [
+      ['Intelligence', rating.intelligence],
+      ['Coding', rating.coding],
+      ['Agentic', rating.agentic],
+      ['Speed', rating.speed],
+      ['Cost Efficiency', rating.cost_efficiency],
+      ['Context Handling', rating.context_handling],
+    ];
+    const scoreGrid = el('div', {className: 'rating-score-grid'});
+    for (const [name, val] of scores) {
+      scoreGrid.append(el('div', {className: 'rating-score-box'}, [
+        el('small', {textContent: name}),
+        el('strong', {textContent: `${val}/100`}),
+      ]));
+    }
+    const tierSource = rating.worker_tier_override ? 'manual' : (rating.worker_tier == null ? 'derived' : 'auto');
+    const meta = el('dl', {className: 'settings-diag-list'}, [
+      el('dt', {textContent: 'Family'}), el('dd', {textContent: rating.family || '—'}),
+      el('dt', {textContent: 'Billing Tier'}), el('dd', {textContent: rating.billing_tier || '—'}),
+      el('dt', {textContent: 'Worker Tier'}), el('dd', {textContent: `T${rating.effective_worker_tier ?? rating.worker_tier ?? '?'} (${tierSource})`}),
+      el('dt', {textContent: 'Context Window'}), el('dd', {textContent: rating.context_window_formatted || '—'}),
+      el('dt', {textContent: 'Supported Efforts'}), el('dd', {textContent: rating.supported_efforts?.length ? rating.supported_efforts.join(', ') : 'fixed / none'}),
+      el('dt', {textContent: 'Recommended Roles'}), el('dd', {textContent: rating.recommended_roles?.length ? rating.recommended_roles.join(', ') : '—'}),
+      el('dt', {textContent: 'Source & Confidence'}), el('dd', {textContent: `${rating.source || '—'} · ${rating.confidence || '—'} · manual=${String(Boolean(rating.manual_override))}`}),
+      el('dt', {textContent: 'Evaluated'}), el('dd', {textContent: rating.evaluated_at || '—'}),
+    ]);
+    body.append(scoreGrid, meta);
+    if (rating.notes) body.append(el('p', {className: 'settings-hint', textContent: `Notes: ${rating.notes}`}));
+  }
+  dialog.showModal();
+}
+
+export function createSettingsController({api, notice, onSaved, onHarnessesChanged, onModelsRefreshed, onOpenSystem}) {
   const ctx = {
     loaded: false,
     saving: false,
     activeTab: 'aihead',
     activeWorkflow: 'ergo',
-    activeSystemTab: 'harnesses',
     snapshot: null,
     draft: null,
     dirty: false,
@@ -216,8 +258,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     sttTomlDirty: false,
     sttApiKeyDraft: '',
     sttClearApiKey: false,
-    sttTesting: false,
-    sttTestResult: null,
     ratingsUpdates: {},
     workerTierOverrides: new Map(), // key "harness::modelId" -> {harness, model_id, tier, mode}
     fieldErrors: {},
@@ -229,15 +269,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       harness: '',
       search: '',
     },
-    coderPreview: null,
-    coderPreviewReq: 0,
     refreshingAll: false,
     refreshingHarnesses: new Set(),
     modelRefreshStatus: '',
     modelRefreshAt: null,
     modelRefreshedByHarness: {},
     evaluating: false,
-    aiheadStatusSlot: null,
     openErgoRoles: new Set(),
     openCouncilMembers: new Set(),
   };
@@ -624,11 +661,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   function renderAiHeadTab(panel) {
     if (!panel) return;
     const ah = ctx.draft.aihead;
-    const statusSlot = $('#settings-aihead-status-slot') || ctx.aiheadStatusSlot;
-    if (statusSlot) ctx.aiheadStatusSlot = statusSlot;
     panel.replaceChildren();
-
-    if (statusSlot) panel.append(statusSlot);
 
     const autonomySelect = el('select', {'aria-label': 'AiHead autonomy policy', ...fieldErrorAttrs('aihead.autonomy')});
     for (const [val, lbl] of [['routine', 'routine — proceed automatically on routine tasks'], ['ask', 'ask — ask before taking actions']]) {
@@ -783,17 +816,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('ergo.worker_mode');
     });
 
-    const jumpBtn = el('button', {type: 'button', textContent: 'Manage Models & Ratings'});
-    jumpBtn.addEventListener('click', () => switchTab('models'));
-
     panel.append(
       el('fieldset', {className: 'settings-group'}, [
         el('legend', {textContent: 'Dynamic Workers'}),
         el('label', {}, ['Worker Mode', wmSelect]),
-        el('div', {className: 'settings-info-row'}, [
-          el('span', {textContent: 'Worker Pool: Dynamic (Available models across enabled harnesses)'}),
-          jumpBtn,
-        ]),
         renderFieldError('ergo.worker_mode'),
         renderFieldError('ergo.squad'),
       ]),
@@ -852,33 +878,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       el('fieldset', {className: 'settings-group'}, [
         el('legend', {textContent: 'Dynamic Workers'}),
         el('label', {}, ['Worker Mode', wmSelect]),
-        el('p', {className: 'settings-hint', textContent: `Worker Pool: Dynamic (${orch.harness} Available models only)`}),
         renderFieldError('orchestration.worker_mode'),
-      ]),
-    );
-
-    const profile = orch.profiles?.[orch.harness] || {};
-    const defaults = cat.default_orchestration_models?.[orch.harness] || {};
-    const tbody = el('tbody');
-    for (const role of ['scout', 'architect', 'reviewer']) {
-      const model = profile[`${role}_model`] || defaults[role] || '(harness default)';
-      const eff = profile[`${role}_effort`] || 'default';
-      tbody.append(el('tr', {}, [
-        el('td', {textContent: role.charAt(0).toUpperCase() + role.slice(1)}),
-        el('td', {}, [el('code', {textContent: model})]),
-        el('td', {textContent: eff}),
-      ]));
-    }
-    panel.append(
-      el('details', {className: 'settings-disclosure'}, [
-        el('summary', {textContent: `Read-only active role profile ([orchestration.harnesses.${orch.harness}])`}),
-        el('div', {className: 'table-wrap'}, [
-          el('table', {'aria-label': 'Orchestration role profile'}, [
-            el('thead', {}, [el('tr', {}, [el('th', {textContent: 'Role'}), el('th', {textContent: 'Model'}), el('th', {textContent: 'Effort'})])]),
-            tbody,
-          ]),
-        ]),
-        el('p', {className: 'settings-hint', textContent: 'Read-only preview. Per-harness profiles are preserved when switching native hosts and are not edited here.'}),
       ]),
     );
   }
@@ -1058,107 +1058,52 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     }
   }
 
-  async function refreshCoderPreview() {
-    if (ctx.view.scope !== 'coders' || !ctx.view.harness || !ctx.draft) {
-      ctx.coderPreview = null;
-      return;
-    }
-    const reqId = ++ctx.coderPreviewReq;
+  async function previewCoderScope({mode, harness}) {
+    if (!ctx.snapshot) await load();
+    const m = mode || ctx.view.mode || 'herdr';
+    const h = harness || ctx.view.harness || (ctx.snapshot?.catalog?.herdr_harnesses?.[0]?.value || '');
+    return api('/api/settings/coder-scope-preview', 'POST', {
+      mode: m,
+      harness: h,
+      available: previewAvailable(),
+      harnesses: ctx.draft?.effectiveHarnesses || ctx.snapshot?.values?.effective_harnesses || {},
+      agy_mode: ctx.draft?.orchestration?.agy_mode || ctx.snapshot?.values?.orchestration?.agy_mode || 'subagents',
+    });
+  }
+
+  async function evaluateUnrated() {
+    if (!ctx.snapshot) await load();
+    if (ctx.evaluating) return null;
+    ctx.evaluating = true;
     try {
-      const res = await api('/api/settings/coder-scope-preview', 'POST', {
-        mode: ctx.view.mode,
-        harness: ctx.view.harness,
+      const res = await api('/api/settings/evaluate-models', 'POST', {
         available: previewAvailable(),
-        harnesses: ctx.draft.effectiveHarnesses,
-        agy_mode: ctx.draft.orchestration.agy_mode,
+        evaluation: {billing: ctx.draft.billing},
+        ratings_updates: ctx.ratingsUpdates,
       });
-      if (reqId !== ctx.coderPreviewReq) return;
-      ctx.coderPreview = res;
-      const box = $('#settings-coder-diagnostics');
-      if (box) renderCoderDiagnostics(box);
-    } catch {
-      /* Keep last preview if transient error occurs. */
-    }
-  }
-
-  function renderCoderDiagnostics(container) {
-    if (!container) return;
-    container.replaceChildren();
-    const p = ctx.coderPreview;
-    const fmt = list => (list === null || list === undefined ? 'inherit' : list.length ? list.join(', ') : 'empty ([])');
-    const sourceText = ctx.availableDirty || ctx.draft.available !== null
-      ? 'project file'
-      : (ctx.draft.availableSource || 'none');
-    const grid = el('dl', {className: 'settings-diag-list'}, [
-      el('dt', {textContent: 'Source'}), el('dd', {textContent: sourceText}),
-      el('dt', {textContent: 'Saved key'}), el('dd', {textContent: p ? fmt(p.saved_key) : 'Loading...'}),
-      el('dt', {textContent: 'Effective'}), el('dd', {textContent: p ? fmt(p.effective) : 'Loading...'}),
-      el('dt', {textContent: 'Advisory'}), el('dd', {className: p?.advisories?.length ? 'warning' : '', textContent: p ? (p.advisories.join('; ') || 'none') : '—'}),
-    ]);
-    const resetBtn = el('button', {
-      type: 'button',
-      textContent: 'Reset coder key (inherit)',
-      disabled: !p || p.saved_key === null,
-    });
-    resetBtn.addEventListener('click', () => {
-      const avail = localizeAvailableForEdit();
-      if (avail.coders?.[ctx.view.mode]) {
-        delete avail.coders[ctx.view.mode][ctx.view.harness];
-        if (!Object.keys(avail.coders[ctx.view.mode]).length) delete avail.coders[ctx.view.mode];
-        if (!Object.keys(avail.coders).length) delete avail.coders;
+      const evaluated = res.evaluated || {};
+      for (const [hKey, mMap] of Object.entries(evaluated)) {
+        if (!ctx.draft.ratings[hKey]) ctx.draft.ratings[hKey] = {};
+        if (!ctx.ratingsUpdates[hKey]) ctx.ratingsUpdates[hKey] = {};
+        for (const [mid, rObj] of Object.entries(mMap)) {
+          ctx.draft.ratings[hKey][mid] = rObj;
+          ctx.ratingsUpdates[hKey][mid] = rObj;
+        }
       }
-      if (!Object.keys(avail).length) ctx.draft.available = null;
-      markDirty('available');
-      renderAvailableTab($('#settings-panel-available'));
-      refreshCoderPreview();
-    });
-    container.append(grid, el('div', {className: 'button-row'}, [resetBtn]));
-  }
-
-  function openRatingInspector(harness, modelId, rating) {
-    const dialog = $('#rating-inspector-dialog');
-    if (!dialog) return;
-    const titleEl = $('#rating-inspector-title');
-    if (titleEl) titleEl.textContent = `Model Rating — ${harness}:${modelId}`;
-    const body = $('#rating-inspector-body');
-    if (!body) return;
-    body.replaceChildren();
-    if (!rating) {
-      body.append(
-        el('p', {className: 'warning', textContent: 'Status: Unrated'}),
-        el('p', {className: 'settings-hint', textContent: 'Click "Evaluate Unrated" in Available Models or choose a manual Worker Tier (T1/T2/T3).'}),
-      );
-    } else {
-      const scores = [
-        ['Intelligence', rating.intelligence],
-        ['Coding', rating.coding],
-        ['Agentic', rating.agentic],
-        ['Speed', rating.speed],
-        ['Cost Efficiency', rating.cost_efficiency],
-        ['Context Handling', rating.context_handling],
-      ];
-      const scoreGrid = el('div', {className: 'rating-score-grid'});
-      for (const [name, val] of scores) {
-        scoreGrid.append(el('div', {className: 'rating-score-box'}, [
-          el('small', {textContent: name}),
-          el('strong', {textContent: `${val}/100`}),
-        ]));
+      if (res.evaluated_count > 0) {
+        markDirty('ratings');
+        notice(`Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Staged — save in Settings > Models to persist.`);
+      } else {
+        notice(`No new ratings resolved (${res.skipped_count} already rated, ${res.unresolved_count} unresolved).`);
       }
-      const tierSource = rating.worker_tier_override ? 'manual' : (rating.worker_tier == null ? 'derived' : 'auto');
-      const meta = el('dl', {className: 'settings-diag-list'}, [
-        el('dt', {textContent: 'Family'}), el('dd', {textContent: rating.family || '—'}),
-        el('dt', {textContent: 'Billing Tier'}), el('dd', {textContent: rating.billing_tier || '—'}),
-        el('dt', {textContent: 'Worker Tier'}), el('dd', {textContent: `T${rating.effective_worker_tier ?? rating.worker_tier ?? '?'} (${tierSource})`}),
-        el('dt', {textContent: 'Context Window'}), el('dd', {textContent: rating.context_window_formatted || '—'}),
-        el('dt', {textContent: 'Supported Efforts'}), el('dd', {textContent: rating.supported_efforts?.length ? rating.supported_efforts.join(', ') : 'fixed / none'}),
-        el('dt', {textContent: 'Recommended Roles'}), el('dd', {textContent: rating.recommended_roles?.length ? rating.recommended_roles.join(', ') : '—'}),
-        el('dt', {textContent: 'Source & Confidence'}), el('dd', {textContent: `${rating.source || '—'} · ${rating.confidence || '—'} · manual=${String(Boolean(rating.manual_override))}`}),
-        el('dt', {textContent: 'Evaluated'}), el('dd', {textContent: rating.evaluated_at || '—'}),
-      ]);
-      body.append(scoreGrid, meta);
-      if (rating.notes) body.append(el('p', {className: 'settings-hint', textContent: `Notes: ${rating.notes}`}));
+      return res;
+    } catch (err) {
+      notice(err.message);
+      throw err;
+    } finally {
+      ctx.evaluating = false;
+      if (ctx.snapshot && ctx.draft) renderAll();
     }
-    dialog.showModal();
   }
 
   function isRefreshingAllModels() {
@@ -1289,22 +1234,21 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const catMode = mode === 'core' ? 'herdr' : mode;
     panel.replaceChildren();
 
-    // Filter Toolbar
+    // Minimal toolbar: Scope / Mode / Harness / Filter
     const scopeSelect = el('select', {'aria-label': 'Allowlist scope'});
     scopeSelect.append(
-      el('option', {value: 'roles', textContent: 'Roles (role allowlists)', selected: scope === 'roles'}),
-      el('option', {value: 'coders', textContent: 'Coders (automatic coder keys)', selected: scope === 'coders'}),
+      el('option', {value: 'roles', textContent: 'Roles', selected: scope === 'roles'}),
+      el('option', {value: 'coders', textContent: 'Coders', selected: scope === 'coders'}),
     );
     scopeSelect.value = scope;
     scopeSelect.addEventListener('change', () => {
       ctx.view.scope = scopeSelect.value;
       ensureValidAvailableSelection();
       renderAvailableTab(panel);
-      refreshCoderPreview();
     });
 
     const modeSelect = el('select', {'aria-label': 'Allowlist mode'});
-    const modeOpts = [['herdr', 'herdr (shared allowlist)'], ['native', 'native']];
+    const modeOpts = [['herdr', 'herdr'], ['native', 'native']];
     if (coderView) modeOpts.push(['core', 'core']);
     for (const [val, lbl] of modeOpts) {
       modeSelect.append(el('option', {value: val, textContent: lbl, selected: mode === val}));
@@ -1314,7 +1258,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ctx.view.mode = modeSelect.value;
       ensureValidAvailableSelection();
       renderAvailableTab(panel);
-      refreshCoderPreview();
     });
 
     const harnesses = catMode === 'native' ? (cat.native_harnesses || []) : (cat.herdr_harnesses || []);
@@ -1326,7 +1269,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     harnessSelect.addEventListener('change', () => {
       ctx.view.harness = harnessSelect.value;
       renderAvailableTab(panel);
-      refreshCoderPreview();
     });
 
     const currentBilling = ctx.draft.billing[harness] || ctx.draft.effectiveBilling[harness] || 'api';
@@ -1341,111 +1283,14 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('evaluation.billing');
     });
 
-    const harnessBusy = ctx.refreshingHarnesses.has(harness);
-    const anyBusy = ctx.refreshingAll || ctx.refreshingHarnesses.size > 0;
-    const refreshHarnessBtn = el('button', {
-      type: 'button',
-      id: 'settings-refresh-harness-models',
-      textContent: harnessBusy ? 'Refreshing...' : `Refresh ${harness || 'Harness'} Models`,
-      'aria-label': harness ? `Refresh models for ${harness}` : 'Refresh harness models',
-      'aria-busy': harnessBusy ? 'true' : undefined,
-      disabled: !harness || harnessBusy || ctx.refreshingAll,
-    });
-    refreshHarnessBtn.addEventListener('click', () => {
-      if (harness) refreshModels({harness});
-    });
-
-    const refreshAllBtn = el('button', {
-      type: 'button',
-      id: 'settings-refresh-all-models',
-      textContent: ctx.refreshingAll ? 'Refreshing...' : 'Refresh All Models',
-      'aria-label': 'Refresh models for all enabled harnesses',
-      'aria-busy': ctx.refreshingAll ? 'true' : undefined,
-      disabled: anyBusy,
-    });
-    refreshAllBtn.addEventListener('click', () => {
-      refreshModels({all: true});
-    });
-
-    const lastTs = ctx.modelRefreshedByHarness[harness] || ctx.modelRefreshAt;
-    const tsText = formatRefreshedTime(lastTs);
-    const statusParts = [];
-    if (ctx.modelRefreshStatus) statusParts.push(ctx.modelRefreshStatus);
-    if (tsText) statusParts.push(`Last refreshed: ${tsText}`);
-    const refreshStatusEl = el('p', {
-      id: 'settings-models-refresh-status',
-      className: 'settings-hint settings-refresh-status',
-      role: 'status',
-      'aria-live': 'polite',
-      textContent: statusParts.join(' · '),
-    });
-
-    const evaluateBtn = el('button', {type: 'button', textContent: ctx.evaluating ? 'Evaluating...' : 'Evaluate Unrated', disabled: ctx.evaluating});
-    evaluateBtn.addEventListener('click', async () => {
-      if (ctx.evaluating) return;
-      ctx.evaluating = true;
-      renderAvailableTab(panel);
-      try {
-        const res = await api('/api/settings/evaluate-models', 'POST', {
-          available: previewAvailable(),
-          evaluation: {billing: ctx.draft.billing},
-          ratings_updates: ctx.ratingsUpdates,
-        });
-        const evaluated = res.evaluated || {};
-        for (const [hKey, mMap] of Object.entries(evaluated)) {
-          if (!ctx.draft.ratings[hKey]) ctx.draft.ratings[hKey] = {};
-          if (!ctx.ratingsUpdates[hKey]) ctx.ratingsUpdates[hKey] = {};
-          for (const [mid, rObj] of Object.entries(mMap)) {
-            ctx.draft.ratings[hKey][mid] = rObj;
-            ctx.ratingsUpdates[hKey][mid] = rObj;
-          }
-        }
-        if (res.evaluated_count > 0) {
-          markDirty('ratings');
-          notice(`Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Staged — click Save all settings changes to persist.`);
-        } else {
-          notice(`No new ratings resolved (${res.skipped_count} already rated, ${res.unresolved_count} unresolved).`);
-        }
-      } catch (err) {
-        notice(err.message);
-      } finally {
-        ctx.evaluating = false;
-        renderAvailableTab(panel);
-      }
-    });
-
     panel.append(
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Allowlist filters (view only)'}),
-        el('div', {className: 'settings-filter-grid'}, [
-          el('label', {}, ['Scope', scopeSelect]),
-          el('label', {}, ['Mode', modeSelect]),
-          el('label', {}, ['Harness', harnessSelect]),
-        ]),
-      ]),
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Ratings & tiers (staged in draft until saved)'}),
-        el('div', {className: 'form-grid'}, [
-          el('label', {}, [`Billing Tier (${harness})`, billingSelect]),
-        ]),
-        el('div', {className: 'button-row'}, [evaluateBtn]),
-        el('p', {className: 'settings-hint', textContent: 'Evaluate Unrated and manual Worker Tier overrides are staged in your draft until you click Save all settings changes.'}),
-      ]),
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Catalog refresh (immediate host probe)'}),
-        el('div', {className: 'button-row'}, [refreshHarnessBtn, refreshAllBtn]),
-        refreshStatusEl,
+      el('div', {className: 'settings-models-filters settings-filter-grid'}, [
+        el('label', {}, ['Scope', scopeSelect]),
+        el('label', {}, ['Mode', modeSelect]),
+        el('label', {}, ['Harness', harnessSelect]),
+        el('label', {}, [`Billing (${harness})`, billingSelect]),
       ]),
     );
-
-    if (coderView) {
-      const diagBox = el('div', {id: 'settings-coder-diagnostics'});
-      renderCoderDiagnostics(diagBox);
-      panel.append(el('details', {className: 'settings-disclosure'}, [
-        el('summary', {textContent: 'Coder scope diagnostics'}),
-        diagBox,
-      ]));
-    }
 
     // Build model list (catalog + saved ids)
     const models = catalogModelsFor(harness, catMode);
@@ -1499,12 +1344,32 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       }
       markDirty('available');
       renderAvailableTab(panel);
-      if (coderView) refreshCoderPreview();
     });
+
+    const hasCoderOverride = coderView && Array.isArray(savedCoder);
+    const resetCoderBtn = coderView ? el('button', {
+      type: 'button',
+      id: 'settings-reset-coder-key',
+      textContent: 'Reset coder key (inherit)',
+      disabled: !hasCoderOverride,
+    }) : null;
+    if (resetCoderBtn) {
+      resetCoderBtn.addEventListener('click', () => {
+        const avail = localizeAvailableForEdit();
+        if (avail.coders?.[mode]) {
+          delete avail.coders[mode][harness];
+          if (!Object.keys(avail.coders[mode]).length) delete avail.coders[mode];
+          if (!Object.keys(avail.coders).length) delete avail.coders;
+        }
+        if (!Object.keys(avail).length) ctx.draft.available = null;
+        markDirty('available');
+        renderAvailableTab(panel);
+      });
+    }
 
     const scopeSummary = coderView
       ? (enabledSet === null ? 'Inheriting' : `${enabledSet.size} selected`)
-      : (enabledSet === null ? 'Unrestricted (all enabled)' : `${enabledSet.size} of ${rawIds.length} enabled`);
+      : (enabledSet === null ? 'Unrestricted' : `${enabledSet.size}/${rawIds.length}`);
 
     const tbody = el('tbody');
     if (!visibleGroups.length) {
@@ -1532,7 +1397,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
             discovered: rawIds,
           });
           renderAvailableTab(panel);
-          if (coderView) refreshCoderPreview();
         });
 
         const overrideKey = `${harness}::${repId}`;
@@ -1567,8 +1431,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         const badgeText = rating
           ? `I:${rating.intelligence} C:${rating.coding} S:${rating.speed}`
           : (presetTier ? `T${presetTier} · unrated` : 'unrated');
-        const inspectBtn = el('button', {type: 'button', textContent: 'Inspect', 'aria-label': `Inspect rating for ${group.label}`});
-        inspectBtn.addEventListener('click', () => openRatingInspector(harness, repId, rating));
 
         const nameCell = el('td', {}, [
           el('code', {textContent: group.label}),
@@ -1579,12 +1441,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
           el('td', {}, [cb]),
           nameCell,
           el('td', {}, [tierSelect]),
-          el('td', {}, [
-            el('div', {className: 'settings-rating-cell'}, [
-              el('span', {className: `chip ${rating ? 'good' : 'muted'}`, textContent: badgeText}),
-              inspectBtn,
-            ]),
-          ]),
+          el('td', {}, [el('span', {className: `chip ${rating ? 'good' : 'muted'}`, textContent: badgeText})]),
         ]));
       }
     }
@@ -1605,17 +1462,17 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       });
       customInput.value = '';
       renderAvailableTab(panel);
-      if (coderView) refreshCoderPreview();
     };
     customAddBtn.addEventListener('click', addCustomModel);
     customInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addCustomModel(); } });
 
     panel.append(
       el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: `Models — ${harness} (${scope} · ${mode})`}),
+        el('legend', {textContent: `Allowlist & worker tiers — ${harness} (${scope} · ${mode})`}),
         el('div', {className: 'settings-models-toolbar'}, [
           el('label', {className: 'check'}, [allCb, el('span', {textContent: 'All'})]),
           el('span', {className: 'chip', textContent: scopeSummary}),
+          resetCoderBtn || null,
           searchInput,
         ]),
         el('div', {className: 'table-wrap'}, [
@@ -1785,135 +1642,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       renderFieldError('stt.max_seconds'),
     ]);
     panel.append(configGroup);
-
-    // Write-only API key card
-    const keySource = stt.api_key_source || 'none';
-    const keyStatusText = keySource === 'env'
-      ? 'Set via environment (AIHEAD_STT_API_KEY / STT_API_KEY)'
-      : keySource === 'stored'
-        ? 'Stored in stt_secrets.json (write-only, mode 0600)'
-        : 'Not set';
-    const keyChipClass = stt.api_key_set ? 'chip good' : 'chip muted';
-
-    const apiKeyInput = el('input', {
-      type: 'password',
-      value: ctx.sttApiKeyDraft,
-      autocomplete: 'new-password',
-      placeholder: 'Paste API key (write-only; never written to .herdr-master.toml)',
-      'aria-label': 'STT API key',
-    });
-    apiKeyInput.addEventListener('input', () => {
-      ctx.sttApiKeyDraft = apiKeyInput.value;
-      if (ctx.sttApiKeyDraft.trim()) {
-        ctx.sttClearApiKey = false;
-        ctx.sttDirty = true;
-        markDirty('stt.api_key');
-      }
-    });
-
-    const stageSetBtn = el('button', {type: 'button', textContent: 'Set Key'});
-    stageSetBtn.addEventListener('click', () => {
-      if (!apiKeyInput.value.trim()) {
-        notice('Enter an API key first.');
-        return;
-      }
-      ctx.sttApiKeyDraft = apiKeyInput.value.trim();
-      ctx.sttClearApiKey = false;
-      ctx.sttDirty = true;
-      markDirty('stt.api_key');
-      renderSttTab(panel);
-    });
-
-    const stageClearBtn = el('button', {
-      type: 'button',
-      className: 'danger',
-      textContent: 'Clear Stored Key',
-      disabled: keySource !== 'stored' && !ctx.sttApiKeyDraft.trim(),
-    });
-    stageClearBtn.addEventListener('click', () => {
-      ctx.sttApiKeyDraft = '';
-      ctx.sttClearApiKey = true;
-      ctx.sttDirty = true;
-      markDirty('stt.api_key');
-      renderSttTab(panel);
-    });
-
-    let pendingKeyNote = '';
-    if (ctx.sttClearApiKey) {
-      pendingKeyNote = 'Pending: stored API key will be cleared when you click Save all settings changes.';
-    } else if (ctx.sttApiKeyDraft.trim()) {
-      pendingKeyNote = 'Pending: new API key will be saved to stt_secrets.json when you click Save all settings changes.';
-    }
-
-    if (showOpenaiFields) {
-      const secretGroup = el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'API Key (OpenAI-compatible, write-only)'}),
-        el('div', {className: 'settings-info-row'}, [
-          el('span', {className: keyChipClass, textContent: `Status: ${keyStatusText}`}),
-        ]),
-        el('div', {className: 'settings-custom-model'}, [apiKeyInput, stageSetBtn, stageClearBtn]),
-        el('p', {
-          className: 'settings-hint',
-          textContent: 'API keys are never stored in .herdr-master.toml and never sent back to the browser. Environment variables take precedence over stt_secrets.json.',
-        }),
-        pendingKeyNote ? el('p', {className: 'settings-hint warning', textContent: pendingKeyNote}) : null,
-        renderFieldError('stt.api_key'),
-      ]);
-      panel.append(secretGroup);
-    }
-
-    // Connectivity test card
-    const testBtn = el('button', {
-      type: 'button',
-      textContent: ctx.sttTesting ? 'Testing...' : 'Test Connection',
-      disabled: ctx.sttTesting,
-    });
-    testBtn.addEventListener('click', async () => {
-      if (ctx.sttTesting) return;
-      ctx.sttTesting = true;
-      ctx.sttTestResult = null;
-      renderSttTab(panel);
-      try {
-        const testPayload = {
-          provider: stt.provider,
-          uri: stt.uri,
-          model: stt.model,
-          language: stt.language,
-          allowed_languages: stt.allowed_languages,
-          timeout_seconds: Number(stt.timeout_seconds) || 60,
-          max_seconds: Number(stt.max_seconds) || 120,
-        };
-        if (ctx.sttClearApiKey) {
-          testPayload.clear_api_key = true;
-        } else if (ctx.sttApiKeyDraft.trim()) {
-          testPayload.api_key = ctx.sttApiKeyDraft.trim();
-        }
-        ctx.sttTestResult = await api('/api/stt/test', 'POST', testPayload);
-      } catch (err) {
-        ctx.sttTestResult = {ok: false, message: err.message || 'Connection test failed.'};
-      } finally {
-        ctx.sttTesting = false;
-        renderSttTab(panel);
-      }
-    });
-
-    const testNodes = [
-      el('legend', {textContent: 'Connectivity Test (immediate check)'}),
-      el('p', {className: 'settings-hint', textContent: 'Tests current draft settings (including any staged API key) immediately without saving to disk.'}),
-      el('div', {className: 'button-row'}, [testBtn]),
-    ];
-    if (ctx.sttTestResult) {
-      const r = ctx.sttTestResult;
-      const meta = [r.provider, r.latency_ms != null ? `${r.latency_ms} ms` : ''].filter(Boolean).join(' · ');
-      testNodes.push(
-        el('p', {
-          className: r.ok ? 'stt-test-result ok' : 'stt-test-result err',
-          role: 'status',
-          textContent: `${r.ok ? 'OK' : 'Failed'}${meta ? ` (${meta})` : ''}: ${r.message || ''}`,
-        }),
-      );
-    }
-    panel.append(el('fieldset', {className: 'settings-group'}, testNodes));
   }
 
   function renderHarnessesFallback() {
@@ -2009,28 +1737,8 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         pathEl.title = `Inherited ancestors:\n${ctx.snapshot.inherited_paths.join('\n')}`;
       }
     }
-    const sysNote = $('#settings-system-dirty-note');
-    if (sysNote) {
-      if (ctx.dirty && ctx.activeTab === 'system') {
-        sysNote.hidden = false;
-        const edited = [...ctx.dirtySections];
-        const summary = edited.length ? `Edited: ${edited.join(', ')}.` : 'Unsaved settings edits pending.';
-        const jumpBtn = el('button', {type: 'button', textContent: 'Review & save changes'});
-        jumpBtn.addEventListener('click', () => {
-          const targetTab = edited[0]?.toLowerCase() || 'aihead';
-          switchTab(SETTINGS_TABS.some(t => t.id === targetTab) ? targetTab : 'aihead');
-        });
-        if (typeof sysNote.replaceChildren === 'function') {
-          sysNote.replaceChildren(el('span', {textContent: `Unsaved settings draft — ${summary} `}), jumpBtn);
-        } else {
-          sysNote.textContent = `Unsaved settings draft — ${summary}`;
-        }
-      } else {
-        sysNote.hidden = true;
-      }
-    }
     if (!bar) return;
-    bar.hidden = ctx.activeTab === 'system';
+    bar.hidden = false;
     const chip = $('#settings-dirty-chip');
     const sectionsEl = $('#settings-dirty-sections');
     const saveBtn = $('#settings-save-btn');
@@ -2100,19 +1808,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       const panel = $(`#settings-panel-${wf.id}`);
       if (panel) panel.hidden = wf.id !== ctx.activeWorkflow;
     }
-
-    const sysNav = $('#settings-system-selector');
-    if (sysNav && typeof sysNav.querySelectorAll === 'function') {
-      for (const btn of sysNav.querySelectorAll('[role="tab"]')) {
-        const active = btn.dataset.systemTab === ctx.activeSystemTab;
-        btn.setAttribute('aria-selected', String(active));
-        btn.tabIndex = active ? 0 : -1;
-      }
-    }
-    for (const sys of SYSTEM_SUBTABS) {
-      const panel = $(`#settings-panel-${sys.id}`);
-      if (panel) panel.hidden = sys.id !== ctx.activeSystemTab;
-    }
   }
 
   function renderAll() {
@@ -2139,14 +1834,17 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function switchTab(tabId) {
+    if (Object.hasOwn(LEGACY_SYSTEM_TAB_MAP, tabId)) {
+      const subtab = LEGACY_SYSTEM_TAB_MAP[tabId];
+      if (typeof onOpenSystem === 'function') onOpenSystem(subtab);
+      return;
+    }
     const mapped = LEGACY_TAB_MAP[tabId];
     if (!mapped) return;
     ctx.activeTab = mapped.dest;
     if (mapped.workflow) ctx.activeWorkflow = mapped.workflow;
-    if (mapped.system) ctx.activeSystemTab = mapped.system;
     renderTabsChrome();
     renderSaveBar();
-    if (ctx.activeTab === 'models' && ctx.view.scope === 'coders') refreshCoderPreview();
   }
 
   const STT_TOML_FIELDS = [
@@ -2286,6 +1984,111 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     }
   }
 
+  async function saveSttSecret({apiKey = '', clear = false} = {}) {
+    if (!ctx.snapshot) await load();
+    const sttPayload = clear ? {clear_api_key: true} : {api_key: String(apiKey || '').trim()};
+    if (!clear && !sttPayload.api_key) {
+      throw new Error('Enter an API key first.');
+    }
+    const updated = await api('/api/settings', 'PUT', {
+      expected_revision: ctx.snapshot?.revision ?? '',
+      values: {stt: sttPayload},
+    });
+    if (ctx.snapshot) {
+      ctx.snapshot.revision = updated.revision;
+      if (ctx.snapshot.values?.stt && updated.values?.stt) {
+        ctx.snapshot.values.stt.api_key_set = updated.values.stt.api_key_set;
+        ctx.snapshot.values.stt.api_key_source = updated.values.stt.api_key_source;
+      }
+    }
+    if (ctx.draft?.stt && updated.values?.stt) {
+      ctx.draft.stt.api_key_set = updated.values.stt.api_key_set;
+      ctx.draft.stt.api_key_source = updated.values.stt.api_key_source;
+    }
+    if (typeof onSaved === 'function') await onSaved(updated);
+    return updated;
+  }
+
+  async function testSttConnection({apiKey = '', clear = false} = {}) {
+    if (!ctx.snapshot) await load();
+    const stt = ctx.draft?.stt || ctx.snapshot?.values?.stt || defaultSttValue();
+    const payload = {
+      provider: stt.provider,
+      uri: stt.uri,
+      model: stt.model,
+      language: stt.language,
+      allowed_languages: stt.allowed_languages,
+      timeout_seconds: Number(stt.timeout_seconds) || 60,
+      max_seconds: Number(stt.max_seconds) || 120,
+    };
+    if (clear) payload.clear_api_key = true;
+    else if (String(apiKey || '').trim()) payload.api_key = String(apiKey).trim();
+    return api('/api/stt/test', 'POST', payload);
+  }
+
+  function getOrchestrationProfile() {
+    const orch = ctx.draft?.orchestration || ctx.snapshot?.values?.orchestration;
+    if (!orch) return null;
+    const cat = ctx.snapshot?.catalog || {};
+    const profile = orch.profiles?.[orch.harness] || {};
+    const defaults = cat.default_orchestration_models?.[orch.harness] || {};
+    return {
+      harness: orch.harness,
+      rows: ['scout', 'architect', 'reviewer'].map(role => ({
+        role: role.charAt(0).toUpperCase() + role.slice(1),
+        model: profile[`${role}_model`] || defaults[role] || '(harness default)',
+        effort: profile[`${role}_effort`] || 'default',
+      })),
+    };
+  }
+
+  function getRatingsEntries() {
+    if (!ctx.snapshot) return [];
+    const cat = ctx.snapshot.catalog || {};
+    const ratings = ctx.draft?.ratings || ctx.snapshot.values?.ratings?.effective || {};
+    const seen = new Set();
+    const out = [];
+    for (const h of cat.herdr_harnesses || []) {
+      const hKey = h.value;
+      for (const m of cat.herdr_models?.[hKey] || []) {
+        const key = `${hKey}::${m.value}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          harness: hKey,
+          model_id: m.value,
+          rating: ratings?.[hKey]?.[m.value] || null,
+          default_worker_tier: m.default_worker_tier ?? null,
+        });
+      }
+      for (const [mid, rating] of Object.entries(ratings?.[hKey] || {})) {
+        const key = `${hKey}::${mid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({harness: hKey, model_id: mid, rating, default_worker_tier: null});
+      }
+    }
+    return out;
+  }
+
+  function getHarnesses() {
+    return ctx.snapshot?.catalog?.herdr_harnesses || [];
+  }
+
+  function getSttStatus() {
+    const stt = ctx.draft?.stt || ctx.snapshot?.values?.stt || defaultSttValue();
+    return {
+      api_key_set: Boolean(stt.api_key_set),
+      api_key_source: stt.api_key_source || 'none',
+      env_overrides: Array.isArray(stt.env_overrides) ? stt.env_overrides : [],
+    };
+  }
+
+  async function ensureLoaded() {
+    if (ctx.loaded && ctx.snapshot) return ctx.snapshot;
+    return load();
+  }
+
   async function load({force = false} = {}) {
     if (ctx.loaded && ctx.dirty && !force) return ctx.snapshot;
     ctx.statusText = 'Loading settings...';
@@ -2303,7 +2106,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.sttTomlDirty = false;
     ctx.sttApiKeyDraft = '';
     ctx.sttClearApiKey = false;
-    ctx.sttTestResult = null;
     ctx.ratingsUpdates = {};
     ctx.workerTierOverrides.clear();
     ctx.fieldErrors = {};
@@ -2311,7 +2113,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.statusText = '';
     ensureValidAvailableSelection();
     renderAll();
-    if (ctx.activeTab === 'models' && ctx.view.scope === 'coders') refreshCoderPreview();
     if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
     return snap;
   }
@@ -2388,13 +2189,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       id => { ctx.activeWorkflow = id; },
       'workflow',
     );
-    initSubTablist(
-      '#settings-system-selector',
-      SYSTEM_SUBTABS,
-      () => ctx.activeSystemTab,
-      id => { ctx.activeSystemTab = id; },
-      'system',
-    );
 
     $('#settings-save-btn')?.addEventListener('click', () => { save(); });
     $('#settings-reset-btn')?.addEventListener('click', () => {
@@ -2432,6 +2226,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   return {
     init,
     load,
+    ensureLoaded,
     save,
     switchTab,
     isDirty: () => ctx.dirty,
@@ -2440,6 +2235,15 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     refreshModels,
     isRefreshingModels,
     isRefreshingAllModels,
+    evaluateUnrated,
+    previewCoderScope,
+    saveSttSecret,
+    testSttConnection,
+    getOrchestrationProfile,
+    getRatingsEntries,
+    getHarnesses,
+    getSttStatus,
+    openRatingInspector,
     toggleAvailableModels,
     buildSavePayload,
     getState: () => ctx,

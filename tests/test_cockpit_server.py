@@ -877,14 +877,16 @@ def test_persona_dispatch(tmp_path):
                 b'id="settings-dest-workflows"',
                 b'id="settings-dest-models"',
                 b'id="settings-dest-voice"',
-                b'id="settings-dest-system"',
                 b'id="settings-workflow-selector"',
-                b'id="settings-system-selector"',
+                b'id="view-system"',
+                b'id="system-tabs"',
                 b"Discard unsaved edits",
                 b"Reload from disk",
                 b"Save all settings changes",
             ):
                 assert marker in page
+            assert b'id="settings-dest-system"' not in page
+            assert b'id="settings-system-selector"' not in page
         finally:
             await server.stop()
 

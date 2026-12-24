@@ -549,11 +549,32 @@ async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Pa
             b'id="settings-tabs"',
             b'id="settings-save-bar"',
             b'id="rating-inspector-dialog"',
+            b'id="view-system"',
+            b'id="tab-system"',
+            b'id="system-tabs"',
             b'id="host-harnesses-card"',
-            b'id="host-harnesses-refresh-models"',
+            b'id="system-refresh-all-models"',
+            b'id="system-refresh-harness-models"',
+            b'id="system-evaluate-models"',
+            b'id="system-coder-diagnostics"',
+            b'id="system-stt-api-key"',
+            b'id="system-stt-test-btn"',
             b'id="devices-card"',
+            b'id="system-aihead-status-slot"',
+            b'id="system-orch-profile"',
         ):
             assert marker in html_resp[2]
+        for removed_marker in (
+            b'id="settings-dest-system"',
+            b'id="settings-system-selector"',
+            b'id="host-harnesses-refresh-models"',
+            b'id="settings-aihead-status-slot"',
+            b'id="settings-models-catalog-slot"',
+            b'id="host-harnesses-goto-models"',
+            b'id="diag-goto-aihead"',
+            b'id="diag-goto-persona-launch"',
+        ):
+            assert removed_marker not in html_resp[2]
 
         js_resp = await _http_request(
             server, "/static/settings.js", headers={"X-Cockpit-Token": "secret"}
@@ -1333,39 +1354,108 @@ async def test_probe_harness_models_via_host_nonzero_exit_raises_and_sets_error(
     assert [m.value for m in ok_models] == ["opencode/live-model"]
 
 
-def test_settings_aihead_status_slot_preserved_across_rerenders_and_reopen():
-    """Regression: renderAiHeadTab() must not detach #settings-aihead-status-slot / #aihead-status.
-
-    Previously, renderAiHeadTab() called panel.replaceChildren() before querying
-    $('#settings-aihead-status-slot'). On the 2nd render (reopening Settings,
-    editing an AiHead binding, saving, or refreshing models), the status slot
-    and its child #aihead-status were detached from the DOM, causing loadAihead()
-    to fail with "Cannot read properties of null (reading 'replaceChildren')".
-    """
+def test_settings_toml_only_and_system_view_separation():
+    """Verify #view-settings is strictly 4 TOML-only tabs and tools live in #view-system."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to test settings.js DOM rendering")
 
     static_dir = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static"
     settings_js = static_dir / "settings.js"
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
     index_html = (static_dir / "index.html").read_text(encoding="utf-8")
 
-    # Sanity-check that index.html contains the status slot and panels queried by settings.js
-    for required_id in (
-        "view-settings",
-        "settings-tabs",
-        "settings-panel-aihead",
-        "settings-panel-ergo",
-        "settings-panel-orchestration",
-        "settings-panel-council",
-        "settings-panel-herdr-master",
-        "settings-panel-available",
-        "settings-panel-harnesses",
-        "settings-panel-stt",
-        "settings-aihead-status-slot",
-        "aihead-status",
+    # Extract #view-settings and #view-system slices from index.html
+    settings_start = index_html.index('<section id="view-settings"')
+    system_start = index_html.index('<section id="view-system"')
+    persona_start = index_html.index('<section id="view-persona"')
+    settings_html = index_html[settings_start:system_start]
+    system_html = index_html[system_start:persona_start]
+
+    for required_in_settings in (
+        'id="settings-tabs"',
+        'id="settings-save-bar"',
+        'id="settings-dest-aihead"',
+        'id="settings-dest-workflows"',
+        'id="settings-dest-models"',
+        'id="settings-dest-voice"',
+        'id="settings-panel-aihead"',
+        'id="settings-panel-ergo"',
+        'id="settings-panel-orchestration"',
+        'id="settings-panel-council"',
+        'id="settings-panel-herdr-master"',
+        'id="settings-panel-delegation"',
+        'id="settings-panel-available"',
+        'id="settings-panel-stt"',
     ):
-        assert f'id="{required_id}"' in index_html
+        assert required_in_settings in settings_html
+
+    for forbidden_in_settings in (
+        'id="settings-dest-system"',
+        'id="settings-system-selector"',
+        'id="settings-panel-harnesses"',
+        'id="settings-panel-devices"',
+        'id="settings-panel-diagnostics"',
+        'id="settings-aihead-status-slot"',
+        'id="aihead-status"',
+        'id="settings-models-catalog-slot"',
+        'id="host-harnesses-refresh-models"',
+        'id="host-harnesses-card"',
+        'id="devices-card"',
+        "Test Connection",
+        "stt_secrets.json",
+        "Evaluate Unrated",
+    ):
+        assert forbidden_in_settings not in settings_html, f"Unexpected in #view-settings: {forbidden_in_settings}"
+
+    for required_in_system in (
+        'id="system-tabs"',
+        'id="system-panel-harnesses"',
+        'id="system-panel-catalog"',
+        'id="system-panel-voice"',
+        'id="system-panel-devices"',
+        'id="system-panel-diagnostics"',
+        'id="host-harnesses-card"',
+        'id="host-harnesses-refresh"',
+        'id="host-harness-sync-btn"',
+        'id="system-refresh-all-models"',
+        'id="system-refresh-harness-models"',
+        'id="system-evaluate-models"',
+        'id="system-coder-diagnostics"',
+        'id="system-models-summary-slot"',
+        'id="system-ratings-body"',
+        'id="system-stt-api-key"',
+        'id="system-stt-key-status"',
+        'id="system-stt-key-set"',
+        'id="system-stt-key-clear"',
+        'id="system-stt-test-btn"',
+        'id="devices-card"',
+        'id="totp-status"',
+        'id="devices-list"',
+        'id="pair-code-generate"',
+        'id="auth-logout"',
+        'id="system-aihead-status-slot"',
+        'id="system-orch-profile"',
+        'id="system-grid"',
+    ):
+        assert required_in_system in system_html, f"Missing in #view-system: {required_in_system}"
+
+    for forbidden_in_system in (
+        'id="settings-save-bar"',
+        'id="settings-save-btn"',
+        'id="host-harnesses-goto-models"',
+        'id="diag-goto-aihead"',
+        'id="diag-goto-persona-launch"',
+    ):
+        assert forbidden_in_system not in system_html, f"Unexpected in #view-system: {forbidden_in_system}"
+
+    # Verify switchView('settings') does not eagerly call host/device/aihead/skills loaders
+    assert (
+        "if(name==='settings') {settingsController.load().catch(e=>notice(e.message));}"
+        in app_js
+    )
+    assert "if(name==='system')" in app_js
+    assert "Open Saved Reports" not in app_js
 
     script = f"""
 import assert from 'node:assert/strict';
@@ -1396,10 +1486,17 @@ class FakeNode {{
     }}
   }}
   getAttribute(k) {{ return this.attrs[k] ?? null; }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
   addEventListener(ev, fn) {{ (this.listeners[ev] ??= []).push(fn); }}
   append(...nodes) {{
     for (const child of nodes) {{
-      if (child === null || child === undefined || typeof child === 'string') continue;
+      if (child === null || child === undefined || child === false) continue;
+      if (typeof child === 'string') {{
+        const tn = new FakeNode('#text');
+        tn.textContent = child;
+        this.children.push(tn);
+        continue;
+      }}
       if (child.parentNode) {{
         child.parentNode.children = child.parentNode.children.filter(c => c !== child);
       }}
@@ -1432,6 +1529,7 @@ class FakeNode {{
     const walk = node => {{
       for (const c of node.children) {{
         if (sel === '[role="tab"]' && c.attrs.role === 'tab') out.push(c);
+        if (sel === '[data-settings-tab]' && c.dataset.settingsTab) out.push(c);
         walk(c);
       }}
     }};
@@ -1440,7 +1538,13 @@ class FakeNode {{
   }}
 }}
 
-// Build tree mirroring index.html after app.js setupViews()
+function collectText(node, out = []) {{
+  if (!node) return out;
+  if (node.textContent) out.push(String(node.textContent));
+  for (const child of node.children || []) collectText(child, out);
+  return out;
+}}
+
 const root = new FakeNode('body');
 const viewSettings = new FakeNode('section', 'view-settings');
 const settingsTabs = new FakeNode('div', 'settings-tabs');
@@ -1449,14 +1553,10 @@ const panelErgo = new FakeNode('div', 'settings-panel-ergo');
 const panelOrch = new FakeNode('div', 'settings-panel-orchestration');
 const panelCouncil = new FakeNode('div', 'settings-panel-council');
 const panelMaster = new FakeNode('div', 'settings-panel-herdr-master');
+const panelDeleg = new FakeNode('div', 'settings-panel-delegation');
 const panelAvail = new FakeNode('div', 'settings-panel-available');
 const panelStt = new FakeNode('div', 'settings-panel-stt');
 const harnessesList = new FakeNode('div', 'settings-harnesses-config-list');
-const statusSlot = new FakeNode('div', 'settings-aihead-status-slot');
-const aiheadStatus = new FakeNode('div', 'aihead-status');
-
-// Mirror setupViews(): #aihead-status is moved into #settings-aihead-status-slot
-statusSlot.append(aiheadStatus);
 viewSettings.append(
   settingsTabs,
   panelAihead,
@@ -1464,17 +1564,22 @@ viewSettings.append(
   panelOrch,
   panelCouncil,
   panelMaster,
+  panelDeleg,
   panelAvail,
   panelStt,
   harnessesList,
-  statusSlot,
 );
-root.append(viewSettings);
+
+const systemSlot = new FakeNode('div', 'system-aihead-status-slot');
+const aiheadStatus = new FakeNode('div', 'aihead-status');
+systemSlot.append(aiheadStatus);
+root.append(viewSettings, systemSlot);
 
 globalThis.document = {{
   createElement: tag => new FakeNode(tag),
   createTextNode: txt => String(txt),
   querySelector: sel => root.querySelector(sel),
+  querySelectorAll: sel => root.querySelectorAll(sel),
   addEventListener: () => {{}},
 }};
 
@@ -1530,6 +1635,12 @@ const sampleSnap = {{
     ratings: {{effective: {{}}, local: {{}}}},
     harnesses: {{}},
     effective_harnesses: {{pi: true, agy: true}},
+    stt: {{
+      enabled: true, provider: 'openai', uri: 'https://api.openai.com/v1',
+      model: 'whisper-1', language: 'auto', allowed_languages: [],
+      timeout_seconds: 60, max_seconds: 120, auto_send: false,
+      api_key_set: false, api_key_source: 'none', env_overrides: ['uri'],
+    }},
   }},
   catalog: {{
     herdr_harnesses: [{{value: 'pi', label: 'Pi'}}, {{value: 'agy', label: 'Antigravity'}}],
@@ -1552,80 +1663,88 @@ const sampleSnap = {{
   }},
 }};
 
-let loadAiheadCalls = 0;
-function simulateLoadAihead() {{
-  loadAiheadCalls += 1;
-  const panel = document.querySelector('#aihead-status');
-  assert.ok(panel, 'expected #aihead-status to remain in document for loadAihead()');
-  panel.replaceChildren(new FakeNode('span'));
-}}
-
+const openedSystem = [];
+const apiCalls = [];
 const ctrl = createSettingsController({{
-  api: async (url) => {{
-    if (url === '/api/settings') return JSON.parse(JSON.stringify(sampleSnap));
-    if (url === '/api/settings/discover-models') {{
-      return {{
-        refreshed_at: 1700000000,
-        total_live_count: 1,
-        results: {{
-          pi: {{
-            status: 'ok',
-            live_count: 1,
-            herdr_models: [{{value: 'openai/gpt-6.1-sol', label: 'openai/gpt-6.1-sol'}}],
-            native_models: [],
-          }},
-        }},
-      }};
+  api: async (url, method = 'GET', body) => {{
+    apiCalls.push({{url, method, body}});
+    if (url === '/api/settings' && method === 'GET') return JSON.parse(JSON.stringify(sampleSnap));
+    if (url === '/api/settings' && method === 'PUT') {{
+      const next = JSON.parse(JSON.stringify(sampleSnap));
+      next.revision = 'rev-2';
+      next.values.stt.api_key_set = Boolean(body?.values?.stt?.api_key);
+      next.values.stt.api_key_source = body?.values?.stt?.api_key ? 'stored' : 'none';
+      return next;
     }}
     return {{}};
   }},
   notice: () => {{}},
-  onModelsRefreshed: async () => {{
-    simulateLoadAihead();
-  }},
+  onOpenSystem: subtab => openedSystem.push(subtab),
 }});
 
 ctrl.init();
-
-// 1st open of Settings
 await ctrl.load();
-assert.ok(document.querySelector('#settings-aihead-status-slot'));
-assert.ok(document.querySelector('#aihead-status'));
-assert.equal(document.querySelector('#settings-aihead-status-slot').parentNode, panelAihead);
-simulateLoadAihead();
 
-// 2nd open of Settings (previously detached #settings-aihead-status-slot and #aihead-status!)
-await ctrl.load();
-assert.ok(
-  document.querySelector('#settings-aihead-status-slot'),
-  'status slot detached on 2nd load',
+// 1. Strictly 4 TOML tabs
+assert.deepEqual(
+  settingsTabs.children.map(b => b.dataset.settingsTab),
+  ['aihead', 'workflows', 'models', 'voice'],
 );
-assert.ok(document.querySelector('#aihead-status'), '#aihead-status detached on 2nd load');
-assert.equal(document.querySelector('#settings-aihead-status-slot').parentNode, panelAihead);
-simulateLoadAihead();
 
-// Refresh Models triggers renderAll() + onModelsRefreshed -> loadAihead()
-await ctrl.refreshModels({{all: true}});
-assert.ok(
-  document.querySelector('#settings-aihead-status-slot'),
-  'status slot detached after refreshModels',
-);
-assert.ok(document.querySelector('#aihead-status'), '#aihead-status detached after refreshModels');
-assert.equal(loadAiheadCalls, 3);
+// 2. Legacy system tab IDs delegate to #view-system
+for (const [legacy, expected] of [
+  ['system', 'harnesses'],
+  ['harnesses', 'harnesses'],
+  ['devices', 'devices'],
+  ['diagnostics', 'diagnostics'],
+]) {{
+  ctrl.switchTab(legacy);
+  assert.equal(openedSystem.at(-1), expected);
+}}
 
-// Legacy Herdr launch controls must not be rendered in AiHead settings
-const allAiheadText = [];
-const walkText = (node) => {{
-  if (!node) return;
-  if (node.textContent) allAiheadText.push(String(node.textContent));
-  for (const child of node.children || []) walkText(child);
-}};
-walkText(panelAihead);
-const combinedAiheadText = allAiheadText.join(' ');
-assert.equal(combinedAiheadText.includes('Execution Mode'), false);
-assert.equal(combinedAiheadText.includes('Split Pane'), false);
-assert.equal(combinedAiheadText.includes('Close Foreign Tabs'), false);
-assert.equal(combinedAiheadText.includes('Herdr workspace'), false);
+// 3. AiHead tab has no Runtime Status card & no legacy launch controls
+const aiheadText = collectText(panelAihead).join(' ');
+assert.equal(aiheadText.includes('Runtime Status'), false);
+assert.equal(aiheadText.includes('Execution Mode'), false);
+assert.equal(aiheadText.includes('Split Pane'), false);
+assert.equal(aiheadText.includes('Close Foreign Tabs'), false);
+assert.equal(document.querySelector('#aihead-status').parentNode, systemSlot);
+
+// 4. Workflows tabs strip duplicate nav, verbose Worker Pool boxes, and read-only role profile
+const ergoText = collectText(panelErgo).join(' ');
+assert.equal(ergoText.includes('Manage Models & Ratings'), false);
+assert.equal(ergoText.includes('Worker Pool: Dynamic'), false);
+const orchText = collectText(panelOrch).join(' ');
+assert.equal(orchText.includes('Worker Pool: Dynamic'), false);
+assert.equal(orchText.includes('Read-only active role profile'), false);
+
+// 5. Models tab strips refresh buttons, Evaluate Unrated, diagnostics, and Inspect buttons
+const availText = collectText(panelAvail).join(' ');
+assert.equal(availText.includes('Refresh All Models'), false);
+assert.equal(availText.includes('Evaluate Unrated'), false);
+assert.equal(availText.includes('Last refreshed'), false);
+assert.equal(availText.includes('Coder scope diagnostics'), false);
+assert.equal(availText.includes('Inspect'), false);
+
+// 6. Voice tab keeps 1-line env override warning and removes API Key & Test Connection
+const sttText = collectText(panelStt).join(' ');
+assert.equal(sttText.includes('Environment overrides active'), true);
+assert.equal(sttText.includes('API Key'), false);
+assert.equal(sttText.includes('stt_secrets.json'), false);
+assert.equal(sttText.includes('Test Connection'), false);
+
+// 7. saveSttSecret sends secret-only PUT and preserves dirty draft state
+ctrl.setHarnessEnabled('agy', false);
+assert.equal(ctrl.isDirty(), true);
+await ctrl.saveSttSecret({{apiKey: 'sk-sys-secret'}});
+const putCall = apiCalls.find(c => c.method === 'PUT');
+assert.deepEqual(putCall.body, {{
+  expected_revision: 'rev-1',
+  values: {{stt: {{api_key: 'sk-sys-secret'}}}},
+}});
+assert.equal(ctrl.isDirty(), true);
+assert.equal(ctrl.getSttStatus().api_key_source, 'stored');
+assert.equal(ctrl.getState().snapshot.revision, 'rev-2');
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],

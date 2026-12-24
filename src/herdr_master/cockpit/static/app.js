@@ -110,7 +110,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));loadAihead();loadSkills();loadDevices().catch(e=>notice(e.message));loadHostHarnesses(false).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -129,7 +129,7 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-6]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona','system'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
 function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
 if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
@@ -1383,8 +1383,7 @@ $('#host-sync-skills')?.addEventListener('click', action(async () => {
   } finally { btn.disabled = false; }
 }));
 $('#skills-manage-harnesses')?.addEventListener('click', () => {
-  switchView('settings');
-  settingsController.switchTab('harnesses');
+  switchView('system', {subtab: 'harnesses'});
   const card = $('#host-harnesses-card');
   card?.scrollIntoView({block: 'start'});
   $('#host-harnesses-refresh')?.focus({preventScroll: true});
@@ -1509,13 +1508,7 @@ function renderHostHarnessLogs() {
 }
 
 function renderHostHarnesses() {
-  const refreshAllModelsBtn = $('#host-harnesses-refresh-models');
-  if (refreshAllModelsBtn) {
-    const refreshingAll = settingsController.isRefreshingAllModels();
-    refreshAllModelsBtn.disabled = settingsController.isRefreshingModels();
-    refreshAllModelsBtn.textContent = refreshingAll ? 'Refreshing...' : 'Refresh All Models';
-    refreshAllModelsBtn.setAttribute('aria-busy', String(refreshingAll));
-  }
+  renderSystemRefreshButtons();
   const tbody = $('#host-harnesses-body');
   const metaEl = $('#host-harnesses-meta');
   const data = hostHarnessesState.data;
@@ -1783,21 +1776,347 @@ async function cancelHostHarnessJob(jobId) {
   await refreshFleet().catch(() => {});
 }
 
-$('#host-harnesses-refresh-models')?.addEventListener('click', action(() => settingsController.refreshModels({all: true})));
-$('#host-harnesses-goto-models')?.addEventListener('click', () => {
-  switchView('settings');
-  settingsController.switchTab('models');
+const SYSTEM_TABS = ['harnesses', 'catalog', 'voice', 'devices', 'diagnostics'];
+const LEGACY_SYSTEM_ROUTES = new Set(['system', 'harnesses', 'catalog', 'voice-tools', 'devices', 'diagnostics']);
+const SETTINGS_SUBROUTES = new Set(['aihead', 'workflows', 'ergo', 'orchestration', 'council', 'herdr-master', 'delegation', 'models', 'available', 'voice', 'stt']);
+const systemState = {
+  activeTab: 'harnesses',
+  coderPreviewReq: 0,
+  sttTesting: false,
+  sttBusy: false,
+};
+
+function setSystemTab(tabId) {
+  const next = SYSTEM_TABS.includes(tabId) ? tabId : 'harnesses';
+  systemState.activeTab = next;
+  const tablist = $('#system-tabs');
+  if (tablist) {
+    for (const btn of tablist.querySelectorAll('[data-system-view-tab]')) {
+      const active = btn.dataset.systemViewTab === next;
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    }
+  }
+  for (const id of SYSTEM_TABS) {
+    const panel = $(`#system-panel-${id}`);
+    if (panel) panel.hidden = id !== next;
+  }
+}
+
+function initSystemTabs() {
+  const tablist = $('#system-tabs');
+  if (!tablist) return;
+  for (const btn of tablist.querySelectorAll('[data-system-view-tab]')) {
+    btn.addEventListener('click', () => {
+      const tabId = btn.dataset.systemViewTab;
+      setSystemTab(tabId);
+      ensureSystemTabLoaded(tabId).catch(e => notice(e.message));
+    });
+  }
+  tablist.addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const idx = SYSTEM_TABS.indexOf(systemState.activeTab);
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % SYSTEM_TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + SYSTEM_TABS.length) % SYSTEM_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = SYSTEM_TABS.length - 1;
+    const nextId = SYSTEM_TABS[nextIdx];
+    setSystemTab(nextId);
+    $(`#system-tab-${nextId}`)?.focus();
+    ensureSystemTabLoaded(nextId).catch(err => notice(err.message));
+  });
+}
+
+function formatSystemRefreshedTime(epochSec) {
+  if (!epochSec) return '';
+  const date = new Date(Number(epochSec) * 1000);
+  if (Number.isNaN(date.valueOf())) return '';
+  return date.toLocaleTimeString();
+}
+
+function renderSystemRefreshButtons() {
+  const refreshAllBtn = $('#system-refresh-all-models');
+  const refreshHarnessBtn = $('#system-refresh-harness-models');
+  const harnessSelect = $('#system-catalog-harness');
+  const statusEl = $('#system-models-refresh-status');
+  const st = settingsController.getState();
+  const harness = harnessSelect?.value || '';
+  const refreshingAll = settingsController.isRefreshingAllModels();
+  const harnessBusy = harness ? settingsController.isRefreshingModels(harness) : false;
+  const anyBusy = settingsController.isRefreshingModels();
+
+  if (refreshAllBtn) {
+    refreshAllBtn.disabled = anyBusy;
+    refreshAllBtn.textContent = refreshingAll ? 'Refreshing...' : 'Refresh All Models';
+    refreshAllBtn.setAttribute('aria-busy', String(refreshingAll));
+  }
+  if (refreshHarnessBtn) {
+    refreshHarnessBtn.disabled = !harness || harnessBusy || refreshingAll;
+    refreshHarnessBtn.textContent = harnessBusy ? 'Refreshing...' : `Refresh ${harness || 'Harness'} Models`;
+    refreshHarnessBtn.setAttribute('aria-busy', String(harnessBusy));
+  }
+  if (statusEl) {
+    const lastTs = (harness && st.modelRefreshedByHarness?.[harness]) || st.modelRefreshAt;
+    const tsText = formatSystemRefreshedTime(lastTs);
+    const parts = [];
+    if (st.modelRefreshStatus) parts.push(st.modelRefreshStatus);
+    if (tsText) parts.push(`Last refreshed: ${tsText}`);
+    statusEl.textContent = parts.join(' · ');
+  }
+}
+
+function populateSystemHarnessSelect(selectEl, harnesses) {
+  if (!selectEl) return;
+  const prev = selectEl.value;
+  selectEl.replaceChildren();
+  for (const h of harnesses) {
+    selectEl.add(new Option(`${h.value} — ${h.label}`, h.value));
+  }
+  if (prev && harnesses.some(h => h.value === prev)) selectEl.value = prev;
+  else if (harnesses.length) selectEl.value = harnesses[0].value;
+}
+
+function renderSystemRatingsTable() {
+  const tbody = $('#system-ratings-body');
+  if (!tbody) return;
+  const query = ($('#system-ratings-filter')?.value || '').trim().toLowerCase();
+  const entries = settingsController.getRatingsEntries().filter(item => {
+    if (!query) return true;
+    return item.harness.toLowerCase().includes(query) || item.model_id.toLowerCase().includes(query);
+  });
+  tbody.replaceChildren();
+  if (!entries.length) {
+    const tr = document.createElement('tr');
+    const td = text('td', 'No matching models.');
+    td.colSpan = 5;
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+  for (const item of entries) {
+    const tr = document.createElement('tr');
+    const r = item.rating;
+    const tierText = r
+      ? `T${r.effective_worker_tier ?? r.worker_tier ?? '?'}${r.worker_tier_override ? ' (manual)' : ''}`
+      : (item.default_worker_tier ? `T${item.default_worker_tier} (preset)` : '—');
+    const scoreText = r ? `I:${r.intelligence} C:${r.coding} S:${r.speed}` : 'unrated';
+    const inspectBtn = text('button', 'Inspect');
+    inspectBtn.type = 'button';
+    inspectBtn.setAttribute('aria-label', `Inspect rating for ${item.harness}:${item.model_id}`);
+    inspectBtn.addEventListener('click', () => settingsController.openRatingInspector(item.harness, item.model_id, r));
+    const btnTd = document.createElement('td');
+    btnTd.append(inspectBtn);
+    tr.append(
+      text('td', item.harness),
+      (() => { const td = document.createElement('td'); td.append(text('code', item.model_id)); return td; })(),
+      (() => { const td = document.createElement('td'); td.append(text('span', scoreText, `chip ${r ? 'good' : 'muted'}`)); return td; })(),
+      text('td', tierText),
+      btnTd,
+    );
+    tbody.append(tr);
+  }
+}
+
+async function refreshSystemCoderPreview() {
+  const box = $('#system-coder-diagnostics');
+  const mode = $('#system-coder-mode')?.value || 'herdr';
+  const harness = $('#system-coder-harness')?.value || '';
+  if (!box || !harness) return;
+  const reqId = ++systemState.coderPreviewReq;
+  box.replaceChildren(text('p', 'Loading coder scope preview...', 'settings-hint'));
+  try {
+    const p = await settingsController.previewCoderScope({mode, harness});
+    if (reqId !== systemState.coderPreviewReq) return;
+    const fmt = list => (list === null || list === undefined ? 'inherit' : list.length ? list.join(', ') : 'empty ([])');
+    const dl = document.createElement('dl');
+    dl.className = 'settings-diag-list';
+    for (const [labelText, valueText, cls] of [
+      ['Source', p?.source || '—', ''],
+      ['Saved key', fmt(p?.saved_key), ''],
+      ['Effective', fmt(p?.effective), ''],
+      ['Advisory', p?.advisories?.length ? p.advisories.join('; ') : 'none', p?.advisories?.length ? 'warning' : ''],
+    ]) {
+      dl.append(text('dt', labelText), text('dd', valueText, cls));
+    }
+    box.replaceChildren(dl);
+  } catch (err) {
+    if (reqId !== systemState.coderPreviewReq) return;
+    box.replaceChildren(text('p', err.message || 'Failed to load coder scope preview.', 'field-error'));
+  }
+}
+
+function renderSystemCatalog() {
+  const harnesses = settingsController.getHarnesses();
+  populateSystemHarnessSelect($('#system-catalog-harness'), harnesses);
+  populateSystemHarnessSelect($('#system-coder-harness'), harnesses);
+  renderSystemRefreshButtons();
+  renderSystemRatingsTable();
+}
+
+function renderSystemVoice() {
+  const stt = settingsController.getSttStatus();
+  const statusEl = $('#system-stt-key-status');
+  const clearBtn = $('#system-stt-key-clear');
+  if (statusEl) {
+    const keySource = stt.api_key_source || 'none';
+    const labelText = keySource === 'env'
+      ? 'Set via environment (AIHEAD_STT_API_KEY / STT_API_KEY)'
+      : keySource === 'stored'
+        ? 'Stored in stt_secrets.json (write-only, mode 0600)'
+        : 'Not set';
+    statusEl.textContent = `Status: ${labelText}`;
+    statusEl.className = `chip ${stt.api_key_set ? 'good' : 'muted'}`;
+  }
+  if (clearBtn) clearBtn.disabled = systemState.sttBusy || stt.api_key_source !== 'stored';
+}
+
+function renderSystemOrchProfile() {
+  const box = $('#system-orch-profile');
+  if (!box) return;
+  const info = settingsController.getOrchestrationProfile();
+  box.replaceChildren();
+  if (!info) {
+    box.append(text('p', 'Orchestration profile unavailable.', 'settings-hint'));
+    return;
+  }
+  box.append(text('p', `Active native harness: ${info.harness}`, 'settings-hint'));
+  table(box, ['Role', 'Model', 'Effort'], info.rows.map(r => [r.role, r.model, r.effort]));
+}
+
+async function ensureSystemTabLoaded(tabId) {
+  if (tabId === 'harnesses') {
+    await Promise.all([settingsController.ensureLoaded().catch(() => {}), loadHostHarnesses(false)]);
+    return;
+  }
+  if (tabId === 'catalog') {
+    await settingsController.ensureLoaded();
+    renderSystemCatalog();
+    await Promise.all([loadAihead(), refreshSystemCoderPreview()]);
+    return;
+  }
+  if (tabId === 'voice') {
+    await settingsController.ensureLoaded();
+    renderSystemVoice();
+    return;
+  }
+  if (tabId === 'devices') {
+    await loadDevices();
+    return;
+  }
+  if (tabId === 'diagnostics') {
+    await settingsController.ensureLoaded().catch(() => {});
+    renderSystemOrchProfile();
+    await Promise.all([loadAihead(), loadSkills()]);
+  }
+}
+
+$('#system-catalog-harness')?.addEventListener('change', renderSystemRefreshButtons);
+$('#system-refresh-all-models')?.addEventListener('click', action(async () => {
+  await settingsController.refreshModels({all: true});
+  renderSystemCatalog();
+}));
+$('#system-refresh-harness-models')?.addEventListener('click', action(async () => {
+  const harness = $('#system-catalog-harness')?.value || '';
+  if (!harness) return;
+  await settingsController.refreshModels({harness});
+  renderSystemCatalog();
+}));
+$('#system-evaluate-models')?.addEventListener('click', action(async () => {
+  const btn = $('#system-evaluate-models');
+  const statusEl = $('#system-evaluate-status');
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = 'Evaluating unrated models...';
+  try {
+    const res = await settingsController.evaluateUnrated();
+    if (statusEl && res) {
+      statusEl.textContent = res.evaluated_count > 0
+        ? `Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Staged in Settings > Models; save there to persist.`
+        : `No new ratings resolved (${res.skipped_count} already rated, ${res.unresolved_count} unresolved).`;
+    }
+    renderSystemCatalog();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message || 'Evaluation failed.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}));
+$('#system-coder-mode')?.addEventListener('change', () => refreshSystemCoderPreview());
+$('#system-coder-harness')?.addEventListener('change', () => refreshSystemCoderPreview());
+$('#system-ratings-filter')?.addEventListener('input', () => renderSystemRatingsTable());
+
+$('#system-stt-key-set')?.addEventListener('click', async () => {
+  const input = $('#system-stt-api-key');
+  const msg = $('#system-stt-key-message');
+  const btn = $('#system-stt-key-set');
+  const apiKey = input?.value?.trim() || '';
+  if (!apiKey) {
+    if (msg) msg.textContent = 'Enter an API key first.';
+    return;
+  }
+  systemState.sttBusy = true;
+  if (btn) btn.disabled = true;
+  renderSystemVoice();
+  try {
+    await settingsController.saveSttSecret({apiKey});
+    if (input) input.value = '';
+    if (msg) msg.textContent = 'Saved API key to stt_secrets.json.';
+    notice('STT API key saved.');
+  } catch (err) {
+    if (msg) msg.textContent = err.message || 'Failed to save API key.';
+    notice(err.message);
+  } finally {
+    systemState.sttBusy = false;
+    if (btn) btn.disabled = false;
+    renderSystemVoice();
+  }
 });
-$('#diag-goto-aihead')?.addEventListener('click', () => {
-  switchView('settings');
-  settingsController.switchTab('aihead');
+$('#system-stt-key-clear')?.addEventListener('click', async () => {
+  const msg = $('#system-stt-key-message');
+  systemState.sttBusy = true;
+  renderSystemVoice();
+  try {
+    await settingsController.saveSttSecret({clear: true});
+    if ($('#system-stt-api-key')) $('#system-stt-api-key').value = '';
+    if (msg) msg.textContent = 'Cleared stored API key from stt_secrets.json.';
+    notice('Stored STT API key cleared.');
+  } catch (err) {
+    if (msg) msg.textContent = err.message || 'Failed to clear API key.';
+    notice(err.message);
+  } finally {
+    systemState.sttBusy = false;
+    renderSystemVoice();
+  }
 });
-$('#diag-goto-persona-launch')?.addEventListener('click', () => {
-  switchView('persona');
-  const target = $('#persona-launch-mode');
-  target?.scrollIntoView?.({block: 'center'});
-  target?.focus?.({preventScroll: true});
+$('#system-stt-test-btn')?.addEventListener('click', async () => {
+  if (systemState.sttTesting) return;
+  const btn = $('#system-stt-test-btn');
+  const resultEl = $('#system-stt-test-result');
+  const apiKey = $('#system-stt-api-key')?.value?.trim() || '';
+  systemState.sttTesting = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+  if (resultEl) { resultEl.hidden = true; resultEl.className = 'stt-test-result'; resultEl.textContent = ''; }
+  try {
+    const r = await settingsController.testSttConnection({apiKey});
+    if (resultEl) {
+      const meta = [r.provider, r.latency_ms != null ? `${r.latency_ms} ms` : ''].filter(Boolean).join(' · ');
+      resultEl.textContent = `${r.ok ? 'OK' : 'Failed'}${meta ? ` (${meta})` : ''}: ${r.message || ''}`;
+      resultEl.className = r.ok ? 'stt-test-result ok' : 'stt-test-result err';
+      resultEl.hidden = false;
+    }
+  } catch (err) {
+    if (resultEl) {
+      resultEl.textContent = `Failed: ${err.message || 'Connection test failed.'}`;
+      resultEl.className = 'stt-test-result err';
+      resultEl.hidden = false;
+    }
+  } finally {
+    systemState.sttTesting = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'Test Connection'; }
+  }
 });
+
 $('#host-harnesses-refresh')?.addEventListener('click', action(() => loadHostHarnesses(true)));
 $('#host-harness-sync-dismiss')?.addEventListener('click', hideHarnessSyncBanner);
 $('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
@@ -1858,26 +2177,53 @@ const settingsController = createSettingsController({
   onSaved: async () => {
     await Promise.all([loadAihead(), loadSkills(), refreshSTTStatus()]);
     renderHostHarnesses();
+    renderSystemVoice();
+    renderSystemOrchProfile();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
   onModelsRefreshed: async () => {
     await loadAihead();
     renderHostHarnesses();
+    renderSystemCatalog();
   },
+  onOpenSystem: subtab => switchView('system', {subtab}),
 });
 
+function resolveInitialRoute(pathname = location.pathname, hash = location.hash) {
+  const cleanHash = String(hash || '').replace(/^#\/?/, '').trim();
+  const [hashPath, hashQuery] = cleanHash.split('?');
+  const parts = hashPath.split('/').filter(Boolean);
+  const queryTab = hashQuery ? new URLSearchParams(hashQuery).get('tab') : null;
+  const candidate = (parts[0] === 'settings' && (parts[1] || queryTab))
+    ? (parts[1] || queryTab)
+    : (parts[0] === 'system' ? (parts[1] || 'harnesses') : parts[0]);
+  if (parts[0] === 'system' || LEGACY_SYSTEM_ROUTES.has(candidate)) {
+    const mapped = candidate === 'voice-tools' || candidate === 'voice' && parts[0] === 'system'
+      ? 'voice'
+      : (SYSTEM_TABS.includes(candidate) ? candidate : 'harnesses');
+    return {view: 'system', subtab: mapped};
+  }
+  if (parts[0] === 'settings' || pathname === '/aihead') {
+    const settingsTab = SETTINGS_SUBROUTES.has(parts[1] || queryTab) ? (parts[1] || queryTab) : null;
+    return {view: 'settings', settingsTab};
+  }
+  if (pathname === '/system') return {view: 'system', subtab: 'harnesses'};
+  return {view: 'terminals'};
+}
+
 function setupViews() {
-  const grid=$('#settings-grid');
+  const grid=$('#system-grid');
   function card(title,...nodes) {const article=document.createElement('article');article.className='card';article.append(text('h3',title),...nodes);grid.append(article);}
-  const aiheadSlot=$('#settings-aihead-status-slot');
-  if(aiheadSlot) aiheadSlot.append(text('h3','AiHead Runtime Status'),$('#aihead-status'));
-  card('Models & Ratings Summary',$('#models'));
+  const aiheadSlot=$('#system-aihead-status-slot');
+  if(aiheadSlot) aiheadSlot.append($('#aihead-status'));
+  const modelsSlot=$('#system-models-summary-slot');
+  if(modelsSlot) modelsSlot.append($('#models'));
   card('Squad Preview',$('#squad'));
   grid.append($('#capabilities').closest('article'));
   const advanced=$('#proposal-result').closest('details.advanced'); advanced.querySelector('summary').textContent='Advanced: Proposal & Route Validator';grid.append(advanced);
-  const link=text('button','Open Saved Reports');link.type='button';link.onclick=()=>{switchView('skills');$('#reports').open=true;};advanced.append(link);
   const reports=document.createElement('details');reports.id='reports';reports.className='card wide';reports.append(text('summary','Saved Reports (.orchestration/)'));const old=$('#legacy-runs');reports.append($('#runs-refresh'),old.querySelector('.archive'));$('#view-skills .grid').append(reports);
   $('#workflow-form').closest('article').hidden=true;
+  initSystemTabs();
   settingsController.init();
 }
 function stream() {
@@ -2207,7 +2553,21 @@ function refreshCenters() {
 }
 $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=tabs[(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];switchView(next.dataset.view);next.focus();}));
 
-setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();refreshSTTStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
+function applyRoute(route) {
+  if (route.view === 'system') {
+    switchView('system', {subtab: route.subtab});
+  } else if (route.view === 'settings') {
+    switchView('settings');
+    if (route.settingsTab) settingsController.switchTab(route.settingsTab);
+  } else {
+    switchView(route.view);
+  }
+}
+window.addEventListener('hashchange', () => {
+  const route = resolveInitialRoute();
+  if (route.view === 'system' || route.view === 'settings') applyRoute(route);
+});
+setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();refreshSTTStatus();applyRoute(resolveInitialRoute());refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;
