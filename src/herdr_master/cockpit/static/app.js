@@ -103,7 +103,7 @@ async function api(url, method='GET', body) {
   const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
   if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
   const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
-  if(!response.ok) { const err=new Error(result.error?.message || `${response.status} ${response.statusText}`); err.code=result.error?.code; err.field_errors=result.error?.field_errors; throw err; } return result;
+  if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
 $('#attach-file').addEventListener('click', () => $('#attachment-input').click());
@@ -1313,7 +1313,7 @@ async function loadDevices() {
   if(!list.children.length) list.append(text('p','No paired devices.'));
 }
 $('#pair-code-generate').onclick=action(async()=>{const result=await api('/api/auth/pair-code','POST',{});const node=$('#pair-code');node.textContent=`Pairing code: ${result.code} (expires in 5 minutes)`;node.hidden=false;});
-$('#auth-logout').onclick=action(async()=>{await api('/api/auth/logout','POST',{});location.reload();});
+$('#auth-logout').onclick=action(async()=>{if(settingsController.isDirty() && !confirm('You have unsaved settings changes. Sign out and discard them?')) return;await api('/api/auth/logout','POST',{});location.reload();});
 
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
@@ -1544,12 +1544,10 @@ function renderHostHarnesses() {
     const isRunning = activeJob && activeJob.status === 'running';
 
     const enabledTd = document.createElement('td');
-    const enabledInput = document.createElement('input');
-    enabledInput.type = 'checkbox';
-    enabledInput.checked = settingsController.isHarnessEnabled(item.kind);
-    enabledInput.setAttribute('aria-label', `Enable ${item.label || item.kind} in config`);
-    enabledInput.onchange = () => settingsController.setHarnessEnabled(item.kind, enabledInput.checked);
-    enabledTd.append(enabledInput);
+    const isEnabled = settingsController.isHarnessEnabled(item.kind);
+    const cfgChip = text('span', isEnabled ? 'Enabled' : 'Disabled', `chip ${isEnabled ? 'good' : 'muted'}`);
+    cfgChip.title = 'Edit [models.harnesses] in Models > Enabled harnesses';
+    enabledTd.append(cfgChip);
 
     const nameTd = document.createElement('td');
     const nameRow = document.createElement('div');
@@ -1644,16 +1642,6 @@ function renderHostHarnesses() {
         installBtn.onclick = action(() => runHostHarnessOperation(item, 'install'));
       }
       actions.append(installBtn);
-    }
-    if (settingsController.isHarnessEnabled(item.kind)) {
-      const refreshingRow = settingsController.isRefreshingModels(item.kind);
-      const refreshModelsBtn = text('button', refreshingRow ? 'Refreshing...' : 'Refresh Models');
-      refreshModelsBtn.type = 'button';
-      refreshModelsBtn.setAttribute('aria-label', `Refresh models for ${item.label || item.kind}`);
-      refreshModelsBtn.setAttribute('aria-busy', String(refreshingRow));
-      refreshModelsBtn.disabled = refreshingRow || settingsController.isRefreshingAllModels();
-      refreshModelsBtn.onclick = action(() => settingsController.refreshModels({harness: item.kind}));
-      actions.append(refreshModelsBtn);
     }
     const refJob = activeJob || lastJob;
     if (refJob) {
@@ -1796,6 +1784,20 @@ async function cancelHostHarnessJob(jobId) {
 }
 
 $('#host-harnesses-refresh-models')?.addEventListener('click', action(() => settingsController.refreshModels({all: true})));
+$('#host-harnesses-goto-models')?.addEventListener('click', () => {
+  switchView('settings');
+  settingsController.switchTab('models');
+});
+$('#diag-goto-aihead')?.addEventListener('click', () => {
+  switchView('settings');
+  settingsController.switchTab('aihead');
+});
+$('#diag-goto-persona-launch')?.addEventListener('click', () => {
+  switchView('persona');
+  const target = $('#persona-launch-mode');
+  target?.scrollIntoView?.({block: 'center'});
+  target?.focus?.({preventScroll: true});
+});
 $('#host-harnesses-refresh')?.addEventListener('click', action(() => loadHostHarnesses(true)));
 $('#host-harness-sync-dismiss')?.addEventListener('click', hideHarnessSyncBanner);
 $('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
@@ -2207,20 +2209,500 @@ $$('.navigation [role=tab]').forEach((tab,i,tabs)=>tab.addEventListener('keydown
 
 setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();refreshSTTStatus();switchView(location.pathname==='/aihead'?'settings':'terminals');refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
 
-// Keep the other editor intact when saving only one part of the persona.
-let personaLoaded=false, personaDecisionsSaved='';
-function renderPersona(data, parts={prompt:true,decisions:true}) {
-  $('#persona-kind').textContent=data.is_custom?'Custom Override':'Repo Default';
-  $('#persona-prompt-path').textContent=data.prompt_path || '';
-  $('#persona-decisions-path').textContent=data.decisions_path || '';
-  if(parts.prompt) $('#persona-prompt').value=data.prompt || '';
-  if(parts.decisions) { personaDecisionsSaved=data.decisions || ''; $('#persona-decisions').value=personaDecisionsSaved; }
-  personaLoaded=true;
+// Keep Prompt, Decisions, and Launch settings independent.
+let personaLoaded = false;
+let personaPromptSaved = '';
+let personaDecisionsSaved = '';
+let personaLaunchSaved = null;
+let personaLaunchOptions = null;
+let personaLaunchDraft = {mode: 'subagent', model_source: 'inherit', harness: '', model: '', effort: ''};
+
+function defaultPersonaLaunchDraft() {
+  return {mode: 'subagent', model_source: 'inherit', harness: '', model: '', effort: ''};
 }
-async function loadPersona() { renderPersona(await api('/api/persona')); $('#persona-status').textContent='Persona loaded.'; }
-$('#persona-reload').onclick=action(async()=>{if(personaLoaded && !confirm('Reload both editors and discard unsaved changes?')) return; await loadPersona();});
-$('#persona-save-prompt').onclick=action(async()=>{renderPersona(await api('/api/persona','PUT',{prompt:$('#persona-prompt').value}),{prompt:true,decisions:false});$('#persona-status').textContent='Prompt saved.';});
-$('#persona-save-decisions').onclick=action(async()=>{renderPersona(await api('/api/persona','PUT',{decisions:$('#persona-decisions').value}),{prompt:false,decisions:true});$('#persona-status').textContent='Decisions saved.';});
-$('#persona-reset').onclick=()=>{const dialog=$('#persona-reset-dialog');dialog.returnValue='';dialog.showModal();};
-$('#persona-reset-dialog').addEventListener('close',action(async()=>{if($('#persona-reset-dialog').returnValue!=='reset') return; renderPersona(await api('/api/persona/reset','POST',{}),{prompt:true,decisions:false});$('#persona-status').textContent='Prompt reset to default.';}));
-$('#persona-add-form').onsubmit=action(async e=>{e.preventDefault();if($('#persona-decisions').value!==personaDecisionsSaved) {$('#persona-status').textContent='Save or reload your decisions edits before adding a decision.';return;} const form=e.currentTarget;renderPersona(await api('/api/persona/decisions','POST',fields(form)),{prompt:false,decisions:true});form.reset();$('#persona-status').textContent='Decision added.';});
+function normalizePersonaLaunchSpec(spec) {
+  if (!spec || typeof spec !== 'object') return defaultPersonaLaunchDraft();
+  return {
+    mode: spec.mode === 'oneshot' ? 'oneshot' : 'subagent',
+    model_source: spec.model_source === 'explicit' ? 'explicit' : 'inherit',
+    harness: spec.harness || '',
+    model: spec.model || '',
+    effort: spec.effort || '',
+  };
+}
+function personaLaunchPayloadFromDraft(draft) {
+  if (draft.model_source === 'inherit') {
+    return {mode: 'subagent', model_source: 'inherit', harness: null, model: null, effort: null};
+  }
+  return {
+    mode: draft.mode,
+    model_source: 'explicit',
+    harness: draft.harness || null,
+    model: (draft.model || '').trim() || null,
+    effort: draft.effort || null,
+  };
+}
+function personaLaunchSummaryText(spec, errorObj) {
+  if (errorObj) return 'Saved route: invalid (save or restore launch defaults to repair)';
+  if (!spec || spec.model_source !== 'explicit') {
+    return 'Saved route: subagent · inherit parent harness, model, and effort';
+  }
+  const modeLbl = spec.mode === 'oneshot' ? 'one-shot CLI' : 'subagent';
+  const effortTxt = spec.effort ? ` · effort ${spec.effort}` : ' · harness default effort';
+  return `Saved route: ${modeLbl} · ${spec.harness || '?'} / ${spec.model || '?'}${effortTxt}`;
+}
+function personaLaunchHarnessList(mode) {
+  return personaLaunchOptions?.[mode]?.harnesses || [];
+}
+function personaLaunchHarnessOption(mode, harnessId) {
+  return personaLaunchHarnessList(mode).find(h => h.id === harnessId) || null;
+}
+function isPersonaModelEffortEncoded(harnessId, modelId, mode) {
+  if (mode !== 'oneshot' || harnessId !== 'agy') return false;
+  const cfg = personaLaunchOptions?.oneshot;
+  const suffixes = cfg?.encoded_effort_suffixes || ['-low', '-medium', '-high', '-max', '-xhigh'];
+  const slug = String(modelId || '').trim().toLowerCase();
+  const flashBase = String(cfg?.flash_base || 'gemini-3.8-flash').toLowerCase();
+  if (!slug || slug === flashBase) return false;
+  return suffixes.some(s => slug.endsWith(s));
+}
+function clearPersonaLaunchFieldErrors() {
+  for (const field of ['mode', 'model_source', 'harness', 'model', 'effort']) {
+    const errEl = $(`#persona-launch-err-${field}`);
+    if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+  }
+  for (const sel of [
+    '#persona-launch-mode',
+    '#persona-launch-model-source',
+    '#persona-launch-harness',
+    '#persona-launch-model-select',
+    '#persona-launch-model-input',
+    '#persona-launch-effort',
+  ]) {
+    const el = $(sel);
+    if (!el) continue;
+    el.setAttribute?.('aria-invalid', 'false');
+    const hintId = el.dataset?.hintId;
+    if (hintId) el.setAttribute?.('aria-describedby', hintId);
+  }
+}
+function showPersonaLaunchFieldError(field, message) {
+  clearPersonaLaunchFieldErrors();
+  const raw = String(field || '');
+  const key = raw.startsWith('launch_spec.') ? raw.slice('launch_spec.'.length) : raw;
+  const errEl = $(`#persona-launch-err-${key}`);
+  if (errEl) {
+    errEl.textContent = message;
+    errEl.hidden = false;
+  }
+  const controlMap = {
+    mode: $('#persona-launch-mode'),
+    model_source: $('#persona-launch-model-source'),
+    harness: $('#persona-launch-harness'),
+    effort: $('#persona-launch-effort'),
+    model: ($('#persona-launch-model-select') && !$('#persona-launch-model-select').hidden)
+      ? $('#persona-launch-model-select')
+      : $('#persona-launch-model-input'),
+  };
+  const target = controlMap[key];
+  if (target) {
+    target.setAttribute?.('aria-invalid', 'true');
+    const ids = [];
+    const hintId = target.dataset?.hintId;
+    if (hintId) ids.push(hintId);
+    if (errEl?.id) ids.push(errEl.id);
+    if (ids.length) target.setAttribute?.('aria-describedby', ids.join(' '));
+    target.focus?.();
+  }
+  const statusEl = $('#persona-launch-status');
+  if (statusEl) statusEl.textContent = message;
+}
+function setPersonaDirtyChip(chipEl, discardBtn, dirty) {
+  if (chipEl) {
+    chipEl.textContent = dirty ? 'Unsaved changes' : 'Saved';
+    chipEl.className = `chip ${dirty ? 'working' : 'good'}`;
+  }
+  if (discardBtn) discardBtn.disabled = !dirty;
+}
+function isPersonaPromptDirty() {
+  return personaLoaded && ($('#persona-prompt')?.value ?? '') !== personaPromptSaved;
+}
+function isPersonaDecisionsDirty() {
+  return personaLoaded && ($('#persona-decisions')?.value ?? '') !== personaDecisionsSaved;
+}
+function isPersonaLaunchDirty() {
+  if (!personaLoaded) return false;
+  const saved = normalizePersonaLaunchSpec(personaLaunchSaved);
+  return JSON.stringify(personaLaunchDraft) !== JSON.stringify(saved);
+}
+function updatePersonaDirtyState() {
+  setPersonaDirtyChip($('#persona-prompt-dirty'), $('#persona-discard-prompt'), isPersonaPromptDirty());
+  setPersonaDirtyChip($('#persona-decisions-dirty'), $('#persona-discard-decisions'), isPersonaDecisionsDirty());
+  setPersonaDirtyChip($('#persona-launch-dirty'), $('#persona-discard-launch'), isPersonaLaunchDirty());
+}
+function syncPersonaEffortControls(effortEl, activeHarness, encoded, isInherit) {
+  const supportedEfforts = encoded ? [] : (activeHarness?.supported_efforts || []);
+  if (encoded || !supportedEfforts.includes(personaLaunchDraft.effort)) {
+    personaLaunchDraft.effort = '';
+  }
+  if (effortEl) {
+    const nextValues = ['', ...supportedEfforts];
+    const curValues = (effortEl.options || []).map(o => o.value);
+    const optionsChanged = nextValues.length !== curValues.length
+      || nextValues.some((v, i) => v !== curValues[i]);
+    if (optionsChanged && typeof effortEl.replaceChildren === 'function') {
+      effortEl.replaceChildren(new Option('Harness default', ''));
+      for (const eff of supportedEfforts) {
+        effortEl.add(new Option(eff, eff));
+      }
+    }
+    effortEl.value = personaLaunchDraft.effort || '';
+    effortEl.disabled = isInherit || !activeHarness || !activeHarness.supported || !activeHarness.enabled || supportedEfforts.length === 0;
+  }
+  const effortHint = $('#persona-launch-effort-hint');
+  if (effortHint) {
+    if (encoded) effortHint.textContent = 'Effort is already encoded in this model variant.';
+    else if (activeHarness?.effort_hint) effortHint.textContent = activeHarness.effort_hint;
+    else if (activeHarness && !supportedEfforts.length) effortHint.textContent = 'Explicit effort is unsupported for this route.';
+    else effortHint.textContent = 'Leaving this on Harness default sends no explicit effort override.';
+  }
+}
+function renderPersonaLaunchControls() {
+  const modeEl = $('#persona-launch-mode');
+  const sourceEl = $('#persona-launch-model-source');
+  const explicitGroup = $('#persona-launch-explicit-fields');
+  const harnessEl = $('#persona-launch-harness');
+  const modelLabel = $('#persona-launch-model-label');
+  const modelSelect = $('#persona-launch-model-select');
+  const modelInput = $('#persona-launch-model-input');
+  const effortEl = $('#persona-launch-effort');
+  const modeHint = $('#persona-launch-mode-hint');
+  const sourceHint = $('#persona-launch-source-hint');
+  const harnessHint = $('#persona-launch-harness-hint');
+  const modelHint = $('#persona-launch-model-hint');
+
+  if (!modeEl || !sourceEl || !explicitGroup || !harnessEl || !effortEl) return;
+
+  if (personaLaunchDraft.mode === 'oneshot') {
+    personaLaunchDraft.model_source = 'explicit';
+  }
+  modeEl.value = personaLaunchDraft.mode;
+  sourceEl.value = personaLaunchDraft.model_source;
+  const inheritOpt = [...(sourceEl.options || [])].find(o => o.value === 'inherit');
+  if (inheritOpt) inheritOpt.disabled = personaLaunchDraft.mode === 'oneshot';
+
+  if (modeHint) {
+    if (personaLaunchDraft.mode === 'oneshot') {
+      modeHint.textContent = 'One-shot CLI launches require explicit settings because there is no parent harness session to inherit from.';
+    } else if (personaLaunchDraft.model_source === 'explicit') {
+      modeHint.textContent = 'Harness must match the calling agent.';
+    } else {
+      modeHint.textContent = 'Runs inside the calling harness session using its active route.';
+    }
+  }
+  if (sourceHint) {
+    sourceHint.textContent = personaLaunchDraft.model_source === 'inherit'
+      ? 'Harness, model, and reasoning effort are inherited from the parent session.'
+      : (personaLaunchDraft.mode === 'subagent'
+        ? 'Explicit subagent settings: harness must match the calling agent.'
+        : 'Choose the standalone CLI harness, exact model, and optional effort.');
+  }
+
+  const isInherit = personaLaunchDraft.model_source === 'inherit';
+  if (isInherit) {
+    personaLaunchDraft.harness = '';
+    personaLaunchDraft.model = '';
+    personaLaunchDraft.effort = '';
+  }
+  explicitGroup.hidden = isInherit;
+  explicitGroup.disabled = isInherit;
+
+  const harnesses = personaLaunchHarnessList(personaLaunchDraft.mode);
+  if (typeof harnessEl.replaceChildren === 'function') {
+    harnessEl.replaceChildren(new Option('Select a harness…', ''));
+    for (const h of harnesses) {
+      const suffix = !h.supported
+        ? ` (unavailable: ${h.blocked_reason || 'unsupported'})`
+        : (!h.enabled ? ' (disabled by policy)' : '');
+      const opt = new Option(`${h.label || h.id}${suffix}`, h.id);
+      opt.disabled = !h.supported || !h.enabled;
+      harnessEl.add(opt);
+    }
+  }
+  const activeHarness = personaLaunchHarnessOption(personaLaunchDraft.mode, personaLaunchDraft.harness);
+  harnessEl.value = activeHarness ? activeHarness.id : '';
+  harnessEl.disabled = isInherit;
+  if (harnessHint) {
+    if (activeHarness?.blocked_reason) harnessHint.textContent = activeHarness.blocked_reason;
+    else if (personaLaunchDraft.mode === 'subagent' && !isInherit) harnessHint.textContent = 'Harness must match the calling agent.';
+    else harnessHint.textContent = '';
+  }
+
+  const allowlist = Array.isArray(activeHarness?.allowed_models) ? activeHarness.allowed_models : null;
+  const useSelect = allowlist !== null;
+  if (modelSelect && modelInput) {
+    modelSelect.hidden = !useSelect;
+    modelSelect.disabled = isInherit || !useSelect || allowlist.length === 0;
+    modelInput.hidden = useSelect;
+    modelInput.disabled = isInherit || useSelect || !activeHarness || !activeHarness.supported || !activeHarness.enabled;
+    if (modelLabel) modelLabel.setAttribute?.('for', useSelect ? 'persona-launch-model-select' : 'persona-launch-model-input');
+    if (useSelect && typeof modelSelect.replaceChildren === 'function') {
+      modelSelect.replaceChildren(new Option(allowlist.length ? 'Select a model…' : 'No models allowed by policy', ''));
+      for (const modelId of allowlist) {
+        modelSelect.add(new Option(modelId, modelId));
+      }
+      modelSelect.value = allowlist.includes(personaLaunchDraft.model) ? personaLaunchDraft.model : '';
+    } else {
+      modelInput.value = personaLaunchDraft.model || '';
+    }
+  }
+  if (modelHint) {
+    if (allowlist !== null && allowlist.length === 0) {
+      modelHint.textContent = 'Project policy allows no models for this harness ([]).';
+    } else if (activeHarness?.model_hint) {
+      modelHint.textContent = activeHarness.model_hint;
+    } else if (allowlist !== null) {
+      modelHint.textContent = 'Filtered to project allowlist. No model is pre-selected by default.';
+    } else {
+      modelHint.textContent = 'Enter the exact model ID. No model is pre-selected by default.';
+    }
+  }
+
+  const encoded = isPersonaModelEffortEncoded(personaLaunchDraft.harness, personaLaunchDraft.model, personaLaunchDraft.mode);
+  syncPersonaEffortControls(effortEl, activeHarness, encoded, isInherit);
+
+  updatePersonaDirtyState();
+}
+function renderPersona(data, parts = {prompt: true, decisions: true, launch: true}) {
+  if (data.launch_options) personaLaunchOptions = data.launch_options;
+  const kindEl = $('#persona-kind');
+  if (kindEl) kindEl.textContent = data.is_custom ? 'Custom Override' : 'Repo Default';
+  const promptPathEl = $('#persona-prompt-path');
+  if (promptPathEl) promptPathEl.textContent = data.prompt_path || '';
+  const decisionsPathEl = $('#persona-decisions-path');
+  if (decisionsPathEl) decisionsPathEl.textContent = data.decisions_path || '';
+  if (parts.prompt) {
+    personaPromptSaved = data.prompt || '';
+    if ($('#persona-prompt')) $('#persona-prompt').value = personaPromptSaved;
+  }
+  if (parts.decisions) {
+    personaDecisionsSaved = data.decisions || '';
+    if ($('#persona-decisions')) $('#persona-decisions').value = personaDecisionsSaved;
+  }
+  if (parts.launch) {
+    personaLaunchSaved = data.launch_spec ?? null;
+    personaLaunchDraft = normalizePersonaLaunchSpec(personaLaunchSaved);
+    const errBanner = $('#persona-launch-error');
+    if (errBanner) {
+      const errMsg = data.launch_error?.error || '';
+      errBanner.textContent = errMsg;
+      errBanner.hidden = !errMsg;
+    }
+    const summaryEl = $('#persona-launch-summary');
+    if (summaryEl) summaryEl.textContent = personaLaunchSummaryText(personaLaunchSaved, data.launch_error);
+    clearPersonaLaunchFieldErrors();
+    renderPersonaLaunchControls();
+  }
+  personaLoaded = true;
+  updatePersonaDirtyState();
+}
+function bindPersonaEditors() {
+  const modeEl = $('#persona-launch-mode');
+  const sourceEl = $('#persona-launch-model-source');
+  const harnessEl = $('#persona-launch-harness');
+  const modelSelect = $('#persona-launch-model-select');
+  const modelInput = $('#persona-launch-model-input');
+  const effortEl = $('#persona-launch-effort');
+
+  for (const [el, hintId] of [
+    [modeEl, 'persona-launch-mode-hint'],
+    [sourceEl, 'persona-launch-source-hint'],
+    [harnessEl, 'persona-launch-harness-hint'],
+    [modelSelect, 'persona-launch-model-hint'],
+    [modelInput, 'persona-launch-model-hint'],
+    [effortEl, 'persona-launch-effort-hint'],
+  ]) {
+    if (el) el.dataset.hintId = hintId;
+  }
+
+  $('#persona-prompt')?.addEventListener('input', () => {
+    updatePersonaDirtyState();
+  });
+  $('#persona-decisions')?.addEventListener('input', () => {
+    updatePersonaDirtyState();
+  });
+  modeEl?.addEventListener('change', () => {
+    const nextMode = modeEl.value === 'oneshot' ? 'oneshot' : 'subagent';
+    personaLaunchDraft.mode = nextMode;
+    if (nextMode === 'oneshot') {
+      personaLaunchDraft.model_source = 'explicit';
+    }
+    const nextHarness = personaLaunchHarnessOption(nextMode, personaLaunchDraft.harness);
+    if (!nextHarness || !nextHarness.supported || !nextHarness.enabled) {
+      personaLaunchDraft.harness = '';
+      personaLaunchDraft.model = '';
+      personaLaunchDraft.effort = '';
+    } else {
+      const nextAllow = Array.isArray(nextHarness.allowed_models) ? nextHarness.allowed_models : null;
+      if (nextAllow !== null && !nextAllow.includes(personaLaunchDraft.model)) {
+        personaLaunchDraft.model = '';
+      } else if (personaLaunchDraft.harness === 'agy') {
+        personaLaunchDraft.model = '';
+      }
+      if (!(nextHarness.supported_efforts || []).includes(personaLaunchDraft.effort)) {
+        personaLaunchDraft.effort = '';
+      }
+    }
+    clearPersonaLaunchFieldErrors();
+    renderPersonaLaunchControls();
+  });
+  sourceEl?.addEventListener('change', () => {
+    const nextSource = sourceEl.value === 'explicit' ? 'explicit' : 'inherit';
+    personaLaunchDraft.model_source = personaLaunchDraft.mode === 'oneshot' ? 'explicit' : nextSource;
+    if (personaLaunchDraft.model_source === 'inherit') {
+      personaLaunchDraft.harness = '';
+      personaLaunchDraft.model = '';
+      personaLaunchDraft.effort = '';
+    }
+    clearPersonaLaunchFieldErrors();
+    renderPersonaLaunchControls();
+  });
+  harnessEl?.addEventListener('change', () => {
+    const nextId = harnessEl.value || '';
+    if (nextId !== personaLaunchDraft.harness) {
+      personaLaunchDraft.harness = nextId;
+      personaLaunchDraft.model = '';
+      personaLaunchDraft.effort = '';
+    }
+    clearPersonaLaunchFieldErrors();
+    renderPersonaLaunchControls();
+  });
+  modelSelect?.addEventListener('change', () => {
+    personaLaunchDraft.model = modelSelect.value || '';
+    if (isPersonaModelEffortEncoded(personaLaunchDraft.harness, personaLaunchDraft.model, personaLaunchDraft.mode)) {
+      personaLaunchDraft.effort = '';
+    }
+    clearPersonaLaunchFieldErrors();
+    renderPersonaLaunchControls();
+  });
+  modelInput?.addEventListener('input', () => {
+    personaLaunchDraft.model = modelInput.value;
+    const isInherit = personaLaunchDraft.model_source === 'inherit';
+    const activeHarness = personaLaunchHarnessOption(personaLaunchDraft.mode, personaLaunchDraft.harness);
+    const encoded = isPersonaModelEffortEncoded(personaLaunchDraft.harness, personaLaunchDraft.model, personaLaunchDraft.mode);
+    syncPersonaEffortControls(effortEl, activeHarness, encoded, isInherit);
+    clearPersonaLaunchFieldErrors();
+    updatePersonaDirtyState();
+  });
+  effortEl?.addEventListener('change', () => {
+    personaLaunchDraft.effort = effortEl.value || '';
+    clearPersonaLaunchFieldErrors();
+    updatePersonaDirtyState();
+  });
+}
+async function loadPersona() {
+  renderPersona(await api('/api/persona'), {prompt: true, decisions: true, launch: true});
+  if ($('#persona-status')) $('#persona-status').textContent = 'Persona loaded.';
+  if ($('#persona-prompt-status')) $('#persona-prompt-status').textContent = '';
+  if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = '';
+  if ($('#persona-launch-status')) $('#persona-launch-status').textContent = '';
+}
+bindPersonaEditors();
+$('#persona-reload').onclick = action(async () => {
+  const anyDirty = isPersonaPromptDirty() || isPersonaDecisionsDirty() || isPersonaLaunchDirty();
+  if (personaLoaded && anyDirty && !confirm('Reload all persona sections from disk and discard unsaved edits?')) return;
+  await loadPersona();
+});
+$('#persona-discard-prompt').onclick = () => {
+  if ($('#persona-prompt')) $('#persona-prompt').value = personaPromptSaved;
+  if ($('#persona-prompt-status')) $('#persona-prompt-status').textContent = 'Prompt edits discarded.';
+  updatePersonaDirtyState();
+};
+$('#persona-discard-decisions').onclick = () => {
+  if ($('#persona-decisions')) $('#persona-decisions').value = personaDecisionsSaved;
+  if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = 'Decision log edits discarded.';
+  updatePersonaDirtyState();
+};
+$('#persona-discard-launch').onclick = () => {
+  personaLaunchDraft = normalizePersonaLaunchSpec(personaLaunchSaved);
+  clearPersonaLaunchFieldErrors();
+  renderPersonaLaunchControls();
+  if ($('#persona-launch-status')) $('#persona-launch-status').textContent = 'Launch settings edits discarded.';
+};
+$('#persona-save-prompt').onclick = action(async () => {
+  try {
+    renderPersona(
+      await api('/api/persona', 'PUT', {prompt: $('#persona-prompt').value}),
+      {prompt: true, decisions: false, launch: false},
+    );
+    if ($('#persona-prompt-status')) $('#persona-prompt-status').textContent = 'Prompt saved.';
+    if ($('#persona-status')) $('#persona-status').textContent = 'Prompt saved.';
+  } catch (err) {
+    if ($('#persona-prompt-status')) $('#persona-prompt-status').textContent = err.message;
+  }
+});
+$('#persona-save-decisions').onclick = action(async () => {
+  try {
+    renderPersona(
+      await api('/api/persona', 'PUT', {decisions: $('#persona-decisions').value}),
+      {prompt: false, decisions: true, launch: false},
+    );
+    if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = 'Decisions saved.';
+    if ($('#persona-status')) $('#persona-status').textContent = 'Decisions saved.';
+  } catch (err) {
+    if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = err.message;
+  }
+});
+$('#persona-launch-form').onsubmit = async e => {
+  e.preventDefault();
+  clearPersonaLaunchFieldErrors();
+  const payload = personaLaunchPayloadFromDraft(personaLaunchDraft);
+  if ($('#persona-launch-status')) $('#persona-launch-status').textContent = 'Saving launch settings...';
+  try {
+    const saved = await api('/api/persona', 'PUT', {launch_spec: payload});
+    renderPersona(saved, {prompt: false, decisions: false, launch: true});
+    if ($('#persona-launch-status')) $('#persona-launch-status').textContent = 'Launch settings saved.';
+    if ($('#persona-status')) $('#persona-status').textContent = 'Launch settings saved.';
+  } catch (err) {
+    if (err.field) showPersonaLaunchFieldError(err.field, err.message);
+    else if ($('#persona-launch-status')) $('#persona-launch-status').textContent = err.message;
+  }
+};
+$('#persona-reset').onclick = () => {
+  const dialog = $('#persona-reset-dialog');
+  dialog.returnValue = '';
+  dialog.showModal();
+};
+$('#persona-reset-dialog').addEventListener('close', action(async () => {
+  if ($('#persona-reset-dialog').returnValue !== 'reset') return;
+  renderPersona(await api('/api/persona/reset', 'POST', {}), {prompt: true, decisions: false, launch: false});
+  if ($('#persona-prompt-status')) $('#persona-prompt-status').textContent = 'Prompt reset to default.';
+  if ($('#persona-status')) $('#persona-status').textContent = 'Prompt reset to default.';
+}));
+$('#persona-restore-launch').onclick = () => {
+  const dialog = $('#persona-launch-reset-dialog');
+  dialog.returnValue = '';
+  dialog.showModal();
+};
+$('#persona-launch-reset-dialog').addEventListener('close', action(async () => {
+  if ($('#persona-launch-reset-dialog').returnValue !== 'restore') return;
+  const saved = await api('/api/persona', 'PUT', {launch_spec: null});
+  renderPersona(saved, {prompt: false, decisions: false, launch: true});
+  if ($('#persona-launch-status')) $('#persona-launch-status').textContent = 'Launch defaults restored.';
+  if ($('#persona-status')) $('#persona-status').textContent = 'Launch defaults restored.';
+}));
+$('#persona-add-form').onsubmit = action(async e => {
+  e.preventDefault();
+  if (isPersonaDecisionsDirty()) {
+    if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = 'Save or discard your raw decisions edits before adding a decision.';
+    return;
+  }
+  const form = e.currentTarget;
+  renderPersona(
+    await api('/api/persona/decisions', 'POST', fields(form)),
+    {prompt: false, decisions: true, launch: false},
+  );
+  form.reset();
+  if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = 'Decision added.';
+  if ($('#persona-status')) $('#persona-status').textContent = 'Decision added.';
+});

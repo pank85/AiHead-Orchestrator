@@ -1274,7 +1274,7 @@ def test_cli_core_backend_inherited_by_triage_and_validate_route(
 
     res = runner.invoke(aihead_app, ["triage", "--task", "route me"])
     assert res.exit_code == 0, res.output
-    assert seen["triage_backend"] == "herdr"
+    assert seen["triage_backend"] == "core"
 
     res = runner.invoke(
         aihead_app, ["--backend", "core", "triage", "--backend", "herdr", "--task", "x"]
@@ -1310,7 +1310,7 @@ def test_cli_core_backend_inherited_by_triage_and_validate_route(
         aihead_app, ["catalog", "validate-route", "--from-json", str(plan_file)]
     )
     assert res.exit_code == 0, res.output
-    assert seen["validate_backend"] == "herdr"
+    assert seen["validate_backend"] == "core"
 
 
 def test_core_support_claims_stay_simulated() -> None:

@@ -34,7 +34,7 @@ flowchart TD
 
 Ergo supports two execution models:
 
-| Dimension | Default Herdr Mode (`--herdr` or bare) | Explicit `--native` Mode (`--native`) |
+| Dimension | Default Core Mode (`--backend core`) | Explicit `--native` Mode (`--native`) |
 | :--- | :--- | :--- |
 | **Orchestration Plane** | Herdr terminal workspace with interactive agent tabs. | Host harness's native subagent tool within current session. |
 | **Model Diversity** | **Cross-harness**: mixes best-of-breed models across `agy`, `pi`, `claude`, `opencode`, and `hermes`. | **Single-harness**: all roles execute within the host's supported native subagent adapter. |

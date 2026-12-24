@@ -1,6 +1,6 @@
 ---
 name: herdr-master
-description: "Orchestrate delegated Herdr agent sessions (agy, pi, claude, opencode, hermes) in the current Herdr workspace across isolated Git worktrees."
+description: "Orchestrate delegated Herdr Core agent sessions (agy, pi, claude, opencode, hermes, codex, gemini, kilo) across isolated Git worktrees."
 argument-hint: "[initial task]"
 slash: false
 metadata:
@@ -11,7 +11,7 @@ metadata:
 
 Launch with `aihead --herdr-master "<task>"` (or `aihead master start --task "<task>"`); `herdm` is deprecated.
 
-**Core boundary:** If `--backend core` is selected or `HC_TERMINAL_ID` is set, follow [`backends/core.md`](backends/core.md) for capability-gated Core Herdr-Master coordination (isolated git worktrees, Core child terminals with direct-parent `$HC_TERMINAL_ID`, Master Final Review Gate, serial squash-merge into `develop`, and owned-only `hc kill`). Do not silently fall back to legacy Herdr TUI workspace commands inside Core. Outside Core, follow the legacy Herdr TUI workflow below.
+**Core boundary:** Core-only runtime — Herdr-Master runs on **Herdr Core (`hc`, `HC_TERMINAL_ID` / `--backend core`) only**. Follow [`backends/core.md`](backends/core.md) for capability-gated Core Herdr-Master coordination (isolated git worktrees, Core child terminals with direct-parent `$HC_TERMINAL_ID`, Master Final Review Gate, serial squash-merge into `develop`, and owned-only `hc kill`). The legacy non-Core Herdr TUI backend has been removed as a breaking change; do not invoke legacy `herdr workspace` or `herdr tab` commands.
 
 You are now the Herdr master orchestrator for this session. Communicate with the user in their language. Your job is to understand their requests, delegate each job to its own new Herdr workspace, monitor those sessions, answer their ordinary questions when you can, and ask the user when you cannot safely decide. Sub-jobs of a job stay in that job workspace. Stay the coordinator in this workspace. The master session never implements, including small edits, skill updates, diagnosis, and file changes.
 
@@ -216,6 +216,8 @@ Every 600 seconds the watcher checks only confirmed registered children. Positiv
 
 
 ## Persona Checker (`persona-human-architect`)
+
+Read the selected route with `aihead persona config human-architect --json`. For one-shot, invoke `aihead persona run human-architect --task-file PATH --json`. For native, invoke `aihead persona run human-architect --prepare-native --parent-harness KIND --parent-model ID --task-file PATH --json` (add `--parent-effort E` when known), using the actual calling runtime context. Invoke only the returned native adapter with its composed task. Context is routing information, not authorization. If resolution or invocation fails, report and escalate; never substitute an inline review that appears independent.
 
 Consult the read-only persona from `~/.herdr-master/persona/human-architect.md`, falling back to the packaged `cockpit/personas/human-architect.md`, and read `~/.herdr-master/persona/decisions.md`. In /aihead, check plans and diffs before approval: with `automode=true`, AiHead makes the final decision using the persona verdict and escalates ALWAYS ASK or unresolved issues to the human via Cockpit Inbox/Plans; with `automode=false`, the human approves. In /ergo and /herdr-master, use the persona to check plans, diffs, and sub-session questions before escalating to the human.
 

@@ -20,7 +20,6 @@ import json
 import os
 import re
 import tempfile
-import time
 import uuid
 import warnings
 from pathlib import Path
@@ -32,15 +31,12 @@ from herdr_master.core.available_models import AvailableModels, format_available
 from herdr_master.core.catalog import build_agent_args
 from herdr_master.core.config import DEFAULT_AI_HEAD_SOUL, AiHeadConfig
 from herdr_master.core.models import EffortLevel, HarnessKind
-from herdr_master.herdr.client import HerdrClient
-from herdr_master.herdr.snapshot import AgentSnapshot, PaneSnapshot, TabSnapshot
+from herdr_master.herdr.snapshot import AgentSnapshot, PaneSnapshot
 from herdr_master.pipeline.parent_contract import (
     HARD_STOP_POLICY,
     PLAN_APPROVAL_POLICY,
     UntrustedWorkspaceError,
-    launch_and_prompt,
     require_existing_agy_trust,
-    resolve_parent_route,
 )
 
 SUPPORTED_CLI_HARNESSES = {"agy", "opencode", "claude", "pi"}
@@ -125,7 +121,7 @@ class AiHeadDiscovery(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    mode: Literal["herdr", "cli"]
+    mode: Literal["core", "cli"]
     enabled: bool
     harness: str
     model: str
@@ -139,24 +135,6 @@ class AiHeadDiscovery(BaseModel):
     status: str = "ready"
     reconciled: bool = True
     actual_model: Optional[str] = None
-
-
-# ---------------------------------------------------------------------------
-# Concurrency Management & Trust Setup
-# ---------------------------------------------------------------------------
-
-_PANE_LOCKS: Dict[str, asyncio.Lock] = {}
-_PANE_LOCKS_GUARD = asyncio.Lock()
-
-
-async def _get_pane_lock(pane_id: str) -> asyncio.Lock:
-    """Acquire a dedicated lock per pane to prevent concurrent prompt interleaving."""
-    async with _PANE_LOCKS_GUARD:
-        if pane_id not in _PANE_LOCKS:
-            _PANE_LOCKS[pane_id] = asyncio.Lock()
-        return _PANE_LOCKS[pane_id]
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -892,11 +870,11 @@ def build_interactive_ai_head_prompt(
         "checkpoint with rationale, options, recommendation and impact. Honor non-automode "
         "and explicitly requested gates; while waiting continue only safe unrelated work.\n\n"
         "4. Direct Parent and Child Watcher:\n"
-        "   - When delegating use your own active AiHead pane ($HERDR_PANE_ID), not the "
-        "requester's pane, inherited parent, or focused pane. In the first prompt give the "
-        "concrete immediate parent and 'herdr agent prompt <DIRECT_PARENT_PANE_ID> \"<message>\"' "
+        "   - When delegating use your own active Core terminal ($HC_TERMINAL_ID), not the "
+        "requester's terminal, inherited parent, or focused pane. In the first prompt give the "
+        "concrete immediate parent and 'hc send <DIRECT_PARENT_TERMINAL_ID> \"<message>\"' "
         "for questions, approvals, decisions, blockers and completion; forbid contacting other "
-        "panes or the user. For native children use the invoking agent's return channel.\n"
+        "terminals or the user. For native children use the invoking agent's return channel.\n"
         "   - Start one nonblocking 600-second health watcher per run on the first confirmed "
         "child. For Python launcher jobs, wait for a HERDR TERMINAL REPORT delivered here "
         "and run the launcher-provided receipt verification with its report ID before marking "
@@ -916,7 +894,7 @@ def build_interactive_ai_head_prompt(
         "immediately\n"
         "     review the outcome and open an Update tab (Update: <short>) with --focus in this "
         "coordinator\n"
-        "     workspace ($HERDR_WORKSPACE_ID). The tab shows the plain-language summary of the "
+        "     session ($HC_TERMINAL_ID). The tab shows the plain-language summary of the "
         "completed job,\n"
         "     delivery outcome, commit, and verification. Keep the main chat available. The Update tab is "
         "interactive and stays open waiting for the user to see it, close it themselves, or "
@@ -1100,10 +1078,10 @@ def build_ai_head_discovery(
     reconciled: bool = True,
     actual_model: Optional[str] = None,
 ) -> AiHeadDiscovery:
-    """Build an AiHead discovery descriptor for either Herdr or direct CLI mode."""
-    eff_mode = (mode or head_config.mode or ("herdr" if workspace_id else "cli")).lower()
-    if eff_mode not in ("herdr", "cli"):
-        raise ValueError(f"Unsupported discovery mode '{eff_mode}'. Expected 'herdr' or 'cli'.")
+    """Build an AiHead discovery descriptor for either Core or direct CLI mode."""
+    eff_mode = (mode or head_config.mode or "cli").lower()
+    if eff_mode not in ("core", "cli"):
+        raise ValueError(f"Unsupported discovery mode '{eff_mode}'. Expected 'core' or 'cli'.")
 
     harness_str = (
         head_config.binding.kind.value
@@ -1113,9 +1091,9 @@ def build_ai_head_discovery(
     eff_model = actual_model if actual_model is not None else head_config.binding.model
     eff_status = status if status is not None else "ready"
 
-    if eff_mode == "herdr":
+    if eff_mode == "core":
         return AiHeadDiscovery(
-            mode="herdr",
+            mode="core",
             enabled=head_config.enabled,
             harness=harness_str,
             model=eff_model,
@@ -1316,419 +1294,6 @@ def _resolve_agent_liveness(
 
     return False, None
 
-
-_RUNNING_HEAD_STATES: Dict[tuple[str, str], Dict[str, Any]] = {}
-
-
-def _state_file_path(origin_cwd: str) -> Optional[Path]:
-    if not origin_cwd:
-        return None
-    try:
-        p = Path(origin_cwd)
-        if p.is_dir():
-            return p / ".herdr-master.ai-head-state.json"
-    except Exception:
-        pass
-    return None
-
-
-def _load_running_head_state(
-    origin_cwd: str, workspace_id: str, pane_id: str
-) -> Optional[Dict[str, Any]]:
-    """Load cached or persisted running head state for (workspace_id, pane_id)."""
-    key = (workspace_id, pane_id)
-    if key in _RUNNING_HEAD_STATES:
-        return dict(_RUNNING_HEAD_STATES[key])
-
-    file_path = _state_file_path(origin_cwd)
-    if file_path and file_path.exists():
-        try:
-            data = json.loads(file_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                entry_key = f"{workspace_id}:{pane_id}"
-                entry = data.get(entry_key)
-                if isinstance(entry, dict):
-                    _RUNNING_HEAD_STATES[key] = dict(entry)
-                    return dict(entry)
-        except Exception:
-            pass
-    return None
-
-
-def _save_running_head_state(
-    origin_cwd: str, workspace_id: str, pane_id: str, state: Dict[str, Any]
-) -> None:
-    """Save running head state to in-memory cache and persistent JSON file."""
-    key = (workspace_id, pane_id)
-    _RUNNING_HEAD_STATES[key] = dict(state)
-
-    file_path = _state_file_path(origin_cwd)
-    if file_path:
-        try:
-            existing: Dict[str, Any] = {}
-            if file_path.exists():
-                try:
-                    existing = json.loads(file_path.read_text(encoding="utf-8"))
-                    if not isinstance(existing, dict):
-                        existing = {}
-                except Exception:
-                    existing = {}
-            existing[f"{workspace_id}:{pane_id}"] = dict(state)
-            file_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-
-def _clear_running_head_states() -> None:
-    """Clear in-memory head state cache (primarily for tests)."""
-    _RUNNING_HEAD_STATES.clear()
-
-
-async def ensure_herdr_ai_head(
-    client: HerdrClient,
-    workspace_id: str,
-    head_config: AiHeadConfig,
-    origin_cwd: str,
-    *,
-    force: bool = False,
-    caller_pane_id: Optional[str] = None,
-    available: Optional[AvailableModels] = None,
-    parent_pane_id: str | None = None,
-    delegated: bool = False,
-) -> Dict[str, Any]:
-    """Ensure persistent ai-head tab exists in workspace and interactive agent is running.
-
-    Checks existing tabs in workspace for label 'ai-head'.
-    - Verifies that a pane exists for the tab.
-    - Checks agent liveness in the pane via snapshot agents and pane status.
-    - If pane exists but agent is dead, stopped, or missing, starts configured agent.
-    - If running agent is present, verifies binding matches or reuses cleanly.
-    - If no tab/pane exists, creates new tab labeled 'ai-head' and starts agent.
-    """
-    if not head_config.enabled and not force:
-        return {
-            "workspace_id": workspace_id,
-            "tab_id": None,
-            "pane_id": None,
-            "reused": False,
-            "enabled": False,
-            "label": "ai-head",
-            "busy": False,
-            "reconciled": False,
-        }
-
-    if not workspace_id:
-        raise ValueError("workspace_id must be provided to ensure_herdr_ai_head.")
-
-    parent = resolve_parent_route(parent_pane_id, delegated=delegated)
-    effective_caller_pane = (
-        caller_pane_id if caller_pane_id is not None else os.environ.get("HERDR_PANE_ID")
-    )
-
-    effective_cwd = (
-        str(Path(os.path.expanduser(head_config.cwd)).resolve())
-        if head_config and head_config.cwd
-        else (str(Path(origin_cwd).resolve()) if origin_cwd else str(Path.cwd().resolve()))
-    )
-
-    kind_str = (
-        head_config.binding.kind.value
-        if isinstance(head_config.binding.kind, HarnessKind)
-        else str(head_config.binding.kind)
-    )
-    model_str = head_config.binding.model
-    effort_str = (
-        head_config.binding.effort.value
-        if isinstance(head_config.binding.effort, EffortLevel)
-        else (str(head_config.binding.effort) if head_config.binding.effort else None)
-    )
-    agent_args = build_agent_args(
-        kind_str,
-        model_str,
-        effort_str,
-        skip_permissions=False,
-    )
-    agent_name = "ai-head"
-    state_payload = {
-        "kind": kind_str,
-        "model": model_str,
-        "effort": effort_str,
-        "args": list(agent_args),
-        "soul": head_config.soul,
-        "cwd": effective_cwd,
-    }
-
-    async def start_head(pane_id: str, tab_id: str | None, *, reused: bool) -> Dict[str, Any]:
-        run_dir = await launch_and_prompt(
-            client, pane_id=pane_id, tab_id=tab_id, socket_path=client.socket_path,
-            parent_pane_id=parent, delegated=delegated, name=agent_name, kind=kind_str,
-            args=agent_args, cwd=effective_cwd,
-            prompt=build_interactive_ai_head_prompt(
-                head_config=head_config, origin_cwd=effective_cwd,
-                automode=head_config.automode, available=available,
-            ),
-        )
-        _save_running_head_state(effective_cwd, workspace_id, pane_id, state_payload)
-        return {
-            "workspace_id": workspace_id, "tab_id": tab_id, "pane_id": pane_id,
-            "reused": reused, "enabled": True, "label": "ai-head", "agent_name": agent_name,
-            "kind": kind_str, "model": model_str, "busy": False, "reconciled": True,
-            "status": "ready", "child_watch_run_dir": str(run_dir) if run_dir else None,
-        }
-
-    snapshot = await client.get_snapshot()
-
-    # Reconcile target workspace if requested workspace_id does not exist in snapshot
-    known_ws = {w.workspace_id: w for w in snapshot.workspaces}
-    tab_ws_ids = {t.workspace_id for t in snapshot.tabs if t.workspace_id}
-    all_known_ws = set(known_ws.keys()) | tab_ws_ids
-
-    if not all_known_ws:
-        ws_res = await client.create_workspace(label="default")
-        workspace_id = ws_res.get("workspace_id") or "default"
-    elif workspace_id not in all_known_ws:
-        if snapshot.focused_workspace_id and snapshot.focused_workspace_id in known_ws:
-            workspace_id = snapshot.focused_workspace_id
-        elif snapshot.workspaces:
-            workspace_id = snapshot.workspaces[0].workspace_id
-        elif tab_ws_ids:
-            workspace_id = next(iter(tab_ws_ids))
-        else:
-            ws_res = await client.create_workspace(label="default")
-            workspace_id = ws_res.get("workspace_id") or "default"
-
-    # Search for an existing 'ai-head' tab with an associated pane
-    target_tab: Optional[TabSnapshot] = None
-    target_pane: Optional[PaneSnapshot] = None
-    for tab in snapshot.tabs:
-        if tab.workspace_id == workspace_id and (tab.label or "").strip() == "ai-head":
-            for pane in snapshot.panes:
-                if pane.tab_id == tab.tab_id:
-                    target_tab = tab
-                    target_pane = pane
-                    break
-            if target_tab is not None:
-                break
-
-    if target_tab is not None and target_pane is not None:
-        is_alive, agent_rec = _resolve_agent_liveness(target_pane, snapshot.agents)
-        agent_kind = agent_rec.agent if agent_rec and agent_rec.agent else target_pane.agent
-        caller_is_ai_head = bool(
-            effective_caller_pane
-            and target_pane.pane_id
-            and str(effective_caller_pane) == str(target_pane.pane_id)
-        )
-
-        if is_alive or caller_is_ai_head:
-            # Check if agent is currently busy (e.g. working on a prior request).
-            # When the caller IS AiHead itself (invoking a child launch from its own pane),
-            # Herdr reports its status as 'working' for the duration of the launch call.
-            # Never treat the caller AiHead as busy/unavailable, and never restart its own pane!
-            agent_status_val = (agent_rec.agent_status or "").strip().lower() if agent_rec else ""
-            pane_status_val = (target_pane.agent_status or "").strip().lower()
-            is_busy = (
-                False
-                if caller_is_ai_head
-                else (
-                    agent_status_val in ("working", "busy")
-                    or pane_status_val in ("working", "busy")
-                )
-            )
-
-            running_state = _load_running_head_state(
-                effective_cwd, workspace_id, target_pane.pane_id
-            )
-
-            if caller_is_ai_head:
-                actual_kind = (
-                    (running_state.get("kind") if running_state else None) or agent_kind or kind_str
-                )
-                actual_model = (
-                    running_state.get("model")
-                    if (running_state and running_state.get("model"))
-                    else model_str
-                )
-                return {
-                    "workspace_id": workspace_id,
-                    "tab_id": target_tab.tab_id,
-                    "pane_id": target_pane.pane_id,
-                    "reused": True,
-                    "enabled": True,
-                    "label": "ai-head",
-                    "agent_name": (agent_rec.name if agent_rec and agent_rec.name else agent_name),
-                    "kind": actual_kind,
-                    "model": actual_model,
-                    "busy": False,
-                    "reconciled": True,
-                    "status": "ready",
-                }
-
-            if is_busy:
-                # Safe lifecycle policy: do not kill/replace a busy working session!
-                actual_kind = (
-                    (running_state.get("kind") if running_state else None) or agent_kind or kind_str
-                )
-                actual_model = (
-                    running_state.get("model")
-                    if (running_state and "model" in running_state)
-                    else ""
-                )
-                return {
-                    "workspace_id": workspace_id,
-                    "tab_id": target_tab.tab_id,
-                    "pane_id": target_pane.pane_id,
-                    "reused": True,
-                    "enabled": True,
-                    "label": "ai-head",
-                    "agent_name": (agent_rec.name if agent_rec and agent_rec.name else agent_name),
-                    "kind": actual_kind,
-                    "model": actual_model,
-                    "busy": True,
-                    "reconciled": False,
-                    "status": "busy",
-                }
-
-            needs_reconcile = False
-            if running_state is None:
-                # Unknown running state: do NOT assume running agent matches desired model/soul
-                needs_reconcile = True
-            else:
-                if running_state.get("kind") != kind_str:
-                    needs_reconcile = True
-                elif running_state.get("model") != model_str:
-                    needs_reconcile = True
-                elif running_state.get("effort") != effort_str:
-                    needs_reconcile = True
-                elif running_state.get("soul") != head_config.soul:
-                    needs_reconcile = True
-                elif running_state.get("args") != list(agent_args):
-                    needs_reconcile = True
-
-            if needs_reconcile:
-                raise RuntimeError(
-                    f"AiHead in {target_pane.pane_id} has a different or unknown binding; "
-                    "reconcile it explicitly before replacing the running agent."
-                )
-
-            if target_tab is not None and target_pane is not None:
-                return {
-                    "workspace_id": workspace_id,
-                    "tab_id": target_tab.tab_id,
-                    "pane_id": target_pane.pane_id,
-                    "reused": True,
-                    "enabled": True,
-                    "label": "ai-head",
-                    "agent_name": (agent_rec.name if agent_rec and agent_rec.name else agent_name),
-                    "kind": kind_str,
-                    "model": model_str,
-                    "busy": False,
-                    "reconciled": True,
-                    "status": "ready",
-                }
-        else:
-            return await start_head(target_pane.pane_id, target_tab.tab_id, reused=True)
-
-    if kind_str == "agy":
-        require_existing_agy_trust(effective_cwd, parent_pane_id=parent)
-
-    tab_res = await client.create_tab(
-        workspace_id=workspace_id,
-        label="ai-head",
-        cwd=effective_cwd,
-        focus=False,
-    )
-    tab_id = tab_res.get("tab_id")
-    pane_id = tab_res.get("pane_id")
-    if not pane_id and isinstance(tab_res.get("root_pane"), dict):
-        pane_id = tab_res["root_pane"].get("pane_id")
-    if not tab_id and isinstance(tab_res.get("tab"), dict):
-        tab_id = tab_res["tab"].get("tab_id")
-
-    if not pane_id or not tab_id:
-        fresh_snap = await client.get_snapshot()
-        for tab in fresh_snap.tabs:
-            if tab.workspace_id == workspace_id and (tab.label or "").strip() == "ai-head":
-                tab_id = tab_id or tab.tab_id
-                for pane in fresh_snap.panes:
-                    if pane.tab_id == tab.tab_id:
-                        pane_id = pane_id or pane.pane_id
-                        break
-                break
-
-    if not pane_id:
-        raise RuntimeError("Failed to obtain pane_id for new 'ai-head' tab.")
-
-    return await start_head(pane_id, tab_id, reused=False)
-
-
-async def request_herdr_decision(
-    client: HerdrClient,
-    pane_id: str,
-    request: AiHeadDecisionRequest,
-    timeout_ms: int = 30000,
-    *,
-    artifact_path: Optional[Union[str, Path]] = None,
-) -> AiHeadDecisionReply:
-    """Submit correlated decision request to the Herdr ai-head pane with bounded wait.
-
-    Submits correlated request, bounded wait for reply artifact, no concurrent prompt interleaving.
-    """
-    if not pane_id:
-        raise ValueError("pane_id must be provided to request_herdr_decision.")
-
-    target_artifact = (
-        Path(artifact_path) if artifact_path else resolve_decision_artifact_path(request)
-    )
-    if target_artifact.exists():
-        try:
-            target_artifact.unlink()
-        except OSError:
-            pass
-
-    lock = await _get_pane_lock(pane_id)
-    async with lock:
-        prompt_text = (
-            f"=== CORRELATED DECISION REQUEST [{request.request_id}] ===\n"
-            f"Question: {request.question}\n"
-        )
-        if request.context:
-            prompt_text += f"Context: {request.context}\n"
-        if request.choices:
-            prompt_text += "Choices:\n" + "\n".join(f"- {c}" for c in request.choices) + "\n"
-        prompt_text += (
-            f"\nINSTRUCTION: Save your decision as a valid JSON object directly to:\n"
-            f"{target_artifact.resolve()}\n\n"
-            f"Required JSON schema:\n"
-            f'{{"request_id": "{request.request_id}", "status": "decided" | "needs_user", '
-            f'"decision": "...", "rationale": "...", "question": null}}\n'
-        )
-
-        await client.prompt_agent(pane_id, prompt_text, wait="idle", timeout_ms=timeout_ms)
-
-        deadline = time.monotonic() + (timeout_ms / 1000.0)
-        while time.monotonic() < deadline:
-            if target_artifact.exists():
-                try:
-                    content = target_artifact.read_text(encoding="utf-8").strip()
-                    if content:
-                        data = json.loads(content)
-                        if isinstance(data, dict):
-                            reply = AiHeadDecisionReply.model_validate(data)
-                            if reply.request_id != request.request_id:
-                                raise AiHeadReplyValidationError(
-                                    f"Mismatched request_id: got '{reply.request_id}', "
-                                    f"expected '{request.request_id}'."
-                                )
-                            return reply
-                except (json.JSONDecodeError, Exception) as exc:
-                    if isinstance(exc, AiHeadReplyValidationError):
-                        raise
-            await asyncio.sleep(0.1)
-
-        raise AiHeadTimeoutError(
-            f"AiHead decision timed out after {timeout_ms}ms "
-            f"waiting for artifact at {target_artifact}."
-        )
 
 
 # ---------------------------------------------------------------------------

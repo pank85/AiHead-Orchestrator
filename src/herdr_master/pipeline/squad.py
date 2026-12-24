@@ -27,7 +27,6 @@ from herdr_master.core.catalog import (
     HarnessKind,
     LaunchMode,
     describe_core_agent,
-    describe_herdr_agent,
     describe_native_agent,
     ensure_herdr_routable,
     get_harness,
@@ -422,7 +421,7 @@ def build_dynamic_coder_pool(
         else:
             source_tag = "rated_fallback"
             if ratings:
-                for h_kind in supported_harnesses(mode="herdr"):
+                for h_kind in supported_harnesses(mode="core"):
                     for mid in ratings.get(h_kind, {}):
                         add_candidate(h_kind, mid)
                 if pairs:
@@ -3000,7 +2999,7 @@ def describe_agent(
     if mode_key == "core":
         _ensure_core_kind(binding.kind.value)
         return describe_core_agent(binding.kind.value, binding.model, effort, role)
-    return describe_herdr_agent(binding.kind.value, binding.model, effort, role)
+    return describe_core_agent(binding.kind.value, binding.model, effort, role)
 
 
 def _role_meta(binding: HarnessBinding) -> Dict[str, Any]:

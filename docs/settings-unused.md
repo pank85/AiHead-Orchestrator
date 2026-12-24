@@ -44,7 +44,7 @@ Each row is a key that can be written to `.herdr-master.toml` and round-tripped 
 These were checked and do change behavior, so they are not in the table above:
 
 - `ai_head.enabled`, `soul`, `binding` (kind/model/effort), `mode`, `split`, `cwd`, `lesson_paths`, `brief_before_action`, `autonomy`, `close_foreign_tabs`, `dangerously_skip_permissions`
-- `ai_head.automode` on AiHead prompt launch (`launch_ai_head`, `ensure_core_aihead`, AiHead discovery). It is still skipped on other launch commands; that list is in `docs/settings-skipped-on-launch.md`.
+- `ai_head.automode` on AiHead prompt launch (`ensure_core_aihead`, AiHead discovery; the legacy `launch_ai_head` launcher has been removed). It is still skipped on other launch commands; that list is in `docs/settings-skipped-on-launch.md`.
 - `ai_head.routing_profile`, `orchestration.agy_mode`, `orchestration.worker_mode`, and `ergo.worker_mode` on squad resolution, triage, or catalog paths. Same skipped-path file.
 - `orchestration.harness` and the role model/effort fields on `aihead orchestration`
 - `models.*` explicit squad fields, and ancestor inheritance of `models.available`, `models.ratings`, and `models.evaluation`

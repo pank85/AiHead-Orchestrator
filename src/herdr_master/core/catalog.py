@@ -36,7 +36,6 @@ _FLASH_BY_EFFORT = {
 _EFFORT_BY_FLASH = {slug: effort for effort, slug in _FLASH_BY_EFFORT.items()}
 _ROLES = ("scout", "architect", "coder", "reviewer", "master", "watcher")
 _ROLE_ALIASES = {"worker": "coder", "coders": "coder"}
-_PERMISSION_FLAGS = ("--dangerously-skip-permissions",)
 
 
 class CatalogError(ValueError):
@@ -64,18 +63,6 @@ class InstallTarget:
     kind: str
     path_template: str
     description: str
-
-
-@dataclass(frozen=True)
-class HerdrPolicy:
-    """How a harness is launched in Herdr mode. Argv is the post-``--`` tail."""
-
-    model_flag: str
-    splits_provider: bool
-    effort_flag: str | None
-    permission_flags: tuple[str, ...]
-    requires_explicit_model: bool
-    prompt_effort: bool
 
 
 @dataclass(frozen=True)
@@ -118,11 +105,9 @@ class HarnessSpec:
     kind: str
     label: str
     summary: str
-    supports_herdr: bool
     supports_native: bool
     supports_core: bool
     default_model: str | None
-    herdr: HerdrPolicy
     native: NativeAdapter | None
     core: CorePolicy | None
     install_targets: tuple[InstallTarget, ...]
@@ -134,23 +119,6 @@ def _install(harness: str, kind: str, path_template: str, description: str) -> I
         kind=kind,
         path_template=path_template,
         description=description,
-    )
-
-
-def _herdr(
-    *,
-    splits_provider: bool = False,
-    effort_flag: str | None = None,
-    permission_flags: tuple[str, ...] = (),
-    prompt_effort: bool = False,
-) -> HerdrPolicy:
-    return HerdrPolicy(
-        model_flag="--model",
-        splits_provider=splits_provider,
-        effort_flag=effort_flag,
-        permission_flags=permission_flags,
-        requires_explicit_model=True,
-        prompt_effort=prompt_effort,
     )
 
 
@@ -269,12 +237,10 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="agy",
             label="Antigravity",
-            summary="Antigravity CLI. Herdr uses exact model slugs; native uses tier IDs only.",
-            supports_herdr=True,
+            summary="Antigravity CLI. Core uses exact model slugs; native uses tier IDs only.",
             supports_native=True,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(effort_flag="--effort", permission_flags=_PERMISSION_FLAGS),
             native=agy_native,
             core=_core(
                 prompt_delivery="flag",
@@ -297,11 +263,9 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="pi",
             label="Pi",
             summary="Pi CLI. Provider and model are split on the first slash; LiteLLM is refused.",
-            supports_herdr=True,
             supports_native=True,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(splits_provider=True, effort_flag="--thinking"),
             native=pi_native,
             core=_core(
                 prompt_delivery="positional_sep",
@@ -324,11 +288,9 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="claude",
             label="Claude Code",
             summary="Claude Code CLI. Effort is a prompt phrase, not a CLI flag.",
-            supports_herdr=True,
             supports_native=True,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(permission_flags=_PERMISSION_FLAGS, prompt_effort=True),
             native=claude_native,
             core=_core(
                 prompt_delivery="positional_sep",
@@ -351,11 +313,9 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="opencode",
             label="OpenCode",
             summary="OpenCode CLI. Effort is a prompt phrase, not a CLI flag.",
-            supports_herdr=True,
             supports_native=True,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(prompt_effort=True),
             native=opencode_native,
             core=_core(
                 prompt_delivery="flag",
@@ -384,13 +344,9 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="hermes",
             label="Hermes",
             summary="Hermes interactive CLI. Provider/model split; effort uses --reasoning.",
-            supports_herdr=True,
             supports_native=False,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(
-                splits_provider=True, effort_flag="--reasoning", permission_flags=("--yolo",)
-            ),
             native=None,
             core=_core(
                 prompt_delivery="query_file",
@@ -412,12 +368,10 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="codex",
             label="Codex",
-            summary=("Herdr explicit-model passthrough. No native adapter or default."),
-            supports_herdr=True,
+            summary=("Core explicit-model passthrough. No native adapter or default."),
             supports_native=False,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(),
             native=None,
             core=_core(
                 prompt_delivery="positional_sep",
@@ -440,13 +394,11 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="gemini",
             label="Gemini",
             summary=(
-                "Herdr explicit-model passthrough. No native adapter, install target, or default."
+                "Core explicit-model passthrough. No native adapter, install target, or default."
             ),
-            supports_herdr=True,
             supports_native=False,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(),
             native=None,
             core=_core(
                 prompt_delivery="flag",
@@ -462,11 +414,9 @@ def _build_specs() -> dict[str, HarnessSpec]:
             kind="kilo",
             label="Kilo",
             summary="Kilo CLI. Effort is a prompt phrase, not a CLI flag.",
-            supports_herdr=True,
             supports_native=False,
             supports_core=True,
             default_model=None,
-            herdr=_herdr(permission_flags=("--auto",), prompt_effort=True),
             native=None,
             core=_core(
                 prompt_delivery="positional_sep",
@@ -519,11 +469,9 @@ def supported_harnesses(*, mode: str) -> list[str]:
     """Harnesses that can launch in the requested mode. Derived from identities."""
     mode_key = validate_mode(mode)
     specs = [get_harness(member) for member in HarnessKind]
-    if mode_key == "core":
-        return [spec.kind for spec in specs if spec.supports_core]
     if mode_key == "native":
         return [spec.kind for spec in specs if spec.supports_native]
-    return [spec.kind for spec in specs if spec.supports_herdr]
+    return [spec.kind for spec in specs if spec.supports_core]
 
 
 def normalize_role(role: str) -> str:
@@ -937,7 +885,7 @@ def _mode_control(kind: str, mode: str) -> str:
         if spec.native.effort_encoding == "prompt_prefix":
             return "prompt_only"
         return "unverifiable"
-    policy = spec.core if mode == "core" else spec.herdr
+    policy = spec.core
     if policy is None:
         return "unverifiable"
     if policy.effort_flag:
@@ -1152,16 +1100,6 @@ def _controlled_effort_evidence(
             control="unverifiable",
             reason=f"Harness {kind} cannot launch in core mode.",
         )
-    if mode == "herdr" and not spec.supports_herdr:
-        return _evidence(
-            kind=kind,
-            mode=mode,
-            model=model,
-            requested_effort=effort,
-            classification="opaque",
-            control="unverifiable",
-            reason=f"Harness {kind} cannot launch in herdr mode.",
-        )
     if kind == "agy" and _is_agy_tier(model):
         _legal, err, _emitted = _probe_launch(kind, model, effort, mode)
         return _evidence(
@@ -1366,12 +1304,14 @@ def build_agent_args(
     model: str,
     effort: str | None = None,
     *,
-    skip_permissions: bool = True,
+    skip_permissions: bool = False,
 ) -> list[str]:
-    """Build the Herdr argv placed after ``--``. Does not include ``--kind``."""
+    """Build the harness CLI model/effort argv flags for Core launches."""
     spec = get_harness(harness)
-    if not spec.supports_herdr:
-        raise CatalogError(f"Harness '{spec.kind}' cannot launch in --herdr mode.")
+    if not spec.supports_core:
+        raise CatalogError(f"Harness '{spec.kind}' cannot launch in --core mode.")
+    if skip_permissions:
+        raise _core_bypass_error(spec.kind)
     effort_key = normalize_effort(effort)
     kind = spec.kind
     if kind == "agy":
@@ -1389,9 +1329,7 @@ def build_agent_args(
     elif kind in {"codex", "gemini"}:
         args = _passthrough_args(kind, model, effort_key)
     else:
-        raise CatalogError(f"Harness '{kind}' has no Herdr argv recipe.")
-    if skip_permissions:
-        args.extend(spec.herdr.permission_flags)
+        raise CatalogError(f"Harness '{kind}' has no argv recipe.")
     return args
 
 
@@ -1602,49 +1540,6 @@ def effective_launch_model(kind: str, model: str, effort: str | None) -> str | N
         if provider_index < len(args):
             return f"{args[provider_index]}/{launch}"
     return launch
-
-
-def describe_herdr_agent(
-    kind: str,
-    model: str,
-    effort: str | None,
-    role: str,
-    *,
-    skip_permissions: bool = True,
-) -> dict[str, Any]:
-    """Herdr launch descriptor. ``argv`` is the post-``--`` tail from :func:`build_agent_args`."""
-    role_key = normalize_role(role)
-    kind_key = get_harness(kind).kind
-    effort_key = normalize_effort(effort)
-    if role_key == "watcher":
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "mode": "herdr",
-            "role": role_key,
-            "kind": kind_key,
-            "argv": [],
-            "prompt_prefix": None,
-            "model": model,
-            "effort": effort_key,
-            "launch_model": None,
-            "tool": "herdr agent wait",
-            "note": "Watcher runs herdr agent wait and must not start another coordinator.",
-        }
-    argv = build_agent_args(kind_key, model, effort_key, skip_permissions=skip_permissions)
-    phrase = None
-    if get_harness(kind_key).herdr.prompt_effort:
-        phrase = effort_phrase(effort_key)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "mode": "herdr",
-        "role": role_key,
-        "kind": kind_key,
-        "argv": argv,
-        "prompt_prefix": phrase,
-        "model": model,
-        "effort": effort_key,
-        "launch_model": _launch_model(argv),
-    }
 
 
 def _role_agent(adapter: NativeAdapter, role: str) -> str | None:

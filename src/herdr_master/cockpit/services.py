@@ -39,6 +39,7 @@ from herdr_master.core import skill_resources
 from herdr_master.core.available_models import (
     AvailableModels,
     coder_model_ids,
+    enabled_model_ids,
     resolve_effective_coder_scope,
 )
 from herdr_master.core.catalog import (
@@ -87,7 +88,14 @@ from herdr_master.core.model_ratings import (
     merge_ratings,
     validate_ratings_map,
 )
-from herdr_master.core.models import HarnessBinding
+from herdr_master.core.models import HarnessBinding, PersonaLaunchSpec
+from herdr_master.core.persona import (
+    PersonaLaunchError,
+    get_persona_launch,
+    reset_persona_launch,
+    resolve_persona_launch,
+    save_persona_launch,
+)
 from herdr_master.core.run_config import RUN_CONFIG_WORKFLOW_SKILLS, parse_run_config
 from herdr_master.core.setup_state import (
     ENCODED_EFFORT_SUFFIXES,
@@ -128,6 +136,7 @@ from .stt import (
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
+UNSET: Any = object()
 _BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
 _CONTAINER_BROWSE_TREES = (Path("/app"), Path("/data/home"))
 # Verify the physical cwd before listing it. Use NUL records and retain one
@@ -210,13 +219,194 @@ class CockpitServices:
         await self.agent_chat.aclose()
         await self._harness_jobs.aclose()
 
+    def _effective_config_for_persona(self) -> HerdrMasterConfig:
+        if self._explicit_config_path:
+            return (
+                load_project_config(self.config_path)
+                if self.config_path.is_file()
+                else HerdrMasterConfig()
+            )
+        return load_effective_project_config(self.project_root)
+
+    def _persona_launch_options(self, cfg: HerdrMasterConfig) -> dict[str, Any]:
+        native_supported = {"agy", "pi", "claude", "opencode"}
+        oneshot_no_effort = {"opencode", "kilo", "codex"}
+        model_hints = {
+            ("subagent", "agy"): "Use a native tier ID: flash_lite, flash, or pro.",
+            ("subagent", "pi"): "Exact provider/model ID.",
+            ("oneshot", "pi"): "Format: provider/model (do not encode effort suffix in model ID).",
+            ("oneshot", "opencode"): "Format: provider/model.",
+            ("oneshot", "kilo"): "Format: provider/model.",
+            ("oneshot", "agy"): (
+                f"For {_FLASH_BASE}, choose a reasoning effort; "
+                "variant-suffixed slugs encode effort."
+            ),
+        }
+
+        def build_mode(mode: str) -> dict[str, Any]:
+            allow_mode = "native" if mode == "subagent" else "herdr"
+            effort_mode = "native" if mode == "subagent" else "core"
+            harnesses: list[dict[str, Any]] = []
+            for kind in HarnessKind:
+                hs = get_harness(kind.value)
+                policy_enabled = bool(cfg.models.harnesses.get(hs.kind, True))
+                if mode == "subagent":
+                    supported = hs.kind in native_supported
+                    blocked_reason = (
+                        None
+                        if supported
+                        else "Harness has no native reviewer adapter."
+                    )
+                else:
+                    supported = hs.kind != "gemini"
+                    blocked_reason = (
+                        None
+                        if supported
+                        else "Gemini one-shot route is unavailable."
+                    )
+                if supported and not policy_enabled:
+                    blocked_reason = "Harness is disabled by project policy."
+                allowed = enabled_model_ids(cfg.models.available, allow_mode, hs.kind)
+                if not supported:
+                    efforts: list[str] = []
+                    effort_hint: str | None = blocked_reason
+                elif mode == "oneshot" and hs.kind in oneshot_no_effort:
+                    efforts = []
+                    effort_hint = "Explicit effort is unsupported for this one-shot route."
+                else:
+                    efforts = _allowed_efforts(hs.kind, "", mode=effort_mode)
+                    effort_hint = None
+                harnesses.append(
+                    {
+                        "id": hs.kind,
+                        "label": hs.label,
+                        "supported": supported,
+                        "enabled": policy_enabled,
+                        "blocked_reason": blocked_reason,
+                        "allowed_models": allowed,
+                        "supported_efforts": efforts,
+                        "effort_hint": effort_hint,
+                        "model_hint": model_hints.get((mode, hs.kind)),
+                        "route_verified": False,
+                    }
+                )
+            return {
+                "harnesses": harnesses,
+                "flash_base": _FLASH_BASE,
+                "encoded_effort_suffixes": list(ENCODED_EFFORT_SUFFIXES),
+            }
+
+        return {
+            "subagent": build_mode("subagent"),
+            "oneshot": build_mode("oneshot"),
+        }
+
+    def _validate_persona_launch_input(
+        self, raw: Any, *, cfg: HerdrMasterConfig
+    ) -> PersonaLaunchSpec:
+        if not isinstance(raw, dict):
+            raise PersonaLaunchError(
+                "launch_spec must be an object or null",
+                field="launch_spec",
+            )
+        allowed_keys = {"mode", "model_source", "harness", "model", "effort"}
+        unknown = sorted(set(raw) - allowed_keys)
+        if unknown:
+            raise PersonaLaunchError(
+                f"Unknown launch_spec field(s): {', '.join(unknown)}",
+                field="launch_spec",
+            )
+        mode = raw.get("mode", "subagent")
+        if mode not in {"subagent", "oneshot"}:
+            raise PersonaLaunchError(
+                "mode must be 'subagent' or 'oneshot'",
+                field="launch_spec.mode",
+            )
+        model_source = raw.get("model_source", "inherit")
+        if model_source not in {"inherit", "explicit"}:
+            raise PersonaLaunchError(
+                "model_source must be 'inherit' or 'explicit'",
+                field="launch_spec.model_source",
+            )
+        if model_source == "inherit":
+            for key in ("harness", "model", "effort"):
+                if raw.get(key) is not None:
+                    raise PersonaLaunchError(
+                        f"Inherited launch settings cannot specify {key}",
+                        field=f"launch_spec.{key}",
+                    )
+            if mode == "oneshot":
+                raise PersonaLaunchError(
+                    "One-shot launches require explicit settings",
+                    field="launch_spec.model_source",
+                )
+        else:
+            if not raw.get("harness"):
+                raise PersonaLaunchError(
+                    "Explicit launch settings require a harness",
+                    field="launch_spec.harness",
+                )
+            model_val = raw.get("model")
+            if not isinstance(model_val, str) or not model_val.strip():
+                raise PersonaLaunchError(
+                    "Explicit launch settings require a nonblank model",
+                    field="launch_spec.model",
+                )
+            effort_val = raw.get("effort")
+            if effort_val is not None and not isinstance(effort_val, str):
+                raise PersonaLaunchError(
+                    "effort must be a string or null",
+                    field="launch_spec.effort",
+                )
+        try:
+            parsed = PersonaLaunchSpec.model_validate(raw)
+        except ValidationError as exc:
+            err = exc.errors()[0] if exc.errors() else {}
+            loc = err.get("loc") or ()
+            field = f"launch_spec.{loc[0]}" if loc else "launch_spec"
+            msg = str(err.get("msg") or exc)
+            raise PersonaLaunchError(msg, field=field) from exc
+        except (CatalogError, ValueError) as exc:
+            field = "launch_spec.effort" if "effort" in str(exc).lower() else "launch_spec"
+            raise PersonaLaunchError(str(exc), field=field) from exc
+
+        if parsed.model_source == "explicit":
+            parent_harness = parsed.harness if parsed.mode == "subagent" else None
+            try:
+                resolve_persona_launch(
+                    "human-architect",
+                    spec=parsed,
+                    config=cfg,
+                    parent_harness=parent_harness,
+                )
+            except PersonaLaunchError as exc:
+                field = exc.field
+                if (
+                    field == "launch_spec.model"
+                    and parsed.harness is not None
+                    and parsed.harness.value == "agy"
+                    and parsed.model == _FLASH_BASE
+                    and "effort" in str(exc).lower()
+                ):
+                    field = "launch_spec.effort"
+                raise PersonaLaunchError(
+                    str(exc),
+                    field=field,
+                    code="invalid_persona_launch",
+                ) from exc
+        return parsed
+
     def get_persona(self) -> dict[str, Any]:
         default_path = Path(__file__).resolve().parent / "personas" / "human-architect.md"
         prompt_path = self.persona_dir / "human-architect.md"
         decisions_path = self.persona_dir / "decisions.md"
         default_prompt = default_path.read_text(encoding="utf-8")
         is_custom = prompt_path.is_file()
+        launch_state = get_persona_launch("human-architect", persona_dir=self.persona_dir)
+        launch_spec = launch_state["launch_spec"]
+        cfg = self._effective_config_for_persona()
         return {
+            "id": "human-architect",
             "name": "persona-human-architect",
             "prompt": prompt_path.read_text(encoding="utf-8") if is_custom else default_prompt,
             "default_prompt": default_prompt,
@@ -226,6 +416,11 @@ class CockpitServices:
                 decisions_path.read_text(encoding="utf-8") if decisions_path.is_file() else ""
             ),
             "decisions_path": str(decisions_path),
+            "launch_spec": (
+                launch_spec.model_dump(mode="json") if launch_spec is not None else None
+            ),
+            "launch_error": launch_state["launch_error"],
+            "launch_options": self._persona_launch_options(cfg),
         }
 
     def _write_persona_file(self, name: str, content: str) -> None:
@@ -240,15 +435,33 @@ class CockpitServices:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def save_persona(self, *, prompt: str | None = None, decisions: str | None = None) -> dict:
+    def save_persona(
+        self,
+        *,
+        prompt: str | None = None,
+        decisions: str | None = None,
+        launch_spec: Any = UNSET,
+    ) -> dict[str, Any]:
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
         if decisions is not None and not isinstance(decisions, str):
             raise ValueError("decisions must be a string")
+        validated_launch: PersonaLaunchSpec | None = None
+        if launch_spec is not UNSET and launch_spec is not None:
+            cfg = self._effective_config_for_persona()
+            validated_launch = self._validate_persona_launch_input(launch_spec, cfg=cfg)
         if prompt is not None:
             self._write_persona_file("human-architect.md", prompt)
         if decisions is not None:
             self._write_persona_file("decisions.md", decisions)
+        if launch_spec is None:
+            reset_persona_launch("human-architect", persona_dir=self.persona_dir)
+        elif validated_launch is not None:
+            save_persona_launch(
+                "human-architect",
+                validated_launch,
+                persona_dir=self.persona_dir,
+            )
         return self.get_persona()
 
     def reset_persona(self) -> dict:
@@ -692,7 +905,7 @@ class CockpitServices:
             return {k: ts for k, (_opts, ts) in self._live_models_cache.items()}
 
     def _effective_harness_models(self, state: Any) -> dict[str, list[str]]:
-        """Resolve suggested models per harness (core -> herdr -> ratings/live fallback)."""
+        """Resolve suggested models per harness (core -> ratings/live fallback)."""
         result: dict[str, list[str]] = {}
         for kind in HarnessKind:
             harness = kind.value
@@ -718,7 +931,7 @@ class CockpitServices:
             seen: set[str] = set()
             models: list[str] = []
             for model_id in (
-                *(opt.value for opt in catalog.models(harness, mode="herdr")),
+                *(opt.value for opt in catalog.models(harness, mode="core")),
                 *(core_allowlist_for_harness(state.available, harness) or ()),
                 *sorted((state.ratings.get(harness) or {}).keys()),
             ):
@@ -816,7 +1029,7 @@ class CockpitServices:
     def _reconcile_orchestration(cfg: HerdrMasterConfig, catalog: ModelCatalog) -> None:
         orch = cfg.orchestration
         host = orch.harness.value
-        model_mode = "herdr" if (host == "agy" and orch.agy_mode == "swarm") else "native"
+        model_mode = "core" if (host == "agy" and orch.agy_mode == "swarm") else "native"
         models = catalog.models(host, mode=model_mode, current=None)
         valid_values = {str(opt.value) for opt in models}
         defaults = DEFAULT_ORCHESTRATION_MODELS.get(host, {})
@@ -963,7 +1176,7 @@ class CockpitServices:
                 "label": str(opt.detail or opt.label),
                 "installed": _is_installed(str(opt.value)),
             }
-            for opt in catalog.harnesses(mode="herdr")
+            for opt in catalog.harnesses(mode="core")
         ]
         native_harnesses = [
             {"value": str(opt.value), "label": str(opt.detail or opt.label)}
@@ -972,14 +1185,14 @@ class CockpitServices:
 
         herdr_models: dict[str, list[dict[str, Any]]] = {}
         efforts_by_harness: dict[str, dict[str, list[str]]] = {}
-        for kind in supported_harnesses(mode="herdr"):
+        for kind in supported_harnesses(mode="core"):
             herdr_models[kind] = self._serialize_model_options(
-                catalog.models(kind, mode="herdr", current=None)
+                catalog.models(kind, mode="core", current=None)
             )
             efforts_by_harness[kind] = {
-                "herdr": list(_allowed_efforts(kind, "", mode="herdr")),
+                "herdr": list(_allowed_efforts(kind, "", mode="core")),
                 "native": list(_allowed_efforts(kind, "", mode="native")),
-                "flash_base": list(_allowed_efforts(kind, _FLASH_BASE, mode="herdr"))
+                "flash_base": list(_allowed_efforts(kind, _FLASH_BASE, mode="core"))
                 if kind == "agy"
                 else [],
             }
@@ -1031,7 +1244,7 @@ class CockpitServices:
         harnesses_map = dict(cfg.models.harnesses)
         effective_harnesses_map = {
             kind: is_harness_enabled(effective.harnesses, kind)
-            for kind in supported_harnesses(mode="herdr")
+            for kind in supported_harnesses(mode="core")
         }
 
         effective_ratings_json: dict[str, dict[str, Any]] = {}
@@ -1043,7 +1256,7 @@ class CockpitServices:
         local_billing = dict(cfg.models.evaluation.billing) if cfg.models.evaluation else {}
         effective_billing = {
             kind: effective.evaluation.billing_for(kind)
-            for kind in supported_harnesses(mode="herdr")
+            for kind in supported_harnesses(mode="core")
         }
 
         eff_full_cfg = load_effective_project_config(target)
@@ -1063,11 +1276,8 @@ class CockpitServices:
                 "aihead": {
                     "binding": self._binding_dict(cfg.ai_head.binding),
                     "enabled": bool(cfg.ai_head.enabled),
-                    "mode": cfg.ai_head.mode,
-                    "split": bool(cfg.ai_head.split),
                     "autonomy": cfg.ai_head.autonomy,
                     "brief_before_action": bool(cfg.ai_head.brief_before_action),
-                    "close_foreign_tabs": bool(cfg.ai_head.close_foreign_tabs),
                     "dangerously_skip_permissions": bool(cfg.ai_head.dangerously_skip_permissions),
                     "automode": bool(cfg.ai_head.automode),
                     "use_merge_requests": bool(cfg.ai_head.use_merge_requests),
@@ -1210,11 +1420,20 @@ class CockpitServices:
                         cfg.ai_head.binding = self._parse_binding_input(
                             ah_in["binding"], field_key="aihead.binding", label="ai-head"
                         )
+                    for legacy_key in ("split", "close_foreign_tabs"):
+                        if legacy_key in ah_in:
+                            raise SetupValidationError(
+                                f"Legacy setting 'aihead.{legacy_key}' has been removed; "
+                                "Herdr Core is the only supported backend.",
+                                field_errors={
+                                    f"aihead.{legacy_key}": (
+                                        "Removed legacy Herdr workspace/pane/tab setting."
+                                    )
+                                },
+                            )
                     for bool_key in (
                         "enabled",
-                        "split",
                         "brief_before_action",
-                        "close_foreign_tabs",
                         "dangerously_skip_permissions",
                         "automode",
                         "use_merge_requests",
@@ -1232,10 +1451,21 @@ class CockpitServices:
                             cfg.ai_head.mode = None
                         else:
                             mode_str = str(raw_mode).strip().lower()
-                            if mode_str not in ("herdr", "cli"):
+                            if mode_str == "herdr":
+                                raise SetupValidationError(
+                                    "Legacy 'herdr' execution mode has been removed; "
+                                    "Herdr Core is the only supported backend.",
+                                    field_errors={
+                                        "aihead.mode": (
+                                            "Legacy 'herdr' mode is no longer supported; "
+                                            "use auto or cli."
+                                        )
+                                    },
+                                )
+                            if mode_str != "cli":
                                 raise SetupValidationError(
                                     f"Unsupported execution mode '{raw_mode}'.",
-                                    field_errors={"aihead.mode": "Expected auto, herdr, or cli."},
+                                    field_errors={"aihead.mode": "Expected auto or cli."},
                                 )
                             cfg.ai_head.mode = mode_str
                     if "autonomy" in ah_in:
@@ -1441,7 +1671,7 @@ class CockpitServices:
                             if cfg.models.evaluation is None:
                                 cfg.models.evaluation = ModelEvaluationConfig()
                             cleaned_billing: dict[str, Any] = {}
-                            valid_harnesses = set(supported_harnesses(mode="herdr"))
+                            valid_harnesses = set(supported_harnesses(mode="core"))
                             for h_key, tier_val in billing_in.items():
                                 h_norm = str(h_key).strip().lower()
                                 t_norm = str(tier_val).strip().lower()
@@ -1487,7 +1717,7 @@ class CockpitServices:
                         h_key = str(item.get("harness") or "").strip().lower()
                         mid = str(item.get("model_id") or "").strip()
                         tier_val = item.get("tier")
-                        mode_val = str(item.get("mode") or "herdr").strip().lower()
+                        mode_val = str(item.get("mode") or "core").strip().lower()
                         if not h_key or not mid:
                             continue
                         existing = lookup_rating(eff_state.ratings, h_key, mid)
@@ -1513,7 +1743,7 @@ class CockpitServices:
                             "harnesses must be a mapping.",
                             field_errors={"harnesses": "Expected harness -> bool mapping."},
                         )
-                    valid_harnesses = set(supported_harnesses(mode="herdr"))
+                    valid_harnesses = set(supported_harnesses(mode="core"))
                     for h_key, enabled_val in h_in.items():
                         h_norm = str(h_key).strip().lower()
                         if h_norm not in valid_harnesses:
@@ -1839,7 +2069,7 @@ class CockpitServices:
                 "status": st,
                 "error": err,
                 "herdr_models": self._serialize_model_options(
-                    catalog.models(kind_key, mode="herdr", current=None)
+                    catalog.models(kind_key, mode="core", current=None)
                 ),
                 "native_models": (
                     self._serialize_model_options(
@@ -1925,13 +2155,13 @@ class CockpitServices:
         """Compute effective coder scope and advisories for the Available Models tab."""
         if not isinstance(payload, dict):
             raise CockpitError("Expected a JSON object.", status_code=400, code="bad_request")
-        mode = str(payload.get("mode") or "herdr").strip().lower()
+        mode = str(payload.get("mode") or "core").strip().lower()
         if mode not in ("herdr", "native", "core"):
             raise CockpitError(
                 f"Unsupported mode '{mode}'.", status_code=400, code="bad_request"
             )
         harness = str(payload.get("harness") or "").strip().lower()
-        if harness not in supported_harnesses(mode="herdr"):
+        if harness not in supported_harnesses(mode="core"):
             raise CockpitError(
                 f"Unknown harness '{harness}'.", status_code=400, code="bad_request"
             )
@@ -2558,7 +2788,14 @@ class CockpitServices:
         return {"catalog": catalog_document(), "core_capabilities": core_capability_matrix()}
 
     def get_squad_preview(self, *, mode="core", worker_mode=None):
-        squad = resolve_squad(self.project_root, mode=mode, worker_mode=worker_mode)
+        mode_key = str(mode or "core").strip().lower()
+        if mode_key == "herdr":
+            raise CockpitError(
+                "Legacy 'herdr' mode is no longer supported; use 'core' or 'native'.",
+                status_code=400,
+                code="bad_request",
+            )
+        squad = resolve_squad(self.project_root, mode=mode_key, worker_mode=worker_mode)
         result = squad.to_dict()
         result["worker_pool"] = result["squad"]["worker_pool"]
         result["effective_profile"] = squad.worker_mode

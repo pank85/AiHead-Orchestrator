@@ -22,7 +22,8 @@ commit.
 ## What it needs
 
 > **Herdr dependency: none.** No `herdr` CLI, no `HERDR_ENV`, no workspace, no `aihead`, no catalog.
-> This is the standalone pipeline — if you have Herdr and want cross-harness models per role, use
+> When delegated from a Herdr Core parent (`HC_TERMINAL_ID` is set), report decisions, blockers, and completion via `hc send <direct-parent-terminal-id>`.
+> This is the standalone host-subagent pipeline — if you want cross-harness models per role via Herdr Core, use
 > [`/ergo`](ergo.md) instead.
 
 Only three things: a shell, a git repository, and a **subagent tool**.

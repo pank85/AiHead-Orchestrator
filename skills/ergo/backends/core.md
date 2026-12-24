@@ -1,6 +1,6 @@
 ## Ergo Core Backend Notes
 
-Use these notes only when `HC_TERMINAL_ID` is set or the selected runtime backend is `core`.
+Ergo runs on **Herdr Core** (`HC_TERMINAL_ID` / `--backend core`) or explicit `--native` subagents. The legacy non-Core Herdr TUI backend has been removed as a breaking change.
 
 - Core supports all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `gemini`, `kilo`) using terminal identities and its pinned session transport. Do not create or inspect legacy Herdr workspaces, tabs, or panes, and do not fall back to a legacy `aihead ergo` launch or native subagents.
 - The supported interactive Core launch is `aihead --backend core ergo "<intent>"`; role pins (`--models`, `--scout`, `--architect`, `--workers`, `--coder`, `--reviewer`) and `--worker-mode` are supported on the `ergo` subcommand and are passed to Core squad validation. Explicit CLI pins are applied before Core `frugal` validation. Root-level `--ergo` only starts the Core coordinator and does not accept those role options.

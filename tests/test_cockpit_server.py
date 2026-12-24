@@ -485,6 +485,17 @@ async def test_bad_rest_payloads(server, path, body):
     assert "error" in json.loads(response.split(b"\r\n\r\n", 1)[1])
 
 
+async def test_squad_endpoint_rejects_legacy_herdr_mode(server):
+    response = await request(
+        server,
+        "/api/squad?mode=herdr",
+        headers={"X-Cockpit-Token": "secret"},
+    )
+    assert b"400 Bad Request" in response
+    payload = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert "herdr" in payload["error"]["message"].lower()
+
+
 async def stream_request(server, path, extra=""):
     reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
     writer.write(
@@ -715,14 +726,167 @@ def test_persona_dispatch(tmp_path):
         )
         persona, status = await server._dispatch("GET", "/api/persona", {}, {})
         assert status == 200 and not persona["is_custom"]
+        assert persona["id"] == "human-architect"
+        assert persona["name"] == "persona-human-architect"
+        assert persona["launch_spec"]["model_source"] == "inherit"
+        assert persona["launch_error"] is None
+        assert "subagent" in persona["launch_options"] and "oneshot" in persona["launch_options"]
+
         persona, status = await server._dispatch("PUT", "/api/persona", {}, {"prompt": "custom"})
         assert status == 200 and persona["prompt"] == "custom"
+
+        spec = {
+            "mode": "oneshot",
+            "model_source": "explicit",
+            "harness": "pi",
+            "model": "openai/gpt-5",
+            "effort": "high",
+        }
+        persona, status = await server._dispatch("PUT", "/api/persona", {}, {"launch_spec": spec})
+        assert status == 200 and persona["launch_spec"] == spec and persona["prompt"] == "custom"
+
+        # Omitting launch_spec preserves it
+        persona, status = await server._dispatch("PUT", "/api/persona", {}, {"prompt": "custom-2"})
+        assert status == 200 and persona["launch_spec"] == spec
+
+        # Prompt reset leaves launch_spec intact
+        persona, status = await server._dispatch("POST", "/api/persona/reset", {}, {})
+        assert status == 200 and not persona["is_custom"] and persona["launch_spec"] == spec
+
         persona, status = await server._dispatch(
             "POST", "/api/persona/decisions", {}, {"topic": "T", "decision": "D"}
         )
         assert status == 201 and "**Decision:** D" in persona["decisions"]
-        persona, status = await server._dispatch("POST", "/api/persona/reset", {}, {})
-        assert status == 200 and not persona["is_custom"]
+
+        # Null launch_spec clears it
+        persona, status = await server._dispatch("PUT", "/api/persona", {}, {"launch_spec": None})
+        assert status == 200 and persona["launch_spec"]["model_source"] == "inherit"
+
+        # HTTP 400 contract for invalid launch_spec
+        await server.start()
+        try:
+            bad = await request(
+                server,
+                "/api/persona",
+                method="PUT",
+                body=json.dumps(
+                    {
+                        "launch_spec": {
+                            "mode": "oneshot",
+                            "model_source": "explicit",
+                            "harness": "pi",
+                            "model": "no-provider-slash",
+                        }
+                    }
+                ).encode(),
+                headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+            )
+            head, body = bad.split(b"\r\n\r\n", 1)
+            assert b"400 Bad Request" in head
+            payload = json.loads(body)
+            assert isinstance(payload["error"], str) and payload["error"]
+            assert payload["code"] == "invalid_persona_launch"
+            assert payload["field"] == "launch_spec.model"
+
+            bad_inherit = await request(
+                server,
+                "/api/persona",
+                method="PUT",
+                body=json.dumps(
+                    {
+                        "launch_spec": {
+                            "mode": "oneshot",
+                            "model_source": "inherit",
+                        }
+                    }
+                ).encode(),
+                headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+            )
+            head2, body2 = bad_inherit.split(b"\r\n\r\n", 1)
+            assert b"400 Bad Request" in head2
+            payload2 = json.loads(body2)
+            assert payload2["code"] == "invalid_persona_launch"
+            assert payload2["field"] == "launch_spec.model_source"
+
+            # Unknown top-level field rejected
+            unknown = await request(
+                server,
+                "/api/persona",
+                method="PUT",
+                body=json.dumps({"bogus": 1}).encode(),
+                headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+            )
+            assert b"400 Bad Request" in unknown
+
+            # Explicit JSON null for prompt/decisions rejected with 400 and preserves files
+            for field in ("prompt", "decisions"):
+                null_resp = await request(
+                    server,
+                    "/api/persona",
+                    method="PUT",
+                    body=json.dumps({field: None}).encode(),
+                    headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+                )
+                n_head, n_body = null_resp.split(b"\r\n\r\n", 1)
+                assert b"400 Bad Request" in n_head
+                assert f"{field} must be a string" in json.loads(n_body)["error"]["message"]
+            preserved, status = await server._dispatch("GET", "/api/persona", {}, {})
+            assert status == 200
+            assert not preserved["is_custom"]
+            assert "**Decision:** D" in preserved["decisions"]
+
+            # Server propagates PersonaLaunchError.code instead of hardcoding invalid_persona_launch
+            from herdr_master.core.persona import PersonaLaunchError
+
+            orig_save = services.save_persona
+
+            def raise_custom_code(**_kwargs):
+                raise PersonaLaunchError(
+                    "Route unavailable",
+                    field="launch_spec.harness",
+                    code="persona_route_unavailable",
+                )
+
+            services.save_persona = raise_custom_code
+            try:
+                custom_err = await request(
+                    server,
+                    "/api/persona",
+                    method="PUT",
+                    body=json.dumps({"launch_spec": {"mode": "oneshot"}}).encode(),
+                    headers={"X-Cockpit-Token": "secret", "Content-Type": "application/json"},
+                )
+            finally:
+                services.save_persona = orig_save
+            c_head, c_body = custom_err.split(b"\r\n\r\n", 1)
+            assert b"400 Bad Request" in c_head
+            c_payload = json.loads(c_body)
+            assert c_payload["code"] == "persona_route_unavailable"
+            assert c_payload["field"] == "launch_spec.harness"
+
+            # Focused Settings & Persona Launch UI markers served
+            page = await request(server, "/", headers={"X-Cockpit-Token": "secret"})
+            assert b"200 OK" in page
+            for marker in (
+                b'id="persona-launch-card"',
+                b'id="persona-launch-form"',
+                b'id="persona-save-launch"',
+                b'id="persona-discard-launch"',
+                b'id="persona-restore-launch"',
+                b'id="settings-dest-aihead"',
+                b'id="settings-dest-workflows"',
+                b'id="settings-dest-models"',
+                b'id="settings-dest-voice"',
+                b'id="settings-dest-system"',
+                b'id="settings-workflow-selector"',
+                b'id="settings-system-selector"',
+                b"Discard unsaved edits",
+                b"Reload from disk",
+                b"Save all settings changes",
+            ):
+                assert marker in page
+        finally:
+            await server.stop()
 
     asyncio.run(run())
 

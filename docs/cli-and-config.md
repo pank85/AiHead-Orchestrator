@@ -59,18 +59,19 @@ See the [Docker quick start](../README.md#install-with-docker).
 ## CLI Reference
 
 ### Core AiHead Entrypoints
+> **Breaking change — Core-only backend:** The legacy non-Core Herdr TUI backend (`--backend herdr`, `--backend legacy`, `launch_ai_head`, and subcommands `head`, `pipeline`, `tui`, `workspace`, `aihead-cli`, `setup`, `aihead-setup`) has been removed. `--backend` defaults to and must be `core` (via `hc`). The `herdr_master` package name, `~/.herdr-master/` state directory, and `models.available.herdr` / `models.harnesses.herdr` allowlist keys remain unchanged.
+
 ```bash
-aihead                                    # Attach to or launch interactive AiHead
-aihead --task "<objective>"               # Launch AiHead with an initial objective
+aihead                                    # Ensure/launch Core AiHead via hc (default --backend core)
+aihead --task "<objective>"               # Launch Core AiHead with an initial objective
 aihead --automode / --no-automode         # Launch-time override of ai_head.automode
 aihead --merge-requests / --no-merge-requests  # Launch-time override of ai_head.use_merge_requests
-aihead --setup                            # Unified interactive TUI settings & model evaluator
-aihead --menu                             # Curses command-pane menu inside Herdr
+aihead --backend core ergo "<intent>"     # Dispatch /ergo via Herdr Core (supports role pins)
+aihead --ergo "<intent>"                  # Dispatch /ergo via Herdr Core
+aihead --orchestration "<intent>"         # Dispatch /orchestration (native-capable hosts)
+aihead --council "<intent>"               # Dispatch /council deliberation via Herdr Core
+aihead --herdr-master                     # Dispatch /herdr-master multi-job coordinator via Herdr Core
 aihead triage --task "<req>" [--profile balanced|quality|fast|frugal] [--dry-run] [--json]
-aihead --ergo "<intent>"                  # Dispatch /ergo in a background Herdr workspace
-aihead --orchestration "<intent>"         # Dispatch /orchestration
-aihead --council "<intent>"               # Dispatch /council deliberation
-aihead --herdr-master                     # Dispatch /herdr-master multi-job coordinator
 ```
 
 ### Catalog, Evaluation & Routing Commands
@@ -85,12 +86,12 @@ aihead catalog available [--project PATH] [--json]
 
 # Two-stage triage & deterministic route validation
 aihead catalog triage-models  [--harness HOST] [--project PATH] [--profile MODE] [--json]
-aihead catalog validate-route --from-json <PATH|-> [--project PATH] [--backend herdr|core] [--json]
+aihead catalog validate-route --from-json <PATH|-> [--project PATH] [--backend core] [--json]
 aihead catalog validate-worker --from-json <PATH|-> [--project PATH] [--json]   # worker preflight; launch only its descriptor
 
 # Squad & agent launch resolution (with dynamic rated worker pool)
-aihead catalog squad [--mode herdr|native|core] [--harness HOST] [--worker-mode inherit|balanced|quality|fast|frugal] [--project PATH] [--models "..."] [--write-snapshot /abs/squad.toml] [--json]
-aihead catalog agent --binding <harness:model[:effort]> --role <role> [--mode herdr|native] [--json]
+aihead catalog squad [--mode core|native] [--harness HOST] [--worker-mode inherit|balanced|quality|fast|frugal] [--project PATH] [--models "..."] [--write-snapshot /abs/squad.toml] [--json]
+aihead catalog agent --binding <harness:model[:effort]> --role <role> [--mode core|native] [--json]
 aihead catalog show [--json]
 ```
 

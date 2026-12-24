@@ -136,10 +136,8 @@ routing_profile = "balanced"
                 "binding": {"kind": "claude", "model": "claude-sonnet-4-6", "effort": "high"},
                 "enabled": True,
                 "mode": "cli",
-                "split": False,
                 "autonomy": "ask",
                 "brief_before_action": False,
-                "close_foreign_tabs": True,
                 "dangerously_skip_permissions": False,
                 "automode": True,
                 "use_merge_requests": False,
@@ -234,10 +232,8 @@ routing_profile = "balanced"
     loaded = load_project_config(cfg_path)
     assert loaded.ai_head.enabled is True
     assert loaded.ai_head.mode == "cli"
-    assert loaded.ai_head.split is False
     assert loaded.ai_head.autonomy == "ask"
     assert loaded.ai_head.brief_before_action is False
-    assert loaded.ai_head.close_foreign_tabs is True
     assert loaded.ai_head.dangerously_skip_permissions is False
     assert loaded.ai_head.automode is True
     assert loaded.ai_head.use_merge_requests is False
@@ -447,6 +443,44 @@ async def test_settings_harnesses_do_not_shadow_ancestor_disables(tmp_path: Path
     effective = load_effective_models_state(child_cfg)
     assert "codex" in effective.disabled_harnesses
     assert "gemini" in effective.disabled_harnesses
+
+
+@pytest.mark.parametrize(
+    ("bad_aihead", "expected_field"),
+    [
+        ({"mode": "herdr"}, "aihead.mode"),
+        ({"split": True}, "aihead.split"),
+        ({"close_foreign_tabs": True}, "aihead.close_foreign_tabs"),
+    ],
+)
+async def test_settings_rejects_legacy_herdr_aihead_fields(
+    tmp_path: Path, bad_aihead: dict[str, object], expected_field: str
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text("[ai_head]\nautomode = false\n", encoding="utf-8")
+    services = _make_services(tmp_path, config_path=cfg_path)
+    snap = services.get_settings()
+
+    assert "mode" not in snap["values"]["aihead"]
+    assert "split" not in snap["values"]["aihead"]
+    assert "close_foreign_tabs" not in snap["values"]["aihead"]
+
+    with pytest.raises(CockpitError) as exc_info:
+        await services.save_settings(
+            {
+                "expected_revision": snap["revision"],
+                "values": {"aihead": bad_aihead},
+            }
+        )
+    assert exc_info.value.status_code == 400
+    assert expected_field in exc_info.value.field_errors
+
+
+async def test_squad_preview_rejects_legacy_herdr_mode(tmp_path: Path):
+    services = _make_services(tmp_path)
+    with pytest.raises(CockpitError) as exc_info:
+        services.get_squad_preview(mode="herdr")
+    assert exc_info.value.status_code == 400
 
 
 async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Path):
@@ -772,6 +806,11 @@ const ctrl = createSettingsController({{
 ctrl.init();
 await ctrl.load();
 assert.equal(ctrl.isDirty(), false);
+// Legacy Herdr launch fields are never sent by the settings UI payload
+const initialAiheadPayload = ctrl.buildSavePayload().values.aihead;
+assert.equal('mode' in initialAiheadPayload, false);
+assert.equal('split' in initialAiheadPayload, false);
+assert.equal('close_foreign_tabs' in initialAiheadPayload, false);
 // Finding (2): inherits ancestor disable without local override
 assert.equal(ctrl.isHarnessEnabled('codex'), false);
 assert.equal(ctrl.isHarnessEnabled('pi'), true);
@@ -1573,6 +1612,20 @@ assert.ok(
 );
 assert.ok(document.querySelector('#aihead-status'), '#aihead-status detached after refreshModels');
 assert.equal(loadAiheadCalls, 3);
+
+// Legacy Herdr launch controls must not be rendered in AiHead settings
+const allAiheadText = [];
+const walkText = (node) => {{
+  if (!node) return;
+  if (node.textContent) allAiheadText.push(String(node.textContent));
+  for (const child of node.children || []) walkText(child);
+}};
+walkText(panelAihead);
+const combinedAiheadText = allAiheadText.join(' ');
+assert.equal(combinedAiheadText.includes('Execution Mode'), false);
+assert.equal(combinedAiheadText.includes('Split Pane'), false);
+assert.equal(combinedAiheadText.includes('Close Foreign Tabs'), false);
+assert.equal(combinedAiheadText.includes('Herdr workspace'), false);
 """
     proc = subprocess.run(
         [node, "--input-type=module", "-e", script],

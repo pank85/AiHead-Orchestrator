@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from herdr_master.core.catalog import (
     _allowed_efforts,
-    describe_herdr_agent,
+    describe_core_agent,
     ensure_herdr_routable,
     get_harness,
     native_binding_error,
@@ -65,7 +65,7 @@ def herdr_effort_separate(kind: str, model: str) -> bool:
     """
     if kind != "agy":
         return True
-    allowed = _allowed_efforts(kind, model or "", mode="herdr")
+    allowed = _allowed_efforts(kind, model or "", mode="core")
     if not allowed:
         return False
     slug = (model or "").strip().lower()
@@ -171,14 +171,14 @@ def validate_and_build_setup_config(
 
     # 1. AiHead & Delegation
     ah_bind = out_cfg.ai_head.binding
-    if not get_harness(ah_bind.kind.value).supports_herdr or not ah_bind.model.strip():
+    if not get_harness(ah_bind.kind.value).supports_core or not ah_bind.model.strip():
         raise SetupValidationError(
-            "AiHead requires a valid Herdr harness and model.",
-            field_errors={"aihead.binding": "Select a valid Herdr harness and model."},
+            "AiHead requires a valid Core harness and model.",
+            field_errors={"aihead.binding": "Select a valid Core harness and model."},
         )
     try:
         resolve_coordinator_binding(ah_bind.kind, ah_bind.model, ah_bind.effort)
-        describe_herdr_agent(
+        describe_core_agent(
             ah_bind.kind.value,
             ah_bind.model,
             effort_str(ah_bind),
@@ -188,10 +188,10 @@ def validate_and_build_setup_config(
         raise SetupValidationError(str(exc), field_errors={"aihead.binding": str(exc)}) from exc
 
     del_bind = out_cfg.delegation
-    if not get_harness(del_bind.kind.value).supports_herdr:
+    if not get_harness(del_bind.kind.value).supports_core:
         raise SetupValidationError(
-            f"Delegation harness '{del_bind.kind.value}' does not support Herdr mode.",
-            field_errors={"delegation.kind": "Select a supported Herdr harness."},
+            f"Delegation harness '{del_bind.kind.value}' does not support Core mode.",
+            field_errors={"delegation.kind": "Select a supported Core harness."},
         )
     if del_bind.model.strip():
         try:
@@ -240,7 +240,7 @@ def validate_and_build_setup_config(
                 ergo_coord.model,
                 ergo_coord.effort,
             )
-            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
+            describe_core_agent(kind.value, model, effort.value if effort else None, "master")
         except ValueError as exc:
             raise SetupValidationError(
                 str(exc), field_errors={"ergo.coordinator": str(exc)}
@@ -270,7 +270,7 @@ def validate_and_build_setup_config(
     for role in ("scout", "architect", "reviewer"):
         model_val = getattr(orch, f"{role}_model") or ""
         if not model_val or any(
-            model_val.startswith(f"{k}:") for k in supported_harnesses(mode="herdr")
+            model_val.startswith(f"{k}:") for k in supported_harnesses(mode="core")
         ):
             msg = (
                 f"Orchestration {role} model {model_val!r} "
@@ -279,7 +279,7 @@ def validate_and_build_setup_config(
             raise SetupValidationError(msg, field_errors={f"orchestration.{role}": msg})
         if is_agy_swarm:
             try:
-                describe_herdr_agent(host, model_val, getattr(orch, f"{role}_effort"), "master")
+                describe_core_agent(host, model_val, getattr(orch, f"{role}_effort"), "master")
             except ValueError as exc:
                 raise SetupValidationError(
                     str(exc), field_errors={f"orchestration.{role}": str(exc)}
@@ -298,21 +298,21 @@ def validate_and_build_setup_config(
         ("coordinator", out_cfg.council.coordinator),
         ("scout", out_cfg.council.scout),
     ):
-        if not get_harness(b.kind.value).supports_herdr or not b.model.strip():
-            msg = f"Council {label} requires a valid Herdr harness and model."
+        if not get_harness(b.kind.value).supports_core or not b.model.strip():
+            msg = f"Council {label} requires a valid Core harness and model."
             raise SetupValidationError(msg, field_errors={f"council.{label}": msg})
         try:
-            describe_herdr_agent(b.kind.value, b.model, effort_str(b), "master")
+            describe_core_agent(b.kind.value, b.model, effort_str(b), "master")
         except ValueError as exc:
             raise SetupValidationError(
                 str(exc), field_errors={f"council.{label}": str(exc)}
             ) from exc
     for idx, member in enumerate(out_cfg.council.members):
-        if not get_harness(member.kind.value).supports_herdr or not member.model.strip():
-            msg = f"Council member '{member.label}' requires a valid Herdr harness and model."
+        if not get_harness(member.kind.value).supports_core or not member.model.strip():
+            msg = f"Council member '{member.label}' requires a valid Core harness and model."
             raise SetupValidationError(msg, field_errors={f"council.members.{idx}": msg})
         try:
-            describe_herdr_agent(member.kind.value, member.model, effort_str(member), "master")
+            describe_core_agent(member.kind.value, member.model, effort_str(member), "master")
         except ValueError as exc:
             raise SetupValidationError(
                 str(exc), field_errors={f"council.members.{idx}": str(exc)}
@@ -330,7 +330,7 @@ def validate_and_build_setup_config(
                 master_coord.model,
                 master_coord.effort,
             )
-            describe_herdr_agent(kind.value, model, effort.value if effort else None, "master")
+            describe_core_agent(kind.value, model, effort.value if effort else None, "master")
         except ValueError as exc:
             raise SetupValidationError(
                 str(exc), field_errors={"herdr_master.coordinator": str(exc)}

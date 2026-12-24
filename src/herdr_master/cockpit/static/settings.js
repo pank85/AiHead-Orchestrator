@@ -4,17 +4,88 @@
  */
 
 const SETTINGS_TABS = [
-  {id: 'aihead', label: 'AiHead'},
+  {id: 'aihead', label: 'AiHead', kind: 'draft'},
+  {id: 'workflows', label: 'Workflows', kind: 'draft'},
+  {id: 'models', label: 'Models', kind: 'draft'},
+  {id: 'voice', label: 'Voice', kind: 'draft'},
+  {id: 'system', label: 'System', kind: 'immediate'},
+];
+
+const WORKFLOW_SUBTABS = [
   {id: 'ergo', label: 'Ergo'},
   {id: 'orchestration', label: 'Orchestration'},
   {id: 'council', label: 'Council'},
   {id: 'herdr-master', label: 'Herdr-Master'},
-  {id: 'available', label: 'Available Models'},
-  {id: 'harnesses', label: 'Harnesses'},
-  {id: 'stt', label: 'Voice / STT'},
-  {id: 'devices', label: 'Devices & Auth'},
+  {id: 'delegation', label: 'Direct delegation'},
+];
+
+const SYSTEM_SUBTABS = [
+  {id: 'harnesses', label: 'Host maintenance'},
+  {id: 'devices', label: 'Devices & auth'},
   {id: 'diagnostics', label: 'Diagnostics'},
 ];
+
+const LEGACY_TAB_MAP = {
+  aihead: {dest: 'aihead'},
+  workflows: {dest: 'workflows'},
+  ergo: {dest: 'workflows', workflow: 'ergo'},
+  orchestration: {dest: 'workflows', workflow: 'orchestration'},
+  council: {dest: 'workflows', workflow: 'council'},
+  'herdr-master': {dest: 'workflows', workflow: 'herdr-master'},
+  delegation: {dest: 'workflows', workflow: 'delegation'},
+  models: {dest: 'models'},
+  available: {dest: 'models'},
+  voice: {dest: 'voice'},
+  stt: {dest: 'voice'},
+  system: {dest: 'system'},
+  harnesses: {dest: 'system', system: 'harnesses'},
+  devices: {dest: 'system', system: 'devices'},
+  diagnostics: {dest: 'system', system: 'diagnostics'},
+};
+
+function sectionForFieldKey(fieldKey) {
+  const key = String(fieldKey || '');
+  if (key.startsWith('aihead')) return 'AiHead';
+  if (
+    key.startsWith('ergo')
+    || key.startsWith('orchestration')
+    || key.startsWith('council')
+    || key.startsWith('herdr_master')
+    || key.startsWith('delegation')
+  ) {
+    return 'Workflows';
+  }
+  if (
+    key.startsWith('available')
+    || key.startsWith('harnesses')
+    || key.startsWith('ratings')
+    || key.startsWith('evaluation')
+  ) {
+    return 'Models';
+  }
+  if (key.startsWith('stt')) return 'Voice';
+  return null;
+}
+
+function targetForFieldKey(fieldKey) {
+  const key = String(fieldKey || '');
+  if (key.startsWith('aihead')) return {dest: 'aihead'};
+  if (key.startsWith('ergo')) return {dest: 'workflows', workflow: 'ergo'};
+  if (key.startsWith('orchestration')) return {dest: 'workflows', workflow: 'orchestration'};
+  if (key.startsWith('council')) return {dest: 'workflows', workflow: 'council'};
+  if (key.startsWith('herdr_master')) return {dest: 'workflows', workflow: 'herdr-master'};
+  if (key.startsWith('delegation')) return {dest: 'workflows', workflow: 'delegation'};
+  if (
+    key.startsWith('available')
+    || key.startsWith('harnesses')
+    || key.startsWith('ratings')
+    || key.startsWith('evaluation')
+  ) {
+    return {dest: 'models'};
+  }
+  if (key.startsWith('stt')) return {dest: 'voice'};
+  return {dest: 'aihead'};
+}
 
 const ROUTING_HINTS = {
   balanced: 'Match model & effort to task complexity',
@@ -92,7 +163,7 @@ export function allowedEffortsFor(kind, model, catalog) {
 }
 
 export function groupAvailableModels(models, harness, mode, catalog) {
-  if (harness === 'agy' && mode === 'herdr') {
+  if (harness === 'agy' && (mode === 'herdr' || mode === 'core')) {
     const suffixes = catalog?.encoded_effort_suffixes || ['-low', '-medium', '-high', '-max', '-xhigh'];
     const map = new Map();
     for (const item of models) {
@@ -133,9 +204,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     loaded: false,
     saving: false,
     activeTab: 'aihead',
+    activeWorkflow: 'ergo',
+    activeSystemTab: 'harnesses',
     snapshot: null,
     draft: null,
     dirty: false,
+    dirtySections: new Set(),
     availableDirty: false,
     harnessesDirty: false,
     sttDirty: false,
@@ -164,6 +238,8 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     modelRefreshedByHarness: {},
     evaluating: false,
     aiheadStatusSlot: null,
+    openErgoRoles: new Set(),
+    openCouncilMembers: new Set(),
   };
 
   const $ = sel => document.querySelector(sel);
@@ -210,6 +286,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (!ctx.snapshot) return;
     ctx.draft = cloneDraftFromSnapshot(ctx.snapshot);
     ctx.dirty = false;
+    ctx.dirtySections.clear();
     ctx.availableDirty = false;
     ctx.harnessesDirty = false;
     ctx.sttDirty = false;
@@ -245,8 +322,11 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
   function markDirty(clearField) {
     ctx.dirty = true;
+    const section = sectionForFieldKey(clearField);
+    if (section) ctx.dirtySections.add(section);
     ctx.topError = '';
     if (clearField) delete ctx.fieldErrors[clearField];
+    renderTabsChrome();
     renderSaveBar();
   }
 
@@ -423,7 +503,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const mustEffort = requireEffort || isFlashBase;
     const errId = ctx.fieldErrors[fieldKey] ? `err-${fieldKey.replace(/[^a-z0-9_-]/gi, '-')}` : undefined;
 
-    const harnessSelect = el('select', {'aria-label': `${title} harness`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
+    const harnessSelect = el('select', {'data-field-key': fieldKey, 'aria-label': `${title} harness`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
     for (const h of harnesses) {
       harnessSelect.append(el('option', {value: h.value, textContent: `${h.value} — ${h.label}`, selected: h.value === binding.kind}));
     }
@@ -435,7 +515,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       onChange();
     });
 
-    const modelSelect = el('select', {'aria-label': `${title} model`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
+    const modelSelect = el('select', {'data-field-key': fieldKey, 'aria-label': `${title} model`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
     if (allowEmptyModel) {
       modelSelect.append(el('option', {value: '', textContent: '(harness default)', selected: !binding.model}));
     }
@@ -489,7 +569,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ]);
 
     if (showEffort && efforts.length) {
-      const effortSelect = el('select', {'aria-label': `${title} effort`});
+      const effortSelect = el('select', {'data-field-key': fieldKey, 'aria-label': `${title} effort`, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId});
       if (!mustEffort) {
         effortSelect.append(el('option', {value: '', textContent: 'none (default)', selected: !binding.effort}));
       }
@@ -529,6 +609,18 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ]);
   }
 
+  function bindingSummaryText(binding) {
+    if (!binding) return '(unset)';
+    const parts = [binding.kind || '?', binding.model || '(harness default)'];
+    if (binding.effort) parts.push(`effort: ${binding.effort}`);
+    return parts.join(' · ');
+  }
+
+  function fieldErrorAttrs(fieldKey) {
+    const errId = ctx.fieldErrors[fieldKey] ? `err-${fieldKey.replace(/[^a-z0-9_-]/gi, '-')}` : undefined;
+    return {'data-field-key': fieldKey, 'aria-invalid': errId ? 'true' : undefined, 'aria-describedby': errId};
+  }
+
   function renderAiHeadTab(panel) {
     if (!panel) return;
     const ah = ctx.draft.aihead;
@@ -538,27 +630,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
     if (statusSlot) panel.append(statusSlot);
 
-    panel.append(
-      renderBindingTriplet({
-        title: 'Coordinator Binding',
-        fieldKey: 'aihead.binding',
-        binding: ah.binding,
-        onChange: () => renderAiHeadTab(panel),
-        hint: 'Primary harness, model, and effort used when launching AiHead.',
-      }),
-    );
-
-    const modeSelect = el('select', {'aria-label': 'AiHead execution mode'});
-    for (const [val, lbl] of [['', 'auto (unset)'], ['herdr', 'herdr — launch inside Herdr workspace'], ['cli', 'cli — direct CLI execution']]) {
-      modeSelect.append(el('option', {value: val, textContent: lbl, selected: (ah.mode || '') === val}));
-    }
-    modeSelect.value = ah.mode || '';
-    modeSelect.addEventListener('change', () => {
-      ah.mode = modeSelect.value || null;
-      markDirty('aihead.mode');
-    });
-
-    const autonomySelect = el('select', {'aria-label': 'AiHead autonomy policy'});
+    const autonomySelect = el('select', {'aria-label': 'AiHead autonomy policy', ...fieldErrorAttrs('aihead.autonomy')});
     for (const [val, lbl] of [['routine', 'routine — proceed automatically on routine tasks'], ['ask', 'ask — ask before taking actions']]) {
       autonomySelect.append(el('option', {value: val, textContent: lbl, selected: ah.autonomy === val}));
     }
@@ -568,7 +640,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('aihead.autonomy');
     });
 
-    const profileSelect = el('select', {'aria-label': 'AiHead routing profile'});
+    const profileSelect = el('select', {'aria-label': 'AiHead routing profile', ...fieldErrorAttrs('aihead.routing_profile')});
     for (const p of ctx.snapshot.catalog.routing_profiles || ['balanced', 'quality', 'fast', 'frugal']) {
       profileSelect.append(el('option', {value: p, textContent: `${p} — ${ROUTING_HINTS[p] || ''}`, selected: ah.routing_profile === p}));
     }
@@ -578,35 +650,59 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('aihead.routing_profile');
     });
 
-    const optionsCard = el('fieldset', {className: 'settings-group'}, [
-      el('legend', {textContent: 'AiHead Options'}),
-      el('div', {className: 'form-grid'}, [
-        el('label', {}, ['Execution Mode', modeSelect]),
-        el('label', {}, ['Autonomy Policy', autonomySelect]),
-        el('label', {className: 'wide'}, ['Routing Profile', profileSelect]),
+    panel.append(
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Behavior'}),
+        el('div', {className: 'form-grid'}, [
+          el('label', {}, ['Autonomy Policy', autonomySelect]),
+          el('label', {}, ['Routing Profile', profileSelect]),
+        ]),
+        el('div', {className: 'settings-toggle-grid'}, [
+          renderCheckbox('Enabled', ah.enabled, 'Enable AiHead discovery and auto-launch', v => { ah.enabled = v; markDirty('aihead.enabled'); }),
+          renderCheckbox('Automode', ah.automode, 'Compose Ergo/Orchestration squads automatically from Available models', v => { ah.automode = v; markDirty('aihead.automode'); }),
+          renderCheckbox('Brief Before Action', ah.brief_before_action, 'Present a brief before executing changes', v => { ah.brief_before_action = v; markDirty('aihead.brief_before_action'); }),
+          renderCheckbox('Use Merge Requests', ah.use_merge_requests, 'Default to Merge Request delivery instead of direct merge', v => { ah.use_merge_requests = v; markDirty('aihead.use_merge_requests'); }),
+        ]),
+        renderFieldError('aihead.autonomy'),
+        renderFieldError('aihead.routing_profile'),
       ]),
-      el('div', {className: 'settings-toggle-grid'}, [
-        renderCheckbox('Enabled', ah.enabled, 'Enable AiHead discovery and auto-launch', v => { ah.enabled = v; markDirty('aihead.enabled'); }),
-        renderCheckbox('Split Pane', ah.split, 'Split Herdr screen when launching AiHead', v => { ah.split = v; markDirty('aihead.split'); }),
-        renderCheckbox('Brief Before Action', ah.brief_before_action, 'Present a brief before executing changes', v => { ah.brief_before_action = v; markDirty('aihead.brief_before_action'); }),
-        renderCheckbox('Close Foreign Tabs', ah.close_foreign_tabs, 'Close unrelated tabs when AiHead starts', v => { ah.close_foreign_tabs = v; markDirty('aihead.close_foreign_tabs'); }),
-        renderCheckbox('Skip Permissions', ah.dangerously_skip_permissions, 'Pass permission-skip flag to the harness CLI', v => { ah.dangerously_skip_permissions = v; markDirty('aihead.dangerously_skip_permissions'); }),
-        renderCheckbox('Automode', ah.automode, 'Compose Ergo/Orchestration squads automatically from Available models', v => { ah.automode = v; markDirty('aihead.automode'); }),
-        renderCheckbox('Use Merge Requests', ah.use_merge_requests, 'Default to Merge Request delivery instead of direct merge', v => { ah.use_merge_requests = v; markDirty('aihead.use_merge_requests'); }),
-      ]),
-      renderFieldError('aihead.mode'),
-      renderFieldError('aihead.autonomy'),
-      renderFieldError('aihead.routing_profile'),
-    ]);
-    panel.append(optionsCard);
+    );
 
     panel.append(
       renderBindingTriplet({
-        title: 'Delegation Default (simple jobs)',
+        title: 'Runtime defaults — Coordinator Binding',
+        fieldKey: 'aihead.binding',
+        binding: ah.binding,
+        onChange: () => renderAiHeadTab(panel),
+        hint: 'Primary harness, model, and effort used when launching AiHead.',
+      }),
+    );
+
+    const skipWarning = el('p', {
+      className: 'field-error',
+      hidden: !ah.dangerously_skip_permissions,
+      textContent: 'Skip Permissions is enabled: harness CLIs will bypass interactive permission prompts.',
+    });
+    const advDetails = el('details', {className: 'settings-disclosure'}, [
+      el('summary', {textContent: 'Advanced startup & safety'}),
+      el('div', {className: 'settings-toggle-grid'}, [
+        renderCheckbox('Skip Permissions', ah.dangerously_skip_permissions, 'Pass permission-skip flag to the harness CLI', v => { ah.dangerously_skip_permissions = v; skipWarning.hidden = !v; markDirty('aihead.dangerously_skip_permissions'); }),
+      ]),
+      skipWarning,
+    ]);
+    panel.append(advDetails);
+  }
+
+  function renderDelegationTab(panel) {
+    if (!panel) return;
+    panel.replaceChildren();
+    panel.append(
+      renderBindingTriplet({
+        title: 'Direct delegation default (simple jobs)',
         fieldKey: 'delegation',
         binding: ctx.draft.delegation,
         allowEmptyModel: true,
-        onChange: () => renderAiHeadTab(panel),
+        onChange: () => renderDelegationTab(panel),
         hint: 'Default harness and optional model for direct single-worker delegation.',
       }),
     );
@@ -617,7 +713,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const ergo = ctx.draft.ergo;
     panel.replaceChildren();
 
-    const modeSelect = el('select', {'aria-label': 'Ergo coordinator mode'});
+    const modeSelect = el('select', {'aria-label': 'Ergo coordinator mode', ...fieldErrorAttrs('ergo.coordinator')});
     modeSelect.append(
       el('option', {value: 'scout', textContent: 'Same as Scout (inherit Scout binding)', selected: !ergo.custom_coordinator}),
       el('option', {value: 'custom', textContent: 'Custom (dedicated Ergo coordinator binding)', selected: ergo.custom_coordinator}),
@@ -645,22 +741,39 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
           onChange: () => renderErgoTab(panel),
         }),
       );
+    } else {
+      coordCard.append(el('p', {className: 'settings-hint', textContent: `Inherits Scout: ${bindingSummaryText(ergo.scout)}`}));
     }
     panel.append(coordCard);
 
+    const rolesGroup = el('fieldset', {className: 'settings-group'}, [
+      el('legend', {textContent: 'Fixed pipeline roles'}),
+    ]);
     for (const [role, title] of [['scout', 'Scout'], ['architect', 'Architect'], ['reviewer', 'Reviewer']]) {
-      panel.append(
+      const hasError = Boolean(ctx.fieldErrors[`ergo.${role}`]);
+      const details = el('details', {className: 'settings-role-disclosure', open: hasError || ctx.openErgoRoles.has(role)});
+      details.addEventListener?.('toggle', () => {
+        if (details.open) ctx.openErgoRoles.add(role);
+        else ctx.openErgoRoles.delete(role);
+      });
+      details.append(
+        el('summary', {textContent: `${title} — ${bindingSummaryText(ergo[role])}`}),
         renderBindingTriplet({
           title,
           fieldKey: `ergo.${role}`,
           binding: ergo[role],
           requireEffort: ergo[role].kind === 'agy' && ergo[role].model === ctx.snapshot.catalog.flash_base,
-          onChange: () => renderErgoTab(panel),
+          onChange: () => {
+            ctx.openErgoRoles.add(role);
+            renderErgoTab(panel);
+          },
         }),
       );
+      rolesGroup.append(details);
     }
+    panel.append(rolesGroup);
 
-    const wmSelect = el('select', {'aria-label': 'Ergo dynamic worker mode'});
+    const wmSelect = el('select', {'aria-label': 'Ergo dynamic worker mode', ...fieldErrorAttrs('ergo.worker_mode')});
     for (const m of ctx.snapshot.catalog.worker_modes || ['inherit', 'balanced', 'quality', 'fast', 'frugal']) {
       wmSelect.append(el('option', {value: m, textContent: `${m} — ${WORKER_MODE_HINTS[m] || ''}`, selected: ergo.worker_mode === m}));
     }
@@ -670,12 +783,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty('ergo.worker_mode');
     });
 
-    const jumpBtn = el('button', {type: 'button', textContent: 'Manage Available Models & Ratings'});
-    jumpBtn.addEventListener('click', () => switchTab('available'));
+    const jumpBtn = el('button', {type: 'button', textContent: 'Manage Models & Ratings'});
+    jumpBtn.addEventListener('click', () => switchTab('models'));
 
     panel.append(
       el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Dynamic Workers (Architect picks from Available + Ratings)'}),
+        el('legend', {textContent: 'Dynamic Workers'}),
         el('label', {}, ['Worker Mode', wmSelect]),
         el('div', {className: 'settings-info-row'}, [
           el('span', {textContent: 'Worker Pool: Dynamic (Available models across enabled harnesses)'}),
@@ -693,7 +806,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const cat = ctx.snapshot.catalog;
     panel.replaceChildren();
 
-    const hostSelect = el('select', {'aria-label': 'Native orchestration harness'});
+    const hostSelect = el('select', {'aria-label': 'Native orchestration harness', ...fieldErrorAttrs('orchestration.harness')});
     for (const h of cat.native_harnesses || []) {
       hostSelect.append(el('option', {value: h.value, textContent: `${h.value} — ${h.label}`, selected: h.value === orch.harness}));
     }
@@ -710,7 +823,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ]);
 
     if (orch.harness === 'agy') {
-      const agySelect = el('select', {'aria-label': 'AGY native mode'});
+      const agySelect = el('select', {'aria-label': 'AGY native mode', ...fieldErrorAttrs('orchestration.agy_mode')});
       agySelect.append(
         el('option', {value: 'subagents', textContent: 'subagents — invoke_subagent (tier IDs: flash_lite, flash, pro)', selected: orch.agy_mode === 'subagents'}),
         el('option', {value: 'swarm', textContent: 'swarm — native swarm (exact agy models + shared board)', selected: orch.agy_mode === 'swarm'}),
@@ -725,32 +838,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     hostGroup.append(renderFieldError('orchestration.harness') || '', renderFieldError('orchestration.agy_mode') || '');
     panel.append(hostGroup);
 
-    const profile = orch.profiles?.[orch.harness] || {};
-    const defaults = cat.default_orchestration_models?.[orch.harness] || {};
-    const tbody = el('tbody');
-    for (const role of ['scout', 'architect', 'reviewer']) {
-      const model = profile[`${role}_model`] || defaults[role] || '(harness default)';
-      const eff = profile[`${role}_effort`] || 'default';
-      tbody.append(el('tr', {}, [
-        el('td', {textContent: role.charAt(0).toUpperCase() + role.slice(1)}),
-        el('td', {}, [el('code', {textContent: model})]),
-        el('td', {textContent: eff}),
-      ]));
-    }
-    panel.append(
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: `Active Profile ([orchestration.harnesses.${orch.harness}])`}),
-        el('div', {className: 'table-wrap'}, [
-          el('table', {'aria-label': 'Orchestration role profile'}, [
-            el('thead', {}, [el('tr', {}, [el('th', {textContent: 'Role'}), el('th', {textContent: 'Model'}), el('th', {textContent: 'Effort'})])]),
-            tbody,
-          ]),
-        ]),
-        el('p', {className: 'settings-hint', textContent: `Per-harness profiles are preserved when switching native hosts. Workers are picked dynamically from ${orch.harness} Available models.`}),
-      ]),
-    );
-
-    const wmSelect = el('select', {'aria-label': 'Orchestration worker mode'});
+    const wmSelect = el('select', {'aria-label': 'Orchestration worker mode', ...fieldErrorAttrs('orchestration.worker_mode')});
     for (const m of cat.worker_modes || ['inherit', 'balanced', 'quality', 'fast', 'frugal']) {
       wmSelect.append(el('option', {value: m, textContent: `${m} — ${WORKER_MODE_HINTS[m] || ''}`, selected: orch.worker_mode === m}));
     }
@@ -768,6 +856,31 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         renderFieldError('orchestration.worker_mode'),
       ]),
     );
+
+    const profile = orch.profiles?.[orch.harness] || {};
+    const defaults = cat.default_orchestration_models?.[orch.harness] || {};
+    const tbody = el('tbody');
+    for (const role of ['scout', 'architect', 'reviewer']) {
+      const model = profile[`${role}_model`] || defaults[role] || '(harness default)';
+      const eff = profile[`${role}_effort`] || 'default';
+      tbody.append(el('tr', {}, [
+        el('td', {textContent: role.charAt(0).toUpperCase() + role.slice(1)}),
+        el('td', {}, [el('code', {textContent: model})]),
+        el('td', {textContent: eff}),
+      ]));
+    }
+    panel.append(
+      el('details', {className: 'settings-disclosure'}, [
+        el('summary', {textContent: `Read-only active role profile ([orchestration.harnesses.${orch.harness}])`}),
+        el('div', {className: 'table-wrap'}, [
+          el('table', {'aria-label': 'Orchestration role profile'}, [
+            el('thead', {}, [el('tr', {}, [el('th', {textContent: 'Role'}), el('th', {textContent: 'Model'}), el('th', {textContent: 'Effort'})])]),
+            tbody,
+          ]),
+        ]),
+        el('p', {className: 'settings-hint', textContent: 'Read-only preview. Per-harness profiles are preserved when switching native hosts and are not edited here.'}),
+      ]),
+    );
   }
 
   function renderCouncilTab(panel) {
@@ -775,24 +888,9 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const council = ctx.draft.council;
     panel.replaceChildren();
 
-    panel.append(
-      renderBindingTriplet({
-        title: 'Council Coordinator',
-        fieldKey: 'council.coordinator',
-        binding: council.coordinator,
-        onChange: () => renderCouncilTab(panel),
-      }),
-      renderBindingTriplet({
-        title: 'Council Scout',
-        fieldKey: 'council.scout',
-        binding: council.scout,
-        onChange: () => renderCouncilTab(panel),
-      }),
-    );
-
     const enabledCount = council.members.filter(m => m.enabled).length;
     const membersWrap = el('fieldset', {className: 'settings-group'}, [
-      el('legend', {textContent: `Council Members (${enabledCount} enabled · minimum 2 required)`}),
+      el('legend', {textContent: `Council Roster (${enabledCount} enabled · minimum 2 required)`}),
     ]);
 
     if (enabledCount < 2) {
@@ -800,7 +898,21 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     }
 
     council.members.forEach((member, idx) => {
-      const card = el('div', {className: 'settings-member-card'});
+      const hasError = Boolean(ctx.fieldErrors[`council.members.${idx}`]);
+      const details = el('details', {
+        className: 'settings-member-card settings-role-disclosure',
+        open: hasError || ctx.openCouncilMembers.has(idx),
+      });
+      details.addEventListener?.('toggle', () => {
+        if (details.open) ctx.openCouncilMembers.add(idx);
+        else ctx.openCouncilMembers.delete(idx);
+      });
+      details.append(
+        el('summary', {
+          textContent: `${member.label || `council-${idx + 1}`} · ${member.enabled ? 'Enabled' : 'Disabled'} · ${bindingSummaryText(member)}`,
+        }),
+      );
+
       const labelInput = el('input', {
         type: 'text',
         value: member.label || `council-${idx + 1}`,
@@ -816,11 +928,13 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         if (!enabledInput.checked && council.members.filter(m => m.enabled).length <= 2) {
           enabledInput.checked = true;
           ctx.fieldErrors['council.members'] = 'Council requires at least 2 enabled members.';
+          ctx.openCouncilMembers.add(idx);
           renderCouncilTab(panel);
           return;
         }
         member.enabled = enabledInput.checked;
         delete ctx.fieldErrors['council.members'];
+        ctx.openCouncilMembers.add(idx);
         markDirty(`council.members.${idx}`);
         renderCouncilTab(panel);
       });
@@ -836,6 +950,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       removeBtn.addEventListener('click', () => {
         if (!canRemove) return;
         council.members.splice(idx, 1);
+        ctx.openCouncilMembers.clear();
         markDirty('council.members');
         renderCouncilTab(panel);
       });
@@ -846,16 +961,20 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         removeBtn,
       ]);
 
-      card.append(
+      details.append(
         header,
+        !canRemove ? el('small', {className: 'settings-hint', textContent: 'Remove is disabled because at least 2 enabled members are required.'}) : null,
         renderBindingTriplet({
           title: `${member.label || `council-${idx + 1}`} Binding`,
           fieldKey: `council.members.${idx}`,
           binding: member,
-          onChange: () => renderCouncilTab(panel),
+          onChange: () => {
+            ctx.openCouncilMembers.add(idx);
+            renderCouncilTab(panel);
+          },
         }),
       );
-      membersWrap.append(card);
+      membersWrap.append(details);
     });
 
     const addBtn = el('button', {type: 'button', textContent: '+ Add Council Member'});
@@ -873,12 +992,28 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         enabled: true,
         order: council.members.length,
       });
+      ctx.openCouncilMembers.add(council.members.length - 1);
       markDirty('council.members');
       renderCouncilTab(panel);
     });
 
     membersWrap.append(el('div', {className: 'button-row'}, [addBtn]), renderFieldError('council.members') || '');
     panel.append(membersWrap);
+
+    panel.append(
+      renderBindingTriplet({
+        title: 'Council Coordinator',
+        fieldKey: 'council.coordinator',
+        binding: council.coordinator,
+        onChange: () => renderCouncilTab(panel),
+      }),
+      renderBindingTriplet({
+        title: 'Council Scout',
+        fieldKey: 'council.scout',
+        binding: council.scout,
+        onChange: () => renderCouncilTab(panel),
+      }),
+    );
   }
 
   function renderHerdrMasterTab(panel) {
@@ -886,7 +1021,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const hm = ctx.draft.herdr_master;
     panel.replaceChildren();
 
-    const modeSelect = el('select', {'aria-label': 'Master coordinator override mode'});
+    const modeSelect = el('select', {'aria-label': 'Master coordinator override mode', ...fieldErrorAttrs('herdr_master.coordinator')});
     modeSelect.append(
       el('option', {value: 'default', textContent: 'Default (inherit Scout)', selected: !hm.custom_coordinator}),
       el('option', {value: 'custom', textContent: 'Custom (persist explicit [master_coordinator])', selected: hm.custom_coordinator}),
@@ -905,18 +1040,22 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       el('fieldset', {className: 'settings-group'}, [
         el('legend', {textContent: 'Master Coordinator'}),
         el('label', {}, ['Override Mode', modeSelect]),
-        el('p', {className: 'settings-hint', textContent: 'Editing any binding field below automatically switches Override Mode to Custom.'}),
+        !hm.custom_coordinator
+          ? el('p', {className: 'settings-hint', textContent: `Inherited from Scout (read-only): ${bindingSummaryText(ctx.draft.ergo.scout)}. Choose Custom to edit.`})
+          : el('p', {className: 'settings-hint', textContent: 'Persists an explicit [master_coordinator] override.'}),
       ]),
-      renderBindingTriplet({
-        title: hm.custom_coordinator ? 'Custom Master Coordinator Binding' : 'Inherited Preview (from Scout)',
-        fieldKey: 'herdr_master.coordinator',
-        binding: hm.coordinator,
-        onChange: () => {
-          hm.custom_coordinator = true;
-          renderHerdrMasterTab(panel);
-        },
-      }),
     );
+
+    if (hm.custom_coordinator) {
+      panel.append(
+        renderBindingTriplet({
+          title: 'Custom Master Coordinator Binding',
+          fieldKey: 'herdr_master.coordinator',
+          binding: hm.coordinator,
+          onChange: () => renderHerdrMasterTab(panel),
+        }),
+      );
+    }
   }
 
   async function refreshCoderPreview() {
@@ -1165,7 +1304,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     });
 
     const modeSelect = el('select', {'aria-label': 'Allowlist mode'});
-    const modeOpts = [['herdr', 'herdr'], ['native', 'native']];
+    const modeOpts = [['herdr', 'herdr (shared allowlist)'], ['native', 'native']];
     if (coderView) modeOpts.push(['core', 'core']);
     for (const [val, lbl] of modeOpts) {
       modeSelect.append(el('option', {value: val, textContent: lbl, selected: mode === val}));
@@ -1263,7 +1402,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         }
         if (res.evaluated_count > 0) {
           markDirty('ratings');
-          notice(`Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Click Save Changes to persist.`);
+          notice(`Evaluated ${res.evaluated_count} model(s) (${res.skipped_count} skipped, ${res.unresolved_count} unresolved). Staged — click Save all settings changes to persist.`);
         } else {
           notice(`No new ratings resolved (${res.skipped_count} already rated, ${res.unresolved_count} unresolved).`);
         }
@@ -1277,14 +1416,24 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
     panel.append(
       el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Allowlist View & Evaluation'}),
+        el('legend', {textContent: 'Allowlist filters (view only)'}),
         el('div', {className: 'settings-filter-grid'}, [
-          el('label', {}, ['Scope (view only)', scopeSelect]),
-          el('label', {}, ['Mode (view only)', modeSelect]),
-          el('label', {}, ['Harness (view only)', harnessSelect]),
-          el('label', {}, ['Billing Tier', billingSelect]),
+          el('label', {}, ['Scope', scopeSelect]),
+          el('label', {}, ['Mode', modeSelect]),
+          el('label', {}, ['Harness', harnessSelect]),
         ]),
-        el('div', {className: 'button-row'}, [refreshHarnessBtn, refreshAllBtn, evaluateBtn]),
+      ]),
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Ratings & tiers (staged in draft until saved)'}),
+        el('div', {className: 'form-grid'}, [
+          el('label', {}, [`Billing Tier (${harness})`, billingSelect]),
+        ]),
+        el('div', {className: 'button-row'}, [evaluateBtn]),
+        el('p', {className: 'settings-hint', textContent: 'Evaluate Unrated and manual Worker Tier overrides are staged in your draft until you click Save all settings changes.'}),
+      ]),
+      el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'Catalog refresh (immediate host probe)'}),
+        el('div', {className: 'button-row'}, [refreshHarnessBtn, refreshAllBtn]),
         refreshStatusEl,
       ]),
     );
@@ -1292,8 +1441,8 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (coderView) {
       const diagBox = el('div', {id: 'settings-coder-diagnostics'});
       renderCoderDiagnostics(diagBox);
-      panel.append(el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Coder Scope Diagnostics'}),
+      panel.append(el('details', {className: 'settings-disclosure'}, [
+        el('summary', {textContent: 'Coder scope diagnostics'}),
         diagBox,
       ]));
     }
@@ -1496,7 +1645,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       markDirty(field);
     };
 
-    const providerSelect = el('select', {'aria-label': 'STT provider'});
+    const providerSelect = el('select', {'aria-label': 'STT provider', ...fieldErrorAttrs('stt.provider')});
     for (const [val, lbl] of [
       ['auto', 'auto — infer from URI (tcp:// -> Wyoming, http(s):// -> OpenAI)'],
       ['wyoming', 'wyoming — Local Wyoming Whisper TCP (tcp://)'],
@@ -1508,6 +1657,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     providerSelect.addEventListener('change', () => {
       stt.provider = providerSelect.value;
       markSttToml('stt.provider');
+      renderSttTab(panel);
     });
 
     const uriInput = el('input', {
@@ -1515,6 +1665,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       value: stt.uri || '',
       placeholder: 'tcp://127.0.0.1:10300 or https://api.openai.com/v1',
       'aria-label': 'STT endpoint URI',
+      ...fieldErrorAttrs('stt.uri'),
     });
     uriInput.addEventListener('input', () => {
       stt.uri = uriInput.value;
@@ -1526,6 +1677,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       value: stt.model || '',
       placeholder: 'whisper-1',
       'aria-label': 'STT model',
+      ...fieldErrorAttrs('stt.model'),
     });
     modelInput.addEventListener('input', () => {
       stt.model = modelInput.value;
@@ -1537,6 +1689,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       value: stt.language || 'auto',
       placeholder: 'auto (or ISO code, e.g. el, en)',
       'aria-label': 'STT language',
+      ...fieldErrorAttrs('stt.language'),
     });
     langInput.addEventListener('input', () => {
       stt.language = langInput.value;
@@ -1548,6 +1701,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       value: Array.isArray(stt.allowed_languages) ? stt.allowed_languages.join(', ') : '',
       placeholder: 'Optional comma-separated codes (e.g. el, en)',
       'aria-label': 'STT allowed languages',
+      ...fieldErrorAttrs('stt.allowed_languages'),
     });
     allowedLangsInput.addEventListener('input', () => {
       stt.allowed_languages = allowedLangsInput.value
@@ -1564,6 +1718,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       step: '1',
       value: String(stt.timeout_seconds ?? 60),
       'aria-label': 'STT timeout seconds',
+      ...fieldErrorAttrs('stt.timeout_seconds'),
     });
     timeoutInput.addEventListener('input', () => {
       stt.timeout_seconds = Number(timeoutInput.value);
@@ -1577,11 +1732,16 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       step: '1',
       value: String(stt.max_seconds ?? 120),
       'aria-label': 'STT max recording seconds',
+      ...fieldErrorAttrs('stt.max_seconds'),
     });
     maxSecInput.addEventListener('input', () => {
       stt.max_seconds = Number(maxSecInput.value);
       markSttToml('stt.max_seconds');
     });
+
+    const showOpenaiFields = stt.provider !== 'wyoming';
+    const showWyomingFields = stt.provider !== 'openai';
+    const timingHasError = Boolean(ctx.fieldErrors['stt.timeout_seconds'] || ctx.fieldErrors['stt.max_seconds']);
 
     const configGroup = el('fieldset', {className: 'settings-group'}, [
       el('legend', {textContent: 'Voice / Speech-to-Text ([stt])'}),
@@ -1598,11 +1758,16 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       el('div', {className: 'form-grid stt-form-grid'}, [
         el('label', {className: 'wide'}, ['Provider', providerSelect]),
         el('label', {className: 'wide'}, ['Endpoint URI', uriInput]),
-        el('label', {}, ['Model (OpenAI-compatible)', modelInput]),
+        showOpenaiFields ? el('label', {}, ['Model (OpenAI-compatible)', modelInput]) : null,
         el('label', {}, ['Language', langInput]),
-        el('label', {className: 'wide'}, ['Allowed Languages (Wyoming / ha-faster-whisper)', allowedLangsInput]),
-        el('label', {}, ['Timeout (seconds)', timeoutInput]),
-        el('label', {}, ['Max Recording (seconds)', maxSecInput]),
+        showWyomingFields ? el('label', {className: 'wide'}, ['Allowed Languages (Wyoming / ha-faster-whisper)', allowedLangsInput]) : null,
+      ]),
+      el('details', {className: 'settings-disclosure', open: timingHasError}, [
+        el('summary', {textContent: 'Advanced timing'}),
+        el('div', {className: 'form-grid stt-form-grid'}, [
+          el('label', {}, ['Timeout (seconds)', timeoutInput]),
+          el('label', {}, ['Max Recording (seconds)', maxSecInput]),
+        ]),
       ]),
       stt.env_overrides?.length
         ? el('p', {
@@ -1675,25 +1840,27 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
 
     let pendingKeyNote = '';
     if (ctx.sttClearApiKey) {
-      pendingKeyNote = 'Pending: stored API key will be cleared when you click Save Changes.';
+      pendingKeyNote = 'Pending: stored API key will be cleared when you click Save all settings changes.';
     } else if (ctx.sttApiKeyDraft.trim()) {
-      pendingKeyNote = 'Pending: new API key will be saved to stt_secrets.json when you click Save Changes.';
+      pendingKeyNote = 'Pending: new API key will be saved to stt_secrets.json when you click Save all settings changes.';
     }
 
-    const secretGroup = el('fieldset', {className: 'settings-group'}, [
-      el('legend', {textContent: 'API Key (OpenAI-compatible, write-only)'}),
-      el('div', {className: 'settings-info-row'}, [
-        el('span', {className: keyChipClass, textContent: `Status: ${keyStatusText}`}),
-      ]),
-      el('div', {className: 'settings-custom-model'}, [apiKeyInput, stageSetBtn, stageClearBtn]),
-      el('p', {
-        className: 'settings-hint',
-        textContent: 'API keys are never stored in .herdr-master.toml and never sent back to the browser. Environment variables take precedence over stt_secrets.json.',
-      }),
-      pendingKeyNote ? el('p', {className: 'settings-hint warning', textContent: pendingKeyNote}) : null,
-      renderFieldError('stt.api_key'),
-    ]);
-    panel.append(secretGroup);
+    if (showOpenaiFields) {
+      const secretGroup = el('fieldset', {className: 'settings-group'}, [
+        el('legend', {textContent: 'API Key (OpenAI-compatible, write-only)'}),
+        el('div', {className: 'settings-info-row'}, [
+          el('span', {className: keyChipClass, textContent: `Status: ${keyStatusText}`}),
+        ]),
+        el('div', {className: 'settings-custom-model'}, [apiKeyInput, stageSetBtn, stageClearBtn]),
+        el('p', {
+          className: 'settings-hint',
+          textContent: 'API keys are never stored in .herdr-master.toml and never sent back to the browser. Environment variables take precedence over stt_secrets.json.',
+        }),
+        pendingKeyNote ? el('p', {className: 'settings-hint warning', textContent: pendingKeyNote}) : null,
+        renderFieldError('stt.api_key'),
+      ]);
+      panel.append(secretGroup);
+    }
 
     // Connectivity test card
     const testBtn = el('button', {
@@ -1731,7 +1898,8 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     });
 
     const testNodes = [
-      el('legend', {textContent: 'Connectivity Test'}),
+      el('legend', {textContent: 'Connectivity Test (immediate check)'}),
+      el('p', {className: 'settings-hint', textContent: 'Tests current draft settings (including any staged API key) immediately without saving to disk.'}),
       el('div', {className: 'button-row'}, [testBtn]),
     ];
     if (ctx.sttTestResult) {
@@ -1765,16 +1933,72 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     }
   }
 
+  function focusErrorField(fieldKey) {
+    const destInfo = targetForFieldKey(fieldKey);
+    ctx.activeTab = destInfo.dest;
+    if (destInfo.workflow) ctx.activeWorkflow = destInfo.workflow;
+    if (destInfo.dest === 'workflows' && fieldKey.startsWith('ergo.')) {
+      const role = fieldKey.split('.')[1];
+      if (['scout', 'architect', 'reviewer'].includes(role)) ctx.openErgoRoles.add(role);
+    }
+    if (destInfo.dest === 'workflows' && fieldKey.startsWith('council.members.')) {
+      const idx = Number(fieldKey.split('.')[2]);
+      if (!Number.isNaN(idx)) ctx.openCouncilMembers.add(idx);
+    }
+    renderAll();
+    const key = String(fieldKey ?? '');
+    const candidates = typeof document.querySelectorAll === 'function'
+      ? document.querySelectorAll('[data-field-key]')
+      : [];
+    const target = [...candidates].find(node => node.getAttribute?.('data-field-key') === key)
+      || null;
+    if (target) {
+      let parent = target.parentElement;
+      while (parent) {
+        if (parent.tagName === 'DETAILS') parent.open = true;
+        parent = parent.parentElement;
+      }
+      target.focus?.();
+    }
+  }
+
+  function renderErrorSummary(errEl) {
+    if (!errEl) return;
+    if (!ctx.topError) {
+      errEl.hidden = true;
+      if (typeof errEl.replaceChildren === 'function') errEl.replaceChildren();
+      else errEl.textContent = '';
+      return;
+    }
+    errEl.hidden = false;
+    if (typeof errEl.replaceChildren !== 'function') {
+      errEl.textContent = ctx.topError;
+      return;
+    }
+    const entries = Object.entries(ctx.fieldErrors || {});
+    if (!entries.length) {
+      errEl.replaceChildren(el('span', {textContent: ctx.topError}));
+      return;
+    }
+    const list = el('ul', {className: 'settings-error-list'});
+    for (const [key, message] of entries) {
+      const linkBtn = el('button', {
+        type: 'button',
+        className: 'settings-error-link',
+        textContent: `${key}: ${message}`,
+      });
+      linkBtn.addEventListener('click', () => focusErrorField(key));
+      list.append(el('li', {}, [linkBtn]));
+    }
+    errEl.replaceChildren(
+      el('strong', {textContent: ctx.topError}),
+      list,
+    );
+  }
+
   function renderSaveBar() {
     const bar = $('#settings-save-bar');
-    if (!bar) return;
-    const chip = $('#settings-dirty-chip');
-    const saveBtn = $('#settings-save-btn');
-    const resetBtn = $('#settings-reset-btn');
     const pathEl = $('#settings-config-path');
-    const errEl = $('#settings-error-banner');
-    const statusEl = $('#settings-save-status');
-
     if (ctx.snapshot && pathEl) {
       const suffix = ctx.snapshot.config_exists ? '' : ' (will be created on save)';
       const inh = ctx.snapshot.inherited_paths?.length
@@ -1785,33 +2009,109 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         pathEl.title = `Inherited ancestors:\n${ctx.snapshot.inherited_paths.join('\n')}`;
       }
     }
+    const sysNote = $('#settings-system-dirty-note');
+    if (sysNote) {
+      if (ctx.dirty && ctx.activeTab === 'system') {
+        sysNote.hidden = false;
+        const edited = [...ctx.dirtySections];
+        const summary = edited.length ? `Edited: ${edited.join(', ')}.` : 'Unsaved settings edits pending.';
+        const jumpBtn = el('button', {type: 'button', textContent: 'Review & save changes'});
+        jumpBtn.addEventListener('click', () => {
+          const targetTab = edited[0]?.toLowerCase() || 'aihead';
+          switchTab(SETTINGS_TABS.some(t => t.id === targetTab) ? targetTab : 'aihead');
+        });
+        if (typeof sysNote.replaceChildren === 'function') {
+          sysNote.replaceChildren(el('span', {textContent: `Unsaved settings draft — ${summary} `}), jumpBtn);
+        } else {
+          sysNote.textContent = `Unsaved settings draft — ${summary}`;
+        }
+      } else {
+        sysNote.hidden = true;
+      }
+    }
+    if (!bar) return;
+    bar.hidden = ctx.activeTab === 'system';
+    const chip = $('#settings-dirty-chip');
+    const sectionsEl = $('#settings-dirty-sections');
+    const saveBtn = $('#settings-save-btn');
+    const resetBtn = $('#settings-reset-btn');
+    const errEl = $('#settings-error-banner');
+    const statusEl = $('#settings-save-status');
+
     if (chip) {
       chip.textContent = ctx.dirty ? 'Unsaved changes' : 'Saved';
       chip.className = `chip ${ctx.dirty ? 'working' : 'good'}`;
     }
+    if (sectionsEl) {
+      const edited = [...ctx.dirtySections];
+      sectionsEl.hidden = !ctx.dirty || !edited.length;
+      sectionsEl.textContent = edited.length ? `Edited: ${edited.join(', ')}` : '';
+    }
     if (saveBtn) {
       saveBtn.disabled = !ctx.dirty || ctx.saving;
-      saveBtn.textContent = ctx.saving ? 'Saving...' : 'Save Changes';
+      saveBtn.textContent = ctx.saving ? 'Saving...' : 'Save all settings changes';
     }
-    if (resetBtn) resetBtn.disabled = !ctx.dirty || ctx.saving;
-    if (errEl) {
-      errEl.textContent = ctx.topError;
-      errEl.hidden = !ctx.topError;
+    if (resetBtn) {
+      resetBtn.disabled = !ctx.dirty || ctx.saving;
+      resetBtn.textContent = 'Discard unsaved edits';
     }
+    renderErrorSummary(errEl);
     if (statusEl) statusEl.textContent = ctx.statusText;
   }
 
   function renderTabsChrome() {
-    const tablist = $('#settings-tabs');
-    if (!tablist) return;
-    for (const btn of tablist.querySelectorAll('[role="tab"]')) {
-      const active = btn.dataset.settingsTab === ctx.activeTab;
-      btn.setAttribute('aria-selected', String(active));
-      btn.tabIndex = active ? 0 : -1;
+    const nav = $('#settings-tabs');
+    if (nav && typeof nav.querySelectorAll === 'function') {
+      for (const btn of nav.querySelectorAll('[data-settings-tab]')) {
+        const active = btn.dataset.settingsTab === ctx.activeTab;
+        if (active) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute?.('aria-current');
+        const labelMatch = SETTINGS_TABS.find(t => t.id === btn.dataset.settingsTab);
+        const dirty = labelMatch && ctx.dirtySections.has(labelMatch.label);
+        btn.dataset.dirty = dirty ? 'true' : 'false';
+        if (labelMatch) {
+          if (dirty && typeof btn.replaceChildren === 'function') {
+            btn.replaceChildren(
+              el('span', {textContent: labelMatch.label}),
+              el('span', {'aria-hidden': 'true', textContent: ' •'}),
+              el('span', {className: 'sr-only', textContent: ' (unsaved)'}),
+            );
+          } else {
+            btn.replaceChildren?.();
+            btn.textContent = `${labelMatch.label}${dirty ? ' (unsaved)' : ''}`;
+          }
+        }
+      }
     }
     for (const tab of SETTINGS_TABS) {
-      const panel = $(`#settings-panel-${tab.id}`);
-      if (panel) panel.hidden = tab.id !== ctx.activeTab;
+      const dest = $(`#settings-dest-${tab.id}`);
+      if (dest) dest.hidden = tab.id !== ctx.activeTab;
+    }
+
+    const wfNav = $('#settings-workflow-selector');
+    if (wfNav && typeof wfNav.querySelectorAll === 'function') {
+      for (const btn of wfNav.querySelectorAll('[role="tab"]')) {
+        const active = btn.dataset.workflowTab === ctx.activeWorkflow;
+        btn.setAttribute('aria-selected', String(active));
+        btn.tabIndex = active ? 0 : -1;
+      }
+    }
+    for (const wf of WORKFLOW_SUBTABS) {
+      const panel = $(`#settings-panel-${wf.id}`);
+      if (panel) panel.hidden = wf.id !== ctx.activeWorkflow;
+    }
+
+    const sysNav = $('#settings-system-selector');
+    if (sysNav && typeof sysNav.querySelectorAll === 'function') {
+      for (const btn of sysNav.querySelectorAll('[role="tab"]')) {
+        const active = btn.dataset.systemTab === ctx.activeSystemTab;
+        btn.setAttribute('aria-selected', String(active));
+        btn.tabIndex = active ? 0 : -1;
+      }
+    }
+    for (const sys of SYSTEM_SUBTABS) {
+      const panel = $(`#settings-panel-${sys.id}`);
+      if (panel) panel.hidden = sys.id !== ctx.activeSystemTab;
     }
   }
 
@@ -1824,6 +2124,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const pOrch = $('#settings-panel-orchestration');
     const pCouncil = $('#settings-panel-council');
     const pMaster = $('#settings-panel-herdr-master');
+    const pDeleg = $('#settings-panel-delegation');
     const pAvail = $('#settings-panel-available');
     const pStt = $('#settings-panel-stt');
     if (pAi) renderAiHeadTab(pAi);
@@ -1831,16 +2132,21 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (pOrch) renderOrchestrationTab(pOrch);
     if (pCouncil) renderCouncilTab(pCouncil);
     if (pMaster) renderHerdrMasterTab(pMaster);
+    if (pDeleg) renderDelegationTab(pDeleg);
     if (pAvail) renderAvailableTab(pAvail);
     if (pStt) renderSttTab(pStt);
     renderHarnessesFallback();
   }
 
   function switchTab(tabId) {
-    if (!SETTINGS_TABS.some(t => t.id === tabId)) return;
-    ctx.activeTab = tabId;
+    const mapped = LEGACY_TAB_MAP[tabId];
+    if (!mapped) return;
+    ctx.activeTab = mapped.dest;
+    if (mapped.workflow) ctx.activeWorkflow = mapped.workflow;
+    if (mapped.system) ctx.activeSystemTab = mapped.system;
     renderTabsChrome();
-    if (tabId === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
+    renderSaveBar();
+    if (ctx.activeTab === 'models' && ctx.view.scope === 'coders') refreshCoderPreview();
   }
 
   const STT_TOML_FIELDS = [
@@ -1881,8 +2187,12 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function buildSavePayload() {
+    const aiheadPayload = deepClone(ctx.draft.aihead || {});
+    delete aiheadPayload.mode;
+    delete aiheadPayload.split;
+    delete aiheadPayload.close_foreign_tabs;
     const values = {
-      aihead: deepClone(ctx.draft.aihead),
+      aihead: aiheadPayload,
       delegation: deepClone(ctx.draft.delegation),
       ergo: deepClone(ctx.draft.ergo),
       orchestration: {
@@ -1946,6 +2256,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ctx.snapshot = updated;
       ctx.draft = cloneDraftFromSnapshot(updated);
       ctx.dirty = false;
+      ctx.dirtySections.clear();
       ctx.availableDirty = false;
       ctx.harnessesDirty = false;
       ctx.sttDirty = false;
@@ -1965,8 +2276,9 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     } catch (err) {
       ctx.topError = err.message || 'Failed to save settings.';
       ctx.fieldErrors = err.field_errors || {};
-      ctx.statusText = '';
+      ctx.statusText = 'Save failed — review errors below.';
       renderAll();
+      $('#settings-error-banner')?.focus?.();
       return false;
     } finally {
       ctx.saving = false;
@@ -1984,6 +2296,7 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.modelRefreshedByHarness = {...(snap.catalog?.live_models_refreshed_at || {})};
     ctx.loaded = true;
     ctx.dirty = false;
+    ctx.dirtySections.clear();
     ctx.availableDirty = false;
     ctx.harnessesDirty = false;
     ctx.sttDirty = false;
@@ -1998,35 +2311,68 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     ctx.statusText = '';
     ensureValidAvailableSelection();
     renderAll();
-    if (ctx.activeTab === 'available' && ctx.view.scope === 'coders') refreshCoderPreview();
+    if (ctx.activeTab === 'models' && ctx.view.scope === 'coders') refreshCoderPreview();
     if (typeof onHarnessesChanged === 'function') onHarnessesChanged();
     return snap;
   }
 
+  function initSubTablist(selector, tabs, getCurrent, setCurrent, prefix) {
+    const tablist = $(selector);
+    if (!tablist || tablist.children.length) return;
+    for (const tab of tabs) {
+      const btn = el('button', {
+        type: 'button',
+        id: `settings-subtab-${tab.id}`,
+        role: 'tab',
+        'aria-controls': `settings-panel-${tab.id}`,
+        'aria-selected': String(tab.id === getCurrent()),
+        [`data-${prefix}-tab`]: tab.id,
+        textContent: tab.label,
+      });
+      btn.tabIndex = tab.id === getCurrent() ? 0 : -1;
+      btn.addEventListener('click', () => {
+        setCurrent(tab.id);
+        renderTabsChrome();
+      });
+      tablist.append(btn);
+    }
+    tablist.addEventListener('keydown', e => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const idx = tabs.findIndex(t => t.id === getCurrent());
+      let nextIdx = idx;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      const nextId = tabs[nextIdx].id;
+      setCurrent(nextId);
+      renderTabsChrome();
+      $(`#settings-subtab-${nextId}`)?.focus();
+    });
+  }
+
   function init() {
-    const tablist = $('#settings-tabs');
-    if (tablist && !tablist.children.length) {
+    const nav = $('#settings-tabs');
+    if (nav && !nav.children.length) {
       for (const tab of SETTINGS_TABS) {
         const btn = el('button', {
           type: 'button',
           id: `settings-tab-${tab.id}`,
-          role: 'tab',
-          'aria-controls': `settings-panel-${tab.id}`,
-          'aria-selected': String(tab.id === ctx.activeTab),
           'data-settings-tab': tab.id,
+          'aria-current': tab.id === ctx.activeTab ? 'page' : undefined,
           textContent: tab.label,
         });
-        btn.tabIndex = tab.id === ctx.activeTab ? 0 : -1;
         btn.addEventListener('click', () => switchTab(tab.id));
-        tablist.append(btn);
+        nav.append(btn);
       }
-      tablist.addEventListener('keydown', e => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      nav.addEventListener('keydown', e => {
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
         e.preventDefault();
         const idx = SETTINGS_TABS.findIndex(t => t.id === ctx.activeTab);
         let nextIdx = idx;
-        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % SETTINGS_TABS.length;
-        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % SETTINGS_TABS.length;
+        else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
         else if (e.key === 'Home') nextIdx = 0;
         else if (e.key === 'End') nextIdx = SETTINGS_TABS.length - 1;
         const nextId = SETTINGS_TABS[nextIdx].id;
@@ -2035,15 +2381,30 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       });
     }
 
+    initSubTablist(
+      '#settings-workflow-selector',
+      WORKFLOW_SUBTABS,
+      () => ctx.activeWorkflow,
+      id => { ctx.activeWorkflow = id; },
+      'workflow',
+    );
+    initSubTablist(
+      '#settings-system-selector',
+      SYSTEM_SUBTABS,
+      () => ctx.activeSystemTab,
+      id => { ctx.activeSystemTab = id; },
+      'system',
+    );
+
     $('#settings-save-btn')?.addEventListener('click', () => { save(); });
     $('#settings-reset-btn')?.addEventListener('click', () => {
       resetDraftFromSnapshot();
-      ctx.statusText = 'Reverted unsaved edits.';
+      ctx.statusText = 'Discarded unsaved edits.';
       renderSaveBar();
     });
     $('#settings-reload-btn')?.addEventListener('click', async () => {
       if (ctx.dirty && typeof globalThis.confirm === 'function') {
-        if (!globalThis.confirm('Discard unsaved settings changes and reload from disk?')) return;
+        if (!globalThis.confirm('Discard unsaved settings edits and reload from disk?')) return;
       }
       try {
         await load({force: true});

@@ -8,8 +8,7 @@ Project file `/tmp/aihead-settings-docs/.herdr-master.toml` also shadows the hom
 
 Applied when an AiHead prompt is built:
 
-- `launch_ai_head` reads `head_config.automode` unless the CLI passed an override (`src/herdr_master/pipeline/launcher.py:1355`).
-- `ensure_core_aihead` does the same (`src/herdr_master/herdr/core_aihead.py:98`).
+- `ensure_core_aihead` reads `head_config.automode` unless the CLI passed an override (`src/herdr_master/herdr/core_aihead.py:98`). (The legacy non-Core `launch_ai_head` launcher has been removed.)
 - AiHead discovery and reconcile pass `head_config.automode` into `build_interactive_ai_head_prompt` (`src/herdr_master/pipeline/ai_head.py:1627`, `1673`, `1745`).
 
 Not applied:
@@ -40,7 +39,7 @@ Not applied:
 
 - `run_orchestration` and `_launch_skill` never read `agy_mode`. They pass `orchestration.harness` (or the CLI harness) to `launch_orchestration`.
 - `launch_orchestration` does not branch on `subagents` versus `swarm`.
-- `launch_ai_head` does not put `agy_mode` in the AiHead prompt (`src/herdr_master/pipeline/ai_head.py` has no `agy_mode` reference).
+- Legacy `launch_ai_head` has been removed (and `build_interactive_ai_head_prompt` does not reference `agy_mode`).
 
 ## `ai_head.routing_profile`
 

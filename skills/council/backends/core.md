@@ -1,6 +1,6 @@
 ## Council Core Backend Notes
 
-Use these notes only when `HC_TERMINAL_ID` is set or `--backend core` is selected. Outside Core, follow the legacy Herdr TUI Council workflow in `SKILL.md`.
+Council is **Core-only** (`HC_TERMINAL_ID` / `--backend core`). The legacy non-Core Herdr TUI backend has been removed as a breaking change.
 
 - Core Council is capability-gated across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `gemini`, `kilo`), subject to allowlist and `route_verified` honesty (`route_verified=False` until live-verified).
 - Track Council phases, member turns, and consensus/voting state with `aihead council-state` and Core terminal identities. Do not create or inspect legacy Herdr workspaces, tabs, or panes.

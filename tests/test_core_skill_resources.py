@@ -41,25 +41,25 @@ def test_load_core_backend_overlay_rejects_unknown_skill() -> None:
         load_core_backend_overlay("nonexistent-skill")
 
 
-def test_non_overlapping_skills_preserve_legacy_and_core_boundaries() -> None:
+def test_non_overlapping_skills_describe_core_only_boundaries() -> None:
     ergo = load_skill_body("ergo")
     assert "backends/core.md" in ergo
-    assert "Default Mode (Herdr Cross-Harness)" in ergo
+    assert "Default Mode (Herdr Core Cross-Harness)" in ergo
 
     council = load_skill_body("council")
     assert "backends/core.md" in council
     assert "STOP and report that Council is not yet supported" not in council
-    assert "legacy Herdr TUI Council workflow" in council
+    assert "Core-only runtime" in council
 
     master = load_skill_body("herdr-master")
     assert "backends/core.md" in master
     assert "Herdr-Master workflows are not yet Core-compatible" not in master
-    assert "legacy Herdr TUI workflow" in master
+    assert "Core-only runtime" in master
     # No orphan fragment from the Core-boundary rewrite.
     assert "legacy Herdr workspaces. The legacy workflow below remains available" not in master
 
     orch = load_skill_body("orchestration")
-    assert "Core boundary:" in orch
+    assert "Core boundary" in orch
     assert "HC_TERMINAL_ID" in orch
     assert "hc send" in orch
 

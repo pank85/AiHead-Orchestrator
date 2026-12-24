@@ -962,12 +962,32 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
 
 
 def test_persona_store(tmp_path):
-    from herdr_master.cockpit.services import CockpitServices
+    from herdr_master.cockpit.services import UNSET, CockpitServices
+    from herdr_master.core.persona import PersonaLaunchError
 
     directory = tmp_path / "persona"
     service = CockpitServices(project_root=tmp_path, bridge=None, persona_dir=directory)
     initial = service.get_persona()
+    assert initial["id"] == "human-architect"
+    assert initial["name"] == "persona-human-architect"
     assert not initial["is_custom"] and "read_only: true" in initial["prompt"]
+    assert initial["launch_spec"] == {
+        "mode": "subagent",
+        "model_source": "inherit",
+        "harness": None,
+        "model": None,
+        "effort": None,
+    }
+    assert initial["launch_error"] is None
+    assert "subagent" in initial["launch_options"] and "oneshot" in initial["launch_options"]
+    sub_by_id = {h["id"]: h for h in initial["launch_options"]["subagent"]["harnesses"]}
+    one_by_id = {h["id"]: h for h in initial["launch_options"]["oneshot"]["harnesses"]}
+    assert sub_by_id["agy"]["supported"] is True
+    assert sub_by_id["codex"]["supported"] is False and sub_by_id["codex"]["blocked_reason"]
+    assert one_by_id["gemini"]["supported"] is False and one_by_id["gemini"]["blocked_reason"]
+    assert one_by_id["codex"]["supported_efforts"] == [] and one_by_id["codex"]["effort_hint"]
+    assert one_by_id["pi"]["supported_efforts"] == ["low", "medium", "high", "max"]
+
     saved = service.save_persona(prompt="custom", decisions="history\n")
     assert saved["is_custom"] and saved["prompt"] == "custom"
     assert directory.stat().st_mode & 0o777 == 0o700
@@ -976,16 +996,154 @@ def test_persona_store(tmp_path):
     assert "history\n## [" in appended["decisions"]
     assert "- **Decision:** Keep it small" in appended["decisions"]
     assert (directory / "decisions.md").stat().st_mode & 0o777 == 0o600
+
+    # Save valid launch_spec independently (prompt & decisions untouched)
+    launch = service.save_persona(
+        launch_spec={
+            "mode": "oneshot",
+            "model_source": "explicit",
+            "harness": "pi",
+            "model": "openai/gpt-5",
+            "effort": "medium",
+        }
+    )
+    assert launch["launch_spec"] == {
+        "mode": "oneshot",
+        "model_source": "explicit",
+        "harness": "pi",
+        "model": "openai/gpt-5",
+        "effort": "medium",
+    }
+    assert launch["prompt"] == "custom"
+    assert launch["decisions"] == appended["decisions"]
+    assert (directory / "human-architect.launch.json").is_file()
+
+    # Omitted launch_spec (UNSET) leaves sidecar intact
+    prompt_only = service.save_persona(prompt="custom-2", launch_spec=UNSET)
+    assert prompt_only["prompt"] == "custom-2"
+    assert prompt_only["launch_spec"]["model"] == "openai/gpt-5"
+
+    # Prompt reset does not touch decisions or launch_spec
     reset = service.reset_persona()
-    assert not reset["is_custom"] and reset["decisions"] == appended["decisions"]
-    service.reset_persona()
+    assert not reset["is_custom"]
+    assert reset["decisions"] == appended["decisions"]
+    assert reset["launch_spec"]["model"] == "openai/gpt-5"
+
+    # Null launch_spec clears sidecar back to default
+    cleared = service.save_persona(launch_spec=None)
+    assert not (directory / "human-architect.launch.json").exists()
+    assert cleared["launch_spec"]["model_source"] == "inherit"
+    assert cleared["launch_error"] is None
+
     import pytest
+
+    # Corrupt sidecar returns launch_spec=None + repairable launch_error,
+    # without breaking prompt/decisions editing; valid save or null repairs it.
+    (directory / "human-architect.launch.json").write_text("{not-json", encoding="utf-8")
+    corrupt = service.get_persona()
+    assert corrupt["launch_spec"] is None
+    assert corrupt["launch_error"] is not None
+    still_edits = service.save_persona(prompt="still works")
+    assert still_edits["prompt"] == "still works" and still_edits["launch_error"] is not None
+    repaired = service.save_persona(launch_spec=None)
+    assert repaired["launch_error"] is None and repaired["launch_spec"]["model_source"] == "inherit"
+
+    # Invalid launch_spec raises PersonaLaunchError with field and does not write prompt
+    with pytest.raises(PersonaLaunchError) as exc_info:
+        service.save_persona(
+            prompt="must-not-write",
+            launch_spec={"mode": "oneshot", "model_source": "inherit"},
+        )
+    assert exc_info.value.field == "launch_spec.model_source"
+    assert service.get_persona()["prompt"] == "still works"
+
+    with pytest.raises(PersonaLaunchError) as exc_info:
+        service.save_persona(
+            launch_spec={
+                "mode": "oneshot",
+                "model_source": "explicit",
+                "harness": "gemini",
+                "model": "gemini-2.5-pro",
+            }
+        )
+    assert exc_info.value.field == "launch_spec.harness"
+    assert exc_info.value.code == "invalid_persona_launch"
+
+    with pytest.raises(PersonaLaunchError) as exc_info:
+        service.save_persona(
+            launch_spec={
+                "mode": "subagent",
+                "model_source": "explicit",
+                "harness": "codex",
+                "model": "gpt-5",
+            }
+        )
+    assert exc_info.value.field == "launch_spec.harness"
 
     with pytest.raises(ValueError):
         service.append_persona_decision(topic=" ", decision="yes")
     with pytest.raises(ValueError):
         service.save_persona(prompt="not written", decisions=3)
-    assert not (directory / "human-architect.md").exists()
+
+
+def test_persona_launch_respects_project_policy(tmp_path):
+    import pytest
+
+    from herdr_master.cockpit.services import CockpitServices
+    from herdr_master.core.persona import PersonaLaunchError
+
+    cfg = tmp_path / ".herdr-master.toml"
+    cfg.write_text(
+        '[models.harnesses]\ncodex = false\n\n'
+        '[models.available.herdr]\npi = ["openai/allowed-model"]\n\n'
+        '[models.available.native]\nagy = ["pro"]\n',
+        encoding="utf-8",
+    )
+    service = CockpitServices(
+        project_root=tmp_path,
+        bridge=None,
+        config_path=cfg,
+        persona_dir=tmp_path / "persona",
+    )
+    data = service.get_persona()
+    one_by_id = {h["id"]: h for h in data["launch_options"]["oneshot"]["harnesses"]}
+    sub_by_id = {h["id"]: h for h in data["launch_options"]["subagent"]["harnesses"]}
+    assert one_by_id["codex"]["enabled"] is False
+    assert one_by_id["codex"]["blocked_reason"]
+    assert one_by_id["pi"]["allowed_models"] == ["openai/allowed-model"]
+    assert sub_by_id["agy"]["allowed_models"] == ["pro"]
+
+    with pytest.raises(PersonaLaunchError) as exc_info:
+        service.save_persona(
+            launch_spec={
+                "mode": "oneshot",
+                "model_source": "explicit",
+                "harness": "pi",
+                "model": "openai/denied-model",
+            }
+        )
+    assert exc_info.value.field == "launch_spec.model"
+
+    with pytest.raises(PersonaLaunchError) as exc_info:
+        service.save_persona(
+            launch_spec={
+                "mode": "oneshot",
+                "model_source": "explicit",
+                "harness": "codex",
+                "model": "gpt-5",
+            }
+        )
+    assert exc_info.value.field == "launch_spec.harness"
+
+    saved = service.save_persona(
+        launch_spec={
+            "mode": "oneshot",
+            "model_source": "explicit",
+            "harness": "pi",
+            "model": "openai/allowed-model",
+        }
+    )
+    assert saved["launch_spec"]["model"] == "openai/allowed-model"
 
 
 def test_inbox_filters_child_workers_but_keeps_parents_aihead_and_standalone(tmp_path):

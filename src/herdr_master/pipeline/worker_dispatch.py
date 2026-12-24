@@ -39,7 +39,7 @@ from herdr_master.core.available_models import (
 from herdr_master.core.catalog import (
     CORE_BYPASS_FLAGS,
     CatalogError,
-    describe_herdr_agent,
+    describe_core_agent,
     ensure_herdr_routable,
 )
 from herdr_master.core.config import load_effective_models_state
@@ -772,7 +772,7 @@ def validate_worker_assignment(
     pool_rows = canonical_frozen_worker_pool(content) if content is not None else None
     pins = _live_pin_kwargs(operator_boundary, content, kind=task.kind, model=task.model)
     preflight_worker_assignment(
-        mode="herdr",
+        mode="core",
         kind=task.kind,
         model=task.model,
         effort=task.effort,
@@ -1457,7 +1457,7 @@ def preflight_worker_assignment(
 
 def _worker_descriptor(kind: str, model: str, effort: str | None) -> dict[str, object]:
     """Worker launch descriptor. Controlled dispatch never grants a permission bypass."""
-    descriptor = describe_herdr_agent(kind, model, effort, "worker", skip_permissions=False)
+    descriptor = describe_core_agent(kind, model, effort, "worker")
     if any(item in CORE_BYPASS_FLAGS for item in descriptor["argv"]):
         raise WorkerDispatchError(
             "permission_bypass_refused",
