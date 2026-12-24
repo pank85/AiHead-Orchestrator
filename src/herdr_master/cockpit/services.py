@@ -2271,7 +2271,17 @@ class CockpitServices:
         if not installed_paths:
             raise CockpitError("No skill install targets matched", code="bad_request")
 
-        script = 'tar -xzf - -C "$HOME" && printf "__AIHEAD_SYNC_OK__\\n"'
+        # Skip members whose path (or any parent directory) is already a symlink:
+        # those point at the canonical skill source (dev installs), and sandboxed
+        # hosts reject writing through absolute symlinks (EXDEV "Invalid cross-device link").
+        script = (
+            't=$(mktemp) && cat > "$t" && : > "$t.skip" && '
+            'tar -tzf "$t" | while IFS= read -r f; do p="$HOME"; '
+            'for c in $(printf %s "$f" | tr / " "); do p="$p/$c"; '
+            'if [ -L "$p" ]; then printf "%s\\n" "$f" >> "$t.skip"; break; fi; done; done; '
+            'tar -xzf "$t" -C "$HOME" -X "$t.skip"; rc=$?; rm -f "$t" "$t.skip"; '
+            '[ $rc -eq 0 ] && printf "__AIHEAD_SYNC_OK__\\n"'
+        )
         result = await self.bridge.exec_with_stdin(["sh", "-c", script], buf.getvalue(), timeout=20)
         text = str(result.get("text") or "")
         exit_code = result.get("exit_code", 0)
