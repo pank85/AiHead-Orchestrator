@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=18",
-        b"app.js?v=18",
+        b"styles.css?v=19",
+        b"app.js?v=19",
     ):
         assert marker in page
 

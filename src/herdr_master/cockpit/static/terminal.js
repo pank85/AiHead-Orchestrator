@@ -1,5 +1,7 @@
 export const terminalFontSize = {min: 9, max: 28, default: 13};
 const fontSizeKey = 'cockpit.terminalFontSize';
+const touchScrollThreshold = 10;
+const clickFocusSuppressMs = 450;
 
 export function clampTerminalFontSize(size) {
   return Math.min(terminalFontSize.max, Math.max(terminalFontSize.min, Math.round(size)));
@@ -23,21 +25,56 @@ export class TerminalPane {
     this.lastCols = null; this.lastRows = null; this.connected = false;
     this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.suppressSelectionCopy = false; this.isSelecting = false; this.pendingSelectionCopy = false;
+    this.scrollbarPointerActive = false; this.suppressClickFocusUntil = 0; this.touchScroll = null;
     this.screen = document.createElement('div'); this.screen.className = 'terminal-screen';
     this.screen.setAttribute('aria-label', `Terminal ${address}`); container.append(this.screen);
-    this.term = new window.Terminal({cursorBlink:true, fontFamily:'ui-monospace, Consolas, monospace', fontSize, lineHeight:1.0, letterSpacing:0, scrollback:5000, convertEol:false, theme:{background:'#080e17', foreground:'#d9e3ef', cursor:'#38bdf8'}});
+    this.term = new window.Terminal({
+      cursorBlink: true,
+      fontFamily: 'ui-monospace, Consolas, monospace',
+      fontSize,
+      lineHeight: 1.0,
+      letterSpacing: 0,
+      scrollback: 5000,
+      convertEol: false,
+      theme: {
+        background: '#080e17',
+        foreground: '#d9e3ef',
+        cursor: '#38bdf8',
+        scrollbarSliderBackground: 'rgba(148, 179, 209, 0.52)',
+        scrollbarSliderHoverBackground: 'rgba(148, 179, 209, 0.72)',
+        scrollbarSliderActiveBackground: 'rgba(56, 189, 248, 0.86)',
+      },
+    });
     this.fitAddon = new window.FitAddon.FitAddon(); this.term.loadAddon(this.fitAddon);
     this.host = document.createElement('div'); this.host.className = 'terminal-host'; this.screen.append(this.host);
     this.term.open(this.host);
+    this.syncScrollableState();
     this.term.onData(data => this.send({type:'input', data}));
     this.selectionDisposable = this.term.onSelectionChange(() => this.handleSelectionChange());
+    this.scrollDisposables = [
+      this.term.onScroll?.(() => this.syncScrollableState()),
+      this.term.onWriteParsed?.(() => this.syncScrollableState()),
+      this.term.onResize?.(() => this.syncScrollableState()),
+      this.term.buffer?.onBufferChange?.(() => this.syncScrollableState()),
+    ].filter(Boolean);
     this.term.attachCustomKeyEventHandler(event => this.handleKey(event));
     this.onPointerDown = event => {
       if (event?.button !== undefined && event.button !== 0) return;
+      if (this.isScrollbarTarget(event?.target)) {
+        this.scrollbarPointerActive = true;
+        return;
+      }
+      if (event?.pointerType && event.pointerType !== 'touch') {
+        this.suppressClickFocusUntil = 0;
+      }
       this.isSelecting = true;
       this.pendingSelectionCopy = false;
     };
     this.onPointerUp = () => {
+      if (this.scrollbarPointerActive) {
+        this.scrollbarPointerActive = false;
+        this.suppressClickFocusUntil = Date.now() + clickFocusSuppressMs;
+      }
       if (!this.isSelecting) return;
       const shouldCopy = this.pendingSelectionCopy;
       this.isSelecting = false;
@@ -45,8 +82,84 @@ export class TerminalPane {
       if (shouldCopy) this.copyCurrentSelection();
     };
     this.onSelectionCancel = () => {
+      if (this.scrollbarPointerActive) {
+        this.scrollbarPointerActive = false;
+        this.suppressClickFocusUntil = Date.now() + clickFocusSuppressMs;
+      }
       this.isSelecting = false;
       this.pendingSelectionCopy = false;
+    };
+    this.onScreenClick = event => {
+      if (this.suppressClickFocusUntil && Date.now() < this.suppressClickFocusUntil) {
+        this.suppressClickFocusUntil = 0;
+        return;
+      }
+      this.suppressClickFocusUntil = 0;
+      if (this.isScrollbarTarget(event?.target)) return;
+      this.term.focus();
+    };
+    this.onTouchStart = event => {
+      this.suppressClickFocusUntil = 0;
+      if (event.touches?.length !== 1 || this.isScrollbarTarget(event.target)) {
+        this.resetTouchScroll();
+        return;
+      }
+      const touch = event.touches[0];
+      this.touchScroll = {
+        identifier: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastY: touch.clientY,
+        remainderY: 0,
+        mode: 'pending',
+      };
+    };
+    this.onTouchMove = event => {
+      const state = this.touchScroll;
+      if (!state) return;
+      if (event.touches?.length !== 1) {
+        this.resetTouchScroll();
+        return;
+      }
+      const touch = this.findTouch(event.touches, state.identifier);
+      if (!touch) {
+        this.resetTouchScroll();
+        return;
+      }
+      if (state.mode === 'ignore') return;
+      if (state.mode === 'pending') {
+        const dx = touch.clientX - state.startX;
+        const dy = touch.clientY - state.startY;
+        if (Math.abs(dx) < touchScrollThreshold && Math.abs(dy) < touchScrollThreshold) return;
+        if (Math.abs(dx) > Math.abs(dy) || !this.hasScrollback()) {
+          state.mode = 'ignore';
+          return;
+        }
+        state.mode = 'scroll';
+        this.isSelecting = false;
+        this.pendingSelectionCopy = false;
+      }
+      if (event.cancelable !== false) event.preventDefault();
+      const deltaY = state.lastY - touch.clientY;
+      state.lastY = touch.clientY;
+      state.remainderY += deltaY;
+      const lineHeight = this.getTouchLineHeight();
+      const lines = Math.trunc(state.remainderY / lineHeight);
+      if (lines !== 0) {
+        state.remainderY -= lines * lineHeight;
+        this.term.scrollLines?.(lines);
+        this.syncScrollableState();
+      }
+    };
+    this.onTouchEnd = event => {
+      const state = this.touchScroll;
+      if (!state) return;
+      if (state.mode === 'scroll') {
+        this.suppressClickFocusUntil = Date.now() + clickFocusSuppressMs;
+      }
+      if (!event?.touches || event.touches.length === 0 || !this.findTouch(event.touches, state.identifier)) {
+        this.resetTouchScroll();
+      }
     };
     this.screen.addEventListener('pointerdown', this.onPointerDown);
     this.screen.addEventListener('mousedown', this.onPointerDown);
@@ -54,7 +167,11 @@ export class TerminalPane {
     window.addEventListener('mouseup', this.onPointerUp);
     window.addEventListener('pointercancel', this.onSelectionCancel);
     window.addEventListener('blur', this.onSelectionCancel);
-    this.screen.addEventListener('click', () => this.term.focus());
+    this.screen.addEventListener('click', this.onScreenClick);
+    this.host.addEventListener('touchstart', this.onTouchStart, {passive: true});
+    this.host.addEventListener('touchmove', this.onTouchMove, {passive: false});
+    this.host.addEventListener('touchend', this.onTouchEnd, {passive: true});
+    this.host.addEventListener('touchcancel', this.onTouchEnd, {passive: true});
     this.screen.addEventListener('paste', event => {
       const item = [...(event.clipboardData?.items || [])].find(item => item.kind === 'file');
       if (item) { event.preventDefault(); event.stopPropagation(); const file = item.getAsFile(); if (file) this.attach(file); }
@@ -72,6 +189,37 @@ export class TerminalPane {
   setFontSize(size) {
     this.term.options.fontSize = size;
     this.resize();
+  }
+  isScrollbarTarget(target) {
+    return typeof target?.closest === 'function' && Boolean(target.closest('.scrollbar'));
+  }
+  findTouch(touches, identifier) {
+    if (!touches) return null;
+    for (let i = 0; i < touches.length; i += 1) {
+      if (touches[i].identifier === identifier) return touches[i];
+    }
+    return null;
+  }
+  resetTouchScroll() {
+    this.touchScroll = null;
+  }
+  hasScrollback() {
+    const active = this.term?.buffer?.active;
+    return Boolean(active && active.type !== 'alternate' && active.baseY > 0);
+  }
+  syncScrollableState() {
+    if (this.closed || !this.host) return;
+    this.host.setAttribute?.('data-scrollable', String(this.hasScrollback()));
+  }
+  getTouchLineHeight() {
+    const screenEl = this.term?.element?.querySelector?.('.xterm-screen');
+    const rows = Number(this.term?.rows) || 0;
+    if (screenEl?.clientHeight > 0 && rows > 0) {
+      return screenEl.clientHeight / rows;
+    }
+    const fontSize = Number(this.term?.options?.fontSize) || terminalFontSize.default;
+    const lineHeight = Number(this.term?.options?.lineHeight) || 1;
+    return Math.max(12, Math.round(fontSize * lineHeight * 1.2));
   }
   async attach(file) {
     try {
@@ -240,6 +388,7 @@ export class TerminalPane {
       if (released) return;
       released = true;
       this.endOutputGuard();
+      this.syncScrollableState();
     };
     try {
       this.term.write(data, release);
@@ -262,6 +411,7 @@ export class TerminalPane {
   mountAndConnect() {
     if (this.closed || this.socket || !this.host.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
     this.fitAddon.fit();
+    this.syncScrollableState();
     this.lastCols = this.term.cols; this.lastRows = this.term.rows;
     this.connect();
   }
@@ -318,6 +468,7 @@ export class TerminalPane {
     if (this.closed || !this.host.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
     if (!this.socket) { if (!this.reconnectTimer) this.mountAndConnect(); return; }
     this.fitAddon.fit();
+    this.syncScrollableState();
     if (this.connected && (force || this.term.cols !== this.lastCols || this.term.rows !== this.lastRows)) {
       this.send({type:'resize', cols:this.term.cols, rows:this.term.rows});
       this.lastCols = this.term.cols; this.lastRows = this.term.rows;
@@ -335,6 +486,7 @@ export class TerminalPane {
       if (released) return;
       released = true;
       this.endOutputGuard();
+      this.syncScrollableState();
     };
     try {
       this.term.reset();
@@ -350,8 +502,15 @@ export class TerminalPane {
     clearTimeout(this.statusTimer);
     clearTimeout(this.reconnectTimer);
     this.selectionDisposable?.dispose?.();
+    for (const disposable of this.scrollDisposables || []) disposable?.dispose?.();
+    this.resetTouchScroll();
     this.screen.removeEventListener('pointerdown', this.onPointerDown);
     this.screen.removeEventListener('mousedown', this.onPointerDown);
+    this.screen.removeEventListener('click', this.onScreenClick);
+    this.host.removeEventListener('touchstart', this.onTouchStart);
+    this.host.removeEventListener('touchmove', this.onTouchMove);
+    this.host.removeEventListener('touchend', this.onTouchEnd);
+    this.host.removeEventListener('touchcancel', this.onTouchEnd);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('mouseup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onSelectionCancel);
