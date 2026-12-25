@@ -145,6 +145,47 @@ async def request(server, path, *, method="GET", headers=None, body=b""):
 
 
 @pytest.mark.asyncio
+async def test_pwa_public_install_assets_are_fixed_and_host_checked(server):
+    paths = (
+        "/static/manifest.webmanifest", "/static/icon-192.png", "/static/icon-512.png",
+        "/static/icon-maskable-512.png",
+    )
+    for path in paths:
+        response = await request(server, path)
+        assert b"200 OK" in response
+        assert b"Cache-Control: no-store" in response
+        assert b"403 Forbidden" in await request(server, path, headers={"Host": "evil.example"})
+        assert b"401 Unauthorized" in await request(server, path, method="POST")
+        assert b"403 Forbidden" in await request(
+            server, path, method="POST", headers={"Origin": "https://evil.example"}
+        )
+    manifest = await request(server, paths[0])
+    assert b"Content-Type: application/manifest+json" in manifest
+    payload = json.loads(manifest.split(b"\r\n\r\n", 1)[1])
+    assert payload["scope"] == "/"
+    assert {icon["src"] for icon in payload["icons"]} == set(paths[1:])
+    for path in paths[1:]:
+        response = await request(server, path)
+        assert b"Content-Type: image/png" in response
+        assert response.split(b"\r\n\r\n", 1)[1].startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.asyncio
+async def test_pwa_other_assets_remain_authenticated(server):
+    for path in (
+        "/sw.js", "/static/offline.html", "/static/pwa.js", "/static/index.html",
+        "/static/styles.css", "/static/icon-other.png", "/static/../server.py",
+    ):
+        assert b"401 Unauthorized" in await request(server, path)
+    for path in ("/sw.js", "/static/offline.html", "/static/pwa.js"):
+        response = await request(server, path, headers={"X-Cockpit-Token": "secret"})
+        assert b"200 OK" in response
+        assert b"Cache-Control: no-store" in response
+    response = await request(server, "/sw.js", headers={"X-Cockpit-Token": "secret"})
+    assert b"Content-Type: text/javascript" in response
+
+
+@pytest.mark.asyncio
 async def test_folder_browse_auth_and_results(server, tmp_path, monkeypatch):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
     cfg = SimpleNamespace(projects=SimpleNamespace(default_folder=None, favorites=[]))
