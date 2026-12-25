@@ -63,6 +63,12 @@ _SECURITY = {
 _COOKIE = "aihead_cockpit_session"
 _LIMIT = 1024 * 1024
 _STATIC = Path(__file__).parent / "static"
+_PUBLIC_INSTALL_ASSETS = {
+    "/static/manifest.webmanifest": "manifest.webmanifest",
+    "/static/icon-192.png": "icon-192.png",
+    "/static/icon-512.png": "icon-512.png",
+    "/static/icon-maskable-512.png": "icon-maskable-512.png",
+}
 
 
 def _norm_origin(scheme, hostname, port):
@@ -304,6 +310,9 @@ class CockpitServer:
             ws = path.startswith("/ws/")
             self._check_host_origin(headers, method, ws)
             header_auth, cookie_auth = self._auth(headers)
+            if method == "GET" and path in _PUBLIC_INSTALL_ASSETS:
+                await self._static(writer, _PUBLIC_INSTALL_ASSETS[path])
+                return
             if method == "GET" and path == "/" and "token" in query:
                 if not self._valid_token(query["token"][0]):
                     raise HTTPError(401, "Invalid token", "unauthorized")
@@ -409,8 +418,15 @@ class CockpitServer:
                     {"logged_out": True},
                     {"Set-Cookie": self._cookie("", headers=headers, max_age=0)},
                 )
-            elif method == "GET" and (path == "/" or path.startswith("/static/")):
-                relative = "index.html" if path == "/" else path[len("/static/") :]
+            elif method == "GET" and (
+                path in {"/", "/sw.js"} or path.startswith("/static/")
+            ):
+                if path == "/":
+                    relative = "index.html"
+                elif path == "/sw.js":
+                    relative = "sw.js"
+                else:
+                    relative = path[len("/static/") :]
                 await self._static(writer, relative)
             elif method == "GET" and path == "/api/events":
                 await self._sse(writer)

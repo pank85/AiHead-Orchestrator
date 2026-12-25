@@ -19,6 +19,14 @@ loginctl enable-linger "$USER"
 
 Ensure `~/.local/bin` is on `PATH`. If the link already exists, inspect it before replacing it. Install and start Herdr Core separately if `hc server status` fails. Lingering allows your user service to remain running after logout; it may require administrator approval.
 
+## Installing the Cockpit app
+
+After signing in, use your browser's install or add-to-home-screen action. Installation and the service worker require a secure context: HTTPS for a public origin, or localhost/loopback for local development. Use the same configured public origin and reverse-proxy `/sw.js` and `/static/` to the Cockpit; the worker is scoped to `/`. Browser install support varies, including on iOS where Add to Home Screen is provided by Safari.
+
+The fixed manifest and its three generic icon files are public so browsers can fetch installation metadata without credentials; all other Cockpit assets, including the worker and offline page, still require authentication. Host and origin protections remain in effect.
+
+The app is network-dependent. Its worker stores only a generic offline page, never the authenticated app page, terminal output, API or authentication responses. A failed navigation to the root displays that page; requests are not queued or replayed. A reachable server's login or error response is always shown as received. Signing out still requires a network connection. To remove the offline page and worker, clear the site's storage or unregister its service worker in browser settings; uninstalling the app alone may not clear site data. Worker cache versions are isolated under `aihead-cockpit-offline-` and old versions of that cache are removed on activation.
+
 ## Authentication and devices
 
 Set up a permanent authenticator before exposing the service:
