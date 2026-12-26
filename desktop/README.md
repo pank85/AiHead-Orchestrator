@@ -85,3 +85,46 @@ Installers are written to:
 
 - `desktop/src-tauri/target/release/bundle/nsis/`
 - `desktop/src-tauri/target/release/bundle/msi/`
+
+## Signed Auto-Updater Setup (One-Time 2-Step Configuration)
+
+The desktop shell ships with `tauri-plugin-updater` and a **Check for Updates** system tray menu item, plus a silent background check on startup. Until a signing keypair is configured, `plugins.updater.pubkey` is empty, `bundle.createUpdaterArtifacts` is `false`, the updater stays inactive at runtime, and CI continues to build and publish standard `.exe`/`.msi` installers cleanly.
+
+To enable cryptographically signed auto-updates via GitHub Releases (`latest.json`):
+
+### Step 1: Generate an Ed25519 signing keypair and commit the public key
+
+Run either command locally (store the private key outside the repository — **never commit the private key**):
+
+```bash
+# With Tauri CLI installed via cargo:
+cargo tauri signer generate -w ~/.tauri/aihead-cockpit.key
+
+# Or via Node/npx:
+npx @tauri-apps/cli signer generate -w ~/.tauri/aihead-cockpit.key
+```
+
+Copy the generated **public key** string (from `~/.tauri/aihead-cockpit.key.pub`) and paste it into `desktop/src-tauri/tauri.conf.json` under `plugins.updater.pubkey`:
+
+```json
+"plugins": {
+  "updater": {
+    "endpoints": [
+      "https://github.com/pank85/AiHead-Orchestrator/releases/latest/download/latest.json"
+    ],
+    "pubkey": "<PASTE_CONTENTS_OF_aihead-cockpit.key.pub>",
+    "windows": {
+      "installMode": "passive"
+    }
+  }
+}
+```
+
+### Step 2: Add the private key secret in GitHub repository settings
+
+In GitHub (**Settings → Secrets and variables → Actions → New repository secret**):
+
+1. Create `TAURI_SIGNING_PRIVATE_KEY` containing the full contents of `~/.tauri/aihead-cockpit.key`.
+2. *(Optional)* If you set a passphrase when generating the key, create `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` with that passphrase (leave unset if the key has no passphrase).
+
+On the next `v*` tag push (e.g. `v0.5.2`), `.github/workflows/desktop-windows.yml` will automatically enable `bundle.createUpdaterArtifacts: true`, sign the NSIS/MSI installers, generate `latest.json`, and upload `.sig` + `latest.json` alongside the installers and `SHA256SUMS.txt`.

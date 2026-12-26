@@ -282,41 +282,135 @@ $('#spawn-open').onclick=action(()=>openLauncher());
 $('#spawn-command-open').onclick=action(()=>openLauncher({command:true}));
 $('#skill-launch').onclick=action(()=>openLauncher({skill:state.skill}));
 
+const fleetCollapsedHosts = new Set();
+function activeFleetHostLabel() {
+  const list = Array.isArray(state.connections) ? state.connections : [];
+  const active = list.find(c => c.id === state.conn);
+  const activeName = String(active?.name || '').trim();
+  if (activeName && activeName.toLowerCase() !== 'local') return activeName;
+  const connId = String(state.conn || '').trim();
+  if (connId && connId.toLowerCase() !== 'local') return connId;
+  return 'local';
+}
+function fleetHostInfo(t) {
+  const raw = typeof t?.machine === 'string' ? t.machine.trim() : '';
+  if (!raw || raw.toLowerCase() === 'local') {
+    return {key: '__local__', label: activeFleetHostLabel(), isLocal: true};
+  }
+  const machines = Array.isArray(state.machines) ? state.machines : [];
+  const localMachine = machines.find(m => {
+    if (!m || typeof m !== 'object') return false;
+    const name = String(m.name || m.id || m.hostname || '').trim();
+    return name === raw && (m.local === true || m.is_local === true || m.self === true);
+  });
+  if (localMachine) {
+    return {key: '__local__', label: raw, isLocal: true};
+  }
+  return {key: `peer:${raw.toLowerCase()}`, label: raw, isLocal: false};
+}
 function renderFleet() {
-  const container=$('#fleet-list'); container.replaceChildren(); const query=$('#fleet-search').value.toLowerCase();
+  const container=$('#fleet-list'); container.replaceChildren(); const query=($('#fleet-search')?.value || '').trim().toLowerCase();
   const all=state.terminals, byId=new Map(all.map(t=>[addr(t),t]));
   const parentOf=t=>String(t.parent?.address || t.parent || '');
   const AiHead=t=>t.labels?.['aihead.role']==='head';
   const inspector=t=>t.labels?.['herdr.role']==='inspector' || !!t.labels?.['aihead.view'];
-  const matches=t=>JSON.stringify([label(t),addr(t),t.cwd,t.status,t.labels]).toLowerCase().includes(query);
   const live=all.filter(t=>!finished(t)), children=new Map();
   for(const t of live) {const p=parentOf(t);if(p && byId.has(p)) {if(!children.has(p)) children.set(p,[]);children.get(p).push(t);}}
-  const groups=[['AiHead Sessions (Managing Workers)',[]],['Grouped Sessions (Parent → Children)',[]],['Standalone Terminals',[]],['Inspectors & Plans',[]],['Finished',[]]];
-  const visited=new Set();
-  function visit(t,depth,group) {const id=addr(t); if(visited.has(id)) return; visited.add(id); if(!inspector(t)) group.push([t,depth]); for(const c of children.get(id)||[]) visit(c,depth+1,group);}
-  for(const t of live) if(AiHead(t) && !inspector(t)) visit(t,0,groups[0][1]);
-  for(const t of live) if(!visited.has(addr(t)) && !inspector(t) && (children.get(addr(t))||[]).length && (!parentOf(t) || !byId.has(parentOf(t)) || finished(byId.get(parentOf(t))) || inspector(byId.get(parentOf(t))))) visit(t,0,groups[1][1]);
-  for(const t of live) if(!visited.has(addr(t)) && !inspector(t) && (children.get(addr(t))||[]).length) visit(t,0,groups[1][1]);
-  for(const t of live) if(!visited.has(addr(t)) && !inspector(t)) visit(t,0,groups[2][1]);
-  for(const t of live) if(inspector(t)) groups[3][1].push([t,0]);
-  if($('#show-finished').checked) for(const t of all.filter(finished)) groups[4][1].push([t,0]);
-  for(const [name,items] of groups) {
-    const visible=items.filter(([t])=>matches(t)); if(!visible.length) continue;
-    const section=document.createElement(name==='Finished'?'details':'section');
-    section.append(text(name==='Finished'?'summary':'div',`${name}  ${visible.length}`,'group-title'));
-    for(const [t,depth] of visible) {
-      const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
-      const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
-      const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
-      heading.append(text('span',role,'fleet-badge')); button.append(heading);
-      const detail=document.createElement('small'); detail.append(text('span',status(t),`status ${status(t).replace(/[^a-z]/g,'')}`));
-      const spec=modelEffortOf(t); if(spec) detail.append(text('span',spec,'fleet-model'));
-      const folder=pathBasename(t.cwd);
-      const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
-      detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
-      button.append(detail); button.onclick=()=>openTerminal(addr(t)); section.append(button);
+  const hostMap=new Map();
+  const ensureHostGroup=t=>{
+    const info=fleetHostInfo(t);
+    let group=hostMap.get(info.key);
+    if(!group) {
+      group={key:info.key, label:info.label, isLocal:info.isLocal, live:[], finished:[]};
+      hostMap.set(info.key, group);
     }
-    container.append(section);
+    return group;
+  };
+  for(const t of live) ensureHostGroup(t).live.push(t);
+  if($('#show-finished')?.checked) {
+    for(const t of all.filter(finished)) ensureHostGroup(t).finished.push(t);
+  }
+  const hostGroups=[...hostMap.values()].sort((a,b)=>{
+    if(a.isLocal!==b.isLocal) return a.isLocal?-1:1;
+    return a.label.localeCompare(b.label, undefined, {sensitivity:'base'}) || a.label.localeCompare(b.label);
+  });
+  const matches=(t, hostLabel)=>!query || JSON.stringify([label(t),addr(t),t.cwd,t.status,t.labels,t.machine,hostLabel]).toLowerCase().includes(query);
+  const makeRow=(t,depth)=>{
+    const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
+    const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
+    const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
+    heading.append(text('span',role,'fleet-badge')); button.append(heading);
+    const detail=document.createElement('small'); detail.append(text('span',status(t),`status ${status(t).replace(/[^a-z]/g,'')}`));
+    const spec=modelEffortOf(t); if(spec) detail.append(text('span',spec,'fleet-model'));
+    const folder=pathBasename(t.cwd);
+    const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
+    detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
+    button.append(detail); button.onclick=()=>openTerminal(addr(t));
+    return button;
+  };
+  const visibleGroups=[];
+  for(const group of hostGroups) {
+    const hostById=new Map(group.live.map(t=>[addr(t),t]));
+    const hostChildren=new Map();
+    for(const t of group.live) {
+      const p=parentOf(t);
+      if(p && hostById.has(p)) {
+        if(!hostChildren.has(p)) hostChildren.set(p,[]);
+        hostChildren.get(p).push(t);
+      }
+    }
+    const orderedLive=[];
+    const visited=new Set();
+    const visit=(t,depth)=>{
+      const id=addr(t); if(visited.has(id)) return; visited.add(id);
+      if(!inspector(t)) orderedLive.push([t,depth]);
+      for(const c of hostChildren.get(id)||[]) visit(c,depth+1);
+    };
+    for(const t of group.live) if(AiHead(t) && !inspector(t)) visit(t,0);
+    for(const t of group.live) if(!visited.has(addr(t)) && !inspector(t) && (hostChildren.get(addr(t))||[]).length && (!parentOf(t) || !hostById.has(parentOf(t)) || inspector(hostById.get(parentOf(t))))) visit(t,0);
+    for(const t of group.live) if(!visited.has(addr(t)) && !inspector(t) && (hostChildren.get(addr(t))||[]).length) visit(t,0);
+    for(const t of group.live) if(!visited.has(addr(t)) && !inspector(t)) visit(t,0);
+    for(const t of group.live) if(inspector(t)) orderedLive.push([t,0]);
+    const liveVisible=orderedLive.filter(([t])=>matches(t, group.label));
+    const finishedVisible=group.finished.filter(t=>matches(t, group.label));
+    if(!liveVisible.length && !finishedVisible.length) continue;
+    visibleGroups.push({group, liveVisible, finishedVisible});
+  }
+  const singleHost=visibleGroups.length===1;
+  for(const {group, liveVisible, finishedVisible} of visibleGroups) {
+    const totalVisible=liveVisible.length+finishedVisible.length;
+    const attention=liveVisible.some(([t])=>{const s=status(t); return s==='blocked'||s==='error';});
+    const hostSection=document.createElement('details');
+    hostSection.className=`fleet-host-group${singleHost?' is-single-host':''}${group.isLocal?' is-local':''}${attention?' has-attention':''}`;
+    hostSection.dataset.host=group.label;
+    hostSection.dataset.hostKey=group.key;
+    hostSection.open=query ? true : !fleetCollapsedHosts.has(group.key);
+    hostSection.addEventListener('toggle', ()=>{
+      if(query) return;
+      if(hostSection.open) fleetCollapsedHosts.delete(group.key);
+      else fleetCollapsedHosts.add(group.key);
+    });
+    const summary=document.createElement('summary');
+    summary.className='fleet-host-header';
+    summary.setAttribute('aria-label', `${group.label}, ${totalVisible} ${totalVisible===1?'terminal':'terminals'}`);
+    summary.title=`Host: ${group.label} (${totalVisible})`;
+    const chevron=document.createElement('span'); chevron.className='fleet-host-chevron'; chevron.setAttribute('aria-hidden','true');
+    const dot=document.createElement('span'); dot.className='fleet-host-dot'; dot.setAttribute('aria-hidden','true');
+    summary.append(chevron, dot, text('span', group.label, 'fleet-host-name'), text('span', String(totalVisible), 'fleet-host-count'));
+    hostSection.append(summary);
+    const itemsWrap=document.createElement('div');
+    itemsWrap.className='fleet-host-items';
+    for(const [t,depth] of liveVisible) itemsWrap.append(makeRow(t, depth));
+    if(finishedVisible.length) {
+      const finSection=document.createElement('details');
+      finSection.className='fleet-finished-group';
+      if(query || !liveVisible.length) finSection.open=true;
+      finSection.append(text('summary', `Finished  ${finishedVisible.length}`, 'group-title'));
+      for(const t of finishedVisible) finSection.append(makeRow(t, 0));
+      itemsWrap.append(finSection);
+    }
+    hostSection.append(itemsWrap);
+    container.append(hostSection);
   }
   if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
   $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
@@ -1446,9 +1540,18 @@ $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path(
 function renderSquad(data) { const node=$('#squad');if(!node)return;node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
 async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');if(buttons) { buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} } const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');if(tbody) tbody.replaceChildren();const select=$('#skill-harness');const previous=select?select.value:'';if(select) select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {if(select) select.add(new Option(name,name));if(tbody) { const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);} }if(select) select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
 function renderTerminalSkillWarning(data) {
-  const harnesses = Object.keys(data?.missing_skills || {});
+  const missingByHarness = data?.missing_skills || {};
+  const harnesses = Object.keys(missingByHarness);
+  const missingSkills = [...new Set(
+    Object.values(missingByHarness)
+      .flatMap(list => Array.isArray(list) ? list : [])
+      .map(s => String(s || '').trim())
+      .filter(Boolean)
+  )];
+  const skillList = missingSkills.length ? ` (${missingSkills.join(', ')})` : '';
+  const verb = missingSkills.length === 1 ? 'skill is' : 'skills are';
   $('#terminal-skills-message').textContent = harnesses.length
-    ? `AiHead skills are missing on the host for ${harnesses.join(', ')}.` : '';
+    ? `AiHead ${verb} missing on the host${skillList} for ${harnesses.join(', ')}.` : '';
   $('#terminal-skills-warning').hidden = !harnesses.length;
   requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));
 }
@@ -3218,6 +3321,7 @@ function resetConnectionScopedState() {
   splitPaneRefs.right = null;
   state.machines = [];
   state.machine = '';
+  if (typeof fleetCollapsedHosts !== 'undefined') fleetCollapsedHosts.clear();
   centers.items = [];
   centers.plans = [];
   centers.selected = null;
