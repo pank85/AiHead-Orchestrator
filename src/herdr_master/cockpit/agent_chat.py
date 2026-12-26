@@ -109,13 +109,16 @@ def terminal_session(term):
     created = term.get("created_ms")
     if not address or not created:
         return None
-    name = labels.get("aihead.name") or term.get("name") or term.get("title") or address
-    if EXCLUDED_NAMES.search(str(name)) or EXCLUDED_NAMES.search(str(term.get("title") or "")):
+    raw_status = term.get("status")
+    status_title = raw_status.get("title") if isinstance(raw_status, dict) else None
+    raw_title = term.get("title")
+    title = str(raw_title if str(raw_title or "").strip() else (status_title or ""))
+    name = labels.get("aihead.name") or term.get("name") or title or address
+    if EXCLUDED_NAMES.search(str(name)) or EXCLUDED_NAMES.search(title):
         return None
     if labels.get("aihead.probe") or labels.get("aihead.role") == "harness-ops":
         return None
     pid = foreground.get("pid") or term.get("pid")
-    raw_status = term.get("status")
     state = raw_status.get("state") if isinstance(raw_status, dict) else raw_status
     raw_machine = term.get("machine")
     machine = raw_machine.strip() if isinstance(raw_machine, str) and raw_machine.strip() else None
@@ -126,7 +129,7 @@ def terminal_session(term):
         "created": created,
         "name": str(name),
         "kind": kind,
-        "title": str(term.get("title") or ""),
+        "title": title,
         "cwd": str(foreground.get("cwd") or term.get("cwd") or ""),
         "argv": foreground.get("argv") or term.get("argv") or [],
         "pid": pid,

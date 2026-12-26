@@ -292,10 +292,18 @@ function activeFleetHostLabel() {
   if (connId && connId.toLowerCase() !== 'local') return connId;
   return 'local';
 }
-function fleetHostInfo(t) {
+function terminalPeerName(t) {
   const raw = typeof t?.machine === 'string' ? t.machine.trim() : '';
-  if (!raw || raw.toLowerCase() === 'local') {
-    return {key: '__local__', label: activeFleetHostLabel(), isLocal: true};
+  if (raw) return raw;
+  const a = addr(t);
+  const slash = a.indexOf('/');
+  return slash > 0 ? a.slice(0, slash).trim() : '';
+}
+function fleetHostInfo(t) {
+  const host = activeFleetHostLabel();
+  const raw = terminalPeerName(t);
+  if (!raw || raw.toLowerCase() === 'local' || raw.toLowerCase() === host.toLowerCase()) {
+    return {key: '__local__', host, peer: '', label: host, isLocal: true, isPeer: false};
   }
   const machines = Array.isArray(state.machines) ? state.machines : [];
   const localMachine = machines.find(m => {
@@ -304,9 +312,16 @@ function fleetHostInfo(t) {
     return name === raw && (m.local === true || m.is_local === true || m.self === true);
   });
   if (localMachine) {
-    return {key: '__local__', label: raw, isLocal: true};
+    return {key: '__local__', host: raw, peer: '', label: raw, isLocal: true, isPeer: false};
   }
-  return {key: `peer:${raw.toLowerCase()}`, label: raw, isLocal: false};
+  return {
+    key: `peer:${host.toLowerCase()}/${raw.toLowerCase()}`,
+    host,
+    peer: raw,
+    label: `${host} / ${raw}`,
+    isLocal: false,
+    isPeer: true,
+  };
 }
 function renderFleet() {
   const container=$('#fleet-list'); container.replaceChildren(); const query=($('#fleet-search')?.value || '').trim().toLowerCase();
@@ -321,7 +336,7 @@ function renderFleet() {
     const info=fleetHostInfo(t);
     let group=hostMap.get(info.key);
     if(!group) {
-      group={key:info.key, label:info.label, isLocal:info.isLocal, live:[], finished:[]};
+      group={key:info.key, host:info.host, peer:info.peer, label:info.label, isLocal:info.isLocal, isPeer:info.isPeer, live:[], finished:[]};
       hostMap.set(info.key, group);
     }
     return group;
@@ -332,9 +347,11 @@ function renderFleet() {
   }
   const hostGroups=[...hostMap.values()].sort((a,b)=>{
     if(a.isLocal!==b.isLocal) return a.isLocal?-1:1;
-    return a.label.localeCompare(b.label, undefined, {sensitivity:'base'}) || a.label.localeCompare(b.label);
+    const aName = a.peer || a.label;
+    const bName = b.peer || b.label;
+    return aName.localeCompare(bName, undefined, {sensitivity:'base'}) || a.label.localeCompare(b.label);
   });
-  const matches=(t, hostLabel)=>!query || JSON.stringify([label(t),addr(t),t.cwd,t.status,t.labels,t.machine,hostLabel]).toLowerCase().includes(query);
+  const matches=(t, group)=>!query || JSON.stringify([label(t),addr(t),t.cwd,t.status,t.labels,t.machine,group.label,group.host,group.peer]).toLowerCase().includes(query);
   const makeRow=(t,depth)=>{
     const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
     const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
@@ -371,8 +388,8 @@ function renderFleet() {
     for(const t of group.live) if(!visited.has(addr(t)) && !inspector(t) && (hostChildren.get(addr(t))||[]).length) visit(t,0);
     for(const t of group.live) if(!visited.has(addr(t)) && !inspector(t)) visit(t,0);
     for(const t of group.live) if(inspector(t)) orderedLive.push([t,0]);
-    const liveVisible=orderedLive.filter(([t])=>matches(t, group.label));
-    const finishedVisible=group.finished.filter(t=>matches(t, group.label));
+    const liveVisible=orderedLive.filter(([t])=>matches(t, group));
+    const finishedVisible=group.finished.filter(t=>matches(t, group));
     if(!liveVisible.length && !finishedVisible.length) continue;
     visibleGroups.push({group, liveVisible, finishedVisible});
   }
@@ -381,9 +398,10 @@ function renderFleet() {
     const totalVisible=liveVisible.length+finishedVisible.length;
     const attention=liveVisible.some(([t])=>{const s=status(t); return s==='blocked'||s==='error';});
     const hostSection=document.createElement('details');
-    hostSection.className=`fleet-host-group${singleHost?' is-single-host':''}${group.isLocal?' is-local':''}${attention?' has-attention':''}`;
+    hostSection.className=`fleet-host-group${singleHost?' is-single-host':''}${group.isLocal?' is-local':' is-peer'}${attention?' has-attention':''}`;
     hostSection.dataset.host=group.label;
     hostSection.dataset.hostKey=group.key;
+    if(group.peer) hostSection.dataset.peer=group.peer;
     hostSection.open=query ? true : !fleetCollapsedHosts.has(group.key);
     hostSection.addEventListener('toggle', ()=>{
       if(query) return;
@@ -392,11 +410,15 @@ function renderFleet() {
     });
     const summary=document.createElement('summary');
     summary.className='fleet-host-header';
-    summary.setAttribute('aria-label', `${group.label}, ${totalVisible} ${totalVisible===1?'terminal':'terminals'}`);
-    summary.title=`Host: ${group.label} (${totalVisible})`;
+    const rolePrefix=group.isPeer?'Peer':'Host';
+    summary.setAttribute('aria-label', `${rolePrefix} ${group.label}, ${totalVisible} ${totalVisible===1?'terminal':'terminals'}`);
+    summary.title=`${rolePrefix}: ${group.label} (${totalVisible})`;
     const chevron=document.createElement('span'); chevron.className='fleet-host-chevron'; chevron.setAttribute('aria-hidden','true');
     const dot=document.createElement('span'); dot.className='fleet-host-dot'; dot.setAttribute('aria-hidden','true');
-    summary.append(chevron, dot, text('span', group.label, 'fleet-host-name'), text('span', String(totalVisible), 'fleet-host-count'));
+    const headerNodes=[chevron, dot, text('span', group.label, 'fleet-host-name')];
+    if(group.isPeer) headerNodes.push(text('span', 'peer', 'fleet-host-role'));
+    headerNodes.push(text('span', String(totalVisible), 'fleet-host-count'));
+    summary.append(...headerNodes);
     hostSection.append(summary);
     const itemsWrap=document.createElement('div');
     itemsWrap.className='fleet-host-items';
@@ -2716,7 +2738,7 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
-const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, sending: false, key: '', seen: new Set()};
+const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set()};
 try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
   if (Array.isArray(stored)) agentChat.seen = new Set(stored);
@@ -2797,25 +2819,47 @@ function renderAgentChat() {
   status.hidden = !agentChat.error;
 }
 async function refreshAgentChat(force = false) {
-  if (agentChat.flight) return agentChat.flight;
+  if (agentChat.flight) {
+    if (force && !agentChat.flightForced) agentChat.pendingForce = true;
+    return agentChat.flight;
+  }
   const gen = connectionGeneration;
-  agentChat.flight = (async () => {
+  let nextForce = Boolean(force);
+  let flight;
+  flight = (async () => {
     try {
-      const data = await api(force ? '/api/agent-chat?refresh=true' : '/api/agent-chat');
-      if (gen !== connectionGeneration) return;
-      agentChat.messages = data.messages || [];
-      agentChat.sessions = data.sessions || [];
-      agentChat.defaultSession = data.default_session;
-      agentChat.error = data.error || '';
-      if (!$('#view-agent-chat').hidden) markAgentChatRead(); else agentChatBadge();
-      const key = JSON.stringify(data);
-      if (key !== agentChat.key) {agentChat.key = key; renderAgentChat();}
-    } catch (error) {
-      if (gen !== connectionGeneration) return;
-      agentChat.error = error.message; renderAgentChat();
-    } finally {agentChat.flight = null;}
+      do {
+        const runForce = nextForce;
+        agentChat.flightForced = runForce;
+        agentChat.pendingForce = false;
+        try {
+          const data = await api(runForce ? '/api/agent-chat?refresh=true' : '/api/agent-chat');
+          if (gen !== connectionGeneration) return;
+          agentChat.messages = data.messages || [];
+          agentChat.sessions = data.sessions || [];
+          agentChat.defaultSession = data.default_session;
+          agentChat.error = data.error || '';
+          if (!$('#view-agent-chat').hidden) markAgentChatRead(); else agentChatBadge();
+          const key = JSON.stringify(data);
+          if (key !== agentChat.key) {agentChat.key = key; renderAgentChat();}
+        } catch (error) {
+          if (gen !== connectionGeneration) return;
+          agentChat.key = '';
+          agentChat.error = error.message;
+          renderAgentChat();
+        }
+        nextForce = agentChat.pendingForce;
+      } while (nextForce && gen === connectionGeneration);
+    } finally {
+      if (agentChat.flight === flight) {
+        agentChat.flight = null;
+        agentChat.flightForced = false;
+        agentChat.pendingForce = false;
+      }
+    }
   })();
-  return agentChat.flight;
+  agentChat.flight = flight;
+  return flight;
 }
 $('#agent-chat-refresh').onclick = action(() => refreshAgentChat(true));
 $('#agent-chat-text').addEventListener('keydown', event => {
@@ -3300,10 +3344,12 @@ async function refreshMachines() {
       persistConnectionTarget();
     }
     renderConnectionSwitcher();
+    if (state.terminals.length) renderFleet();
   } catch {
     if (gen !== connectionGeneration) return;
     state.machines = [];
     renderConnectionSwitcher();
+    if (state.terminals.length) renderFleet();
   }
 }
 function resetConnectionScopedState() {
@@ -3336,6 +3382,8 @@ function resetConnectionScopedState() {
   agentChat.error = '';
   agentChat.key = '';
   agentChat.flight = null;
+  agentChat.flightForced = false;
+  agentChat.pendingForce = false;
   hostHarnessesState.data = null;
   hostHarnessesState.jobs.clear();
   hostHarnessesState.prevStatus.clear();
