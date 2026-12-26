@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
@@ -108,6 +109,7 @@ from herdr_master.core.setup_state import (
 from herdr_master.core.slug import InvalidBindingSlugError
 from herdr_master.herdr.core_aihead import ensure_core_aihead
 from herdr_master.herdr.core_delegation import (
+    _build_core_launch_argv_async,
     core_allowlist_for_harness,
     delegate_core_task,
     launch_core_workflow,
@@ -119,6 +121,7 @@ from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 from .agent_chat import AgentChat
 from .core_bridge import CockpitError, CoreBridge, probe_host_profile_via_exec
+from .experts import Expert, build_expert_prompt
 from .harness_ops import (
     HOST_PATH_PREFIX,
     WINDOWS_PATH_PREFIX,
@@ -3402,6 +3405,120 @@ class CockpitServices:
         if on is not None:
             run_kwargs["on"] = on
         return await self.bridge.run_terminal(**run_kwargs)
+
+    async def launch_expert(
+        self,
+        expert: Expert,
+        *,
+        harness: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        cwd: str | None = None,
+        name: str | None = None,
+        task: str | None = None,
+        on: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Launch an Expert across any of the 8 Core harnesses, locally or remotely."""
+        str_fields = {
+            "harness": harness,
+            "model": model,
+            "effort": effort,
+            "cwd": cwd,
+            "name": name,
+            "task": task,
+            "on": on,
+        }
+        for field_name, value in str_fields.items():
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{field_name} must be a string")
+
+        if isinstance(harness, str) and harness.strip():
+            raw_harness = harness.strip()
+        elif expert.harness:
+            raw_harness = expert.harness
+        else:
+            default_kind = load_effective_project_config(self.project_root).ai_head.binding.kind
+            raw_harness = getattr(default_kind, "value", default_kind)
+        try:
+            spec = get_harness(raw_harness)
+        except CatalogError as exc:
+            raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
+        if not spec.supports_core or spec.core is None:
+            raise CockpitError(
+                f"Harness '{spec.kind}' cannot launch in Core.",
+                status_code=400,
+                code="bad_request",
+            )
+
+        if model is not None:
+            effective_model = model.strip() or None
+        else:
+            effective_model = expert.model
+
+        try:
+            if effort is not None:
+                effective_effort = normalize_effort(effort)
+            else:
+                effective_effort = normalize_effort(expert.effort)
+        except CatalogError as exc:
+            raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
+
+        cleaned_cwd = cwd.strip() if isinstance(cwd, str) else ""
+        if self._uses_core_host_fs(on=on) and not hasattr(self.bridge, "machine_exec"):
+            resolved_cwd_str = cleaned_cwd or str(self.project_root)
+        else:
+            resolved_cwd_str = str(await self._resolve_launch_cwd(cleaned_cwd or None, on=on))
+
+        effective_name = name.strip() if isinstance(name, str) and name.strip() else expert.id
+
+        if on is not None:
+            exe = await self._resolve_host_harness_executable(spec.kind, on=on) or spec.kind
+        else:
+            exe = await self._resolve_host_harness_executable(spec.kind) or spec.kind
+
+        prompt = build_expert_prompt(expert, task=task)
+        argv = await _build_core_launch_argv_async(
+            kind=spec.kind,
+            model=effective_model,
+            effort=effective_effort,
+            executable=exe,
+            prompt=prompt,
+            prefix=f"expert-{expert.id}",
+            bridge=self.bridge,
+            on=on,
+            verify_cwd=not self._uses_core_host_fs(on=on),
+        )
+        labels = {
+            "aihead.role": "expert",
+            "aihead.expert": expert.id,
+            "aihead.harness": spec.kind,
+        }
+        run_kwargs: dict[str, Any] = {
+            "argv": argv,
+            "cwd": resolved_cwd_str,
+            "name": effective_name,
+            "labels": labels,
+        }
+        if on is not None:
+            run_kwargs["on"] = on
+        if env:
+            run_kwargs["env"] = dict(env)
+        term = await self.bridge.run_terminal(**run_kwargs)
+        result_dict = dict(term) if isinstance(term, dict) else {}
+        address = result_dict.get("address")
+        state = result_dict.get("state") or "live"
+        return {
+            **result_dict,
+            "address": address,
+            "state": state,
+            "expert_id": expert.id,
+            "harness": spec.kind,
+            "model": effective_model,
+            "effort": effective_effort,
+            "cwd": resolved_cwd_str,
+            "name": effective_name,
+        }
 
     async def launch_worker(
         self,

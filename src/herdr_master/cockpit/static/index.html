@@ -11,10 +11,10 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <script src="/static/pwa.js" defer></script>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=25">
+  <link rel="stylesheet" href="/static/styles.css?v=26">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=25"></script>
+  <script type="module" src="/static/app.js?v=26"></script>
 </head>
 <body>
 <div class="shell">
@@ -47,6 +47,7 @@
         <div class="fleet-settings-divider" role="separator"></div>
         <button id="tab-settings" type="button" role="menuitem" aria-controls="view-settings" data-view="settings">Settings</button>
         <button id="tab-skills" type="button" role="menuitem" aria-controls="view-skills" data-view="skills">Skills</button>
+        <button id="tab-experts" type="button" role="menuitem" aria-controls="view-experts" data-view="experts">Experts</button>
         <button id="tab-system" type="button" role="menuitem" aria-controls="view-system" data-view="system">System / Tools</button>
         <button id="tab-persona" type="button" role="menuitem" aria-controls="view-persona" data-view="persona">Persona</button>
       </div>
@@ -404,6 +405,89 @@
     </article>
   </div>
 </section>
+<section id="view-experts" class="view experts-view" role="tabpanel" aria-labelledby="tab-experts" aria-label="Experts" hidden>
+  <div class="page-heading">
+    <div>
+      <span class="eyebrow">REUSABLE SPECIALISTS</span>
+      <h2>Experts</h2>
+      <p class="settings-config-path">User-owned Markdown role specialists with optional proposed launch defaults. Stored in Cockpit's config directory (independent of <code>.herdr-master.toml</code> and Persona).</p>
+    </div>
+    <div class="button-row">
+      <button type="button" id="experts-new" class="primary">+ New Expert</button>
+      <button type="button" id="experts-import-open">Import</button>
+      <button type="button" id="experts-export-all">Export All (.json)</button>
+      <button type="button" id="experts-refresh">Refresh</button>
+    </div>
+  </div>
+  <p id="experts-status" class="experts-status" role="status" aria-live="polite" hidden></p>
+  <p id="experts-error" class="field-error" role="alert" hidden></p>
+  <div class="experts-toolbar">
+    <label class="sr-only" for="experts-search">Search experts</label>
+    <input id="experts-search" type="search" placeholder="Search experts by name, slug, description, tag, or harness..." aria-label="Search experts">
+    <div id="experts-tag-filters" class="button-row filters" role="group" aria-label="Filter experts by tag"></div>
+  </div>
+  <div class="experts-layout">
+    <div id="experts-list" class="experts-list" aria-live="polite"></div>
+    <article id="experts-editor-card" class="card experts-editor-card" aria-label="Expert editor" hidden>
+      <div class="experts-editor-head">
+        <h3 id="experts-editor-title">New Expert</h3>
+        <button type="button" id="experts-editor-close" class="icon-button" aria-label="Close expert editor">&times;</button>
+      </div>
+      <p id="experts-editor-error" class="field-error" role="alert" hidden></p>
+      <form id="experts-form" novalidate>
+        <div class="form-grid">
+          <label for="expert-field-name">Name (required)
+            <input id="expert-field-name" name="name" type="text" required maxlength="120" autocomplete="off" placeholder="e.g. PostgreSQL Performance Reviewer">
+          </label>
+          <label for="expert-field-id">Slug ID
+            <input id="expert-field-id" name="id" type="text" maxlength="64" autocomplete="off" placeholder="auto-generated-from-name">
+          </label>
+        </div>
+        <label for="expert-field-description">Description (optional)
+          <input id="expert-field-description" name="description" type="text" maxlength="500" autocomplete="off" placeholder="Short summary shown in New -> Expert and Experts list">
+        </label>
+        <fieldset class="settings-group experts-defaults-group">
+          <legend>Proposed launch defaults (optional, editable at launch)</legend>
+          <div class="spawn-agent-options">
+            <label for="expert-field-harness">Harness
+              <select id="expert-field-harness" name="harness" class="harness-options" aria-label="Default harness">
+                <option value="">Default</option>
+              </select>
+            </label>
+            <label for="expert-field-model-select">Model
+              <select id="expert-field-model-select" name="model_select" aria-label="Default model">
+                <option value="">Default / Auto</option>
+              </select>
+            </label>
+            <label for="expert-field-effort">Effort
+              <select id="expert-field-effort" name="effort" aria-label="Default effort" aria-describedby="expert-field-effort-hint">
+                <option value="">Auto</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+          </div>
+          <p id="expert-field-effort-hint" class="settings-hint" hidden>This harness does not support reasoning effort.</p>
+          <label id="expert-field-model-custom-wrap" for="expert-field-model-custom" hidden>Custom model
+            <input id="expert-field-model-custom" name="model_custom" type="text" autocomplete="off" placeholder="e.g. provider/model-id">
+          </label>
+        </fieldset>
+        <label for="expert-field-tags">Tags (optional, comma-separated)
+          <input id="expert-field-tags" name="tags" type="text" autocomplete="off" placeholder="e.g. database, performance, sql">
+        </label>
+        <label for="expert-field-instructions">Instructions (Markdown, required)
+          <textarea id="expert-field-instructions" name="instructions" class="code experts-instructions-input" rows="12" spellcheck="false" required placeholder="# Role&#10;&#10;Describe the specialist role, workflow, and guardrails..."></textarea>
+        </label>
+        <div class="button-row">
+          <button type="button" id="experts-editor-cancel">Cancel</button>
+          <button type="submit" id="experts-editor-save" class="primary">Save Expert</button>
+        </div>
+      </form>
+    </article>
+  </div>
+</section>
 </main></div>
 <dialog id="spawn-dialog" aria-labelledby="spawn-title">
   <form id="spawn-form" aria-labelledby="spawn-title">
@@ -414,12 +498,25 @@
     </div>
     <div id="spawn-panel-launch" role="tabpanel" aria-labelledby="spawn-tab-launch">
     <label id="spawn-type-field">Terminal type (required)
-      <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent">
+      <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent spawn-expert-section">
         <option value="" disabled selected>Choose terminal type</option>
         <option value="shell">Shell</option>
         <option value="agent">Harness</option>
+        <option value="expert">Expert</option>
       </select>
     </label>
+    <div id="spawn-expert-section" hidden>
+      <label for="spawn-expert-select">Expert (required)
+        <select id="spawn-expert-select" name="expert" aria-label="Expert">
+          <option value="">Choose an expert…</option>
+        </select>
+      </label>
+      <p id="spawn-expert-preview" class="spawn-expert-preview" hidden></p>
+      <div id="spawn-expert-empty" class="spawn-expert-empty" hidden>
+        <span>No experts saved yet.</span>
+        <button type="button" id="spawn-expert-manage">Open Settings &rarr; Experts</button>
+      </div>
+    </div>
     <div id="spawn-folder" hidden>
       <div class="folder-field"><label>Working folder<input name="cwd" list="folder-options" autocomplete="off"></label><button type="button" id="folder-browse" aria-haspopup="dialog">Browse</button></div>
       <datalist id="folder-options"></datalist>
@@ -433,7 +530,7 @@
     </div>
     <fieldset id="spawn-agent" hidden disabled>
       <legend>Harness options</legend>
-      <label>Skill (optional)<select name="skill" aria-label="Skill (optional)" aria-controls="spawn-skill"><option value="">No skill</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label>
+      <label id="spawn-skill-select-wrap">Skill (optional)<select name="skill" aria-label="Skill (optional)" aria-controls="spawn-skill"><option value="">No skill</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label>
       <p id="spawn-defaults" class="chip" hidden></p>
       <div class="spawn-agent-options">
         <label>Harness<select name="harness" class="harness-options" aria-label="Harness"><option value="">Default</option></select></label>
@@ -447,6 +544,11 @@
         <label id="spawn-automode" class="check" hidden><input name="automode" type="checkbox"> Automode</label>
         <label id="spawn-merge-requests" class="check" hidden><input name="use_merge_requests" type="checkbox" checked> Use Merge Requests</label>
         <label id="spawn-standalone" class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label>
+      </div>
+      <div id="spawn-expert-task-wrap" hidden>
+        <label for="spawn-expert-task">Initial task (optional)
+          <textarea id="spawn-expert-task" name="expert_task" placeholder="Optional upfront task appended to the Expert prompt"></textarea>
+        </label>
       </div>
     </fieldset>
     </div>
@@ -613,6 +715,52 @@
       </div>
     </form>
   </section>
+</dialog>
+<dialog id="experts-import-dialog" aria-modal="true" aria-labelledby="experts-import-title">
+  <div class="conn-dialog-head">
+    <h2 id="experts-import-title">Import Experts</h2>
+    <button type="button" id="experts-import-close" class="icon-button" data-close aria-label="Close import experts dialog">&times;</button>
+  </div>
+  <p class="settings-hint">Choose a single <code>.md</code> expert file or an exported <code>.json</code> bundle, pick a conflict strategy, and preview before importing.</p>
+  <div class="form-grid">
+    <label for="experts-import-file">Import file (<code>.md</code> or <code>.json</code>)
+      <input id="experts-import-file" type="file" accept=".md,.markdown,.json,text/markdown,application/json">
+    </label>
+    <label for="experts-import-conflict">Conflict mode
+      <select id="experts-import-conflict" aria-label="Conflict mode">
+        <option value="skip" selected>Skip existing</option>
+        <option value="rename">Rename colliding slugs</option>
+        <option value="overwrite">Overwrite existing</option>
+      </select>
+    </label>
+  </div>
+  <label for="experts-import-text">Or paste Markdown / JSON content
+    <textarea id="experts-import-text" class="code" rows="7" spellcheck="false" placeholder="Paste an Expert .md file with YAML frontmatter or a .json bundle..."></textarea>
+  </label>
+  <p id="experts-import-error" class="field-error" role="alert" hidden></p>
+  <div id="experts-import-preview" class="experts-import-preview" hidden>
+    <h4>Import preview (dry run)</h4>
+    <div id="experts-import-summary" class="experts-import-summary" role="status" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table aria-label="Planned import actions">
+        <thead>
+          <tr>
+            <th scope="col">ID</th>
+            <th scope="col">Target ID</th>
+            <th scope="col">Name</th>
+            <th scope="col">Action</th>
+            <th scope="col">Details</th>
+          </tr>
+        </thead>
+        <tbody id="experts-import-preview-body"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="button-row">
+    <button type="button" data-close>Cancel</button>
+    <button type="button" id="experts-import-preview-btn">Preview Import</button>
+    <button type="button" id="experts-import-commit-btn" class="primary" disabled>Confirm Import</button>
+  </div>
 </dialog>
 <datalist id="model-options"></datalist>
 </body></html>

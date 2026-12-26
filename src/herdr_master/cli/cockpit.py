@@ -10,14 +10,23 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 
 from herdr_master.cockpit.auth import CockpitAuthStore, render_nginx_config, render_systemd_unit
+from herdr_master.cockpit.core_bridge import CockpitError
+from herdr_master.cockpit.experts import (
+    ExpertStore,
+    slugify_expert_name,
+    validate_slug,
+)
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer, validate_bind_config
 
 cockpit_app = typer.Typer(
@@ -493,3 +502,303 @@ def plan_post(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(str(path))
+
+
+class _CockpitClientError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _sanitize_token(message: str, token: str) -> str:
+    if token and token in message:
+        return message.replace(token, "[REDACTED]")
+    return message
+
+
+def _resolve_cockpit_http_config(experts_dir: Optional[Path]) -> tuple[str, str] | None:
+    if experts_dir is not None:
+        return None
+    raw_url = os.environ.get("AIHEAD_COCKPIT_URL", "").strip()
+    token = os.environ.get("AIHEAD_COCKPIT_TOKEN", "").strip()
+    if not raw_url or not token:
+        return None
+    parsed = urllib.parse.urlsplit(raw_url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "AIHEAD_COCKPIT_URL must be a valid http:// or https:// base URL "
+            "without credentials or query parameters"
+        )
+    return raw_url.rstrip("/"), token
+
+
+def _cockpit_http_json(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    *,
+    query: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    url = f"{base_url}{path}"
+    if query:
+        filtered = {k: v for k, v in query.items() if v is not None and v != ""}
+        if filtered:
+            url = f"{url}?{urllib.parse.urlencode(filtered)}"
+    headers = {
+        "X-Cockpit-Token": token,
+        "Accept": "application/json",
+    }
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                raise _CockpitClientError(resp.status, "Unexpected non-object Cockpit API response")
+            return parsed
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            err_raw = exc.read().decode("utf-8", errors="replace")
+            err_json = json.loads(err_raw) if err_raw else {}
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    detail = str(err_obj["message"])
+                elif isinstance(err_obj, str):
+                    detail = err_obj
+        except Exception:
+            detail = ""
+        message = detail or f"Cockpit API request failed with HTTP {exc.code}"
+        raise _CockpitClientError(exc.code, _sanitize_token(message, token)) from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise _CockpitClientError(0, _sanitize_token(str(exc), token)) from exc
+
+
+def _parse_cli_tags(raw_tags: Optional[list[str]]) -> list[str]:
+    if not raw_tags:
+        return []
+    parsed: list[str] = []
+    for entry in raw_tags:
+        for part in entry.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                parsed.append(cleaned)
+    return parsed
+
+
+@cockpit_app.command("expert-list")
+def expert_list(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    tag: Optional[str] = typer.Option(None, "--tag", help="Filter by exact tag."),
+    search: Optional[str] = typer.Option(
+        None, "--search", "-q", help="Filter by substring across id, name, description, and tags."
+    ),
+    experts_dir: Optional[Path] = typer.Option(
+        None, "--experts-dir", help="Override local Cockpit experts directory."
+    ),
+):
+    """List saved Cockpit Experts."""
+    try:
+        http_cfg = _resolve_cockpit_http_config(experts_dir)
+        if http_cfg is not None:
+            base_url, token = http_cfg
+            query: dict[str, str] = {}
+            if search:
+                query["q"] = search
+            if tag:
+                query["tag"] = tag
+            payload = _cockpit_http_json(base_url, token, "GET", "/api/experts", query=query)
+        else:
+            experts = ExpertStore(experts_dir).list_experts(q=search, tag=tag)
+            payload = {
+                "experts": [item.to_dict(include_instructions=False) for item in experts]
+            }
+    except (_CockpitClientError, CockpitError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    items = payload.get("experts", [])
+    if not items:
+        typer.echo("No experts found.")
+        return
+    for item in items:
+        defaults = [
+            part
+            for part in (item.get("harness"), item.get("model"), item.get("effort"))
+            if part
+        ]
+        defaults_str = f" [{' / '.join(defaults)}]" if defaults else ""
+        desc = f" — {item['description']}" if item.get("description") else ""
+        typer.echo(f"{item['id']}  {item['name']}{defaults_str}{desc}")
+
+
+@cockpit_app.command("expert-show")
+def expert_show(
+    expert_id: str = typer.Argument(..., help="Expert slug id."),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    experts_dir: Optional[Path] = typer.Option(
+        None, "--experts-dir", help="Override local Cockpit experts directory."
+    ),
+):
+    """Show full details and Markdown instructions for a Cockpit Expert."""
+    try:
+        slug = validate_slug(expert_id)
+        http_cfg = _resolve_cockpit_http_config(experts_dir)
+        if http_cfg is not None:
+            base_url, token = http_cfg
+            encoded_id = urllib.parse.quote(slug, safe="")
+            expert_data = _cockpit_http_json(
+                base_url, token, "GET", f"/api/experts/{encoded_id}"
+            )
+        else:
+            expert_data = ExpertStore(experts_dir).get_expert(slug).to_dict(
+                include_instructions=True
+            )
+    except (_CockpitClientError, CockpitError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(expert_data, indent=2))
+        return
+
+    typer.echo(f"id: {expert_data['id']}")
+    typer.echo(f"name: {expert_data['name']}")
+    if expert_data.get("description"):
+        typer.echo(f"description: {expert_data['description']}")
+    if expert_data.get("harness"):
+        typer.echo(f"harness: {expert_data['harness']}")
+    if expert_data.get("model"):
+        typer.echo(f"model: {expert_data['model']}")
+    if expert_data.get("effort"):
+        typer.echo(f"effort: {expert_data['effort']}")
+    if expert_data.get("tags"):
+        typer.echo(f"tags: {', '.join(expert_data['tags'])}")
+    typer.echo("")
+    typer.echo(expert_data.get("instructions", "").rstrip("\n"))
+
+
+@cockpit_app.command("expert-post")
+def expert_post(
+    name: str = typer.Option(..., "--name", help="Expert display name."),
+    description: str = typer.Option("", "--description", help="Concise single-line summary."),
+    harness: Optional[str] = typer.Option(None, "--harness", help="Proposed default harness."),
+    model: Optional[str] = typer.Option(None, "--model", help="Proposed default model."),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Proposed default effort."),
+    tags: Optional[list[str]] = typer.Option(
+        None, "--tag", "--tags", help="Tag(s), repeatable or comma-separated."
+    ),
+    instructions: Optional[str] = typer.Option(
+        None, "--instructions", "--body", help="Markdown instructions text."
+    ),
+    instructions_file: Optional[Path] = typer.Option(
+        None, "--instructions-file", "--body-file", help="Path to Markdown instructions file."
+    ),
+    expert_id: Optional[str] = typer.Option(None, "--id", help="Optional explicit Expert slug."),
+    overwrite: bool = typer.Option(
+        False, "--overwrite", help="Overwrite an existing Expert with the same slug."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit saved Expert JSON."),
+    experts_dir: Optional[Path] = typer.Option(
+        None, "--experts-dir", help="Override local Cockpit experts directory."
+    ),
+):
+    """Create (or with --overwrite, update) a Cockpit Expert."""
+    if (instructions is None) == (instructions_file is None):
+        typer.echo(
+            "Provide exactly one of --instructions/--body or --instructions-file/--body-file",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if instructions_file is not None:
+        if instructions_file.is_symlink() or not instructions_file.is_file():
+            typer.echo(f"Instructions file not found: {instructions_file}", err=True)
+            raise typer.Exit(1)
+        try:
+            instructions_text = instructions_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            typer.echo(f"Failed to read instructions file: {exc}", err=True)
+            raise typer.Exit(1) from exc
+    else:
+        instructions_text = instructions or ""
+
+    parsed_tags = _parse_cli_tags(tags)
+    payload: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "harness": harness,
+        "model": model,
+        "effort": effort,
+        "tags": parsed_tags,
+        "instructions": instructions_text,
+    }
+    if expert_id is not None and expert_id.strip():
+        payload["id"] = expert_id.strip()
+
+    try:
+        http_cfg = _resolve_cockpit_http_config(experts_dir)
+        if http_cfg is not None:
+            base_url, token = http_cfg
+            try:
+                saved = _cockpit_http_json(base_url, token, "POST", "/api/experts", payload=payload)
+            except _CockpitClientError as exc:
+                if exc.status_code == 409 and overwrite:
+                    target_id = (
+                        validate_slug(payload["id"])
+                        if "id" in payload
+                        else slugify_expert_name(name)
+                    )
+                    update_payload = {k: v for k, v in payload.items() if k != "id"}
+                    encoded_id = urllib.parse.quote(target_id, safe="")
+                    saved = _cockpit_http_json(
+                        base_url,
+                        token,
+                        "PUT",
+                        f"/api/experts/{encoded_id}",
+                        payload=update_payload,
+                    )
+                else:
+                    raise
+        else:
+            store = ExpertStore(experts_dir)
+            try:
+                saved_obj = store.create_expert(payload)
+            except CockpitError as exc:
+                if exc.status_code == 409 and overwrite:
+                    target_id = (
+                        validate_slug(payload["id"])
+                        if "id" in payload
+                        else slugify_expert_name(name)
+                    )
+                    update_payload = {k: v for k, v in payload.items() if k != "id"}
+                    saved_obj = store.update_expert(target_id, update_payload)
+                else:
+                    raise
+            saved = saved_obj.to_dict(include_instructions=True)
+    except (_CockpitClientError, CockpitError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(saved, indent=2))
+        return
+    typer.echo(f"Saved expert '{saved['id']}' ({saved['name']})")

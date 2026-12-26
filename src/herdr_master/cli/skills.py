@@ -347,6 +347,9 @@ def install_skills(
     console.print(
         "  • [cyan]/council [intent][/cyan] — Multi-agent plan synthesis and consensus council"
     )
+    console.print(
+        "  • [cyan]/expertcreator [focus][/cyan] — Capture a workflow as a reusable Cockpit Expert"
+    )
 
 
 @skills_app.command("list")

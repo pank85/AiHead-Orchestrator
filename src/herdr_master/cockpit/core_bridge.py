@@ -567,6 +567,7 @@ class CoreBridge:
         cwd=None,
         name=None,
         labels=None,
+        env: Mapping[str, str] | None = None,
         parent=None,
         no_parent=False,
         keep=False,
@@ -617,6 +618,17 @@ class CoreBridge:
                     params["cwd"] = str(Path(cleaned_cwd).expanduser())
         if effective_labels:
             params["labels"] = effective_labels
+        if env is not None:
+            if not isinstance(env, Mapping) or not all(
+                isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()
+            ):
+                raise CockpitError(
+                    "env must be a mapping of non-empty string keys to string values",
+                    status_code=400,
+                    code="bad_request",
+                )
+            if env:
+                params["env"] = dict(env)
         if parent is not None:
             params["parent"] = parent
         return await self._rpc("terminal.run", params)

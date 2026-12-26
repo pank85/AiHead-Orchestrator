@@ -238,7 +238,7 @@ export function openRatingInspector(harness, modelId, rating) {
   dialog.showModal();
 }
 
-export function createSettingsController({api, notice, onSaved, onHarnessesChanged, onModelsRefreshed, onOpenSystem}) {
+export function createSettingsController({api, notice, onSaved, onHarnessesChanged, onModelsRefreshed, onOpenSystem, onOpenExperts}) {
   const ctx = {
     loaded: false,
     saving: false,
@@ -1785,6 +1785,10 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
   }
 
   function switchTab(tabId) {
+    if (String(tabId || '').toLowerCase() === 'experts') {
+      if (typeof onOpenExperts === 'function') onOpenExperts();
+      return;
+    }
     if (Object.hasOwn(LEGACY_SYSTEM_TAB_MAP, tabId)) {
       const subtab = LEGACY_SYSTEM_TAB_MAP[tabId];
       if (typeof onOpenSystem === 'function') onOpenSystem(subtab);

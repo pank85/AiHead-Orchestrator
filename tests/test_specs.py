@@ -152,7 +152,7 @@ def test_every_spec_has_frontmatter_identity():
         front, _ = load_spec(path)
         for required in ("id", "kind", "targets"):
             assert front.get(required), f"{path}: missing {required}"
-        assert front["kind"] in {"skill", "config"}, f"{path}: bad kind"
+        assert front["kind"] in {"skill", "config", "feature"}, f"{path}: bad kind"
         assert isinstance(front["targets"], list) and front["targets"], f"{path}: empty targets"
         for target in front["targets"]:
             assert (ROOT / target).exists(), f"{path}: missing target {target}"
