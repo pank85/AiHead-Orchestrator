@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -19,13 +21,56 @@ POLL_SECONDS = 15
 HARNESS_NAMES = {"agy", "claude", "codex", "gemini", "hermes", "kilo", "opencode", "pi"}
 SHELL_NAMES = {"bash", "sh", "zsh", "fish", "dash", "cmd", "powershell", "pwsh"}
 EXCLUDED_NAMES = re.compile(r"(?i)\b(?:app-gate|bg-worker)\b")
-HOST_READER = Path(agent_chat_host.__file__)
 _PYTHON_CANDIDATES: tuple[tuple[str, ...], ...] = (
     ("python3",),
     ("python",),
     ("py", "-3"),
 )
 _PYTHON_PROBE_CODE = "import sys; print(sys.version_info[0])"
+_HOST_BOOTSTRAP = (
+    "import io,json,sys;"
+    "p=json.loads(sys.stdin.buffer.read().decode('utf-8','replace'));"
+    "sys.stdin=io.StringIO(json.dumps(p['payload']));"
+    "exec(compile(p['code'],'agent_chat_host.py','exec'),{'__name__':'__main__'})"
+)
+
+
+def _resolve_host_reader_path() -> Path | None:
+    """Locate ``agent_chat_host.py`` source file, including in frozen PyInstaller bundles."""
+    candidates: list[Path] = []
+    raw_file = getattr(agent_chat_host, "__file__", None)
+    if raw_file:
+        path = Path(raw_file)
+        if path.suffix.lower() == ".py":
+            candidates.append(path)
+        else:
+            candidates.append(path.with_suffix(".py"))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "herdr_master" / "cockpit" / "agent_chat_host.py")
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _load_host_reader_source() -> str:
+    """Return the UTF-8 Python source of ``agent_chat_host`` safely in dev and frozen builds."""
+    path = _resolve_host_reader_path()
+    if path is not None:
+        return path.read_text(encoding="utf-8")
+    try:
+        return inspect.getsource(agent_chat_host)
+    except (OSError, TypeError) as exc:
+        raise CockpitError(
+            "Could not locate agent_chat_host.py source", status_code=500
+        ) from exc
+
+
+HOST_READER: Path | None = _resolve_host_reader_path()
 
 
 def _executable_basename(value: object) -> str:
@@ -72,9 +117,12 @@ def terminal_session(term):
     pid = foreground.get("pid") or term.get("pid")
     raw_status = term.get("status")
     state = raw_status.get("state") if isinstance(raw_status, dict) else raw_status
+    raw_machine = term.get("machine")
+    machine = raw_machine.strip() if isinstance(raw_machine, str) and raw_machine.strip() else None
     return {
         "id": f"{address}:{created}:{pid or 0}",
         "address": address,
+        "machine": machine,
         "created": created,
         "name": str(name),
         "kind": kind,
@@ -111,8 +159,8 @@ class AgentChat:
         self.last_poll = 0.0
         self._task: asyncio.Task | None = None
         self.error = ""
-        self._python_argv: list[str] | None = None
-        self._python_checked: bool = False
+        self._python_argv_by_machine: dict[str | None, list[str]] = {}
+        self._python_unavailable_machines: set[str | None] = set()
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.messages = data.get("messages", [])[: agent_chat_host.MAX_MESSAGES]
@@ -171,23 +219,29 @@ class AgentChat:
                 sessions[session["id"]] = session
         return sessions
 
-    async def _detect_python(self, *, refresh: bool = False) -> list[str]:
+    async def _detect_python(
+        self, *, on: str | None = None, refresh: bool = False
+    ) -> list[str]:
         if not hasattr(self.bridge, "machine_exec"):
             return ["python3"]
-        if self._python_checked and (self._python_argv is not None or not refresh):
-            if self._python_argv is not None:
-                return list(self._python_argv)
+        if on in self._python_argv_by_machine:
+            return list(self._python_argv_by_machine[on])
+        if not refresh and on in self._python_unavailable_machines:
+            host_label = f" on {on}" if on else ""
             raise CockpitError(
-                "AgentChat transcript scanning is unavailable: Python 3 was not found on the "
-                "target host (tried python3, python, py -3).",
+                f"AgentChat transcript scanning is unavailable{host_label}: Python 3 was not "
+                "found on the target host (tried python3, python, py -3).",
                 status_code=503,
                 code="python_unavailable",
             )
         for candidate in _PYTHON_CANDIDATES:
+            probe_kwargs: dict[str, object] = {"timeout": 5.0}
+            if on is not None:
+                probe_kwargs["on"] = on
             try:
                 reply = await self.bridge.machine_exec(
                     argv=[*candidate, "-c", _PYTHON_PROBE_CODE],
-                    timeout=5.0,
+                    **probe_kwargs,
                 )
             except CockpitError as exc:
                 if exc.code == "core_unavailable" or exc.status_code == 503:
@@ -207,14 +261,14 @@ class AgentChat:
             except ValueError:
                 continue
             if decoded.strip().startswith("3"):
-                self._python_argv = list(candidate)
-                self._python_checked = True
+                self._python_argv_by_machine[on] = list(candidate)
+                self._python_unavailable_machines.discard(on)
                 return list(candidate)
-        self._python_argv = None
-        self._python_checked = True
+        self._python_unavailable_machines.add(on)
+        host_label = f" on {on}" if on else ""
         raise CockpitError(
-            "AgentChat transcript scanning is unavailable: Python 3 was not found on the "
-            "target host (tried python3, python, py -3).",
+            f"AgentChat transcript scanning is unavailable{host_label}: Python 3 was not "
+            "found on the target host (tried python3, python, py -3).",
             status_code=503,
             code="python_unavailable",
         )
@@ -228,22 +282,64 @@ class AgentChat:
         }
         if not self.sessions:
             return
-        python_argv = await self._detect_python(refresh=refresh)
-        payload = json.dumps(
-            {"terminals": list(self.sessions.values()), "links": previous}
-        ).encode()
-        result = await self.bridge.exec_with_stdin(
-            [*python_argv, "-c", HOST_READER.read_text(encoding="utf-8")], payload, timeout=12
-        )
-        if result.get("exit_code") != 0:
-            raise CockpitError("Could not read host conversation files", status_code=502)
-        try:
-            scanned = json.loads(result["text"])
-        except (KeyError, ValueError) as exc:
-            raise CockpitError("Invalid host conversation response", status_code=502) from exc
+        grouped: dict[str | None, list[dict]] = {}
+        for session in self.sessions.values():
+            grouped.setdefault(session.get("machine") or None, []).append(session)
+
+        host_code = _load_host_reader_source()
+        scanned_messages: list[dict] = []
+        scanned_links: dict[str, str] = {}
+        succeeded_machines: set[str | None] = set()
+        errors: list[tuple[str | None, Exception]] = []
+
+        for machine, machine_sessions in grouped.items():
+            machine_ids = {session["id"] for session in machine_sessions}
+            machine_previous = {k: v for k, v in previous.items() if k in machine_ids}
+            try:
+                python_argv = await self._detect_python(on=machine, refresh=refresh)
+                payload = json.dumps(
+                    {
+                        "code": host_code,
+                        "payload": {"terminals": machine_sessions, "links": machine_previous},
+                    }
+                ).encode("utf-8")
+                exec_kwargs: dict[str, object] = {"timeout": 12}
+                if machine is not None:
+                    exec_kwargs["on"] = machine
+                result = await self.bridge.exec_with_stdin(
+                    [*python_argv, "-c", _HOST_BOOTSTRAP],
+                    payload,
+                    **exec_kwargs,
+                )
+                if result.get("exit_code") != 0:
+                    stderr_hint = str(result.get("stderr") or "").strip()
+                    detail = f": {stderr_hint}" if stderr_hint else ""
+                    raise CockpitError(
+                        f"Could not read host conversation files{detail}", status_code=502
+                    )
+                try:
+                    scanned = json.loads(result["text"])
+                except (KeyError, ValueError) as exc:
+                    raise CockpitError(
+                        "Invalid host conversation response", status_code=502
+                    ) from exc
+                scanned_messages.extend(scanned["messages"])
+                scanned_links.update(scanned["links"])
+                succeeded_machines.add(machine)
+            except (CockpitError, OSError, ValueError, TypeError, KeyError) as exc:
+                errors.append((machine, exc))
+
+        if errors and not succeeded_machines:
+            if len(errors) == 1:
+                raise errors[0][1]
+            summary = "; ".join(
+                f"[{machine}] {exc}" if machine else str(exc) for machine, exc in errors
+            )
+            raise CockpitError(summary, status_code=502)
+
         old_messages, old_links = self.messages, self.links
         merged = {message["id"]: message for message in old_messages}
-        merged.update((message["id"], message) for message in scanned["messages"])
+        merged.update((message["id"], message) for message in scanned_messages)
         self.messages = sorted(
             merged.values(),
             key=lambda message: (
@@ -253,13 +349,27 @@ class AgentChat:
             ),
             reverse=True,
         )[: agent_chat_host.MAX_MESSAGES]
-        self.links = {
+        new_links = {
             key: {"transcript": transcript, "pid": self.sessions[key]["pid"]}
-            for key, transcript in scanned["links"].items()
+            for key, transcript in scanned_links.items()
             if key in self.sessions
         }
+        for key, link in old_links.items():
+            if (
+                key in self.sessions
+                and key not in new_links
+                and (self.sessions[key].get("machine") or None) not in succeeded_machines
+                and link.get("pid") == self.sessions[key]["pid"]
+            ):
+                new_links[key] = link
+        self.links = new_links
         if old_messages != self.messages or old_links != self.links:
             await asyncio.to_thread(self._save)
+        if errors:
+            summary = "; ".join(
+                f"[{machine}] {exc}" if machine else str(exc) for machine, exc in errors
+            )
+            raise CockpitError(summary, status_code=502)
 
     def _payload(self):
         live = [session for session in self.sessions.values() if session["live"]]

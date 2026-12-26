@@ -1041,7 +1041,7 @@ def test_inbox_and_plans_lifecycle(tmp_path):
     async def run():
         bridge = Bridge()
         service = CockpitServices(project_root=tmp_path, bridge=bridge)
-        item = service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
+        item = await service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
         assert (await service.list_inbox())["unread_count"] == 2
         reply = await service.reply_inbox(item["id"], "answer")
         assert reply["item"]["status"] == "answered" and not reply["delivered"]
@@ -1051,12 +1051,14 @@ def test_inbox_and_plans_lifecycle(tmp_path):
         assert (await service.list_inbox())["unread_count"] == 1
         await service.reply_inbox("live:t1", "yes", True)
         assert bridge.calls[-1] == ("t1", "Inbox reply (worker): yes", True)
-        plan = service.create_plan({"title": "Plan", "plan": "body", "source_terminal": "t1"})
-        assert service.list_plans()["pending_count"] == 1
+        plan = await service.create_plan(
+            {"title": "Plan", "plan": "body", "source_terminal": "t1"}
+        )
+        assert (await service.list_plans())["pending_count"] == 1
         result = await service.decide_plan(plan["id"], "approve", "fine")
         assert result["delivered"] and result["plan"]["status"] == "approved"
         assert bridge.calls[-1][1] == "APPROVED: fine"
-        assert service.get_plan(plan["id"])["views"]["plan"]["content"] == "body"
+        assert (await service.get_plan(plan["id"]))["views"]["plan"]["content"] == "body"
         assert (tmp_path / ".orchestration").stat().st_mode & 0o777 == 0o700
 
     asyncio.run(run())
@@ -1085,21 +1087,25 @@ def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text('{"approved_by": "ai"}' if progress == "approval.json" else "Done")
     service = CockpitServices(project_root=tmp_path, bridge=None)
-    assert service.get_plan("run:progressed")["status"] == "approved_by_ai"
-    assert service.get_plan("run:pending")["status"] == "pending"
-    assert service.list_plans()["pending_count"] == 1
+    assert asyncio.run(service.get_plan("run:progressed"))["status"] == "approved_by_ai"
+    assert asyncio.run(service.get_plan("run:pending"))["status"] == "pending"
+    assert asyncio.run(service.list_plans())["pending_count"] == 1
     asyncio.run(service.decide_plan("run:progressed", "archive"))
-    assert service.get_plan("run:progressed")["status"] == "archived"
-    assert service.list_plans()["pending_count"] == 1
+    assert asyncio.run(service.get_plan("run:progressed"))["status"] == "archived"
+    assert asyncio.run(service.list_plans())["pending_count"] == 1
 
 
 def test_create_ai_approved_plan_persists(tmp_path):
     service = CockpitServices(project_root=tmp_path, bridge=None)
-    plan = service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
+    plan = asyncio.run(
+        service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
+    )
     assert plan["status"] == "approved_by_ai"
-    reloaded = CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+    reloaded = asyncio.run(
+        CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+    )
     assert reloaded["status"] == "approved_by_ai"
-    assert service.list_plans()["pending_count"] == 0
+    assert asyncio.run(service.list_plans())["pending_count"] == 0
 
 
 def test_discovered_plan_containment_and_decisions(tmp_path):
@@ -1109,12 +1115,12 @@ def test_discovered_plan_containment_and_decisions(tmp_path):
     (run / "spec.md").write_text("Spec")
     (run / "prompt.md").symlink_to(tmp_path / "secret")
     service = CockpitServices(project_root=tmp_path, bridge=None)
-    plan = service.get_plan("run:run")
+    plan = asyncio.run(service.get_plan("run:run"))
     assert plan["views"]["plan"]["content"] == "Plan"
     assert plan["views"]["prompt"]["content"] == ""
     assert plan["views"]["summary"]["content"]
     asyncio.run(service.decide_plan("run:run", "request_changes", "fix"))
-    assert service.get_plan("run:run")["status"] == "changes_requested"
+    assert asyncio.run(service.get_plan("run:run"))["status"] == "changes_requested"
 
 
 def test_delete_and_clear_inbox_and_plans(tmp_path):
@@ -1124,8 +1130,8 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
 
     async def run():
         service = CockpitServices(project_root=tmp_path, bridge=Bridge())
-        pending = service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
-        done = service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
+        pending = await service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
+        done = await service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
         await service.dismiss_inbox(done["id"])
         assert await service.clear_non_pending_inbox() == {"deleted_count": 1, "unread_count": 2}
         assert (await service._find_inbox(pending["id"])) == pending
@@ -1135,17 +1141,17 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
         with pytest.raises(CockpitError) as missing:
             await service.delete_inbox_item(pending["id"])
         assert missing.value.status_code == 404
-        keep = service.create_plan({"title": "Keep", "plan": "body"})
-        service.create_plan({"title": "Done", "plan": "body", "status": "approved_by_ai"})
+        keep = await service.create_plan({"title": "Keep", "plan": "body"})
+        await service.create_plan({"title": "Done", "plan": "body", "status": "approved_by_ai"})
         root = tmp_path / ".orchestration"
         run = root / "done-run"
         run.mkdir()
         (run / "plan.md").write_text("body")
         (run / "handoff.md").write_text("done")
-        assert service.clear_non_pending_plans() == {"deleted_count": 2, "pending_count": 1}
+        assert await service.clear_non_pending_plans() == {"deleted_count": 2, "pending_count": 1}
         assert not run.exists()
-        assert service.get_plan(keep["id"]) == keep
-        assert service.delete_plan(keep["id"]) == {"deleted": keep["id"]}
+        assert await service.get_plan(keep["id"]) == keep
+        assert await service.delete_plan(keep["id"]) == {"deleted": keep["id"]}
 
     asyncio.run(run())
 
@@ -1503,10 +1509,10 @@ def test_dropbox_inbox_and_plans_lifecycle_and_symlink_rejection(tmp_path):
         assert not q2.exists()
 
         # Plans discovery & views (symlinked prompt_path safely ignored)
-        plans = service.list_plans()
+        plans = await service.list_plans()
         assert [p["id"] for p in plans["plans"]] == ["drop:p1"]
         assert plans["pending_count"] == 1
-        detail = service.get_plan("drop:p1")
+        detail = await service.get_plan("drop:p1")
         assert detail["views"]["plan"]["content"] == "# Plan Body"
         assert detail["views"]["spec"]["content"] == "# Spec body"
         assert detail["views"]["summary"]["content"] == "# Summary body"
@@ -1514,7 +1520,7 @@ def test_dropbox_inbox_and_plans_lifecycle_and_symlink_rejection(tmp_path):
 
         # Symlink plan deletion rejected with 403
         with pytest.raises(CockpitError) as exc:
-            service.delete_plan("drop:badlink")
+            await service.delete_plan("drop:badlink")
         assert exc.value.status_code == 403
         assert secret.exists()
 
@@ -1523,10 +1529,10 @@ def test_dropbox_inbox_and_plans_lifecycle_and_symlink_rejection(tmp_path):
         assert decided["delivered"] is True
         assert decided["plan"]["status"] == "approved"
         assert bridge.calls[-1] == ("t78", "APPROVED: Looks good", False)
-        assert service.get_plan("drop:p1")["status"] == "approved"
+        assert (await service.get_plan("drop:p1"))["status"] == "approved"
 
         # Clear non-pending plans unlinks approved drop-in plan
-        cleared_plans = service.clear_non_pending_plans()
+        cleared_plans = await service.clear_non_pending_plans()
         assert cleared_plans == {"deleted_count": 1, "pending_count": 0}
         assert not p1.exists()
 
@@ -2086,3 +2092,291 @@ async def test_discover_host_capabilities_parallel_version_probe_handles_hanging
     assert "kilo" not in caps["versions"]
     # Temp directory must be cleaned up by the probe script.
     assert list(probe_tmp.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_remote_inbox_and_plans_posix_storage_lifecycle(tmp_path):
+    """Remote POSIX Core uses probe_host_profile + file_read/file_write/machine_exec."""
+    import base64
+
+    remote_home = tmp_path / "remote_home"
+    dropbox = remote_home / ".herdr-master" / "cockpit"
+    inbox_dir = dropbox / "inbox"
+    plans_dir = dropbox / "plans"
+    inbox_dir.mkdir(parents=True)
+    plans_dir.mkdir(parents=True)
+
+    secret = tmp_path / "secret.md"
+    secret.write_text("TOP SECRET", encoding="utf-8")
+
+    (inbox_dir / "q1.md").write_text(
+        "---\n"
+        "kind: question\n"
+        'title: "Remote deploy?"\n'
+        "status: pending\n"
+        "source_terminal: t42\n"
+        "created_ms: 5000\n"
+        "---\n\n"
+        "Deploy to staging?",
+        encoding="utf-8",
+    )
+    (inbox_dir / "q2.md").write_text(
+        "---\nkind: update\ntitle: Pending note\ncreated_ms: 4000\n---\n\nWaiting.",
+        encoding="utf-8",
+    )
+    (inbox_dir / "evil.md").symlink_to(secret)
+
+    spec_file = remote_home / "docs" / "spec.md"
+    spec_file.parent.mkdir(parents=True)
+    spec_file.write_text("# Remote Spec", encoding="utf-8")
+    summary_file = remote_home / "docs" / "summary.md"
+    summary_file.write_text("# Remote Summary", encoding="utf-8")
+    prompt_file = remote_home / "docs" / "prompt.md"
+    prompt_file.write_text("Remote Prompt", encoding="utf-8")
+
+    (plans_dir / "p1.md").write_text(
+        "---\n"
+        "title: Remote Plan\n"
+        "status: pending\n"
+        "source_terminal: t42\n"
+        f"spec_path: {spec_file}\n"
+        "summary_path: ~/docs/summary.md\n"
+        f"prompt_path: {prompt_file}\n"
+        "created_ms: 6000\n"
+        "---\n\n"
+        "# Remote Plan Body",
+        encoding="utf-8",
+    )
+    (plans_dir / "badlink.md").symlink_to(secret)
+
+    class RemotePosixBridge:
+        is_remote = True
+
+        def __init__(self) -> None:
+            self.probe_calls = 0
+            self.sent: list[tuple[str, str, bool]] = []
+            self.reads: list[str] = []
+            self.writes: list[str] = []
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            self.probe_calls += 1
+            return {"os": "linux", "arch": "x86_64", "home": str(remote_home), "shell": "sh"}
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            self.sent.append((address, text, force))
+            return {"sent": True}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            self.reads.append(path)
+            p = Path(path)
+            if not p.is_file():
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": p.read_text(encoding="utf-8")}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            self.writes.append(path)
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            p.write_bytes(raw)
+            return {"path": path, "bytes": len(raw)}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                *(argv or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout or 10.0)
+            return {
+                "code": proc.returncode,
+                "stdout": base64.b64encode(stdout).decode("ascii"),
+                "stderr": base64.b64encode(stderr).decode("ascii"),
+                "timed_out": False,
+                "truncated": False,
+            }
+
+    bridge = RemotePosixBridge()
+    local_root = tmp_path / "local_client"
+    local_root.mkdir()
+    service = CockpitServices(project_root=local_root, bridge=bridge)
+
+    # Inbox list reads remote dropbox, ignores symlink, handles missing cockpit_inbox.json -> {}
+    inbox = await service.list_inbox()
+    assert [i["id"] for i in inbox["items"]] == ["drop:q1", "drop:q2"]
+    assert inbox["unread_count"] == 2
+    assert not (local_root / ".orchestration").exists()
+
+    # Create inbox item writes remote cockpit_inbox.json (never local)
+    created = await service.create_inbox(
+        {"kind": "question", "title": "Manual remote", "body": "Body"}
+    )
+    remote_store = dropbox / "cockpit_inbox.json"
+    assert remote_store.is_file()
+    assert str(remote_store) in bridge.writes
+    assert not (local_root / ".orchestration").exists()
+
+    # Reply to dropbox inbox item persists in remote store & delivers
+    replied = await service.reply_inbox("drop:q1", "Go ahead")
+    assert replied["delivered"] is True
+    assert replied["item"]["status"] == "answered"
+    assert bridge.sent[-1] == ("t42", "Inbox reply (Remote deploy?): Go ahead", False)
+
+    # Symlink & traversal deletion rejected with 403
+    with pytest.raises(CockpitError) as exc:
+        await service.delete_inbox_item("drop:evil")
+    assert exc.value.status_code == 403
+    assert secret.exists()
+    with pytest.raises(CockpitError) as exc:
+        await service.delete_inbox_item("drop:../escape")
+    assert exc.value.status_code == 403
+
+    # Clear non-pending removes answered q1, keeps pending q2 + created
+    cleared = await service.clear_non_pending_inbox()
+    assert cleared == {"deleted_count": 1, "unread_count": 2}
+    assert not (inbox_dir / "q1.md").exists()
+    assert (inbox_dir / "q2.md").exists()
+    assert await service.delete_inbox_item(created["id"]) == {"deleted": created["id"]}
+    assert await service.delete_inbox_item("drop:q2") == {"deleted": "drop:q2"}
+    assert not (inbox_dir / "q2.md").exists()
+
+    # Plans list + get reads referenced summary_path (~ expanded), spec_path, prompt_path
+    plans = await service.list_plans()
+    assert [p["id"] for p in plans["plans"]] == ["drop:p1"]
+    assert plans["pending_count"] == 1
+
+    detail = await service.get_plan("drop:p1")
+    assert detail["views"]["plan"]["content"] == "# Remote Plan Body"
+    assert detail["views"]["spec"]["content"] == "# Remote Spec"
+    assert detail["views"]["summary"]["content"] == "# Remote Summary"
+    assert detail["views"]["prompt"]["content"] == "Remote Prompt"
+    assert str(summary_file) in bridge.reads
+    assert str(spec_file) in bridge.reads
+    assert str(prompt_file) in bridge.reads
+
+    # Symlink plan rejected with 403 on get and delete
+    with pytest.raises(CockpitError) as exc:
+        await service.get_plan("drop:badlink")
+    assert exc.value.status_code == 403
+    with pytest.raises(CockpitError) as exc:
+        await service.delete_plan("drop:badlink")
+    assert exc.value.status_code == 403
+    assert secret.exists()
+
+    # Create + decide + clear non-pending plans remotely
+    manual_plan = await service.create_plan({"title": "Manual", "plan": "# Body"})
+    decided = await service.decide_plan("drop:p1", "approve", "LGTM")
+    assert decided["delivered"] is True
+    assert decided["plan"]["status"] == "approved"
+    assert (await service.get_plan("drop:p1"))["status"] == "approved"
+    cleared_plans = await service.clear_non_pending_plans()
+    assert cleared_plans == {"deleted_count": 1, "pending_count": 1}
+    assert not (plans_dir / "p1.md").exists()
+    assert await service.delete_plan(manual_plan["id"]) == {"deleted": manual_plan["id"]}
+
+
+@pytest.mark.asyncio
+async def test_remote_inbox_and_plans_windows_paths_and_powershell(tmp_path):
+    """Remote Windows Core uses PureWindowsPath and PowerShell scripts via machine_exec."""
+    import base64
+
+    win_home = r"C:\Users\alice"
+    win_store = r"C:\Users\alice\.herdr-master\cockpit\cockpit_inbox.json"
+    win_plan = r"C:\Users\alice\.herdr-master\cockpit\plans\p1.md"
+    win_spec = r"C:\Users\alice\work\spec.md"
+
+    files: dict[str, str] = {
+        win_plan: (
+            "---\n"
+            "title: Win Plan\n"
+            "status: pending\n"
+            "spec_path: ~/work/spec.md\n"
+            "---\n\n"
+            "# Windows Body"
+        ),
+        win_spec: "# Win Spec Content",
+    }
+    exec_calls: list[tuple[list[str], dict | None]] = []
+
+    class RemoteWindowsBridge:
+        is_remote = True
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {"os": "windows", "arch": "x86_64", "home": win_home, "shell": "powershell"}
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": []}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            if path not in files:
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": files[path]}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            text = data if isinstance(data, str) else data.decode("utf-8")
+            files[path] = text
+            return {"path": path, "bytes": len(text.encode("utf-8"))}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            exec_calls.append((list(argv or []), env))
+            script = (argv or [""])[-1]
+            if "Remove-Item" in script:
+                target = f"{env['AIHEAD_DROPBOX_DIR']}\\{env['AIHEAD_DROPBOX_NAME']}"
+                if target in files:
+                    del files[target]
+                    return {"code": 0, "stdout": "", "stderr": "", "timed_out": False}
+                return {"code": 4, "stdout": "", "stderr": "", "timed_out": False}
+            if "ConvertTo-Json" in script:
+                items = (
+                    [{"name": "p1.md", "mtime_ms": 9000, "size": len(files[win_plan])}]
+                    if win_plan in files
+                    else []
+                )
+                raw = json.dumps(items).encode("utf-8")
+                return {
+                    "code": 0,
+                    "stdout": base64.b64encode(raw).decode("ascii"),
+                    "stderr": "",
+                    "timed_out": False,
+                }
+            # Stat single file
+            target = f"{env['AIHEAD_DROPBOX_DIR']}\\{env['AIHEAD_DROPBOX_NAME']}"
+            if target in files:
+                raw = f"9000 {len(files[target])}".encode("utf-8")
+                return {
+                    "code": 0,
+                    "stdout": base64.b64encode(raw).decode("ascii"),
+                    "stderr": "",
+                    "timed_out": False,
+                }
+            return {"code": 4, "stdout": "", "stderr": "", "timed_out": False}
+
+    service = CockpitServices(project_root=tmp_path, bridge=RemoteWindowsBridge())
+
+    plans = await service.list_plans()
+    assert [p["id"] for p in plans["plans"]] == ["drop:p1"]
+    detail = await service.get_plan("drop:p1")
+    assert detail["views"]["plan"]["content"] == "# Windows Body"
+    assert detail["views"]["spec"]["content"] == "# Win Spec Content"
+    assert detail["views"]["spec"]["path"] == win_spec
+    assert detail["artifacts"][0]["name"] == "p1.md"
+
+    # Reject drive-letter/colon stem on Windows
+    with pytest.raises(CockpitError) as exc:
+        await service.delete_plan("drop:C:evil")
+    assert exc.value.status_code == 403
+
+    await service.decide_plan("drop:p1", "archive")
+    assert win_store in files
+    assert await service.delete_plan("drop:p1") == {"deleted": "drop:p1"}
+    assert win_plan not in files
+    assert any(argv[0] == "powershell.exe" for argv, _ in exec_calls)

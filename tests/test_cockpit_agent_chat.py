@@ -188,10 +188,13 @@ class Bridge:
         assert address == "t1"
         return self.term
 
-    async def exec_with_stdin(self, argv, payload, *, timeout):
+    async def exec_with_stdin(self, argv, payload, *, timeout, on=None):
         assert argv[:2] == ["python3", "-c"]
+        assert len(argv[2]) < 500
         self.scan_count += 1
-        session = json.loads(payload)["terminals"][0]
+        envelope = json.loads(payload)
+        assert "code" in envelope and "payload" in envelope
+        session = envelope["payload"]["terminals"][0]
         key = session["id"]
         messages = [
             {
@@ -208,6 +211,7 @@ class Bridge:
         return {
             "exit_code": 0,
             "text": json.dumps({"links": {key: "transcript"}, "messages": messages}),
+            "stderr": "",
         }
 
     async def send_terminal(self, address, text, *, force):
@@ -344,3 +348,229 @@ async def test_background_poll_captures_history_without_browser(tmp_path, monkey
     finally:
         await chat.aclose()
     assert chat._task is None
+
+
+def test_frozen_pyinstaller_host_reader_resolution(tmp_path, monkeypatch):
+    import sys
+
+    from herdr_master.cockpit import agent_chat, agent_chat_host
+
+    # 1) Simulated frozen .pyc __file__ with sibling .py missing -> resolves via _MEIPASS
+    fake_pyc = tmp_path / "frozen" / "agent_chat_host.pyc"
+    fake_pyc.parent.mkdir(parents=True)
+    fake_pyc.write_bytes(b"\x00\x00compiled-bytecode")
+    meipass = tmp_path / "meipass"
+    bundled = meipass / "herdr_master" / "cockpit" / "agent_chat_host.py"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text("# bundled via MEIPASS\n", encoding="utf-8")
+
+    monkeypatch.setattr(agent_chat_host, "__file__", str(fake_pyc))
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass), raising=False)
+    assert agent_chat._resolve_host_reader_path() == bundled
+    assert agent_chat._load_host_reader_source() == "# bundled via MEIPASS\n"
+
+    # 2) Sibling .py next to .pyc takes priority over _MEIPASS
+    sibling_py = fake_pyc.with_suffix(".py")
+    sibling_py.write_text("# sibling py\n", encoding="utf-8")
+    assert agent_chat._resolve_host_reader_path() == sibling_py
+    assert agent_chat._load_host_reader_source() == "# sibling py\n"
+
+    # 3) Missing .py and no _MEIPASS -> falls back to inspect.getsource(agent_chat_host)
+    sibling_py.unlink()
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(agent_chat.inspect, "getsource", lambda mod: "# inspect fallback\n")
+    assert agent_chat._resolve_host_reader_path() is None
+    assert agent_chat._load_host_reader_source() == "# inspect fallback\n"
+
+
+def test_stdin_bootstrap_runs_host_reader_with_tiny_argv(tmp_path):
+    import subprocess
+    import sys
+
+    from herdr_master.cockpit.agent_chat import _HOST_BOOTSTRAP, _load_host_reader_source
+
+    source = _load_host_reader_source()
+    assert len(source) > 10_000
+    assert len(_HOST_BOOTSTRAP) < 300
+
+    envelope = json.dumps(
+        {"code": source, "payload": {"terminals": [], "links": {}}}
+    ).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-c", _HOST_BOOTSTRAP],
+        input=envelope,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    parsed = json.loads(proc.stdout.decode("utf-8"))
+    assert parsed == {"links": {}, "messages": []}
+
+
+async def test_stderr_does_not_corrupt_json_stdout_in_agent_chat(tmp_path):
+    import base64
+
+    from herdr_master.cockpit.core_bridge import CoreBridge
+
+    class NoisyStderrBridge(CoreBridge):
+        def __init__(self):
+            self.socket_path = None
+            self.connect_command = ("ssh", "devbox", "hc", "connect")
+            self.exec_calls = []
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": [Bridge().term]}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            self.exec_calls.append((list(argv or []), cwd, on))
+            if argv and argv[-1].startswith("import sys; print"):
+                return {
+                    "code": 0,
+                    "stdout": base64.b64encode(b"3\n").decode("ascii"),
+                    "stderr": base64.b64encode(b"DeprecationWarning: noisy\n").decode("ascii"),
+                    "timed_out": False,
+                }
+            envelope = json.loads(input.decode("utf-8"))
+            session = envelope["payload"]["terminals"][0]
+            out = json.dumps(
+                {
+                    "links": {session["id"]: "tr-1"},
+                    "messages": [
+                        {
+                            "id": "m1",
+                            "text": "Clean answer",
+                            "user_text": "Hi",
+                            "timestamp": START + 10,
+                            "session_id": session["id"],
+                            "session_name": "Main",
+                            "harness": "codex",
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            return {
+                "code": 0,
+                "stdout": base64.b64encode(out).decode("ascii"),
+                "stderr": base64.b64encode(b"WARNING: sqlite3/runtime noise\n").decode("ascii"),
+                "timed_out": False,
+            }
+
+    bridge = NoisyStderrBridge()
+    chat = AgentChat(bridge, tmp_path)
+    listing = await chat.list()
+    assert listing["error"] == ""
+    assert len(listing["messages"]) == 1
+    assert listing["messages"][0]["text"] == "Clean answer"
+    # Verify bootstrap argv is tiny (not 22KB host source)
+    scan_argv = bridge.exec_calls[-1][0]
+    assert len(scan_argv[2]) < 300
+
+
+async def test_agent_chat_groups_sessions_by_machine_and_routes_on(tmp_path):
+    import base64
+
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    local_term = {
+        "address": "t1",
+        "state": "live",
+        "created_ms": START,
+        "foreground": {"name": "codex", "pid": 100, "cwd": "/work"},
+        "name": "LocalMain",
+        "labels": {"aihead.role": "head"},
+        "status": {"state": "working", "app": "codex"},
+    }
+    win_term = {
+        "address": "winbox/t2",
+        "machine": "winbox",
+        "state": "live",
+        "created_ms": START + 1,
+        "foreground": {"name": "claude.exe", "pid": 200, "cwd": r"C:\Work"},
+        "name": "WinWorker",
+        "labels": {},
+        "status": {"state": "idle", "app": "claude"},
+    }
+    no_py_term = {
+        "address": "minimal/t3",
+        "machine": "minimal",
+        "state": "live",
+        "created_ms": START + 2,
+        "foreground": {"name": "pi", "pid": 300, "cwd": "/srv"},
+        "name": "MinimalWorker",
+        "labels": {},
+        "status": {"state": "idle", "app": "pi"},
+    }
+
+    assert terminal_session(local_term)["machine"] is None
+    assert terminal_session(win_term)["machine"] == "winbox"
+
+    probe_log: list[tuple[str | None, list[str]]] = []
+    exec_log: list[tuple[str | None, list[str], list[str]]] = []
+
+    class MultiMachineBridge:
+        socket_path = None
+        connect_command = ("ssh", "hub", "hc", "connect")
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": [local_term, win_term, no_py_term]}
+
+        async def machine_exec(self, *, argv, timeout=None, on=None, **_kwargs):
+            probe_log.append((on, list(argv)))
+            if on is None and argv[0] == "python3":
+                return {"code": 0, "stdout": b64("3\n"), "stderr": b64("")}
+            if on == "winbox" and argv[:2] == ["py", "-3"]:
+                return {"code": 0, "stdout": b64("3\n"), "stderr": b64("")}
+            return {"code": 127, "stdout": b64(""), "stderr": b64("not found")}
+
+        async def exec_with_stdin(self, argv, payload, *, timeout, on=None):
+            envelope = json.loads(payload.decode("utf-8"))
+            terms = envelope["payload"]["terminals"]
+            exec_log.append((on, list(argv), [t["address"] for t in terms]))
+            session = terms[0]
+            return {
+                "exit_code": 0,
+                "text": json.dumps(
+                    {
+                        "links": {session["id"]: f"tr-{on or 'local'}"},
+                        "messages": [
+                            {
+                                "id": f"msg-{on or 'local'}",
+                                "text": f"Reply from {on or 'local'}",
+                                "user_text": "Ping",
+                                "timestamp": START + (20 if on == "winbox" else 10),
+                                "session_id": session["id"],
+                                "session_name": session["name"],
+                                "harness": session["kind"],
+                            }
+                        ],
+                    }
+                ),
+                "stderr": "",
+            }
+
+    chat = AgentChat(MultiMachineBridge(), tmp_path)
+    listing = await chat.list()
+
+    # Local and winbox both succeeded despite minimal lacking Python 3
+    assert chat._python_argv_by_machine == {None: ["python3"], "winbox": ["py", "-3"]}
+    assert [m["id"] for m in listing["messages"]] == ["msg-winbox", "msg-local"]
+    assert "[minimal]" in listing["error"] and "Python 3" in listing["error"]
+
+    # Each machine scan received ONLY its own terminals and matching on= target
+    assert [(on, addrs) for on, _, addrs in exec_log] == [
+        (None, ["t1"]),
+        ("winbox", ["winbox/t2"]),
+    ]
+    assert exec_log[0][1][:2] == ["python3", "-c"]
+    assert exec_log[1][1][:3] == ["py", "-3", "-c"]
+    assert all(len(argv[-1]) < 300 for _, argv, _ in exec_log)
+
+    # Second scan reuses cached _python_argv_by_machine (no re-probing for local/winbox)
+    probe_count_before = len(probe_log)
+    await chat.list(refresh=True)
+    new_probes = probe_log[probe_count_before:]
+    assert all(on == "minimal" for on, _ in new_probes)
