@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -20,6 +21,39 @@ MAX_MESSAGES = 150
 MAX_TEXT = 12_000
 MAX_FILES = 80
 MAX_TAIL = 8 * 1024 * 1024
+_WIN_DRIVE_URI_RE = re.compile(r"^/[A-Za-z]:/")
+_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+
+
+def _norm_path(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if _WIN_PATH_RE.match(text) or ("\\" in text and not text.startswith("/")):
+        is_unc = text.startswith("\\\\") or text.startswith("//")
+        body = text.replace("/", "\\")
+        if is_unc:
+            body = "\\\\" + re.sub(r"\\+", r"\\", body.lstrip("\\"))
+        else:
+            body = re.sub(r"\\+", r"\\", body)
+        if len(body) > 3 or (len(body) > 1 and not re.match(r"^[A-Za-z]:\\$", body)):
+            body = body.rstrip("\\")
+        return body.casefold()
+    if len(text) > 1:
+        return text.rstrip("/")
+    return text
+
+
+def _file_uri_to_path(uri):
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return ""
+    parsed = urlparse(uri)
+    decoded = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return f"//{parsed.netloc}{decoded}"
+    if _WIN_DRIVE_URI_RE.match(decoded):
+        return decoded[1:]
+    return decoded
 
 
 def millis(value):
@@ -184,7 +218,11 @@ def jsonl_candidates(home, kind):
 
 
 def open_database(path):
-    return closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=1))
+    try:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        return closing(sqlite3.connect(uri, uri=True, timeout=1))
+    except (OSError, ValueError):
+        return closing(sqlite3.connect(str(path), timeout=1))
 
 
 def database_candidates(home, kind):
@@ -278,7 +316,7 @@ def agy_candidates(home):
             continue
         try:
             uri = next(iter(json.loads(uris)), "")
-            cwd = unquote(urlparse(uri).path) if uri.startswith("file:") else ""
+            cwd = _file_uri_to_path(uri)
             with open_database(path) as db:
                 first = db.execute("SELECT metadata FROM steps ORDER BY idx LIMIT 1").fetchone()
             created = agy_timestamp(first[0]) if first else 0
@@ -297,7 +335,11 @@ def gemini_candidates(home):
             data = json.loads(path.read_text(encoding="utf-8"))
             # Gemini CLI writes project root into its per-project directory's .project_root.
             root_file = path.parent.parent / ".project_root"
-            cwd = data.get("cwd") or (root_file.read_text().strip() if root_file.is_file() else "")
+            cwd = data.get("cwd") or (
+                root_file.read_text(encoding="utf-8", errors="replace").strip()
+                if root_file.is_file()
+                else ""
+            )
             item = candidate(
                 "gemini",
                 data.get("sessionId"),
@@ -471,27 +513,31 @@ def correlate(terminal, candidates, previous):
     """Prefer IDs/paths and exact titles; only infer from unique cwd/time pairs."""
     possible = [item for item in candidates if item["kind"] == terminal["kind"]]
     argv = terminal.get("argv", [])
+    norm_argv = {_norm_path(arg) for arg in argv if isinstance(arg, str)}
     file_targets = set()
-    try:
-        process_id = terminal.get("pid") if terminal.get("live") else 0
-        for fd in Path(f"/proc/{int(process_id or 0)}/fd").iterdir():
-            try:
-                file_targets.add(str(fd.readlink()))
-            except OSError:
-                continue
-    except OSError:
-        pass
+    if os.name != "nt":
+        try:
+            process_id = terminal.get("pid") if terminal.get("live") else 0
+            for fd in Path(f"/proc/{int(process_id or 0)}/fd").iterdir():
+                try:
+                    file_targets.add(_norm_path(fd.readlink()))
+                except OSError:
+                    continue
+        except (OSError, ValueError, TypeError):
+            pass
     explicit = [
         item
         for item in possible
         if item["id"] in argv
         or item["path"] in argv
-        or item["path"] in file_targets
-        or any(arg.endswith("=" + item["id"]) for arg in argv)
+        or _norm_path(item["path"]) in norm_argv
+        or _norm_path(item["path"]) in file_targets
+        or any(arg.endswith("=" + item["id"]) for arg in argv if isinstance(arg, str))
     ]
     if explicit:
         return explicit[0] if len(explicit) == 1 else None
-    same_folder = [item for item in possible if item["cwd"] == terminal["cwd"]]
+    term_cwd = _norm_path(terminal.get("cwd"))
+    same_folder = [item for item in possible if _norm_path(item.get("cwd")) == term_cwd]
     titles = [item for item in same_folder if matching_title(terminal, item)]
     if titles:
         return titles[0] if len(titles) == 1 else None
@@ -560,6 +606,10 @@ def scan(home, terminals, links):
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     request = json.load(sys.stdin)
     print(
         json.dumps(

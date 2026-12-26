@@ -20,6 +20,7 @@ from herdr_master.herdr.core_aihead import CoreAiHeadError
 from herdr_master.herdr.core_delegation import CoreDelegationError
 
 from .auth import AuthError, CockpitAuthStore, RateLimitError
+from .connections import ConnectionManager
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ class CockpitConfig:
     auth_dir: Path | None = None
     behind_proxy: bool = False
     public_origin: str | None = None
+    connect_command: tuple[str, ...] | None = None
+    connections_dir: Path | None = None
 
 
 def validate_bind_config(config: CockpitConfig) -> CockpitConfig:
@@ -83,46 +86,66 @@ class HTTPError(Exception):
 
 
 class CockpitServer:
-    def __init__(self, config: CockpitConfig, *, bridge=None, services=None):
+    def __init__(self, config: CockpitConfig, *, bridge=None, services=None, connections=None):
         self.config = validate_bind_config(config)
-        self.bridge, self.services = bridge, services
+        self._bridge, self._services = bridge, services
         self.server = None
         self._clients = set()
         self.auth_store = CockpitAuthStore(self.config.auth_dir)
+        self.connections = (
+            connections
+            if connections is not None
+            else ConnectionManager(
+                config_dir=(
+                    self.config.connections_dir
+                    if self.config.connections_dir is not None
+                    else self.config.auth_dir
+                ),
+                project_root=self.config.project_root,
+                socket_path=self.config.socket_path,
+                session=self.config.session,
+                executable=self.config.executable,
+                rpc_timeout=self.config.rpc_timeout,
+                auth_dir=self.config.auth_dir,
+                connect_command=self.config.connect_command,
+                default_bridge=bridge,
+                default_services=services,
+            )
+        )
+
+    @property
+    def bridge(self):
+        entry = self.connections.active_entry
+        return entry.bridge if entry.bridge is not None else self._bridge
+
+    @bridge.setter
+    def bridge(self, value):
+        self._bridge = value
+        self.connections.active_entry.bridge = value
+
+    @property
+    def services(self):
+        entry = self.connections.active_entry
+        return entry.services if entry.services is not None else self._services
+
+    @services.setter
+    def services(self, value):
+        self._services = value
+        self.connections.active_entry.services = value
 
     @property
     def port(self):
         return self.server.sockets[0].getsockname()[1] if self.server else self.config.port
 
     async def start(self):
-        if self.bridge is None:
-            from .core_bridge import CoreBridge
-
-            self.bridge = CoreBridge(
-                socket_path=self.config.socket_path,
-                session=self.config.session,
-                executable=self.config.executable,
-                rpc_timeout=self.config.rpc_timeout,
-            )
-        if self.services is None:
-            from .services import CockpitServices
-
-            self.services = CockpitServices(
-                project_root=self.config.project_root,
-                bridge=self.bridge,
-                executable=self.config.executable,
-                auth_dir=self.config.auth_dir,
-            )
-        await self.bridge.start()
+        await self.connections.start_active()
         try:
             self.server = await asyncio.start_server(
                 self._handle, self.config.host, self.config.port, limit=32769
             )
         except BaseException:
-            await self.bridge.stop()
+            await self.connections.close_all()
             raise
-        if callable(getattr(type(self.services), "start", None)):
-            self.services.start()
         return self
 
     async def stop(self):
@@ -134,10 +157,28 @@ class CockpitServer:
             await asyncio.gather(*self._clients, return_exceptions=True)
         if self.server:
             await self.server.wait_closed()
-        if self.services and callable(getattr(type(self.services), "aclose", None)):
-            await self.services.aclose()
-        if self.bridge:
-            await self.bridge.stop()
+        await self.connections.close_all()
+
+    async def _resolve_target(self, query):
+        conn_id = query.get("conn", [None])[0]
+        if isinstance(conn_id, str) and conn_id.strip():
+            entry = await self.connections.ensure_ready(conn_id.strip(), start_stream=True)
+            return entry.bridge, entry.services
+        return self.bridge, self.services
+
+    @staticmethod
+    def _parse_on(query, data=None) -> str | None:
+        raw = None
+        if isinstance(data, dict) and "on" in data:
+            raw = data.get("on")
+        elif query is not None and "on" in query:
+            raw = query.get("on", [None])[0]
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise HTTPError(400, "on must be a string")
+        cleaned = raw.strip()
+        return cleaned or None
 
     def _valid_token(self, value):
         return isinstance(value, str) and hmac.compare_digest(
@@ -294,20 +335,22 @@ class CockpitServer:
             except ValueError:
                 raise HTTPError(400, "Malformed request") from None
             parsed = urlsplit(target)
-            path, query = unquote(parsed.path), parse_qs(parsed.query, keep_blank_values=True)
-            parts = path.split("/")
+            raw_path = parsed.path
+            raw_segments = [unquote(seg) for seg in raw_path.split("/")]
+            path, query = unquote(raw_path), parse_qs(parsed.query, keep_blank_values=True)
             is_put = (
                 method == "POST"
-                and len(parts) == 5
-                and parts[1:3] == ["api", "terminals"]
-                and bool(parts[3])
-                and parts[4] == "put"
+                and len(raw_segments) == 5
+                and raw_segments[0] == ""
+                and raw_segments[1:3] == ["api", "terminals"]
+                and bool(raw_segments[3])
+                and raw_segments[4] == "put"
             )
             is_stt_transcribe = method == "POST" and path == "/api/stt/transcribe"
             if length > (15 * 1024 * 1024 if (is_put or is_stt_transcribe) else _LIMIT):
                 raise HTTPError(413, "Body too large")
             body = await reader.readexactly(length)
-            ws = path.startswith("/ws/")
+            ws = raw_path.startswith("/ws/")
             self._check_host_origin(headers, method, ws)
             header_auth, cookie_auth = self._auth(headers)
             if method == "GET" and path in _PUBLIC_INSTALL_ASSETS:
@@ -429,13 +472,14 @@ class CockpitServer:
                     relative = path[len("/static/") :]
                 await self._static(writer, relative)
             elif method == "GET" and path == "/api/events":
-                await self._sse(writer)
+                await self._sse(writer, query)
             elif ws and method == "GET":
-                await self._websocket(reader, writer, path, query, headers)
+                await self._websocket(reader, writer, path, query, headers, raw_path=raw_path)
             elif is_stt_transcribe:
+                _, s = await self._resolve_target(query)
                 language = query.get("language", [None])[0]
                 content_type = headers.get("content-type", "")
-                result = await self.services.transcribe_stt(
+                result = await s.transcribe_stt(
                     body,
                     content_type=content_type,
                     language=language,
@@ -443,7 +487,9 @@ class CockpitServer:
                 await self._json(writer, 200, result)
             else:
                 try:
-                    result, status = await self._dispatch(method, path, query, self._body(body))
+                    result, status = await self._dispatch(
+                        method, path, query, self._body(body), raw_path=raw_path
+                    )
                 except PersonaLaunchError:
                     raise
                 except (KeyError, TypeError, ValueError) as exc:
@@ -546,8 +592,10 @@ class CockpitServer:
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _dispatch(self, method, path, query, data):
-        b, s = self.bridge, self.services
+    async def _dispatch(self, method, path, query, data, *, raw_path=None):
+        raw_segments = [
+            unquote(seg) for seg in (raw_path if raw_path is not None else path).split("/")
+        ]
 
         def q(k, default=None):
             return query.get(k, [default])[0]
@@ -557,6 +605,34 @@ class CockpitServer:
             if not isinstance(value, kind):
                 raise HTTPError(400, f"{name} has invalid type")
             return value
+
+        if path == "/api/connections":
+            if method == "GET":
+                return self.connections.list_connections(), 200
+            if method == "POST":
+                return await self.connections.add_connection(data), 201
+        if (
+            len(raw_segments) >= 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "connections"]
+        ):
+            conn_tail = raw_segments[3:]
+            conn_id = conn_tail[0]
+            conn_action = conn_tail[1] if len(conn_tail) == 2 else ""
+            if len(conn_tail) > 2 or not conn_id:
+                raise HTTPError(404, "Not found", "not_found")
+            if method == "DELETE" and not conn_action:
+                return await self.connections.remove_connection(conn_id), 200
+            if method == "POST" and conn_action == "activate":
+                return await self.connections.select_active(conn_id), 200
+            if method == "POST" and conn_action == "test":
+                return await self.connections.test_connection(conn_id), 200
+            raise HTTPError(404, "Not found", "not_found")
+        if path == "/api/machines" and method == "GET":
+            return await self.connections.list_machines(q("conn")), 200
+
+        b, s = await self._resolve_target(query)
+        on_query = self._parse_on(query)
 
         if path == "/api/persona" and method == "GET":
             return s.get_persona(), 200
@@ -597,8 +673,12 @@ class CockpitServer:
         if path == "/api/auth/pair-code" and method == "POST":
             return self.auth_store.create_pairing_code(label=data.get("label", "")), 201
         if path == "/api/folders" and method == "GET":
+            if on_query is not None:
+                return await s.list_folders(on=on_query), 200
             return await s.list_folders(), 200
         if path == "/api/folders/browse" and method == "GET":
+            if on_query is not None:
+                return await s.browse_folders(q("path"), on=on_query), 200
             return await s.browse_folders(q("path")), 200
 
         try:
@@ -615,17 +695,25 @@ class CockpitServer:
                     return s.create_inbox(data), 201
             if path == "/api/inbox/clear-non-pending" and method == "POST":
                 return await s.clear_non_pending_inbox(), 200
-            if path.startswith("/api/inbox/") and method == "DELETE":
-                return await s.delete_inbox_item(path[len("/api/inbox/") :]), 200
-            if path.startswith("/api/inbox/") and method == "POST":
-                parts = path[len("/api/inbox/") :].split("/")
-                if len(parts) == 2 and parts[0]:
-                    if parts[1] == "reply":
-                        return await s.reply_inbox(
-                            parts[0], data.get("text"), data.get("force", False)
-                        ), 200
-                    if parts[1] == "dismiss":
-                        return await s.dismiss_inbox(parts[0]), 200
+            if (
+                len(raw_segments) == 4
+                and raw_segments[:3] == ["", "api", "inbox"]
+                and raw_segments[3]
+                and method == "DELETE"
+            ):
+                return await s.delete_inbox_item(raw_segments[3]), 200
+            if (
+                len(raw_segments) == 5
+                and raw_segments[:3] == ["", "api", "inbox"]
+                and raw_segments[3]
+                and method == "POST"
+            ):
+                if raw_segments[4] == "reply":
+                    return await s.reply_inbox(
+                        raw_segments[3], data.get("text"), data.get("force", False)
+                    ), 200
+                if raw_segments[4] == "dismiss":
+                    return await s.dismiss_inbox(raw_segments[3]), 200
             if path == "/api/plans":
                 if method == "GET":
                     return s.list_plans(), 200
@@ -671,13 +759,15 @@ class CockpitServer:
             if path == "/api/skills":
                 return s.list_skills(), 200
             if path == "/api/host/capabilities":
-                return await s.discover_host_capabilities(
-                    refresh=q("refresh", "false").lower() == "true"
-                ), 200
+                cap_kwargs = {"refresh": q("refresh", "false").lower() == "true"}
+                if on_query is not None:
+                    cap_kwargs["on"] = on_query
+                return await s.discover_host_capabilities(**cap_kwargs), 200
             if path == "/api/host/harnesses":
-                return await s.list_host_harnesses(
-                    refresh=q("refresh", "false").lower() == "true"
-                ), 200
+                har_kwargs = {"refresh": q("refresh", "false").lower() == "true"}
+                if on_query is not None:
+                    har_kwargs["on"] = on_query
+                return await s.list_host_harnesses(**har_kwargs), 200
             if path == "/api/host/harnesses/jobs":
                 return await s.list_harness_jobs(), 200
             if path.startswith("/api/host/harnesses/jobs/"):
@@ -702,11 +792,15 @@ class CockpitServer:
                 return s.list_runs(), 200
             if path == "/api/runs/artifact":
                 return s.read_artifact(q("path", "")), 200
-        if path.startswith("/api/terminals/"):
-            parts = path[len("/api/terminals/") :].split("/")
-            addr = parts[0]
-            action = parts[1] if len(parts) == 2 else ""
-            if len(parts) > 2 or not addr:
+        if (
+            len(raw_segments) >= 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "terminals"]
+        ):
+            tail = raw_segments[3:]
+            addr = tail[0]
+            action = tail[1] if len(tail) == 2 else ""
+            if len(tail) > 2 or not addr:
                 raise HTTPError(404, "Not found", "not_found")
             if method == "GET" and not action:
                 return await b.get_terminal(addr), 200
@@ -756,30 +850,64 @@ class CockpitServer:
                         raise HTTPError(400, "argv must be a list of strings")
                     if line is not None and (not isinstance(line, str) or not line.strip()):
                         raise HTTPError(400, "line must be a non-empty string")
-                    return await b.run_terminal(**data), 201
+                    run_kwargs = dict(data)
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        run_kwargs["on"] = on_target
+                    elif "on" in run_kwargs and run_kwargs["on"] is None:
+                        run_kwargs.pop("on")
+                    return await b.run_terminal(**run_kwargs), 201
                 if path == "/api/agents/launch":
-                    return await s.launch_agent(**data), 201
+                    launch_kwargs = dict(data)
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        launch_kwargs["on"] = on_target
+                    elif "on" in launch_kwargs and launch_kwargs["on"] is None:
+                        launch_kwargs.pop("on")
+                    return await s.launch_agent(**launch_kwargs), 201
                 if path == "/api/aihead/ensure":
                     if "use_merge_requests" in data:
                         required("use_merge_requests", bool)
                     if data.get("run_config") is not None:
                         required("run_config", dict)
-                    return await s.ensure_aihead(**data), 200
+                    ensure_kwargs = dict(data)
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        ensure_kwargs["on"] = on_target
+                    elif "on" in ensure_kwargs and ensure_kwargs["on"] is None:
+                        ensure_kwargs.pop("on")
+                    return await s.ensure_aihead(**ensure_kwargs), 200
                 if path == "/api/aihead/send":
                     required("text", str)
                     if not isinstance(data.get("force", False), bool):
                         raise HTTPError(400, "force must be a boolean")
                     return await s.send_aihead_objective(**data), 200
                 if path == "/api/workflows/launch":
-                    return await s.launch_workflow(**data), 201
+                    wf_kwargs = dict(data)
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        wf_kwargs["on"] = on_target
+                    elif "on" in wf_kwargs and wf_kwargs["on"] is None:
+                        wf_kwargs.pop("on")
+                    return await s.launch_workflow(**wf_kwargs), 201
                 if path == "/api/workers/launch":
-                    return await s.launch_worker(**data), 201
+                    wk_kwargs = dict(data)
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        wk_kwargs["on"] = on_target
+                    elif "on" in wk_kwargs and wk_kwargs["on"] is None:
+                        wk_kwargs.pop("on")
+                    return await s.launch_worker(**wk_kwargs), 201
                 if path == "/api/host/skills/install":
-                    return await s.install_skills_to_host(
-                        harnesses=data.get("harnesses"),
-                        skills=data.get("skills"),
-                        all_harnesses=bool(data.get("all_harnesses", False)),
-                    ), 200
+                    install_kwargs = {
+                        "harnesses": data.get("harnesses"),
+                        "skills": data.get("skills"),
+                        "all_harnesses": bool(data.get("all_harnesses", False)),
+                    }
+                    on_target = self._parse_on(query, data)
+                    if on_target is not None:
+                        install_kwargs["on"] = on_target
+                    return await s.install_skills_to_host(**install_kwargs), 200
                 if path.startswith("/api/host/harnesses/jobs/"):
                     parts = path[len("/api/host/harnesses/jobs/") :].split("/")
                     if len(parts) == 2 and parts[0] and parts[1] == "cancel":
@@ -787,6 +915,9 @@ class CockpitServer:
                 if path.startswith("/api/host/harnesses/"):
                     parts = path[len("/api/host/harnesses/") :].split("/")
                     if len(parts) == 2 and parts[0] and parts[1] in {"install", "update"}:
+                        on_target = self._parse_on(query, data)
+                        if on_target is not None:
+                            return await s.start_harness_op(parts[0], parts[1], on=on_target), 202
                         return await s.start_harness_op(parts[0], parts[1]), 202
                 if path == "/api/proposal":
                     return s.evaluate_proposal(data), 200
@@ -841,7 +972,8 @@ class CockpitServer:
             raise HTTPError(400, str(exc)) from exc
         raise HTTPError(404, "Not found", "not_found")
 
-    async def _sse(self, writer):
+    async def _sse(self, writer, query=None):
+        b, _ = await self._resolve_target(query or {})
         headers = {
             **_SECURITY,
             "Content-Type": "text/event-stream",
@@ -856,7 +988,7 @@ class CockpitServer:
             ).encode()
         )
         await writer.drain()
-        events = self.bridge.subscribe_events()
+        events = b.subscribe_events()
         iterator = events.__aiter__()
         pending = asyncio.create_task(anext(iterator))
         try:
@@ -880,15 +1012,24 @@ class CockpitServer:
             await asyncio.gather(pending, return_exceptions=True)
             await events.aclose()
 
-    async def _websocket(self, reader, writer, path, query, headers):
-        if path != "/ws/events" and not path.startswith("/ws/terminals/"):
+    async def _websocket(self, reader, writer, path, query, headers, *, raw_path=None):
+        raw_segments = [
+            unquote(seg) for seg in (raw_path if raw_path is not None else path).split("/")
+        ]
+        is_events = raw_segments == ["", "ws", "events"]
+        is_terminal = (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["ws", "terminals"]
+            and bool(raw_segments[3])
+        )
+        if not is_events and not is_terminal:
             raise HTTPError(404, "Not found", "not_found")
+        b, _ = await self._resolve_target(query)
         addr = None
         cols, rows = 120, 36
-        if path != "/ws/events":
-            addr = path[len("/ws/terminals/") :]
-            if not addr or "/" in addr:
-                raise HTTPError(404, "Not found", "not_found")
+        if is_terminal:
+            addr = raw_segments[3]
             try:
                 cols = int(query.get("cols", ["120"])[0])
                 rows = int(query.get("rows", ["36"])[0])
@@ -896,7 +1037,7 @@ class CockpitServer:
                 raise HTTPError(400, "Invalid terminal dimensions") from None
             if not 20 <= cols <= 500 or not 5 <= rows <= 200:
                 raise HTTPError(400, "Invalid terminal dimensions")
-            await self.bridge.get_terminal(addr)
+            await b.get_terminal(addr)
         try:
             key = headers["sec-websocket-key"]
             if (
@@ -954,10 +1095,10 @@ class CockpitServer:
                     pass
 
             heartbeat = asyncio.create_task(ping_loop())
-            if path == "/ws/events":
+            if is_events:
 
                 async def forward():
-                    async for event in self.bridge.subscribe_events():
+                    async for event in b.subscribe_events():
                         await send(
                             event
                             if event.get("type") in {"snapshot", "resync"}
@@ -967,7 +1108,7 @@ class CockpitServer:
                 background = asyncio.create_task(forward())
             else:
                 try:
-                    pty = await self.bridge.open_pty_attach(addr, cols=cols, rows=rows)
+                    pty = await b.open_pty_attach(addr, cols=cols, rows=rows)
                 except Exception as exc:
                     if exc.__class__.__name__ != "PtyAttachUnavailableError":
                         raise
@@ -979,7 +1120,7 @@ class CockpitServer:
                     await send({"type": "closed", "reason": "PTY closed"})
 
                 async def snapshot(lines=200):
-                    result = await self.bridge.read_terminal(addr, lines=lines)
+                    result = await b.read_terminal(addr, lines=lines)
                     await send({"type": "snapshot", **result})
 
                 if pty:
@@ -1009,17 +1150,17 @@ class CockpitServer:
                     break
                 if opcode == 9:
                     await send(payload, 10)
-                elif opcode in {1, 2} and path != "/ws/events":
+                elif opcode in {1, 2} and not is_events:
                     data = json.loads(payload)
                     kind = data.get("type")
                     if kind == "input" and pty:
                         pty.write(data["data"].encode())
                     elif kind == "input":
-                        await self.bridge.send_terminal(addr, data["data"])
+                        await b.send_terminal(addr, data["data"])
                     elif kind == "resize" and pty:
                         pty.resize(int(data["cols"]), int(data["rows"]))
                     elif kind == "keys":
-                        await self.bridge.send_keys(addr, data["keys"])
+                        await b.send_keys(addr, data["keys"])
                     elif kind == "refresh":
                         await snapshot(int(data.get("lines", 200)))
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):

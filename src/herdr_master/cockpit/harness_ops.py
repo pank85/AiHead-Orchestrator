@@ -34,13 +34,51 @@ HOST_PATH_PREFIX = (
     'nvm use --silent default >/dev/null 2>&1 || true; fi'
 )
 
+# Refresh Machine and User PATH in PowerShell so freshly installed Windows tools
+# (e.g. Claude Code native installer, npm globals) resolve in the same session.
+WINDOWS_PATH_PREFIX = (
+    "$env:Path = (@("
+    "[System.Environment]::GetEnvironmentVariable('Path','Machine'), "
+    "[System.Environment]::GetEnvironmentVariable('Path','User'), "
+    "(Join-Path $env:USERPROFILE '.local\\bin')"
+    ") | Where-Object { $_ }) -join ';'"
+)
+
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _KNOWN_HARNESSES = frozenset(kind.value for kind in HarnessKind)
+
+
+def normalize_os_family(os_name: str | None) -> str:
+    """Normalize an OS name or family into ``'unix'`` or ``'windows'``."""
+    if not os_name:
+        return "unix"
+    cleaned = str(os_name).strip().lower()
+    if cleaned in {"unix", "linux", "darwin", "macos", "posix"}:
+        return "unix"
+    if cleaned in {"windows", "win32", "nt"}:
+        return "windows"
+    raise CockpitError(
+        f"Unsupported OS family '{os_name}'. Expected 'unix' or 'windows'.",
+        status_code=400,
+        code="invalid_os",
+    )
 
 
 def _shell_recipe(command: str) -> tuple[str, ...]:
     """Wrap a compile-time constant host command in a login shell with standard PATH."""
     return ("sh", "-lc", f"{HOST_PATH_PREFIX}; {command}")
+
+
+def _powershell_recipe(command: str) -> tuple[str, ...]:
+    """Wrap a compile-time constant host command in PowerShell with refreshed PATH."""
+    return (
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        f"{WINDOWS_PATH_PREFIX}; {command}",
+    )
 
 
 def sanitize_version_line(raw: str) -> str:
@@ -89,7 +127,7 @@ _HERMES_INSTALL_CMD = (
 )
 
 
-def _build_recipes() -> dict[str, HarnessRecipe]:
+def _build_unix_recipes() -> dict[str, HarnessRecipe]:
     entries = (
         HarnessRecipe(
             kind="agy",
@@ -191,16 +229,125 @@ def _build_recipes() -> dict[str, HarnessRecipe]:
     return {entry.kind: entry for entry in entries}
 
 
-_RECIPES: dict[str, HarnessRecipe] = _build_recipes()
+def _build_windows_recipes() -> dict[str, HarnessRecipe]:
+    entries = (
+        HarnessRecipe(
+            kind="agy",
+            label=get_harness("agy").label,
+            install_argv=None,
+            install_display=None,
+            install_prerequisites=(),
+            update_argv=_powershell_recipe("agy update"),
+            update_display="agy update",
+            update_prerequisites=(),
+            manual_url="https://antigravity.google",
+            notes="Manual install required; self-updates via agy update.",
+        ),
+        HarnessRecipe(
+            kind="pi",
+            label=get_harness("pi").label,
+            install_argv=_powershell_recipe("npm install -g @mariozechner/pi-coding-agent@latest"),
+            install_display="npm install -g @mariozechner/pi-coding-agent@latest",
+            install_prerequisites=("npm",),
+            update_argv=_powershell_recipe("pi update self"),
+            update_display="pi update self",
+            update_prerequisites=(),
+            manual_url="https://github.com/badlogic/pi-mono",
+            notes="Installs via npm; self-updates via pi update self.",
+        ),
+        HarnessRecipe(
+            kind="claude",
+            label=get_harness("claude").label,
+            install_argv=_powershell_recipe("irm https://claude.ai/install.ps1 | iex"),
+            install_display="irm https://claude.ai/install.ps1 | iex",
+            install_prerequisites=(),
+            update_argv=_powershell_recipe("claude update"),
+            update_display="claude update",
+            update_prerequisites=(),
+            manual_url="https://docs.anthropic.com/en/docs/claude-code",
+            notes="Native PowerShell installer; self-updates via claude update.",
+        ),
+        HarnessRecipe(
+            kind="opencode",
+            label=get_harness("opencode").label,
+            install_argv=_powershell_recipe("npm install -g opencode-ai@latest"),
+            install_display="npm install -g opencode-ai@latest",
+            install_prerequisites=("npm",),
+            update_argv=_powershell_recipe("opencode upgrade"),
+            update_display="opencode upgrade",
+            update_prerequisites=(),
+            manual_url="https://opencode.ai",
+            notes="Installs via npm on Windows; updates via opencode upgrade.",
+        ),
+        HarnessRecipe(
+            kind="codex",
+            label=get_harness("codex").label,
+            install_argv=_powershell_recipe("npm install -g @openai/codex@latest"),
+            install_display="npm install -g @openai/codex@latest",
+            install_prerequisites=("npm",),
+            update_argv=_powershell_recipe("npm install -g @openai/codex@latest"),
+            update_display="npm install -g @openai/codex@latest",
+            update_prerequisites=("npm",),
+            manual_url="https://github.com/openai/codex",
+            notes="Managed via npm global package.",
+        ),
+        HarnessRecipe(
+            kind="gemini",
+            label=get_harness("gemini").label,
+            install_argv=_powershell_recipe("npm install -g @google/gemini-cli@latest"),
+            install_display="npm install -g @google/gemini-cli@latest",
+            install_prerequisites=("npm",),
+            update_argv=_powershell_recipe("npm install -g @google/gemini-cli@latest"),
+            update_display="npm install -g @google/gemini-cli@latest",
+            update_prerequisites=("npm",),
+            manual_url="https://github.com/google-gemini/gemini-cli",
+            notes="Managed via npm global package.",
+        ),
+        HarnessRecipe(
+            kind="hermes",
+            label=get_harness("hermes").label,
+            install_argv=None,
+            install_display=None,
+            install_prerequisites=(),
+            update_argv=None,
+            update_display=None,
+            update_prerequisites=(),
+            manual_url="https://github.com/NousResearch/hermes-agent",
+            notes="Manual install required on Windows (WSL2 recommended).",
+        ),
+        HarnessRecipe(
+            kind="kilo",
+            label=get_harness("kilo").label,
+            install_argv=_powershell_recipe("npm install -g @kilocode/cli@latest"),
+            install_display="npm install -g @kilocode/cli@latest",
+            install_prerequisites=("npm",),
+            update_argv=_powershell_recipe("npm install -g @kilocode/cli@latest"),
+            update_display="npm install -g @kilocode/cli@latest",
+            update_prerequisites=("npm",),
+            manual_url="https://kilo.ai",
+            notes="Managed via npm global package.",
+        ),
+    )
+    return {entry.kind: entry for entry in entries}
 
 
-def list_harness_recipes() -> list[HarnessRecipe]:
-    """Return all allowlisted harness recipes in canonical HarnessKind order."""
-    return [_RECIPES[kind.value] for kind in HarnessKind]
+_RECIPES_BY_OS: dict[str, dict[str, HarnessRecipe]] = {
+    "unix": _build_unix_recipes(),
+    "windows": _build_windows_recipes(),
+}
+_RECIPES: dict[str, HarnessRecipe] = _RECIPES_BY_OS["unix"]
 
 
-def get_harness_recipe(kind: str) -> HarnessRecipe:
-    """Validate and return the allowlisted recipe for a harness kind."""
+def list_harness_recipes(*, os_family: str = "unix") -> list[HarnessRecipe]:
+    """Return all allowlisted harness recipes for an OS family in canonical order."""
+    family = normalize_os_family(os_family)
+    table = _RECIPES_BY_OS[family]
+    return [table[kind.value] for kind in HarnessKind]
+
+
+def get_harness_recipe(kind: str, *, os_family: str = "unix") -> HarnessRecipe:
+    """Validate and return the allowlisted recipe for a harness kind and OS family."""
+    family = normalize_os_family(os_family)
     if not isinstance(kind, str) or kind not in _KNOWN_HARNESSES:
         valid = ", ".join(member.value for member in HarnessKind)
         raise CockpitError(
@@ -208,14 +355,14 @@ def get_harness_recipe(kind: str) -> HarnessRecipe:
             status_code=400,
             code="unknown_harness",
         )
-    return _RECIPES[kind]
+    return _RECIPES_BY_OS[family][kind]
 
 
 def resolve_harness_command(
-    kind: str, action: str
+    kind: str, action: str, *, os_family: str = "unix"
 ) -> tuple[HarnessRecipe, tuple[str, ...], str, tuple[str, ...]]:
     """Resolve a strict allowlisted (recipe, argv, display_command, prerequisites) tuple."""
-    recipe = get_harness_recipe(kind)
+    recipe = get_harness_recipe(kind, os_family=os_family)
     if not isinstance(action, str) or action not in VALID_HARNESS_ACTIONS:
         raise CockpitError(
             f"Unsupported harness action '{action}'. Expected 'install' or 'update'.",
@@ -270,6 +417,7 @@ class HarnessJob:
     exit_code: int | None = None
     error: str | None = None
     log_tail: str = ""
+    machine: str | None = None
 
     def to_dict(self, *, include_log: bool = True) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -284,6 +432,8 @@ class HarnessJob:
             "exit_code": self.exit_code,
             "error": self.error,
         }
+        if self.machine is not None:
+            payload["machine"] = self.machine
         if include_log:
             payload["log_tail"] = self.log_tail
         return payload
@@ -343,15 +493,23 @@ class HarnessJobManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _lock_key(harness: str, on: str | None = None) -> str:
+        return f"{on}:{harness}" if on else harness
+
     async def start_operation(
         self,
         harness: str,
         action: str,
         *,
         host_tools: Mapping[str, bool] | None = None,
+        os_family: str = "unix",
+        on: str | None = None,
     ) -> dict[str, Any]:
         """Validate, lock, and launch an allowlisted install/update terminal on the host."""
-        recipe, argv, display, prereqs = resolve_harness_command(harness, action)
+        recipe, argv, display, prereqs = resolve_harness_command(
+            harness, action, os_family=os_family
+        )
         if host_tools:
             missing = [tool for tool in prereqs if host_tools.get(tool) is False]
             if missing:
@@ -363,9 +521,10 @@ class HarnessJobManager:
         self._require_bridge()
 
         job_id = uuid.uuid4().hex[:12]
+        lock_key = self._lock_key(recipe.kind, on)
         async with self._lock:
-            if recipe.kind in self._active_by_harness:
-                active_id = self._active_by_harness[recipe.kind]
+            if lock_key in self._active_by_harness:
+                active_id = self._active_by_harness[lock_key]
                 raise CockpitError(
                     f"An operation ({active_id}) is already running for harness '{recipe.kind}'.",
                     status_code=409,
@@ -377,21 +536,24 @@ class HarnessJobManager:
                     status_code=409,
                     code="too_many_harness_ops",
                 )
-            self._active_by_harness[recipe.kind] = job_id
+            self._active_by_harness[lock_key] = job_id
 
         try:
-            created = await self.bridge.run_terminal(
-                argv=list(argv),
-                no_parent=True,
-                keep=True,
-                labels={
+            run_kwargs: dict[str, Any] = {
+                "argv": list(argv),
+                "no_parent": True,
+                "keep": True,
+                "labels": {
                     "aihead.role": "harness-ops",
                     "aihead.harness": recipe.kind,
                     "aihead.harness_op": action,
                     "aihead.job_id": job_id,
                     "aihead.name": f"{action}-{recipe.kind}",
                 },
-            )
+            }
+            if on is not None:
+                run_kwargs["on"] = on
+            created = await self.bridge.run_terminal(**run_kwargs)
             address = _extract_terminal_address(created)
             if not address:
                 raise CockpitError(
@@ -401,8 +563,8 @@ class HarnessJobManager:
                 )
         except Exception:
             async with self._lock:
-                if self._active_by_harness.get(recipe.kind) == job_id:
-                    self._active_by_harness.pop(recipe.kind, None)
+                if self._active_by_harness.get(lock_key) == job_id:
+                    self._active_by_harness.pop(lock_key, None)
             raise
 
         job = HarnessJob(
@@ -413,6 +575,7 @@ class HarnessJobManager:
             terminal_address=address,
             status="running",
             started_ms=self._now_ms(),
+            machine=on,
         )
         async with self._lock:
             self._jobs[job_id] = job
@@ -512,9 +675,10 @@ class HarnessJobManager:
             cancelled = True
             raise
         finally:
+            lock_key = self._lock_key(job.harness, job.machine)
             async with self._lock:
-                if self._active_by_harness.get(job.harness) == job.job_id:
-                    self._active_by_harness.pop(job.harness, None)
+                if self._active_by_harness.get(lock_key) == job.job_id:
+                    self._active_by_harness.pop(lock_key, None)
                 self._tasks.pop(job.job_id, None)
             if not cancelled:
                 self._notify_complete(job)
@@ -535,15 +699,19 @@ class HarnessJobManager:
         jobs = sorted(self._jobs.values(), key=lambda j: j.started_ms, reverse=True)
         return [job.to_dict(include_log=False) for job in jobs]
 
-    def active_job_for(self, harness: str) -> dict[str, Any] | None:
-        job_id = self._active_by_harness.get(harness)
+    def active_job_for(self, harness: str, *, on: str | None = None) -> dict[str, Any] | None:
+        job_id = self._active_by_harness.get(self._lock_key(harness, on))
         if not job_id:
             return None
         job = self._jobs.get(job_id)
         return job.to_dict() if job is not None else None
 
-    def latest_job_for(self, harness: str) -> dict[str, Any] | None:
-        candidates = [job for job in self._jobs.values() if job.harness == harness]
+    def latest_job_for(self, harness: str, *, on: str | None = None) -> dict[str, Any] | None:
+        candidates = [
+            job
+            for job in self._jobs.values()
+            if job.harness == harness and job.machine == on
+        ]
         if not candidates:
             return None
         latest = max(candidates, key=lambda j: j.started_ms)
@@ -565,6 +733,7 @@ class HarnessJobManager:
                 raise
         final_tail = await self._read_tail(job.terminal_address)
         task: asyncio.Task[None] | None = None
+        lock_key = self._lock_key(job.harness, job.machine)
         async with self._lock:
             if job.status == "running":
                 if final_tail is not None:
@@ -572,8 +741,8 @@ class HarnessJobManager:
                 job.status = "cancelled"
                 job.error = "Cancelled by operator"
                 job.finished_ms = self._now_ms()
-            if self._active_by_harness.get(job.harness) == job.job_id:
-                self._active_by_harness.pop(job.harness, None)
+            if self._active_by_harness.get(lock_key) == job.job_id:
+                self._active_by_harness.pop(lock_key, None)
             task = self._tasks.pop(job.job_id, None)
         if task is not None and not task.done():
             task.cancel()

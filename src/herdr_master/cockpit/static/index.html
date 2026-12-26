@@ -11,15 +11,24 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <script src="/static/pwa.js" defer></script>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=19">
+  <link rel="stylesheet" href="/static/styles.css?v=21">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=19"></script>
+  <script type="module" src="/static/app.js?v=21"></script>
 </head>
 <body>
 <div class="shell">
 <aside id="fleet" aria-label="Fleet sidebar">
   <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite">CONNECTING</span></div><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar">&laquo;</button></div>
+  <div id="conn-switcher" class="conn-switcher" role="region" aria-label="Connection target">
+    <div class="conn-switcher-row">
+      <span id="conn-status-dot" class="conn-dot is-connecting" title="Connecting" aria-hidden="true"></span>
+      <span id="conn-status-sr" class="sr-only" role="status" aria-live="polite">Connecting</span>
+      <label class="conn-label" for="conn-select" title="Active hc connection or peer">hc</label>
+      <select id="conn-select" aria-label="Connection"><option value="conn:local">Local</option></select>
+      <button id="conn-manage-open" type="button" class="conn-manage-btn" aria-haspopup="dialog" aria-controls="connections-dialog" aria-label="Manage connections" title="Manage connections">Manage</button>
+    </div>
+  </div>
   <nav aria-label="Primary views" class="fleet-nav navigation" role="tablist">
     <button id="tab-terminals" role="tab" aria-controls="view-terminals" data-view="terminals">Terminals</button>
     <button id="tab-inbox" role="tab" aria-controls="view-inbox" data-view="inbox">Inbox <span id="inbox-badge" class="count-badge" hidden></span></button>
@@ -485,5 +494,115 @@
 <dialog id="persona-launch-reset-dialog" aria-labelledby="persona-launch-reset-title"><form method="dialog"><h2 id="persona-launch-reset-title">Restore launch defaults?</h2><p>This clears saved launch settings and restores inheriting the parent harness, model, and effort. Prompt and decisions are not changed.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="restore" class="danger">Restore launch defaults</button></div></form></dialog>
 <dialog id="harness-op-dialog" aria-labelledby="harness-op-title" aria-describedby="harness-op-desc"><form method="dialog"><h2 id="harness-op-title">Run host harness operation?</h2><p id="harness-op-desc"></p><p class="harness-op-cmd-label">Allowlisted host command:</p><pre id="harness-op-command" class="harness-op-cmd"></pre><p class="harness-op-note">Runs inside a host Herdr Core terminal with a 300s timeout. You can open the live terminal or cancel at any time.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button id="harness-op-confirm" value="confirm" class="primary">Confirm</button></div></form></dialog>
 <dialog id="rating-inspector-dialog" aria-labelledby="rating-inspector-title"><form method="dialog"><h2 id="rating-inspector-title">Model Rating Details</h2><div id="rating-inspector-body"></div><div class="button-row"><button value="close" class="primary" autofocus>Close</button></div></form></dialog>
+<dialog id="connections-dialog" aria-modal="true" aria-labelledby="connections-dialog-title">
+  <div class="conn-dialog-head">
+    <h2 id="connections-dialog-title">Manage Connections</h2>
+    <button type="button" id="connections-dialog-close" class="icon-button" data-close aria-label="Close manage connections">&times;</button>
+  </div>
+  <p id="conn-dialog-status" class="conn-dialog-status" role="status" aria-live="polite" hidden></p>
+  <div id="conn-dialog-error" class="field-error" role="alert" hidden></div>
+  <section class="conn-section" aria-label="Saved connections">
+    <div class="conn-section-head">
+      <h3>Saved Connections</h3>
+      <button type="button" id="conn-refresh-list">Refresh</button>
+    </div>
+    <div id="conn-list" class="conn-list" aria-live="polite"></div>
+  </section>
+  <section class="conn-section" aria-label="Add connection">
+    <h3>Add Connection</h3>
+    <p class="settings-hint">Zero-secret profiles: SSH connections authenticate using your OS OpenSSH config and <code>ssh-agent</code>. No passwords or private keys are stored.</p>
+    <form id="conn-add-form" novalidate>
+      <div class="form-grid">
+        <label for="conn-kind">Kind
+          <select id="conn-kind" name="kind" required>
+            <option value="ssh">SSH (remote host)</option>
+            <option value="wsl">WSL (Windows Subsystem for Linux)</option>
+            <option value="command">Custom Command</option>
+            <option value="local">Local (hc)</option>
+          </select>
+        </label>
+        <label for="conn-name">Name (optional)
+          <input id="conn-name" name="name" type="text" autocomplete="off" placeholder="Auto-generated if empty">
+        </label>
+      </div>
+      <fieldset id="conn-fields-ssh" class="conn-kind-fieldset">
+        <legend>SSH Target</legend>
+        <div class="form-grid">
+          <label for="conn-ssh-host">Host (required)
+            <input id="conn-ssh-host" name="ssh_host" type="text" autocomplete="off" required placeholder="devbox.lan or ssh-alias">
+          </label>
+          <label for="conn-ssh-user">User (optional)
+            <input id="conn-ssh-user" name="ssh_user" type="text" autocomplete="off" placeholder="ubuntu">
+          </label>
+          <label for="conn-ssh-port">Port (optional)
+            <input id="conn-ssh-port" name="ssh_port" type="number" min="1" max="65535" inputmode="numeric" placeholder="22">
+          </label>
+          <label for="conn-ssh-os">Remote OS hint (optional)
+            <select id="conn-ssh-os" name="ssh_remote_os_hint">
+              <option value="">Auto-detect (Unix / POSIX)</option>
+              <option value="linux">Linux</option>
+              <option value="darwin">macOS (darwin)</option>
+              <option value="windows">Windows (OpenSSH)</option>
+              <option value="unix">Unix</option>
+            </select>
+          </label>
+          <label for="conn-ssh-session">hc Session (optional)
+            <input id="conn-ssh-session" name="ssh_session" type="text" autocomplete="off" placeholder="default">
+          </label>
+        </div>
+        <p id="conn-win-ssh-hint" class="settings-hint" hidden>Windows OpenSSH tip: ensure OpenSSH Server is running, <code>hc.exe</code> is on PATH, and match user elevation if attaching to an elevated session.</p>
+      </fieldset>
+      <fieldset id="conn-fields-wsl" class="conn-kind-fieldset" hidden disabled>
+        <legend>WSL Target</legend>
+        <div class="form-grid">
+          <label for="conn-wsl-distro">Distro (required)
+            <input id="conn-wsl-distro" name="wsl_distro" type="text" autocomplete="off" required placeholder="Ubuntu-24.04">
+          </label>
+          <label for="conn-wsl-user">WSL User (optional)
+            <input id="conn-wsl-user" name="wsl_user" type="text" autocomplete="off" placeholder="Default distro user">
+          </label>
+          <label for="conn-wsl-session">hc Session (optional)
+            <input id="conn-wsl-session" name="wsl_session" type="text" autocomplete="off" placeholder="default">
+          </label>
+        </div>
+      </fieldset>
+      <fieldset id="conn-fields-command" class="conn-kind-fieldset" hidden disabled>
+        <legend>Custom Command</legend>
+        <div class="form-grid">
+          <label for="conn-cmd-command" class="wide">Command / argv (required)
+            <input id="conn-cmd-command" name="cmd_command" type="text" autocomplete="off" required placeholder="docker exec -i dev hc connect">
+          </label>
+          <label for="conn-cmd-os">Remote OS hint (optional)
+            <select id="conn-cmd-os" name="cmd_remote_os_hint">
+              <option value="">Auto-detect</option>
+              <option value="linux">Linux</option>
+              <option value="darwin">macOS (darwin)</option>
+              <option value="windows">Windows</option>
+              <option value="unix">Unix</option>
+            </select>
+          </label>
+          <label for="conn-cmd-session">hc Session (optional)
+            <input id="conn-cmd-session" name="cmd_session" type="text" autocomplete="off" placeholder="default">
+          </label>
+        </div>
+      </fieldset>
+      <fieldset id="conn-fields-local" class="conn-kind-fieldset" hidden disabled>
+        <legend>Local Target</legend>
+        <div class="form-grid">
+          <label for="conn-local-session" class="wide">hc Session (required for additional local profile)
+            <input id="conn-local-session" name="local_session" type="text" autocomplete="off" required placeholder="e.g. work">
+          </label>
+        </div>
+      </fieldset>
+      <div class="conn-add-footer">
+        <label class="check"><input id="conn-add-test" name="test" type="checkbox" checked> Test after adding</label>
+        <div class="button-row">
+          <button type="button" data-close>Close</button>
+          <button type="submit" id="conn-add-submit" class="primary">Add Connection</button>
+        </div>
+      </div>
+    </form>
+  </section>
+</dialog>
 <datalist id="model-options"></datalist>
 </body></html>

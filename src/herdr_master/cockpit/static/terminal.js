@@ -3,6 +3,27 @@ const fontSizeKey = 'cockpit.terminalFontSize';
 const touchScrollThreshold = 10;
 const clickFocusSuppressMs = 450;
 
+export function pathBasename(raw) {
+  const trimmed = String(raw ?? '').trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || '';
+}
+
+export function withQueryParams(url, params = {}) {
+  const raw = String(url);
+  const entries = Object.entries(params || {}).filter(([, value]) => value != null && value !== '');
+  if (!entries.length) return raw;
+  const qIdx = raw.indexOf('?');
+  const base = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  const search = new URLSearchParams(qIdx === -1 ? '' : raw.slice(qIdx + 1));
+  for (const [key, value] of entries) {
+    if (!search.has(key)) search.set(key, String(value));
+  }
+  const qs = search.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
 export function clampTerminalFontSize(size) {
   return Math.min(terminalFontSize.max, Math.max(terminalFontSize.min, Math.round(size)));
 }
@@ -20,8 +41,9 @@ export function saveTerminalFontSize(size) {
 }
 
 export class TerminalPane {
-  constructor(container, address, onMode = () => {}, fontSize = terminalFontSize.default) {
+  constructor(container, address, onMode = () => {}, fontSize = terminalFontSize.default, connId = '') {
     this.container = container; this.address = address; this.onMode = onMode; this.closed = false;
+    this.connId = String(connId || '').trim();
     this.lastCols = null; this.lastRows = null; this.connected = false;
     this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.suppressSelectionCopy = false; this.isSelecting = false; this.pendingSelectionCopy = false;
@@ -226,7 +248,8 @@ export class TerminalPane {
       if (file.size > 10 * 1024 * 1024) throw new Error('File exceeds 10 MiB');
       const bytes = new Uint8Array(await file.arrayBuffer());
       let binary = ''; for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-      const response = await fetch(`/api/terminals/${encodeURIComponent(this.address)}/put`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:file.name || 'paste.png', data_base64:btoa(binary)})});
+      const putUrl = withQueryParams(`/api/terminals/${encodeURIComponent(this.address)}/put`, {conn: this.connId});
+      const response = await fetch(putUrl, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:file.name || 'paste.png', data_base64:btoa(binary)})});
       const result = await response.json(); if (!response.ok) throw new Error(result.error?.message || 'Upload failed');
       if (this.closed || this.socket?.readyState !== WebSocket.OPEN) throw new Error('Terminal is disconnected');
       this.send({type:'input', data:result.path + ' '}); this.notice(`Attached ${result.filename} -> ${result.path}`);
@@ -419,7 +442,8 @@ export class TerminalPane {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${scheme}//${location.host}/ws/terminals/${encodeURIComponent(this.address)}?cols=${this.term.cols}&rows=${this.term.rows}`);
+    const wsPath = withQueryParams(`/ws/terminals/${encodeURIComponent(this.address)}`, {cols: this.term.cols, rows: this.term.rows, conn: this.connId});
+    const socket = new WebSocket(`${scheme}//${location.host}${wsPath}`);
     this.socket = socket;
     socket.onopen = () => {
       if (this.socket !== socket) return;
@@ -463,7 +487,7 @@ export class TerminalPane {
     }, delay);
   }
   startPolling() { if (this.closed || this.poller) return; this.mode = 'snapshot'; this.onMode('snapshot'); this.poll(); this.poller = setInterval(() => this.poll(), 2000); }
-  async poll() { try { const r = await fetch(`/api/terminals/${encodeURIComponent(this.address)}/read?lines=200`); if (r.ok) { const data = await r.json(); if (!this.closed) this.replace(data.text || ''); } } catch {} }
+  async poll() { try { const pollUrl = withQueryParams(`/api/terminals/${encodeURIComponent(this.address)}/read`, {lines: 200, conn: this.connId}); const r = await fetch(pollUrl); if (r.ok) { const data = await r.json(); if (!this.closed) this.replace(data.text || ''); } } catch {} }
   resize(force = false) {
     if (this.closed || !this.host.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
     if (!this.socket) { if (!this.reconnectTimer) this.mountAndConnect(); return; }

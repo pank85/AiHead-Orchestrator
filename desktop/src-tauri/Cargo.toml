@@ -1,0 +1,19 @@
+[package]
+name = "aihead-cockpit-desktop"
+version = "0.4.0"
+description = "Thin Tauri v2 Windows desktop shell for AiHead Cockpit"
+edition = "2021"
+license = "MIT"
+rust-version = "1.92"
+
+[lib]
+name = "aihead_cockpit_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+getrandom = "0.2"
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }

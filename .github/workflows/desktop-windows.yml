@@ -1,0 +1,119 @@
+name: Build Windows Desktop App
+
+on:
+  workflow_dispatch:
+    inputs:
+      hc_binary_url:
+        description: "Optional URL to a Windows x86_64 hc.exe binary to bundle alongside the sidecar"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop-windows.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --extra dev
+
+      - name: Verify sidecar entrypoint on Windows
+        run: uv run pytest tests/test_cockpit_sidecar.py -q
+
+      - name: Build Cockpit sidecar executable with PyInstaller
+        run: |
+          uv run --with pyinstaller pyinstaller --noconfirm --clean `
+            --distpath desktop/sidecar/dist `
+            --workpath desktop/sidecar/build `
+            desktop/sidecar/aihead-cockpit.spec
+
+          $src = "desktop/sidecar/dist/aihead-cockpit.exe"
+          if (-not (Test-Path $src)) {
+            throw "Expected PyInstaller sidecar binary at $src"
+          }
+          New-Item -ItemType Directory -Force -Path "desktop/src-tauri/binaries" | Out-Null
+          Copy-Item -Force $src "desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe"
+
+      - name: Stage optional hc.exe sidecar (non-fatal if absent)
+        id: hc_bundle
+        env:
+          HC_URL: ${{ inputs.hc_binary_url || vars.HC_WINDOWS_BINARY_URL || '' }}
+        run: |
+          # Optional hc.exe bundling:
+          # Set repository variable HC_WINDOWS_BINARY_URL or workflow_dispatch input
+          # hc_binary_url to include hc.exe beside aihead-cockpit.exe. When unset, the
+          # desktop app still builds cleanly and connects to local PATH hc, WSL2, or SSH hosts.
+          $hcDest = "desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe"
+          if ($env:HC_URL) {
+            try {
+              Write-Host "Downloading optional hc.exe from configured URL..."
+              Invoke-WebRequest -Uri $env:HC_URL -OutFile $hcDest -UseBasicParsing
+              if (Test-Path $hcDest) {
+                $overlay = '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
+                Set-Content -Path "desktop/src-tauri/tauri.hc.conf.json" -Value $overlay -Encoding utf8
+                "bundled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+                Write-Host "Staged optional hc.exe at $hcDest"
+              }
+            } catch {
+              Write-Warning "Optional hc.exe download failed ($($_.Exception.Message)); continuing without bundled hc.exe."
+              Remove-Item -Force -ErrorAction SilentlyContinue $hcDest
+              "bundled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            }
+          } else {
+            Write-Host "No HC_WINDOWS_BINARY_URL / hc_binary_url configured; skipping optional hc.exe bundling."
+            "bundled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install Tauri v2 CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Windows NSIS and MSI installers
+        working-directory: desktop/src-tauri
+        run: |
+          $args = @("tauri", "build", "--bundles", "nsis,msi")
+          if ("${{ steps.hc_bundle.outputs.bundled }}" -eq "true") {
+            $args += @("--config", "tauri.hc.conf.json")
+          }
+          cargo @args
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aihead-cockpit-windows-x86_64
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error

@@ -11,8 +11,10 @@ import pytest
 from herdr_master.cockpit.core_bridge import CockpitError
 from herdr_master.cockpit.harness_ops import (
     HOST_PATH_PREFIX,
+    WINDOWS_PATH_PREFIX,
     HarnessJobManager,
     list_harness_recipes,
+    normalize_os_family,
     resolve_harness_command,
     sanitize_version_line,
 )
@@ -30,10 +32,18 @@ class FakeHarnessBridge:
         self.kill_calls: list[str] = []
         self.fail_next_run = False
 
-    async def run_terminal(self, *, argv=None, no_parent=False, keep=False, labels=None, **_kwargs):
-        self.run_calls.append(
-            {"argv": argv, "no_parent": no_parent, "keep": keep, "labels": dict(labels or {})}
-        )
+    async def run_terminal(
+        self, *, argv=None, no_parent=False, keep=False, labels=None, on=None, **_kwargs
+    ):
+        call: dict[str, Any] = {
+            "argv": argv,
+            "no_parent": no_parent,
+            "keep": keep,
+            "labels": dict(labels or {}),
+        }
+        if on is not None:
+            call["on"] = on
+        self.run_calls.append(call)
         if self.fail_next_run:
             self.fail_next_run = False
             raise CockpitError("spawn failed", status_code=502, code="core_rpc_error")
@@ -324,3 +334,79 @@ async def test_job_manager_aclose_kills_running_terminals_best_effort():
     assert j2["terminal_address"] in bridge.kill_calls
     assert (await mgr.get_job(j1["job_id"], refresh_log=False))["status"] == "cancelled"
     assert (await mgr.get_job(j2["job_id"], refresh_log=False))["status"] == "cancelled"
+
+
+def test_windows_harness_recipes_and_os_family_normalization():
+    assert normalize_os_family(None) == "unix"
+    assert normalize_os_family("linux") == "unix"
+    assert normalize_os_family("darwin") == "unix"
+    assert normalize_os_family("windows") == "windows"
+    assert normalize_os_family("win32") == "windows"
+    with pytest.raises(CockpitError) as bad_os:
+        normalize_os_family("plan9")
+    assert bad_os.value.status_code == 400
+    assert bad_os.value.code == "invalid_os"
+
+    win_recipes = list_harness_recipes(os_family="windows")
+    assert [r.kind for r in win_recipes] == [kind.value for kind in HarnessKind]
+
+    # Claude uses PowerShell native installer + PATH refresh
+    r, argv, display, prereqs = resolve_harness_command("claude", "install", os_family="windows")
+    assert r.kind == "claude"
+    assert argv[:5] == ("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command")
+    assert WINDOWS_PATH_PREFIX in argv[5]
+    assert "irm https://claude.ai/install.ps1 | iex" in argv[5]
+    assert display == "irm https://claude.ai/install.ps1 | iex"
+    assert prereqs == ()
+
+    # npm-managed tools on Windows
+    for kind in ("pi", "codex", "gemini", "kilo", "opencode"):
+        _, install_argv, install_disp, install_prereqs = resolve_harness_command(
+            kind, "install", os_family="windows"
+        )
+        assert install_argv[0] == "powershell.exe"
+        assert WINDOWS_PATH_PREFIX in install_argv[5]
+        assert "npm install -g " in install_disp
+        assert install_prereqs == ("npm",)
+
+    # agy is manual-only install, automated update
+    with pytest.raises(CockpitError) as agy_err:
+        resolve_harness_command("agy", "install", os_family="windows")
+    assert agy_err.value.code == "manual_only"
+    _, agy_upd, agy_disp, _ = resolve_harness_command("agy", "update", os_family="windows")
+    assert agy_upd[0] == "powershell.exe" and agy_disp == "agy update"
+
+    # hermes is manual-only on Windows (WSL2 note)
+    hermes_recipe = next(r for r in win_recipes if r.kind == "hermes")
+    assert "WSL2" in hermes_recipe.notes
+    for action in ("install", "update"):
+        with pytest.raises(CockpitError) as hermes_err:
+            resolve_harness_command("hermes", action, os_family="windows")
+        assert hermes_err.value.status_code == 501
+        assert hermes_err.value.code == "manual_only"
+
+
+async def test_job_manager_forwards_on_machine_and_windows_recipe():
+    bridge = FakeHarnessBridge()
+    mgr = HarnessJobManager(bridge=bridge, max_concurrent=2, poll_interval=0.01)
+    try:
+        j_win = await mgr.start_operation("claude", "install", os_family="windows", on="winbox")
+        assert j_win["machine"] == "winbox"
+        assert bridge.run_calls[0]["on"] == "winbox"
+        assert bridge.run_calls[0]["keep"] is True
+        assert bridge.run_calls[0]["no_parent"] is True
+        assert bridge.run_calls[0]["argv"][0] == "powershell.exe"
+        assert "irm https://claude.ai/install.ps1 | iex" in bridge.run_calls[0]["argv"][-1]
+
+        # Same harness on a different machine is allowed concurrently
+        j_unix = await mgr.start_operation("claude", "install", os_family="unix", on="linuxbox")
+        assert j_unix["machine"] == "linuxbox"
+        assert bridge.run_calls[1]["on"] == "linuxbox"
+        assert bridge.run_calls[1]["argv"][:2] == ["sh", "-lc"]
+
+        # Same harness on the same machine is still locked -> 409
+        with pytest.raises(CockpitError) as dup:
+            await mgr.start_operation("claude", "update", os_family="windows", on="winbox")
+        assert dup.value.status_code == 409
+    finally:
+        await mgr.aclose()

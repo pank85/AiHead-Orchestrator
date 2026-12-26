@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import hmac
 import json
@@ -14,6 +13,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode
+
+from .fs_lock import file_lock
 
 
 class AuthError(ValueError):
@@ -73,25 +74,24 @@ class CockpitAuthStore:
     @contextmanager
     def _locked(self):
         self.auth_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.auth_dir, 0o700)
-        fd = os.open(self.auth_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.name != "nt":
+            os.chmod(self.auth_dir, 0o700)
+        with file_lock(self.auth_dir / ".lock"):
             path = self.auth_dir / "auth.json"
-            data = json.loads(path.read_text()) if path.exists() else {}
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
             data.setdefault("devices", [])
             data.setdefault("pairing_codes", [])
             yield data
             fd_tmp, name = tempfile.mkstemp(dir=self.auth_dir, prefix=".auth-")
             try:
-                with os.fdopen(fd_tmp, "w") as stream:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd_tmp, 0o600)
+                with os.fdopen(fd_tmp, "w", encoding="utf-8") as stream:
                     json.dump(data, stream)
                 os.replace(name, path)
             finally:
                 if os.path.exists(name):
                     os.unlink(name)
-        finally:
-            os.close(fd)
 
     def setup_totp(self, account: str) -> dict:
         secret = generate_totp_secret()
