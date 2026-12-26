@@ -6,7 +6,7 @@ import os
 import shutil
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from herdr_master.herdr import core_client
@@ -47,6 +47,8 @@ async def delegate_core_child(
     wait: bool = False,
     timeout: float | None = None,
     executable: str = "hc",
+    bridge: Any = None,
+    on: str | None = None,
 ) -> CoreDelegationResult:
     """Spawn a single-hop child terminal on herdr-core without retrying ambiguous outcomes."""
     if not argv or not all(isinstance(arg, str) and arg for arg in argv):
@@ -71,19 +73,43 @@ async def delegate_core_child(
         )
 
     try:
-        result = await core_client.terminal_run(
-            argv,
-            cwd=cwd_str,
-            name=name,
-            labels=labels,
-            env=env,
-            parent=resolved_parent or None,
-            no_parent=allow_standalone,
-            wait=wait,
-            timeout=effective_timeout,
-            executable=executable,
-        )
-    except core_client.CoreClientError as exc:
+        if bridge is not None:
+            rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
+            if rpc_fn is None:
+                raise CoreDelegationError("Core bridge does not support RPC terminal.run")
+            params: dict[str, Any] = {
+                "argv": list(argv),
+                "cwd": cwd_str,
+                "no_parent": allow_standalone,
+                "wait": wait,
+            }
+            if name is not None:
+                params["name"] = name
+            if labels:
+                params["labels"] = dict(labels)
+            if env:
+                params["env"] = dict(env)
+            if resolved_parent and not allow_standalone:
+                params["parent"] = resolved_parent
+            if on is not None:
+                params["on"] = on
+            result = await rpc_fn("terminal.run", params, timeout=effective_timeout)
+        else:
+            result = await core_client.terminal_run(
+                argv,
+                cwd=cwd_str,
+                name=name,
+                labels=labels,
+                env=env,
+                parent=resolved_parent or None,
+                no_parent=allow_standalone,
+                wait=wait,
+                timeout=effective_timeout,
+                executable=executable,
+            )
+    except CoreDelegationError:
+        raise
+    except Exception as exc:
         raise CoreDelegationError(
             f"Core child spawn failed or outcome unknown; inspect before retrying: {exc}"
         ) from exc
@@ -302,6 +328,57 @@ def _build_core_launch_argv(
         raise CoreDelegationError(f"Invalid Core binding for {spec.kind}: {exc}") from exc
 
 
+async def _build_core_launch_argv_async(
+    *,
+    kind: str,
+    model: str,
+    effort: str | None,
+    executable: str,
+    prompt: str,
+    prefix: str,
+    query_dir: str | Path | None = None,
+    bridge: Any = None,
+    on: str | None = None,
+    verify_cwd: bool = True,
+) -> list[str]:
+    """Build Core launch argv, writing query_file on remote targets via ``bridge.file_write``."""
+    from herdr_master.core.catalog import CatalogError, build_core_argv, get_harness
+    from herdr_master.herdr.core_aihead import CoreAiHeadError, write_remote_core_query_file
+
+    spec = get_harness(kind)
+    if not spec.supports_core or spec.core is None:
+        raise CoreDelegationError(f"Harness {kind!r} is not supported in Core mode")
+    use_remote_target = bridge is not None and (
+        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
+    )
+    if spec.core.prompt_delivery == "query_file" and use_remote_target and hasattr(
+        bridge, "file_write"
+    ):
+        try:
+            query_path = await write_remote_core_query_file(
+                bridge, prompt, prefix=prefix, query_dir=query_dir, on=on
+            )
+            return build_core_argv(
+                spec.kind,
+                model,
+                effort,
+                executable=executable,
+                query_path=query_path,
+                skip_permissions=False,
+            )
+        except (CatalogError, CoreAiHeadError) as exc:
+            raise CoreDelegationError(f"Invalid Core binding for {spec.kind}: {exc}") from exc
+    return _build_core_launch_argv(
+        kind=kind,
+        model=model,
+        effort=effort,
+        executable=executable,
+        prompt=prompt,
+        prefix=prefix,
+        query_dir=query_dir,
+    )
+
+
 class _EnrolledWorker:
     """Authority comparison row. Not a locally resolved squad member."""
 
@@ -344,6 +421,9 @@ async def delegate_core_task(
     harness_executable: str | None = None,
     query_dir: str | Path | None = None,
     frozen_run: dict[str, Any] | None = None,
+    bridge: Any = None,
+    on: str | None = None,
+    verify_cwd: bool = True,
 ) -> CoreDelegationResult:
     """Spawn an owned Core worker. Does not resolve a squad."""
     from herdr_master.core.catalog import (
@@ -469,8 +549,13 @@ async def delegate_core_task(
             f"for Core harness {spec.kind!r}. Refusing to re-resolve."
         )
 
+    use_remote_target = bridge is not None and (
+        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
+    )
     if harness_executable:
         resolved_worker_exe = str(harness_executable).strip()
+    elif use_remote_target:
+        resolved_worker_exe = spec.kind
     else:
         worker_exe = shutil.which(spec.kind)
         if not worker_exe:
@@ -482,7 +567,7 @@ async def delegate_core_task(
         f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
         f"Task:\n{objective}"
     )
-    argv = _build_core_launch_argv(
+    argv = await _build_core_launch_argv_async(
         kind=spec.kind,
         model=effective_model,
         effort=worker_effort,
@@ -490,6 +575,9 @@ async def delegate_core_task(
         prompt=prompt,
         prefix=f"worker-{spec.kind}",
         query_dir=query_dir,
+        bridge=bridge,
+        on=on,
+        verify_cwd=verify_cwd,
     )
     child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
     return await delegate_core_child(
@@ -507,6 +595,8 @@ async def delegate_core_task(
         wait=False,
         timeout=timeout,
         executable=executable,
+        bridge=bridge,
+        on=on,
     )
 
 
@@ -600,10 +690,13 @@ def _resolve_core_workflow_project_dir(cwd: str | Path | None, *, verify_cwd: bo
     raw = str(cwd).strip()
     if not raw or "\x00" in raw:
         raise CoreDelegationError("project directory must be a non-empty absolute path")
-    project = Path(raw)
-    if not project.is_absolute() or ".." in project.parts:
+    posix = PurePosixPath(raw)
+    win = PureWindowsPath(raw)
+    is_posix_abs = posix.is_absolute()
+    is_win_abs = win.is_absolute() and bool(win.drive)
+    if (not is_posix_abs and not is_win_abs) or ".." in posix.parts or ".." in win.parts:
         raise CoreDelegationError(f"project directory must be an absolute path without '..': {raw}")
-    return project
+    return Path(raw)
 
 
 async def launch_core_workflow(
@@ -625,6 +718,8 @@ async def launch_core_workflow(
     timeout: float = 10.0,
     query_dir: str | Path | None = None,
     frozen_run: dict[str, Any] | None = None,
+    bridge: Any = None,
+    on: str | None = None,
 ) -> CoreDelegationResult:
     """Launch a Core workflow coordinator. Does not resolve a second squad."""
     from hashlib import sha256
@@ -783,8 +878,13 @@ async def launch_core_workflow(
             "or allow_standalone=True"
         )
 
+    use_remote_target = bridge is not None and (
+        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
+    )
     if harness_executable:
         resolved_harness_exe = str(harness_executable).strip()
+    elif use_remote_target:
+        resolved_harness_exe = spec.kind
     else:
         harness_exe = shutil.which(spec.kind)
         if not harness_exe:
@@ -799,7 +899,7 @@ async def launch_core_workflow(
         parent=resolved_parent or None,
         frozen_run=_reference_dict(frozen_run),
     )
-    argv = _build_core_launch_argv(
+    argv = await _build_core_launch_argv_async(
         kind=spec.kind,
         model=effective_model,
         effort=resolved_effort,
@@ -807,6 +907,9 @@ async def launch_core_workflow(
         prompt=prompt,
         prefix=f"workflow-{skill_key}-{spec.kind}",
         query_dir=query_dir,
+        bridge=bridge,
+        on=on,
+        verify_cwd=verify_cwd,
     )
     digest = sha256(str(project).encode("utf-8")).hexdigest()
     labels: dict[str, str] = {
@@ -829,4 +932,6 @@ async def launch_core_workflow(
         wait=False,
         timeout=timeout,
         executable=executable,
+        bridge=bridge,
+        on=on,
     )

@@ -2944,19 +2944,32 @@ class CockpitServices:
     async def cancel_harness_job(self, job_id: str) -> dict[str, Any]:
         return await self._harness_jobs.cancel_job(job_id)
 
-    async def _resolve_host_harness_executable(self, harness: str | None) -> str | None:
-        if not harness or shutil.which(harness):
+    def _bridge_for_core_launch(self) -> Any | None:
+        if (
+            hasattr(self.bridge, "rpc")
+            or hasattr(self.bridge, "_rpc")
+            or getattr(self.bridge, "is_remote", False) is True
+        ):
+            return self.bridge
+        return None
+
+    async def _resolve_host_harness_executable(
+        self, harness: str | None, *, on: str | None = None
+    ) -> str | None:
+        if not harness:
             return None
-        if not hasattr(self.bridge, "exec_probe"):
+        if not self._uses_core_host_fs(on=on) and shutil.which(harness):
+            return None
+        if not hasattr(self.bridge, "exec_probe") and not hasattr(self.bridge, "machine_exec"):
             return None
         try:
-            caps = await self.discover_host_capabilities(refresh=False)
+            caps = await self.discover_host_capabilities(refresh=False, on=on)
         except Exception:
             return None
         exe = caps.get("harnesses", {}).get(harness)
         if not exe:
             try:
-                caps = await self.discover_host_capabilities(refresh=True)
+                caps = await self.discover_host_capabilities(refresh=True, on=on)
                 exe = caps.get("harnesses", {}).get(harness)
             except Exception:
                 return None
@@ -3082,12 +3095,12 @@ class CockpitServices:
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
         use_merge_requests=None,
         cwd: str | None = None, name: str | None = None,
-        run_config=None,
+        run_config=None, on: str | None = None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
         parsed_run_config = parse_run_config(run_config)
-        resolved_cwd = await self._resolve_launch_cwd(cwd)
+        resolved_cwd = await self._resolve_launch_cwd(cwd, on=on)
         effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
         cfg = load_project_config(effective_config_path)
         raw_kind = (
@@ -3096,12 +3109,21 @@ class CockpitServices:
             or getattr(cfg.ai_head, "harness", None)
         )
         effective_kind = getattr(raw_kind, "value", raw_kind)
-        host_exe = await self._resolve_host_harness_executable(effective_kind)
+        if on is not None:
+            host_exe = await self._resolve_host_harness_executable(effective_kind, on=on)
+        else:
+            host_exe = await self._resolve_host_harness_executable(effective_kind)
+        extra: dict[str, Any] = {}
+        launch_bridge = self._bridge_for_core_launch()
+        if launch_bridge is not None:
+            extra["bridge"] = launch_bridge
+        if on is not None:
+            extra["on"] = on
         result = await ensure_core_aihead(
             backend="core",
             config_path=effective_config_path,
             cwd=resolved_cwd,
-            verify_cwd=not self._uses_core_host_fs(),
+            verify_cwd=not self._uses_core_host_fs(on=on),
             kind=kind,
             model=model,
             effort=effort,
@@ -3111,6 +3133,7 @@ class CockpitServices:
             executable=self.executable,
             harness_executable=host_exe,
             run_config=parsed_run_config,
+            **extra,
         )
         payload = asdict(result)
         await self._label_custom_name(payload.get("address"), name)
@@ -3256,10 +3279,11 @@ class CockpitServices:
         allow_standalone=True,
         cwd: str | None = None,
         name: str | None = None,
+        on: str | None = None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
-        resolved_cwd = await self._resolve_launch_cwd(cwd)
+        resolved_cwd = await self._resolve_launch_cwd(cwd, on=on)
         effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
         if harness is None and skill != "orchestration":
             cfg = load_project_config(effective_config_path)
@@ -3267,12 +3291,21 @@ class CockpitServices:
             effective_harness = getattr(binding_kind, "value", binding_kind)
         else:
             effective_harness = getattr(harness, "value", harness)
-        host_exe = await self._resolve_host_harness_executable(effective_harness)
+        if on is not None:
+            host_exe = await self._resolve_host_harness_executable(effective_harness, on=on)
+        else:
+            host_exe = await self._resolve_host_harness_executable(effective_harness)
+        extra: dict[str, Any] = {}
+        launch_bridge = self._bridge_for_core_launch()
+        if launch_bridge is not None:
+            extra["bridge"] = launch_bridge
+        if on is not None:
+            extra["on"] = on
         result = await launch_core_workflow(
             skill,
             intent,
             cwd=resolved_cwd,
-            verify_cwd=not self._uses_core_host_fs(),
+            verify_cwd=not self._uses_core_host_fs(on=on),
             config_path=effective_config_path,
             harness=harness,
             model=model,
@@ -3281,12 +3314,15 @@ class CockpitServices:
             allow_standalone=allow_standalone,
             executable=self.executable,
             harness_executable=host_exe,
+            **extra,
         )
         payload = {**asdict(result), "skill": skill}
         await self._label_custom_name(payload.get("address"), name)
         return payload
 
-    async def launch_agent(self, *, cwd=None, name=None, harness=None, model=None, effort=None):
+    async def launch_agent(
+        self, *, cwd=None, name=None, harness=None, model=None, effort=None, on: str | None = None
+    ):
         """Start an interactive harness without a skill, worker parent, or task."""
         fields = {"harness": harness, "model": model, "effort": effort, "cwd": cwd, "name": name}
         for field, value in fields.items():
@@ -3302,7 +3338,10 @@ class CockpitServices:
         effort = normalize_effort(effort)
         if effort and not spec.core.effort_flag:
             raise ValueError(f"Harness '{spec.kind}' does not support effort without a skill.")
-        exe = await self._resolve_host_harness_executable(spec.kind) or spec.kind
+        if on is not None:
+            exe = await self._resolve_host_harness_executable(spec.kind, on=on) or spec.kind
+        else:
+            exe = await self._resolve_host_harness_executable(spec.kind) or spec.kind
         if model:
             argv = build_core_argv(spec.kind, model, effort, executable=exe)
         else:
@@ -3310,15 +3349,37 @@ class CockpitServices:
             argv = [exe, "chat"] if spec.core.prompt_delivery == "query_file" else [exe]
             if effort:
                 argv.extend([spec.core.effort_flag, effort])
-        return await self.bridge.run_terminal(argv=argv, cwd=cwd, name=name)
+        run_kwargs: dict[str, Any] = {"argv": argv, "cwd": cwd, "name": name}
+        if on is not None:
+            run_kwargs["on"] = on
+        return await self.bridge.run_terminal(**run_kwargs)
 
     async def launch_worker(
-        self, *, objective, harness="pi", model=None, effort=None, name=None, parent
+        self,
+        *,
+        objective,
+        harness="pi",
+        model=None,
+        effort=None,
+        name=None,
+        parent,
+        on: str | None = None,
     ):
-        host_exe = await self._resolve_host_harness_executable(harness)
+        if on is not None:
+            host_exe = await self._resolve_host_harness_executable(harness, on=on)
+        else:
+            host_exe = await self._resolve_host_harness_executable(harness)
+        extra: dict[str, Any] = {}
+        launch_bridge = self._bridge_for_core_launch()
+        if launch_bridge is not None:
+            extra["bridge"] = launch_bridge
+        if on is not None:
+            extra["on"] = on
+        if self._uses_core_host_fs(on=on):
+            extra["verify_cwd"] = False
         result = await delegate_core_task(
             objective,
-            cwd=await self._resolve_launch_cwd(None),
+            cwd=await self._resolve_launch_cwd(None, on=on),
             harness=harness,
             model=model,
             effort=effort,
@@ -3327,6 +3388,7 @@ class CockpitServices:
             parent=parent,
             executable=self.executable,
             harness_executable=host_exe,
+            **extra,
         )
         return asdict(result)
 

@@ -10,8 +10,9 @@ import os
 import uuid
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from shutil import which
+from typing import Any
 
 from herdr_master.core.catalog import (
     CatalogError,
@@ -61,7 +62,8 @@ def write_private_core_query_file(
         else (Path.home() / ".local" / "state" / "herdr-master" / "core-queries")
     )
     target_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(target_dir, 0o700)
+    if os.name != "nt":
+        os.chmod(target_dir, 0o700)
     if target_dir.is_symlink():
         raise CoreAiHeadError(f"refusing to write Core query file into symlink dir: {target_dir}")
     safe_prefix = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in prefix)
@@ -72,7 +74,8 @@ def write_private_core_query_file(
         flags |= os.O_NOFOLLOW
     fd = os.open(query_path, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(prompt)
     except Exception:
@@ -82,6 +85,71 @@ def write_private_core_query_file(
             pass
         raise
     return query_path
+
+
+async def write_remote_core_query_file(
+    bridge: Any,
+    prompt: str,
+    *,
+    prefix: str = "core-query",
+    query_dir: str | Path | None = None,
+    on: str | None = None,
+) -> str:
+    """Write a Core query file on the target host via ``CoreBridge.file_write``."""
+    if not hasattr(bridge, "file_write"):
+        raise CoreAiHeadError("Core bridge does not support remote file_write for query_file")
+    safe_prefix = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in prefix)
+    filename = f"{safe_prefix}-{uuid.uuid4().hex}.md"
+
+    if query_dir is not None:
+        raw_dir = str(query_dir).strip()
+        if not raw_dir or "\x00" in raw_dir:
+            raise CoreAiHeadError("Invalid remote query_dir")
+        win_dir = PureWindowsPath(raw_dir)
+        if win_dir.drive or ("\\" in raw_dir and not raw_dir.startswith("/")):
+            target_path = str(win_dir / filename)
+        else:
+            target_path = str(PurePosixPath(raw_dir) / filename)
+    else:
+        if not hasattr(bridge, "probe_host_profile"):
+            raise CoreAiHeadError(
+                "Core bridge cannot probe target host home directory for query_file"
+            )
+        try:
+            probe_kwargs = {"on": on} if on is not None else {}
+            profile = await bridge.probe_host_profile(**probe_kwargs)
+        except Exception as exc:
+            raise CoreAiHeadError(
+                f"Failed to probe target host profile for query_file: {exc}"
+            ) from exc
+        home = str((profile or {}).get("home") or "").strip()
+        target_os = str((profile or {}).get("os") or "linux").strip().lower()
+        if not home:
+            raise CoreAiHeadError("Target host profile did not return a home directory")
+        if target_os == "windows":
+            target_path = str(
+                PureWindowsPath(home) / ".herdr-master" / "core-queries" / filename
+            )
+        else:
+            target_path = str(
+                PurePosixPath(home)
+                / ".local"
+                / "state"
+                / "herdr-master"
+                / "core-queries"
+                / filename
+            )
+
+    try:
+        write_kwargs = {"on": on} if on is not None else {}
+        written = await bridge.file_write(target_path, prompt.encode("utf-8"), **write_kwargs)
+    except Exception as exc:
+        raise CoreAiHeadError(
+            f"Failed to write remote Core query file {target_path}: {exc}"
+        ) from exc
+    if isinstance(written, dict) and isinstance(written.get("path"), str) and written["path"]:
+        return written["path"]
+    return target_path
 
 
 def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
@@ -96,10 +164,13 @@ def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Pa
     raw = str(cwd).strip()
     if not raw or "\x00" in raw:
         raise CoreAiHeadError("project directory must be a non-empty absolute path")
-    project = Path(raw)
-    if not project.is_absolute() or ".." in project.parts:
+    posix = PurePosixPath(raw)
+    win = PureWindowsPath(raw)
+    is_posix_abs = posix.is_absolute()
+    is_win_abs = win.is_absolute() and bool(win.drive)
+    if (not is_posix_abs and not is_win_abs) or ".." in posix.parts or ".." in win.parts:
         raise CoreAiHeadError(f"project directory must be an absolute path without '..': {raw}")
-    return project
+    return Path(raw)
 
 
 async def ensure_core_aihead(
@@ -107,7 +178,7 @@ async def ensure_core_aihead(
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
     use_merge_requests=None, verify_cwd: bool = True,
     executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
-    run_config=None,
+    run_config=None, bridge: Any = None, on: str | None = None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -149,7 +220,17 @@ async def ensure_core_aihead(
     name = f"aihead-{digest[:24]}"
     labels = {"aihead.role": "head", "aihead.project": digest}
 
-    listing = await core_client.terminal_list(timeout=timeout, executable=executable)
+    if bridge is not None:
+        try:
+            if hasattr(bridge, "list_terminals"):
+                listing = await bridge.list_terminals(all_terminals=True)
+            else:
+                rpc_fn = getattr(bridge, "rpc", None) or bridge._rpc
+                listing = await rpc_fn("terminal.list", {"all": True}, timeout=timeout)
+        except Exception as exc:
+            raise CoreAiHeadError(f"Core terminal list failed: {exc}") from exc
+    else:
+        listing = await core_client.terminal_list(timeout=timeout, executable=executable)
     if not isinstance(listing, dict) or not isinstance(listing.get("terminals"), list):
         raise CoreAiHeadError("invalid Core terminal list; refusing to start")
     matches = []
@@ -219,8 +300,13 @@ async def ensure_core_aihead(
                 f"model '{effective_model}' is not permitted by the Core allowlist for "
                 f"harness '{spec.kind}'"
             )
+    use_remote_target = bridge is not None and (
+        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
+    )
     if harness_executable:
         resolved_exe = str(harness_executable).strip()
+    elif use_remote_target:
+        resolved_exe = spec.kind
     else:
         exe = which(spec.kind)
         if not exe:
@@ -240,15 +326,26 @@ async def ensure_core_aihead(
     )
     try:
         if spec.core.prompt_delivery == "query_file":
-            query_path = write_private_core_query_file(
-                prompt, prefix=f"aihead-{spec.kind}", query_dir=query_dir
-            )
+            if use_remote_target and hasattr(bridge, "file_write"):
+                query_path_str = await write_remote_core_query_file(
+                    bridge,
+                    prompt,
+                    prefix=f"aihead-{spec.kind}",
+                    query_dir=query_dir,
+                    on=on,
+                )
+            else:
+                query_path_str = str(
+                    write_private_core_query_file(
+                        prompt, prefix=f"aihead-{spec.kind}", query_dir=query_dir
+                    )
+                )
             argv = build_core_argv(
                 spec.kind,
                 effective_model if effective_model is not None else model,
                 effort,
                 executable=resolved_exe,
-                query_path=str(query_path),
+                query_path=query_path_str,
                 skip_permissions=False,
             )
             prompt_status = "query_file_unconfirmed"
@@ -273,14 +370,24 @@ async def ensure_core_aihead(
         "no_parent": True,
         "wait": False,
     }
+    if on is not None:
+        run_params["on"] = on
     if effective_run_config is not None:
         run_params["env"] = {RUN_CONFIG_ENV: effective_run_config.to_env_json()}
     try:
-        result = await core_client.request(
-            "terminal.run", run_params,
-            timeout=timeout, executable=executable,
-        )
-    except core_client.CoreClientError as exc:
+        if bridge is not None:
+            rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
+            if rpc_fn is None:
+                raise CoreAiHeadError("Core bridge does not support RPC terminal.run")
+            result = await rpc_fn("terminal.run", run_params, timeout=timeout)
+        else:
+            result = await core_client.request(
+                "terminal.run", run_params,
+                timeout=timeout, executable=executable,
+            )
+    except CoreAiHeadError:
+        raise
+    except Exception as exc:
         raise CoreAiHeadError(
             f"Core start failed or outcome unknown for {name}; inspect before retrying: {exc}"
         ) from exc

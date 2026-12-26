@@ -368,6 +368,16 @@ class CoreBridge:
             retry_on_disconnect=method in _READ_ONLY_METHODS,
         )
 
+    async def rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a Herdr Core JSON-RPC method through this bridge."""
+        return await self._rpc(method, params, timeout=timeout)
+
     async def status(self):
         status = await self._rpc("server.status")
         machines = await self.list_machines()
@@ -634,7 +644,7 @@ class CoreBridge:
         """Run a command on the Core host without putting its input in argv."""
         reply = await self.machine_exec(
             argv=argv,
-            cwd="/" if os.name != "nt" else None,
+            cwd=None if (os.name == "nt" or self.is_remote) else "/",
             input=payload,
             timeout=float(timeout),
         )
