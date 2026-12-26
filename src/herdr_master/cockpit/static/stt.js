@@ -235,6 +235,7 @@ export function createSTTController({
   notice,
   fetchStatus,
   getSelectedTerminal,
+  getConnectionId,
 }) {
   const ctx = {
     status: {
@@ -378,9 +379,11 @@ export function createSTTController({
 
     try {
       const lang = String(ctx.status.language || '').trim();
-      const qs = lang && lang.toLowerCase() !== 'auto'
-        ? `?language=${encodeURIComponent(lang)}`
-        : '';
+      const params = new URLSearchParams();
+      if (lang && lang.toLowerCase() !== 'auto') params.set('language', lang);
+      const conn = typeof getConnectionId === 'function' ? String(getConnectionId() || '').trim() : '';
+      if (conn) params.set('conn', conn);
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const response = await fetch(`/api/stt/transcribe${qs}`, {
         method: 'POST',
         headers: {'Content-Type': payloadMime},

@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=19",
-        b"app.js?v=19",
+        b"styles.css?v=20",
+        b"app.js?v=20",
     ):
         assert marker in page
 
@@ -1324,3 +1324,44 @@ async def test_agent_chat_routes_require_auth_and_preserve_target(server):
                    b'id="agent-chat-filters"', b'id="agent-chat-form"',
                    b'id="agent-chat-mic"', b'id="agent-chat-mic-cancel"'):
         assert marker in page
+
+
+@pytest.mark.asyncio
+async def test_multi_connection_ui_markers_and_static_assets(server):
+    headers = {"X-Cockpit-Token": "secret"}
+    page = await request(server, "/", headers=headers)
+    assert b"200 OK" in page
+    for marker in (
+        b'id="conn-switcher"',
+        b'id="conn-select"',
+        b'id="conn-status-dot"',
+        b'id="conn-manage-open"',
+        b'id="machine-switcher-row"',
+        b'id="machine-select"',
+        b'id="connections-dialog"',
+        b'aria-modal="true"',
+        b'id="conn-list"',
+        b'id="conn-add-form"',
+        b'id="conn-kind"',
+        b'id="conn-fields-ssh"',
+        b'id="conn-fields-wsl"',
+        b'id="conn-fields-command"',
+        b'id="conn-fields-local"',
+        b"ssh-agent",
+    ):
+        assert marker in page, f"Missing marker in /: {marker!r}"
+    # Ensure zero password inputs inside the connections dialog (zero-secret profile design)
+    dialog_start = page.index(b'<dialog id="connections-dialog"')
+    dialog_end = page.index(b"</dialog>", dialog_start)
+    dialog_html = page[dialog_start:dialog_end]
+    assert b'type="password"' not in dialog_html
+
+    term_js = await request(server, "/static/terminal.js", headers=headers)
+    assert b"200 OK" in term_js
+    assert b"export function pathBasename" in term_js
+    assert b"export function withQueryParams" in term_js
+
+    app_js = await request(server, "/static/app.js", headers=headers)
+    assert b"200 OK" in app_js
+    assert b"decorateApiRequest" in app_js
+    assert b"switchConnection" in app_js

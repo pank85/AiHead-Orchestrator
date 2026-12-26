@@ -894,3 +894,492 @@ def test_agent_chat_windows_executable_and_transcript_paths(tmp_path):
         db.execute("INSERT INTO t VALUES (1)")
     with open_database(db_file) as ro_db:
         assert ro_db.execute("SELECT x FROM t").fetchone() == (1,)
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 2B Frontend JS helpers: cross-OS paths, conn/on routing, forms
+# ---------------------------------------------------------------------------
+
+
+def test_frontend_cross_os_paths_conn_on_routing_and_connection_helpers():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise Phase 2B frontend JavaScript")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static"
+    terminal_uri = (static_dir / "terminal.js").as_uri()
+    app_source = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    decorate_js = app_source[
+        app_source.index("const apiTimeoutMs") : app_source.index("async function api(")
+    ]
+    conn_helpers_js = app_source[
+        app_source.index("function slugifyConnectionId(") : app_source.index(
+            "function loadSavedConnectionTarget()"
+        )
+    ]
+
+    script = f"""
+import assert from 'node:assert/strict';
+import {{ pathBasename, withQueryParams, TerminalPane }} from {json.dumps(terminal_uri)};
+
+// 1. Cross-OS pathBasename
+assert.equal(pathBasename('C:\\\\Users\\\\dev\\\\proj'), 'proj');
+assert.equal(pathBasename('C:\\\\Users\\\\dev\\\\proj\\\\'), 'proj');
+assert.equal(pathBasename('C:/Users/dev/proj/'), 'proj');
+assert.equal(pathBasename('/home/dev/proj'), 'proj');
+assert.equal(pathBasename('  /home/dev/proj///  '), 'proj');
+assert.equal(pathBasename('\\\\\\\\server\\\\share\\\\repo\\\\'), 'repo');
+assert.equal(pathBasename('C:\\\\'), 'C:');
+assert.equal(pathBasename('/'), '');
+assert.equal(pathBasename(''), '');
+assert.equal(pathBasename(null), '');
+
+// 2. withQueryParams
+assert.equal(withQueryParams('/api/terminals', {{}}), '/api/terminals');
+assert.equal(withQueryParams('/api/terminals', {{conn: ''}}), '/api/terminals');
+assert.equal(withQueryParams('/api/terminals', {{conn: 'gpu'}}), '/api/terminals?conn=gpu');
+assert.equal(
+  withQueryParams('/api/terminals?all=true', {{conn: 'gpu', on: 'win-peer'}}),
+  '/api/terminals?all=true&conn=gpu&on=win-peer',
+);
+assert.equal(
+  withQueryParams('/api/terminals?conn=explicit', {{conn: 'gpu'}}),
+  '/api/terminals?conn=explicit',
+);
+
+// 3. TerminalPane passes ?conn= on WS, /put, and /read
+const wsUrls = [];
+const fetchCalls = [];
+globalThis.location = {{ protocol: 'http:', host: '127.0.0.1:7420' }};
+globalThis.WebSocket = class FakeWS {{
+  static OPEN = 1;
+  constructor(url) {{
+    this.url = url;
+    this.readyState = 1;
+    wsUrls.push(url);
+  }}
+  send() {{}}
+  close() {{}}
+}};
+globalThis.fetch = async (url, opts) => {{
+  fetchCalls.push({{ url, opts }});
+  return {{
+    ok: true,
+    json: async () => ({{ path: '/tmp/a.png', filename: 'a.png', text: 'hi' }}),
+  }};
+}};
+globalThis.ResizeObserver = class {{ observe() {{}} disconnect() {{}} }};
+globalThis.requestAnimationFrame = fn => fn();
+const makeEl = () => ({{
+  className: '',
+  isConnected: true,
+  clientWidth: 400,
+  clientHeight: 300,
+  classList: {{ add() {{}}, remove() {{}} }},
+  setAttribute() {{}},
+  addEventListener() {{}},
+  removeEventListener() {{}},
+  append() {{}},
+  remove() {{}},
+}});
+globalThis.document = {{
+  createElement: makeEl,
+  fonts: {{ ready: Promise.resolve() }},
+}};
+globalThis.window = {{
+  Terminal: class {{
+    constructor() {{ this.cols = 80; this.rows = 24; this.options = {{}}; }}
+    loadAddon() {{}}
+    open() {{}}
+    onData() {{}}
+    onSelectionChange() {{ return {{ dispose() {{}} }}; }}
+    attachCustomKeyEventHandler() {{}}
+    write(_data, cb) {{ cb?.(); }}
+    reset() {{}}
+    dispose() {{}}
+  }},
+  FitAddon: {{ FitAddon: class {{ fit() {{}} }} }},
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+
+const pane = new TerminalPane(makeEl(), 't1', () => {{}}, 13, 'gpu');
+assert.equal(wsUrls[0], 'ws://127.0.0.1:7420/ws/terminals/t1?cols=80&rows=24&conn=gpu');
+await pane.poll();
+assert.equal(fetchCalls.at(-1).url, '/api/terminals/t1/read?lines=200&conn=gpu');
+await pane.attach({{
+  name: 'shot.png',
+  size: 3,
+  arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+}});
+assert.equal(fetchCalls.at(-1).url, '/api/terminals/t1/put?conn=gpu');
+pane.destroy();
+
+const localPane = new TerminalPane(makeEl(), 't2', () => {{}}, 13);
+assert.equal(wsUrls[1], 'ws://127.0.0.1:7420/ws/terminals/t2?cols=80&rows=24');
+localPane.destroy();
+
+// 4. decorateApiRequest (?conn= and ?on= / body.on routing)
+const state = {{ conn: 'gpu', machine: 'win-peer' }};
+{decorate_js}
+
+assert.equal(decorateApiRequest('/api/connections', 'GET').url, '/api/connections');
+assert.equal(
+  decorateApiRequest('/api/connections/gpu/test', 'POST', {{}}).url,
+  '/api/connections/gpu/test',
+);
+assert.equal(decorateApiRequest('/api/auth/devices', 'GET').url, '/api/auth/devices');
+assert.equal(decorateApiRequest('/api/machines', 'GET').url, '/api/machines?conn=gpu');
+assert.equal(
+  decorateApiRequest('/api/terminals?all=false', 'GET').url,
+  '/api/terminals?all=false&conn=gpu',
+);
+assert.equal(
+  decorateApiRequest('/api/host/capabilities?refresh=true', 'GET').url,
+  '/api/host/capabilities?refresh=true&conn=gpu&on=win-peer',
+);
+assert.equal(
+  decorateApiRequest('/api/folders/browse?path=%2Fwork', 'GET').url,
+  '/api/folders/browse?path=%2Fwork&conn=gpu&on=win-peer',
+);
+
+const termRun = decorateApiRequest('/api/terminals', 'POST', {{ argv: ['bash'] }});
+assert.equal(termRun.url, '/api/terminals?conn=gpu');
+assert.deepEqual(termRun.body, {{ argv: ['bash'], on: 'win-peer' }});
+
+const skillInstall = decorateApiRequest(
+  '/api/host/skills/install',
+  'POST',
+  {{ all_harnesses: false }},
+);
+assert.equal(skillInstall.url, '/api/host/skills/install?conn=gpu');
+assert.deepEqual(skillInstall.body, {{ all_harnesses: false, on: 'win-peer' }});
+
+const harnessInstall = decorateApiRequest('/api/host/harnesses/claude/install', 'POST', {{}});
+assert.equal(harnessInstall.url, '/api/host/harnesses/claude/install?conn=gpu');
+assert.deepEqual(harnessInstall.body, {{ on: 'win-peer' }});
+
+// When no machine selected, on is omitted
+state.machine = '';
+const noMachine = decorateApiRequest('/api/terminals', 'POST', {{ argv: ['bash'] }});
+assert.deepEqual(noMachine.body, {{ argv: ['bash'] }});
+
+// 5. Connection target formatting, error hints, and Add Connection validation
+{conn_helpers_js}
+
+assert.equal(
+  formatConnectionTarget({{
+    kind: 'ssh',
+    user: 'ops',
+    host: 'gpu.lan',
+    port: 2222,
+    session: 'main',
+    remote_os_hint: 'linux',
+  }}),
+  'ops@gpu.lan:2222 · session: main · os: linux',
+);
+assert.equal(
+  formatConnectionTarget({{ kind: 'wsl', distro: 'Ubuntu-24.04', user: 'dev' }}),
+  'WSL: Ubuntu-24.04 · user: dev',
+);
+assert.match(formatConnectionErrorHint('Permission denied (publickey).'), /ssh-agent/i);
+assert.match(formatConnectionErrorHint('sh: 1: hc: not found'), /Herdr Core \\(hc\\)/);
+assert.match(
+  formatConnectionErrorHint('ssh: connect to host box port 22: Connection refused'),
+  /reachable/i,
+);
+assert.match(
+  formatConnectionErrorHint('Access is denied', {{ remote_os_hint: 'windows' }}),
+  /Windows OpenSSH/i,
+);
+
+const sshPayload = buildAddConnectionPayload({{
+  kind: 'ssh',
+  name: 'GPU Box',
+  ssh_host: 'gpu.lan',
+  ssh_user: 'dev',
+  ssh_port: '2200',
+  ssh_remote_os_hint: 'windows',
+  ssh_session: 'work',
+  test: true,
+}});
+assert.deepEqual(sshPayload, {{
+  kind: 'ssh',
+  name: 'GPU Box',
+  host: 'gpu.lan',
+  user: 'dev',
+  port: 2200,
+  remote_os_hint: 'windows',
+  session: 'work',
+  test: true,
+}});
+
+const wslPayload = buildAddConnectionPayload({{
+  kind: 'wsl',
+  wsl_distro: 'Ubuntu-24.04',
+  wsl_session: 'dev',
+  test: false,
+}});
+assert.deepEqual(wslPayload, {{
+  kind: 'wsl',
+  distro: 'Ubuntu-24.04',
+  session: 'dev',
+  test: false,
+}});
+
+const cmdPayload = buildAddConnectionPayload({{
+  kind: 'command',
+  cmd_command: 'docker exec -i dev hc connect',
+  cmd_remote_os_hint: 'linux',
+  test: true,
+}});
+assert.deepEqual(cmdPayload, {{
+  kind: 'command',
+  command: 'docker exec -i dev hc connect',
+  remote_os_hint: 'linux',
+  test: true,
+}});
+
+const localPayload = buildAddConnectionPayload({{
+  kind: 'local',
+  local_session: 'work',
+  test: true,
+}});
+assert.equal(localPayload.kind, 'local');
+assert.equal(localPayload.id, 'local-work');
+assert.equal(localPayload.session, 'work');
+
+assert.throws(
+  () => buildAddConnectionPayload({{ kind: 'ssh', ssh_host: '-oProxyCommand=bad' }}),
+  /must not start with "-"/,
+);
+assert.throws(
+  () => buildAddConnectionPayload({{ kind: 'ssh', ssh_host: 'box', ssh_port: '99999' }}),
+  /1 and 65535/,
+);
+assert.throws(
+  () => buildAddConnectionPayload({{ kind: 'wsl', wsl_distro: '' }}),
+  /distro is required/i,
+);
+assert.throws(
+  () => buildAddConnectionPayload({{ kind: 'command', cmd_command: '' }}),
+  /command is required/i,
+);
+assert.throws(
+  () => buildAddConnectionPayload({{ kind: 'local', local_session: '' }}),
+  /Session name is required/i,
+);
+"""
+
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_frontend_connection_switch_resets_state_and_restarts_event_stream():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise Phase 2B connection switching")
+
+    static_dir = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static"
+    terminal_uri = (static_dir / "terminal.js").as_uri()
+    app_source = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    stream_js = app_source[
+        app_source.index("const eventStream = (() => {") : app_source.index(
+            "$('#events-pause').onclick="
+        )
+    ]
+    switch_js = app_source[
+        app_source.index("function resetConnectionScopedState() {") : app_source.index(
+            "function openConnectionsDialog() {"
+        )
+    ]
+
+    script = f"""
+import assert from 'node:assert/strict';
+import {{ withQueryParams }} from {json.dumps(terminal_uri)};
+
+const destroyed = [];
+const wsHistory = [];
+const esHistory = [];
+const apiCalls = [];
+const dom = {{
+  '#connection': {{ textContent: '' }},
+  '#event-list': {{
+    children: ['old-event'],
+    replaceChildren() {{ this.children = []; }},
+    prepend(li) {{ this.children.unshift(li); }},
+  }},
+  '#terminal-skills-warning': {{ hidden: false }},
+  '#plan-detail': {{
+    children: ['old-plan'],
+    replaceChildren(...n) {{ this.children = n; }},
+  }},
+  '#view-terminals': {{ hidden: false }},
+  '#view-skills': {{ hidden: true }},
+  '#view-system': {{ hidden: true }},
+  '#connections-dialog': {{ open: false }},
+}};
+const $ = sel => dom[sel];
+const text = (tag, value, cls = '') => ({{ tag, textContent: String(value ?? ''), cls }});
+let connectionGeneration = 0;
+let renderedPanesLayout = 'focus:old-t1';
+const splitPaneRefs = {{ left: {{}}, right: {{}} }};
+let terminalSkillCheck = Promise.resolve();
+let connStatus = 'connected';
+const state = {{
+  conn: 'local',
+  machine: 'old-peer',
+  connections: [
+    {{ id: 'local', name: 'Local', kind: 'local', status: 'connected' }},
+    {{ id: 'gpu', name: 'GPU Box', kind: 'ssh', host: 'gpu.lan', status: 'disconnected' }},
+  ],
+  machines: [{{ name: 'old-peer' }}],
+  terminals: [{{ address: 'old-t1' }}],
+  selected: 'old-t1',
+  open: ['old-t1'],
+  openedFinished: new Set(['old-t1']),
+  panes: {{ left: ['old-t1'], right: [] }},
+  active: {{ left: 'old-t1', right: null }},
+  activePane: 'left',
+  views: new Map([['old-t1', {{ destroy() {{ destroyed.push('old-t1'); }} }}]]),
+  eventsPaused: false,
+}};
+const centers = {{
+  items: [{{ id: 'i1' }}],
+  plans: [{{ id: 'p1' }}],
+  selected: 'p1',
+  detail: {{ id: 'p1' }},
+  inboxKey: 'k1',
+  plansKey: 'k2',
+}};
+const inboxOpenState = new Map([['i1', {{ open: true }}]]);
+const agentChat = {{
+  messages: [{{ id: 'm1' }}],
+  sessions: [{{ id: 's1' }}],
+  selected: 's1',
+  defaultSession: 's1',
+  error: 'old err',
+  key: 'ak',
+  flight: Promise.resolve(),
+}};
+const hostHarnessesState = {{
+  data: {{ hostname: 'old' }},
+  jobs: new Map([['j1', {{}}]]),
+  prevStatus: new Map([['j1', 'running']]),
+  pollTimer: null,
+}};
+const systemState = {{ activeTab: 'harnesses' }};
+const setConnectionStatus = s => {{ connStatus = s; }};
+const persistConnectionTarget = () => {{}};
+const renderConnectionSwitcher = () => {{}};
+const renderMachineSwitcher = () => {{}};
+const renderFleet = () => {{}};
+const renderTerminals = () => {{}};
+const renderInbox = () => {{}};
+const renderPlanList = () => {{}};
+const renderAgentChat = () => {{}};
+const renderConnectionsModal = () => {{}};
+const hideHarnessSyncBanner = () => {{}};
+const countBadge = () => {{}};
+const notice = () => {{}};
+const refreshConnections = async () => {{}};
+const refreshMachines = async () => {{ apiCalls.push('machines:' + state.conn); }};
+const refreshFleet = async () => {{ apiCalls.push('fleet:' + state.conn); }};
+const health = async () => {{ apiCalls.push('health:' + state.conn); }};
+const refreshCenters = async () => {{ apiCalls.push('centers:' + state.conn); }};
+const refreshAgentChat = async () => {{ apiCalls.push('chat:' + state.conn); }};
+const loadAihead = async () => {{ apiCalls.push('aihead:' + state.conn); }};
+const templates = async () => {{ apiCalls.push('templates:' + state.conn); }};
+const refreshTerminalSkillWarning = () => {{
+  apiCalls.push('skills-warn:' + state.conn + ':' + state.machine);
+}};
+const loadSkills = () => {{}};
+const loadHostCapabilities = async () => {{}};
+const loadHostHarnesses = async () => {{}};
+const loadRuns = () => {{}};
+const ensureSystemTabLoaded = async () => {{}};
+const api = async (url, method = 'GET', body) => {{
+  apiCalls.push(`${{method}} ${{url}}`);
+  return {{ active_id: state.conn }};
+}};
+
+globalThis.location = {{ protocol: 'http:', host: '127.0.0.1:7420' }};
+globalThis.WebSocket = class FakeWS {{
+  constructor(url) {{
+    this.url = url;
+    this.closed = false;
+    wsHistory.push(this);
+  }}
+  close() {{ this.closed = true; }}
+}};
+globalThis.EventSource = class FakeES {{
+  constructor(url) {{
+    this.url = url;
+    this.closed = false;
+    esHistory.push(this);
+  }}
+  addEventListener() {{}}
+  close() {{ this.closed = true; }}
+}};
+
+{stream_js}
+{switch_js}
+
+// Start on local, then switch to gpu
+stream();
+assert.equal(wsHistory.length, 1);
+assert.equal(wsHistory[0].url, 'ws://127.0.0.1:7420/ws/events?conn=local');
+
+await switchConnection('gpu', {{ activateOnServer: true }});
+
+assert.equal(destroyed.length, 1);
+assert.equal(destroyed[0], 'old-t1');
+assert.equal(wsHistory[0].closed, true);
+assert.equal(wsHistory.length, 2);
+assert.equal(wsHistory[1].url, 'ws://127.0.0.1:7420/ws/events?conn=gpu');
+assert.equal(state.conn, 'gpu');
+assert.equal(state.machine, '');
+assert.deepEqual(state.terminals, []);
+assert.equal(state.selected, null);
+assert.deepEqual(centers.items, []);
+assert.deepEqual(centers.plans, []);
+assert.deepEqual(agentChat.messages, []);
+assert.equal(dom['#event-list'].children.length, 0);
+assert.ok(apiCalls.includes('POST /api/connections/gpu/activate'));
+assert.ok(apiCalls.includes('machines:gpu'));
+assert.ok(apiCalls.includes('fleet:gpu'));
+assert.ok(apiCalls.includes('centers:gpu'));
+assert.ok(apiCalls.includes('chat:gpu'));
+
+// Switch machine peer without tearing down event stream
+await switchMachine('win-peer');
+assert.equal(state.machine, 'win-peer');
+assert.equal(wsHistory.length, 2);
+assert.ok(apiCalls.includes('skills-warn:gpu:win-peer'));
+
+eventStream.stop();
+assert.equal(wsHistory[1].closed, true);
+"""
+
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+

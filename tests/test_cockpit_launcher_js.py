@@ -5,6 +5,14 @@ from pathlib import Path
 import pytest
 
 
+def _extract_path_basename_js() -> str:
+    term = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/terminal.js"
+    source = term.read_text()
+    start = source.index("export function pathBasename(")
+    end = source.index("export function withQueryParams(")
+    return source[start:end].replace("export function ", "function ", 1)
+
+
 def _extract_launcher_js() -> str:
     app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
     source = app.read_text()
@@ -35,7 +43,9 @@ def _extract_launcher_js() -> str:
         ]
         + "\n};\n"
     )
-    return "\n".join([session_name, load_folders, folder_browser, update, submit])
+    return "\n".join(
+        [_extract_path_basename_js(), session_name, load_folders, folder_browser, update, submit]
+    )
 
 
 def test_cockpit_launcher_js_cwd_sanitization_and_payloads():
@@ -117,9 +127,11 @@ const api = async (path, method = 'GET', data = undefined) => {
         + launcher_js
         + """
 async function run() {
-  // 1. launcherSessionName trims whitespace and trailing slashes
+  // 1. launcherSessionName trims whitespace and trailing slashes (POSIX and Windows)
   assert.equal(launcherSessionName('agent', '  /host/repo/  '), 'agent-repo');
   assert.equal(launcherSessionName('shell', '  ~/workspace/app/// '), 'shell-app');
+  assert.equal(launcherSessionName('agent', '  C:\\\\Users\\\\dev\\\\proj\\\\  '), 'agent-proj');
+  assert.equal(launcherSessionName('shell', 'C:\\\\Users\\\\dev\\\\app'), 'shell-app');
   assert.equal(launcherSessionName('agent', '   '), 'agent');
   assert.equal(launcherSessionName('shell', ''), 'shell');
   assert.equal(launcherSessionName('shell', null), 'shell');
@@ -260,7 +272,7 @@ def _extract_run_config_js() -> str:
             "async function templates()"
         )
     ]
-    return "\n".join([session_name, launcher_core])
+    return "\n".join([_extract_path_basename_js(), session_name, launcher_core])
 
 
 def test_cockpit_per_run_aihead_config_ui_and_payload():
@@ -600,7 +612,7 @@ def _extract_tab_management_js() -> str:
             "async function terminalAction("
         )
     ]
-    return "\n".join([addr_label, status_finished, tab_mgmt])
+    return "\n".join([_extract_path_basename_js(), addr_label, status_finished, tab_mgmt])
 
 
 def test_cockpit_tab_reconcile_and_close_idle_tabs():
