@@ -21,6 +21,7 @@ from herdr_master.herdr.core_delegation import CoreDelegationError
 
 from .auth import AuthError, CockpitAuthStore, RateLimitError
 from .connections import ConnectionManager
+from .experts import ExpertStore
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class CockpitConfig:
     public_origin: str | None = None
     connect_command: tuple[str, ...] | None = None
     connections_dir: Path | None = None
+    experts_dir: Path | None = None
 
 
 def validate_bind_config(config: CockpitConfig) -> CockpitConfig:
@@ -86,12 +88,36 @@ class HTTPError(Exception):
 
 
 class CockpitServer:
-    def __init__(self, config: CockpitConfig, *, bridge=None, services=None, connections=None):
+    def __init__(
+        self,
+        config: CockpitConfig,
+        *,
+        bridge=None,
+        services=None,
+        connections=None,
+        experts_store: ExpertStore | None = None,
+    ):
         self.config = validate_bind_config(config)
         self._bridge, self._services = bridge, services
         self.server = None
         self._clients = set()
         self.auth_store = CockpitAuthStore(self.config.auth_dir)
+        resolved_experts_dir = (
+            self.config.experts_dir
+            if self.config.experts_dir is not None
+            else (
+                (self.config.connections_dir / "experts")
+                if self.config.connections_dir is not None
+                else (
+                    (self.config.auth_dir / "experts")
+                    if self.config.auth_dir is not None
+                    else None
+                )
+            )
+        )
+        self.experts = (
+            experts_store if experts_store is not None else ExpertStore(resolved_experts_dir)
+        )
         self.connections = (
             connections
             if connections is not None
@@ -475,6 +501,10 @@ class CockpitServer:
                 await self._sse(writer, query)
             elif ws and method == "GET":
                 await self._websocket(reader, writer, path, query, headers, raw_path=raw_path)
+            elif method == "GET" and path == "/api/experts/export":
+                await self._handle_experts_export(writer, query)
+            elif method == "POST" and path == "/api/experts/import":
+                await self._handle_experts_import(writer, query, headers, body)
             elif is_stt_transcribe:
                 _, s = await self._resolve_target(query)
                 language = query.get("language", [None])[0]
@@ -554,6 +584,64 @@ class CockpitServer:
         ).encode()
 
     @staticmethod
+    def _parse_bool_query(query, key: str, *, default: bool = False) -> bool:
+        if key not in query:
+            return default
+        raw = query.get(key, [""])[0]
+        lowered = raw.strip().lower() if isinstance(raw, str) else ""
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+        raise HTTPError(400, f"{key} must be true or false")
+
+    async def _handle_experts_export(self, writer, query):
+        raw_ids_values = query.get("ids", [])
+        ids: list[str] | None = None
+        parsed_ids: list[str] = []
+        for entry in raw_ids_values:
+            for part in entry.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    parsed_ids.append(cleaned)
+        if parsed_ids:
+            ids = parsed_ids
+        fmt = query.get("format", ["json"])[0]
+        filename, content_type, payload = self.experts.export_experts(ids=ids, fmt=fmt)
+        await self._reply(
+            writer,
+            200,
+            payload,
+            content_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    async def _handle_experts_import(self, writer, query, headers, body):
+        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type in {"text/markdown", "text/plain"}:
+            try:
+                md_text = body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPError(400, "Expected UTF-8 Markdown body") from exc
+            conflict = query.get("conflict", ["skip"])[0]
+            dry_run = self._parse_bool_query(query, "dry_run", default=False)
+            result = self.experts.import_experts(md_text, conflict=conflict, dry_run=dry_run)
+        else:
+            data = self._body(body)
+            conflict = (
+                data["conflict"]
+                if "conflict" in data
+                else query.get("conflict", ["skip"])[0]
+            )
+            dry_run = (
+                data["dry_run"]
+                if "dry_run" in data
+                else self._parse_bool_query(query, "dry_run", default=False)
+            )
+            result = self.experts.import_experts(data, conflict=conflict, dry_run=dry_run)
+        await self._json(writer, 200, result)
+
+    @staticmethod
     def _body(body):
         if not body:
             return {}
@@ -630,6 +718,40 @@ class CockpitServer:
             raise HTTPError(404, "Not found", "not_found")
         if path == "/api/machines" and method == "GET":
             return await self.connections.list_machines(q("conn")), 200
+
+        if path == "/api/experts":
+            if method == "GET":
+                include_instructions = self._parse_bool_query(
+                    query, "include_instructions", default=False
+                )
+                experts = self.experts.list_experts(q=q("q"), tag=q("tag"))
+                return {
+                    "experts": [
+                        item.to_dict(include_instructions=include_instructions)
+                        for item in experts
+                    ]
+                }, 200
+            if method == "POST":
+                created = self.experts.create_expert(data)
+                return created.to_dict(include_instructions=True), 201
+            raise HTTPError(404, "Not found", "not_found")
+        if (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "experts"]
+        ):
+            expert_id = raw_segments[3]
+            if not expert_id or expert_id in {"export", "import"}:
+                raise HTTPError(404, "Not found", "not_found")
+            if method == "GET":
+                return self.experts.get_expert(expert_id).to_dict(include_instructions=True), 200
+            if method == "PUT":
+                return self.experts.update_expert(expert_id, data).to_dict(
+                    include_instructions=True
+                ), 200
+            if method == "DELETE":
+                return {"deleted": self.experts.delete_expert(expert_id)}, 200
+            raise HTTPError(404, "Not found", "not_found")
 
         b, s = await self._resolve_target(query)
         on_query = self._parse_on(query)
