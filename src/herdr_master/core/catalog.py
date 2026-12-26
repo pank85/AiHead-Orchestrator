@@ -14,7 +14,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
-CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead")
+CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead", "expertcreator")
 LaunchMode = Literal["herdr", "native", "core"]
 PromptDelivery = Literal["positional_sep", "flag", "query_file"]
 

@@ -571,7 +571,7 @@ Write `RUN_DIR/context.md` with these sections:
      - **Description**
      - **Files** (exact paths owned by this task — strictly disjoint from all other parallel tasks)
      - **Dependency**: `INDEPENDENT` or `DEPENDS ON: <task#>`
-     - **Expert Persona** (MANDATORY: a specific domain/stack specialist persona tailored to this task, e.g. `"Senior .NET async/await & EF Core specialist"`, `"React/Tailwind UI accessibility & state specialist"`)
+     - **Expert Persona** (MANDATORY: a specific domain/stack specialist persona tailored to this task, e.g. `"Senior .NET async/await & EF Core specialist"`, `"React/Tailwind UI accessibility & state specialist"`). Optionally query `aihead cockpit expert-list --json` (and `aihead cockpit expert-show <id> --json` on a match) and reuse a matching Cockpit Expert's instructions in the specialist Coder brief while preserving disjoint ownership and manifest-driven models; fail open and proceed normally if empty or unavailable.
      - **Coder Model / Effort** (MANDATORY: choose **only** an exact ID from the pasted `ALLOWED CODER MODELS` block, cite that model's `worker_tier`, and give a 1-sentence justification). Follow that block's `WORKER EFFORT` rules. Do not restate or invent them. For Herdr controlled dispatch, write the same harness/model/effort into `RUN_DIR/worker_manifest.json` (Step 5).
      - **Interfaces** (exact signatures/contracts consumed by other tasks)
      - **Verification** (exact build/test command or behavior check)
