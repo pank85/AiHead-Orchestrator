@@ -2679,7 +2679,7 @@ function renderAgentChat() {
     card.append(renderCenterMarkdown(message.text)); list.append(card);
   }
   const current = sessions.find(session => session.id === agentChat.selected);
-  if (!messages.length) list.append(text('p', current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.', 'empty'));
+  if (!messages.length) list.append(text('p', agentChat.error ? agentChat.error : (current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.'), 'empty'));
   // Follow new replies when already at the bottom, or when changing sessions.
   // Readers browsing older messages keep their visible message on refresh.
   const restored = anchor ? [...list.children].find(card => card.dataset.messageId === anchor.dataset.messageId) : null;

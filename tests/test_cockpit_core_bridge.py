@@ -307,7 +307,7 @@ async def test_core_bridge_framed_attach_events_exec_file_and_put(
         probe = await bridge.exec_probe(["echo", "ok"])
         assert probe == {"exit_code": 0, "text": "echo,ok:"}
         with_in = await bridge.exec_with_stdin(["cat"], b"payload")
-        assert with_in == {"exit_code": 0, "text": "cat:payload\n"}
+        assert with_in == {"exit_code": 0, "text": "cat:payload", "stderr": ""}
 
         # file_read / file_write
         fread = await bridge.file_read("/etc/hosts", on="vps")
@@ -669,3 +669,53 @@ async def test_core_bridge_connect_command_and_run_terminal_on_machine(
     assert rpc_calls[-1][1]["cwd"] == "C:\\Users\\alice\\projects\\demo"
     assert rpc_calls[-1][1]["keep"] is True
     assert rpc_calls[-1][1]["no_parent"] is True
+
+
+@pytest.mark.asyncio
+async def test_exec_with_stdin_forwards_on_and_separates_stderr():
+    import base64
+
+    recorded: list[dict] = []
+
+    class RecordingBridge(CoreBridge):
+        def __init__(self) -> None:
+            self.connect_command = None
+            self.socket_path = None
+
+        async def machine_exec(
+            self,
+            argv=None,
+            *,
+            line=None,
+            cwd=None,
+            env=None,
+            input=None,
+            on=None,
+            timeout=None,
+        ):
+            recorded.append(
+                {"argv": argv, "cwd": cwd, "input": input, "on": on, "timeout": timeout}
+            )
+            return {
+                "code": 0,
+                "stdout": base64.b64encode(b'{"ok": true}').decode("ascii"),
+                "stderr": base64.b64encode(b"warning on stderr\n").decode("ascii"),
+                "timed_out": False,
+            }
+
+    bridge = RecordingBridge()
+    result = await bridge.exec_with_stdin(["python3", "-c", "pass"], b"abc", timeout=9, on="vps")
+    assert result == {
+        "exit_code": 0,
+        "text": '{"ok": true}',
+        "stderr": "warning on stderr\n",
+    }
+    assert recorded == [
+        {
+            "argv": ["python3", "-c", "pass"],
+            "cwd": None,
+            "input": b"abc",
+            "on": "vps",
+            "timeout": 9.0,
+        }
+    ]
