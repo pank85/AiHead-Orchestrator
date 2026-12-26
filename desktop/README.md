@@ -1,0 +1,87 @@
+# AiHead Cockpit Windows Desktop App
+
+A thin Tauri v2 (WebView2) Windows desktop shell that bundles the Python AiHead Cockpit server as a local loopback sidecar (`aihead-cockpit.exe`). No Docker or browser tab management is required.
+
+## Architecture: Sidecar + Loopback Token Handshake
+
+1. On startup, the Tauri Rust host (`desktop/src-tauri/src/lib.rs`) generates a fresh 256-bit CSPRNG token (`getrandom`) per launch.
+2. The host displays a minimal splash screen (`desktop/frontend/index.html`) while spawning the bundled `aihead-cockpit.exe` sidecar with:
+   - `--host 127.0.0.1 --port 0` (ephemeral loopback port)
+   - `AIHEAD_COCKPIT_TOKEN=<token>` passed via environment variable (not CLI arguments)
+   - Piped `stdin` and `stdout` (`CREATE_NO_WINDOW` on Windows)
+3. Once `CockpitServer` is listening, `desktop/sidecar/aihead_cockpit_sidecar.py` flushes a single line to `stdout`:
+   ```text
+   READY http://127.0.0.1:<port>
+   ```
+4. The Tauri host validates that the URL is HTTP on loopback, then navigates the WebView2 window directly to `http://127.0.0.1:<port>/?token=<token>`. `CockpitServer` validates the token, sets the `HttpOnly; SameSite=Strict` `aihead_cockpit_session` cookie, and redirects (`302`) to `/`.
+5. Closing the window or selecting **Quit** from the system tray drops the sidecar's `stdin` pipe (triggering clean EOF shutdown) and terminates the process if it does not exit within the grace period.
+
+## Connecting to Local & Remote `hc` Instances (No Docker Required)
+
+The desktop app runs the Cockpit UI and server locally on Windows and connects to Herdr Core (`hc`) across any mix of hosts using the built-in **Connections** and **Machine Switcher** UI:
+
+- **Local Windows `hc`**: Automatically detected on `PATH`, or placed beside `aihead-cockpit.exe` if bundled.
+- **WSL2**: Add a **WSL** connection profile targeting your distribution (e.g. `Ubuntu`), which streams over `wsl.exe -d <distro> -- hc connect`.
+- **Remote Linux / macOS / Windows via SSH**: Add an **SSH** connection profile (`user@host`), which streams over `ssh -T -- <host> hc connect` using your local OpenSSH keys/agent.
+- **Custom transport**: Add a **Command** profile for Tailscale SSH, jump hosts, or custom wrappers.
+
+No Docker daemon, port forwarding, or manual reverse proxy is needed.
+
+## Building Locally on Windows
+
+### Prerequisites
+
+- **Python 3.10+** and **[uv](https://docs.astral.sh/uv/)**
+- **Rust (stable MSVC toolchain)** and Visual Studio C++ Build Tools
+- **WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10)
+- **Tauri v2 CLI**: `cargo install tauri-cli --version "^2" --locked`
+
+### 1. Build the Python sidecar
+
+From the repository root (PowerShell):
+
+```powershell
+uv sync --extra dev
+uv run --with pyinstaller pyinstaller --noconfirm --clean `
+  --distpath desktop/sidecar/dist `
+  --workpath desktop/sidecar/build `
+  desktop/sidecar/aihead-cockpit.spec
+
+Copy-Item -Force `
+  desktop/sidecar/dist/aihead-cockpit.exe `
+  desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe
+```
+
+### 2. Optional: bundle `hc.exe`
+
+If you want to ship a local Windows `hc.exe` inside the installer, place it at:
+
+```text
+desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe
+```
+
+and pass an inline config overlay when building:
+
+```powershell
+cargo tauri build --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
+```
+
+At runtime, `aihead_cockpit_sidecar.py` automatically falls back to a sibling `hc.exe` next to `aihead-cockpit.exe` when `hc` is not on `PATH`. If `hc.exe` is omitted, the build still succeeds cleanly.
+
+### 3. Run or build the Windows installers
+
+```powershell
+cd desktop/src-tauri
+
+# Local dev run (uses desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe
+# or set $env:AIHEAD_COCKPIT_SIDECAR to override the sidecar path)
+cargo tauri dev
+
+# Release NSIS (.exe) and MSI (.msi) installers
+cargo tauri build --bundles nsis,msi
+```
+
+Installers are written to:
+
+- `desktop/src-tauri/target/release/bundle/nsis/`
+- `desktop/src-tauri/target/release/bundle/msi/`
