@@ -574,3 +574,156 @@ async def test_agent_chat_groups_sessions_by_machine_and_routes_on(tmp_path):
     await chat.list(refresh=True)
     new_probes = probe_log[probe_count_before:]
     assert all(on == "minimal" for on, _ in new_probes)
+
+
+def test_terminal_session_reads_status_title_fallback():
+    base = Bridge().term
+    agy_term = {
+        **base,
+        "title": "",
+        "foreground": {"name": "agy", "pid": 4242, "cwd": "/work"},
+        "status": {
+            "app": "antigravity",
+            "state": "working",
+            "title": "Initialize AiHead orchestrator persona",
+        },
+    }
+    session = terminal_session(agy_term)
+    assert session is not None
+    assert session["kind"] == "agy"
+    assert session["title"] == "Initialize AiHead orchestrator persona"
+
+    # Explicit non-blank term.title still takes precedence over status.title
+    explicit = terminal_session({**agy_term, "title": "Explicit Terminal Title"})
+    assert explicit is not None
+    assert explicit["title"] == "Explicit Terminal Title"
+
+    # Non-dict status does not crash
+    str_status = terminal_session({**base, "title": "", "status": "working"})
+    assert str_status is not None
+    assert str_status["title"] == ""
+
+    # Excluded names in status.title are still filtered out
+    excluded_term = {**agy_term, "status": {**agy_term["status"], "title": "bg-worker"}}
+    assert terminal_session(excluded_term) is None
+
+
+def test_agy_presence_lock_fd_correlates_live_session(tmp_path, monkeypatch):
+    from herdr_master.cockpit import agent_chat_host
+
+    root = tmp_path / ".gemini" / "antigravity-cli"
+    conv_a = root / "conversations" / "aaa-111.db"
+    conv_b = root / "conversations" / "bbb-222.db"
+    lock_b = root / "presence" / "bbb-222.lock"
+    conv_a.parent.mkdir(parents=True)
+    lock_b.parent.mkdir(parents=True)
+    conv_a.write_bytes(b"")
+    conv_b.write_bytes(b"")
+    lock_b.write_bytes(b"")
+
+    fake_proc_fd = tmp_path / "proc" / "1113222" / "fd"
+    fake_proc_fd.mkdir(parents=True)
+    (fake_proc_fd / "7").symlink_to(lock_b)
+
+    real_path = agent_chat_host.Path
+
+    def fake_path(value):
+        if str(value) == "/proc/1113222/fd":
+            return real_path(fake_proc_fd)
+        return real_path(value)
+
+    monkeypatch.setattr(agent_chat_host.os, "name", "posix")
+    monkeypatch.setattr(agent_chat_host, "Path", fake_path)
+
+    cand_a = candidate("agy", "aaa-111", "/work", "Session A", START, START, conv_a)
+    cand_b = candidate("agy", "bbb-222", "/work", "Session B", START, START, conv_b)
+    term = {
+        "kind": "agy",
+        "id": "t29t:1:1113222",
+        "name": "aihead",
+        "title": "",
+        "cwd": "/work",
+        "created": START - 1000,
+        "finished": None,
+        "argv": [],
+        "pid": 1113222,
+        "live": True,
+    }
+    assert correlate(term, [cand_a, cand_b], None) == cand_b
+
+
+def test_live_session_tight_window_disambiguates_busy_cwd(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    # Build 25 candidates in the same busy cwd: 12 older, 1 real startup match, 12 newer
+    candidates = []
+    for idx in range(1, 13):
+        ts = START - idx * 60_000
+        candidates.append(candidate("pi", f"old-{idx}", "/work", "", ts, ts, path))
+    target = candidate("pi", "target-live", "/work", "", START + 450, START + 450, path)
+    candidates.append(target)
+    # Include a child spawned 20s later (outside 15s tight window, inside 60s) plus 11 later ones
+    candidates.append(
+        candidate("pi", "child-20s", "/work", "", START + 20_300, START + 20_300, path)
+    )
+    for idx in range(1, 12):
+        ts = START + (idx + 1) * 90_000
+        candidates.append(candidate("pi", f"new-{idx}", "/work", "", ts, ts, path))
+
+    term = {
+        "kind": "pi",
+        "id": "t27s:1:100",
+        "name": "aihead",
+        "title": "pi - work",
+        "cwd": "/work",
+        "created": START,
+        "finished": None,
+        "argv": [],
+        "pid": 0,
+        "live": True,
+    }
+    assert correlate(term, candidates, None) == target
+
+    # Slow startup (35s after terminal launch) still links if unique within 60s startup window
+    slow_target = candidate("pi", "slow-live", "/work", "", START + 35_000, START + 35_000, path)
+    only_distant = [
+        candidate("pi", "old-far", "/work", "", START - 120_000, START - 120_000, path),
+        slow_target,
+        candidate("pi", "new-far", "/work", "", START + 120_000, START + 120_000, path),
+    ]
+    assert correlate(term, only_distant, None) == slow_target
+
+
+def test_live_session_does_not_mislink_when_no_candidate_fits_or_ambiguous(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    term = {
+        "kind": "pi",
+        "id": "t99:1:0",
+        "name": "worker",
+        "title": "",
+        "cwd": "/work",
+        "created": START,
+        "finished": None,
+        "argv": [],
+        "pid": 0,
+        "live": True,
+    }
+    # Only candidates outside [-5s, +60s] -> must not mis-link
+    outside = [
+        candidate("pi", "too-old", "/work", "", START - 10_000, START - 10_000, path),
+        candidate("pi", "too-new", "/work", "", START + 75_000, START + 75_000, path),
+    ]
+    assert correlate(term, outside, None) is None
+
+    # Two candidates both within the 15s tight window -> ambiguous -> must return None
+    ambiguous_tight = [
+        candidate("pi", "a", "/work", "", START + 500, START + 500, path),
+        candidate("pi", "b", "/work", "", START + 4_000, START + 4_000, path),
+    ]
+    assert correlate(term, ambiguous_tight, None) is None
+
+    # Two candidates both within [15s, 60s] -> ambiguous -> must return None
+    ambiguous_startup = [
+        candidate("pi", "a", "/work", "", START + 25_000, START + 25_000, path),
+        candidate("pi", "b", "/work", "", START + 45_000, START + 45_000, path),
+    ]
+    assert correlate(term, ambiguous_startup, None) is None

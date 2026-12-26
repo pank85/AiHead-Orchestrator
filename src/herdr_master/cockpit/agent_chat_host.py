@@ -21,6 +21,8 @@ MAX_MESSAGES = 150
 MAX_TEXT = 12_000
 MAX_FILES = 80
 MAX_TAIL = 8 * 1024 * 1024
+LIVE_TIGHT_WINDOW_MS = 15_000
+LIVE_STARTUP_WINDOW_MS = 60_000
 _WIN_DRIVE_URI_RE = re.compile(r"^/[A-Za-z]:/")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
@@ -509,6 +511,19 @@ def matching_title(terminal, item):
     )
 
 
+def _candidate_file_targets(item):
+    targets = {_norm_path(item.get("path"))}
+    if item.get("kind") == "agy" and item.get("id") and item.get("path"):
+        conv_path = Path(item["path"])
+        root = (
+            conv_path.parent.parent
+            if conv_path.parent.name == "conversations"
+            else conv_path.parent
+        )
+        targets.add(_norm_path(root / "presence" / f"{item['id']}.lock"))
+    return {target for target in targets if target}
+
+
 def correlate(terminal, candidates, previous):
     """Prefer IDs/paths and exact titles; only infer from unique cwd/time pairs."""
     possible = [item for item in candidates if item["kind"] == terminal["kind"]]
@@ -531,7 +546,7 @@ def correlate(terminal, candidates, previous):
         if item["id"] in argv
         or item["path"] in argv
         or _norm_path(item["path"]) in norm_argv
-        or _norm_path(item["path"]) in file_targets
+        or bool(_candidate_file_targets(item) & file_targets)
         or any(arg.endswith("=" + item["id"]) for arg in argv if isinstance(arg, str))
     ]
     if explicit:
@@ -545,15 +560,27 @@ def correlate(terminal, candidates, previous):
     if linked:
         return linked[0]
     created = terminal.get("created", 0)
+    if not created:
+        return None
     finished = terminal.get("finished")
-    plausible = [
-        item
-        for item in same_folder
-        if created
-        and item["created"] >= created - 5_000
-        and (not finished or item["created"] <= finished + 5_000)
-    ]
-    return plausible[0] if len(plausible) == 1 else None
+    if finished:
+        plausible = [
+            item
+            for item in same_folder
+            if created - 5_000 <= item["created"] <= finished + 5_000
+        ]
+        return plausible[0] if len(plausible) == 1 else None
+    for window_ms in (LIVE_TIGHT_WINDOW_MS, LIVE_STARTUP_WINDOW_MS):
+        plausible = [
+            item
+            for item in same_folder
+            if created - 5_000 <= item["created"] <= created + window_ms
+        ]
+        if len(plausible) == 1:
+            return plausible[0]
+        if len(plausible) > 1:
+            return None
+    return None
 
 
 def scan(home, terminals, links):

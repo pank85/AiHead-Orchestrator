@@ -110,7 +110,7 @@ state.terminals = [
     state: 'live', status: {state: 'idle'},
   },
   {
-    address: 'a1', name: 'Alpha Worker', machine: 'alpha-box',
+    address: 'alpha-box/a1', name: 'Alpha Worker',
     state: 'live', status: {state: 'blocked'},
   },
   {
@@ -125,14 +125,28 @@ state.terminals = [
 ];
 renderFleet();
 const groups = $('#fleet-list').children;
-assert.deepEqual(groups.map(g => g.dataset.host), ['local', 'alpha-box', 'zeta-box']);
+assert.deepEqual(
+  groups.map(g => g.dataset.host),
+  ['local', 'local / alpha-box', 'local / zeta-box'],
+);
+assert.deepEqual(
+  groups.map(g => g.dataset.peer || ''),
+  ['', 'alpha-box', 'zeta-box'],
+);
 assert.equal(groups.every(g => !g.className.includes('is-single-host')), true);
 assert.equal(groups[0].className.includes('is-local'), true);
+assert.equal(groups[1].className.includes('is-peer'), true);
 assert.equal(groups[1].className.includes('has-attention'), true);
 assert.equal(groups[2].className.includes('has-attention'), false);
 
+// Peer header includes a clear 'peer' role badge before count
+const roleOf = g => g.children[0].children.find(c => c.className === 'fleet-host-role');
+const countOf = g => g.children[0].children.find(c => c.className === 'fleet-host-count');
+assert.equal(roleOf(groups[0]), undefined);
+assert.equal(roleOf(groups[1])?.textContent, 'peer');
+
 // Check counts, parent->child ordering, selection, and click behavior
-assert.equal(groups[0].children[0].children[3].textContent, '2');
+assert.equal(countOf(groups[0]).textContent, '2');
 const localRows = groups[0].children[1].children;
 assert.equal(localRows.length, 2);
 assert.equal(localRows[0].title, 't-local-head');
@@ -151,8 +165,14 @@ assert.equal($('#fleet-list').children[2].open, false);
 $('#fleet-search').value = 'zeta-box';
 renderFleet();
 assert.equal($('#fleet-list').children.length, 1);
-assert.equal($('#fleet-list').children[0].dataset.host, 'zeta-box');
+assert.equal($('#fleet-list').children[0].dataset.host, 'local / zeta-box');
 assert.equal($('#fleet-list').children[0].open, true);
+
+// Search also matches combined '<host> / <peer>' label
+$('#fleet-search').value = 'local / alpha-box';
+renderFleet();
+assert.equal($('#fleet-list').children.length, 1);
+assert.equal($('#fleet-list').children[0].dataset.peer, 'alpha-box');
 
 // Clearing search restores collapsed preference
 $('#fleet-search').value = '';
@@ -163,7 +183,7 @@ assert.equal($('#fleet-list').children[2].open, false);
 $('#show-finished').checked = true;
 renderFleet();
 const localGroupWithFin = $('#fleet-list').children[0];
-assert.equal(localGroupWithFin.children[0].children[3].textContent, '3');
+assert.equal(countOf(localGroupWithFin).textContent, '3');
 const finSub = localGroupWithFin.children[1].children.find(
   c => c.className === 'fleet-finished-group',
 );
@@ -184,6 +204,153 @@ renderFleet();
 assert.equal($('#fleet-list').children.length, 1);
 assert.equal($('#fleet-list').children[0].dataset.host, 'GPU Box');
 assert.equal($('#fleet-list').children[0].className.includes('is-single-host'), true);
+
+// 5. Remote active host + peer displays '<host> / <peer>' and puts primary host first
+state.terminals = [
+  {
+    address: 'win-peer/w1', name: 'Win Worker', machine: 'win-peer',
+    state: 'live', status: {state: 'idle'},
+  },
+  {address: 'g1', name: 'GPU Agent', state: 'live', status: {state: 'working'}},
+];
+renderFleet();
+assert.deepEqual(
+  $('#fleet-list').children.map(g => g.dataset.host),
+  ['GPU Box', 'GPU Box / win-peer'],
+);
+assert.equal($('#fleet-list').children[0].className.includes('is-local'), true);
+assert.equal($('#fleet-list').children[1].className.includes('is-peer'), true);
+"""
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_agent_chat_refresh_state_bugs():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise AgentChat refresh JavaScript")
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    fn_js = source[
+        source.index("async function refreshAgentChat(") : source.index(
+            "$('#agent-chat-refresh').onclick"
+        )
+    ]
+    script = (
+        """
+const assert = require('node:assert/strict');
+let connectionGeneration = 1;
+const agentChat = {
+  messages: [],
+  sessions: [],
+  selected: '',
+  renderedSelection: null,
+  defaultSession: null,
+  error: '',
+  flight: null,
+  flightForced: false,
+  pendingForce: false,
+  sending: false,
+  key: '',
+  seen: new Set(),
+};
+let renders = 0;
+let badgeUpdates = 0;
+const dom = {'#view-agent-chat': {hidden: true}};
+const $ = sel => dom[sel];
+const renderAgentChat = () => { renders += 1; };
+const markAgentChatRead = () => {};
+const agentChatBadge = () => { badgeUpdates += 1; };
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+let apiImpl = async () => ({messages: [], sessions: [], default_session: null, error: ''});
+const api = (...args) => apiImpl(...args);
+"""
+        + fn_js
+        + """
+(async () => {
+  // 1. Transient error resets agentChat.key so identical recovery payload re-renders & clears error
+  const payload = {
+    messages: [{id: 'm1', session_id: 's1'}],
+    sessions: [{id: 's1', live: true}],
+    default_session: 's1',
+    error: '',
+  };
+  apiImpl = async () => payload;
+  await refreshAgentChat(false);
+  assert.equal(renders, 1);
+  assert.equal(agentChat.error, '');
+  assert.notEqual(agentChat.key, '');
+
+  apiImpl = async () => { throw new Error('temporary network drop'); };
+  await refreshAgentChat(false);
+  assert.equal(renders, 2);
+  assert.equal(agentChat.error, 'temporary network drop');
+  assert.equal(agentChat.key, '');
+
+  apiImpl = async () => payload;
+  await refreshAgentChat(false);
+  assert.equal(renders, 3);
+  assert.equal(agentChat.error, '');
+
+  // 2. Old flight finishing after switchConnection does not clobber newer flight
+  const oldReq = deferred();
+  const newReq = deferred();
+  apiImpl = () => oldReq.promise;
+  const oldFlight = refreshAgentChat(false);
+  assert.ok(agentChat.flight);
+
+  // Simulate switchConnection()
+  connectionGeneration += 1;
+  agentChat.flight = null;
+  agentChat.flightForced = false;
+  agentChat.pendingForce = false;
+
+  apiImpl = () => newReq.promise;
+  const newFlight = refreshAgentChat(true);
+  const activeFlight = agentChat.flight;
+  assert.ok(activeFlight);
+
+  oldReq.resolve({messages: [], sessions: [], default_session: null, error: ''});
+  await oldFlight;
+  assert.equal(agentChat.flight, activeFlight);
+  assert.equal(agentChat.flightForced, true);
+
+  newReq.resolve(payload);
+  await newFlight;
+  assert.equal(agentChat.flight, null);
+
+  // 3. Force-refresh during an in-flight non-force poll queues a fresh ?refresh=true request
+  const calls = [];
+  const pollReq = deferred();
+  const forceReq = deferred();
+  apiImpl = (url) => {
+    calls.push(url);
+    return calls.length === 1 ? pollReq.promise : forceReq.promise;
+  };
+  const p1 = refreshAgentChat(false);
+  const p2 = refreshAgentChat(true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], '/api/agent-chat');
+
+  pollReq.resolve(payload);
+  // Wait microtasks so the loop launches the queued force refresh
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, ['/api/agent-chat', '/api/agent-chat?refresh=true']);
+
+  forceReq.resolve({...payload, messages: [{id: 'm2', session_id: 's1'}]});
+  await Promise.all([p1, p2]);
+  assert.equal(agentChat.messages[0].id, 'm2');
+  assert.equal(agentChat.flight, null);
+})().catch(err => { console.error(err); process.exit(1); });
 """
     )
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
