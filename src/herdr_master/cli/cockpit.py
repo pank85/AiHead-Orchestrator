@@ -3,9 +3,11 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -27,6 +29,70 @@ cockpit_app.add_typer(auth_app, name="auth")
 cockpit_app.add_typer(service_app, name="service")
 
 
+def build_connect_command(
+    *,
+    via: str | None = None,
+    ssh: str | None = None,
+    wsl: str | None = None,
+    session: str | None = None,
+    socket: Path | None = None,
+) -> tuple[str, ...] | None:
+    """Build the ``hc connect`` command argv for ``--via``, ``--ssh``, or ``--wsl``."""
+    selected = [
+        name
+        for name, val in (("--via", via), ("--ssh", ssh), ("--wsl", wsl))
+        if val is not None
+    ]
+    if len(selected) > 1:
+        raise ValueError(
+            f"Specify at most one of --via, --ssh, or --wsl (got {', '.join(selected)})."
+        )
+    if not selected:
+        return None
+    if socket is not None:
+        raise ValueError("--socket cannot be combined with --via, --ssh, or --wsl.")
+
+    cleaned_session = session.strip() if isinstance(session, str) and session.strip() else None
+    hc_args = ["hc", "connect", *(["--session", cleaned_session] if cleaned_session else [])]
+
+    if ssh is not None:
+        dest = ssh.strip()
+        if not dest:
+            raise ValueError("--ssh destination must be non-empty.")
+        return ("ssh", "-T", "--", dest, *hc_args)
+
+    if wsl is not None:
+        distro = wsl.strip()
+        if not distro:
+            raise ValueError("--wsl distribution must be non-empty.")
+        return ("wsl.exe", "-d", distro, "--", *hc_args)
+
+    assert via is not None
+    raw_via = via.strip()
+    if not raw_via:
+        raise ValueError("--via command must be non-empty.")
+    try:
+        tokens = shlex.split(raw_via)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --via command: {exc}") from exc
+    if not tokens:
+        raise ValueError("--via command must be non-empty.")
+    if (
+        len(tokens) >= 2
+        and Path(tokens[-2]).name.lower() in {"hc", "hc.exe"}
+        and tokens[-1] == "connect"
+    ):
+        if cleaned_session and "--session" not in tokens:
+            return (*tokens, "--session", cleaned_session)
+        return tuple(tokens)
+    remote_line = (
+        f"hc connect --session {shlex.quote(cleaned_session)}"
+        if cleaned_session
+        else "hc connect"
+    )
+    return (*tokens, remote_line)
+
+
 @cockpit_app.callback()
 def cockpit_command(
     ctx: typer.Context,
@@ -35,6 +101,24 @@ def cockpit_command(
     project: Path = typer.Option(Path("."), "--project", envvar="AIHEAD_COCKPIT_PROJECT"),
     session: Optional[str] = typer.Option(None, "--session", envvar="AIHEAD_COCKPIT_SESSION"),
     socket: Optional[Path] = typer.Option(None, "--socket", envvar="AIHEAD_COCKPIT_SOCKET"),
+    via: Optional[str] = typer.Option(
+        None,
+        "--via",
+        envvar="AIHEAD_COCKPIT_VIA",
+        help="Connect to Herdr Core via a custom transport command.",
+    ),
+    ssh: Optional[str] = typer.Option(
+        None,
+        "--ssh",
+        envvar="AIHEAD_COCKPIT_SSH",
+        help="Connect to Herdr Core on a remote host via SSH.",
+    ),
+    wsl: Optional[str] = typer.Option(
+        None,
+        "--wsl",
+        envvar="AIHEAD_COCKPIT_WSL",
+        help="Connect to Herdr Core inside a WSL distribution.",
+    ),
     token: Optional[str] = typer.Option(None, "--token", envvar="AIHEAD_COCKPIT_TOKEN"),
     allow_remote: bool = typer.Option(
         False, "--allow-remote", envvar="AIHEAD_COCKPIT_ALLOW_REMOTE"
@@ -52,6 +136,13 @@ def cockpit_command(
     if ctx.invoked_subcommand is not None:
         return
     try:
+        connect_command = build_connect_command(
+            via=via,
+            ssh=ssh,
+            wsl=wsl,
+            session=session,
+            socket=socket,
+        )
         config = validate_bind_config(
             CockpitConfig(
                 host=host,
@@ -64,6 +155,7 @@ def cockpit_command(
                 auth_dir=auth_dir,
                 behind_proxy=behind_proxy,
                 public_origin=public_origin,
+                connect_command=connect_command,
             )
         )
     except ValueError as exc:
@@ -154,6 +246,21 @@ def _atomic_env(path: Path, content: str):
             os.unlink(name)
 
 
+def _require_linux_systemd(command: str) -> None:
+    if not sys.platform.startswith("linux"):
+        platform_name = (
+            "macOS"
+            if sys.platform == "darwin"
+            else ("Windows" if sys.platform in {"win32", "cygwin"} else sys.platform)
+        )
+        typer.echo(
+            f"'aihead cockpit service {command}' uses systemd user services and is only "
+            f"supported on Linux (detected {platform_name}).",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
 @service_app.command("install")
 def install_service(
     host: str = typer.Option("127.0.0.1", "--host"),
@@ -161,8 +268,7 @@ def install_service(
     public_origin: Optional[str] = typer.Option(None, "--public-origin"),
     project: Path = typer.Option(Path("."), "--project"),
 ):
-    import json
-
+    _require_linux_systemd("install")
     env_file = Path.home() / ".config/aihead-cockpit/env"
     unit = Path.home() / ".config/systemd/user/aihead-cockpit.service"
     values = {
@@ -184,6 +290,7 @@ def install_service(
 
 
 def _systemctl(action: str):
+    _require_linux_systemd(action)
     args = (
         ["journalctl", "--user", "-u", "aihead-cockpit.service", "-f"]
         if action == "logs"

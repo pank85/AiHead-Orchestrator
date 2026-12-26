@@ -1,15 +1,16 @@
-import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize} from './terminal.js';
+import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=20';
 import {createSettingsController} from './settings.js';
-import {createSTTController} from './stt.js?v=16';
+import {createSTTController} from './stt.js?v=20';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
-const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null};
+const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null, conn:'', machine:'', connections:[], machines:[], connStatus:'connecting', connError:''};
+let connectionGeneration = 0;
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
   const custom=String(t.labels?.['aihead.name'] || '').trim(); if(custom) return custom;
   const name=String(t.name || '').trim(); if(name) return name;
-  const folder=String(t.cwd || '').replace(/\/+$/, '').split('/').pop();
+  const folder=pathBasename(t.cwd);
   const agent=t.agent || t.foreground?.name || t.title || t.where;
   return [folder,agent].filter(Boolean).join(' · ') || addr(t);
 };
@@ -26,7 +27,7 @@ const HARNESS_ICONS = {
 };
 const HARNESS_NAMES = {agy:'Antigravity', pi:'Pi', claude:'Claude', codex:'Codex', gemini:'Gemini', opencode:'OpenCode', hermes:'Hermes', kilo:'Kilo', shell:'Shell'};
 function normalizeHarness(raw) {
-  const s = String(raw || '').trim().toLowerCase().replace(/^.*\//, '');
+  const s = String(raw || '').trim().toLowerCase().replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
   if (!s) return '';
   if (s === 'agy' || s.includes('antigravity')) return 'agy';
   if (s === 'pi') return 'pi';
@@ -99,10 +100,49 @@ function notice(message) {
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
 const apiTimeoutMs = 30000;
+const MACHINE_GET_PATHS = new Set(['/api/host/capabilities', '/api/host/harnesses', '/api/folders', '/api/folders/browse']);
+const MACHINE_POST_PATHS = new Set(['/api/host/skills/install', '/api/terminals', '/api/agents/launch', '/api/aihead/ensure', '/api/workflows/launch', '/api/workers/launch']);
+function isMachinePostPath(pathname) {
+  if (MACHINE_POST_PATHS.has(pathname)) return true;
+  return /^\/api\/host\/harnesses\/[^/]+\/(?:install|update)$/.test(pathname);
+}
+function decorateApiRequest(url, method, body) {
+  const raw = String(url);
+  const qIdx = raw.indexOf('?');
+  const pathname = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const conn = typeof state !== 'undefined' ? String(state.conn || '').trim() : '';
+  const machine = typeof state !== 'undefined' ? String(state.machine || '').trim() : '';
+  const skipConn = pathname === '/api/connections' || pathname.startsWith('/api/connections/') || pathname.startsWith('/api/auth/');
+  let nextUrl = raw;
+  const paramsToAdd = [];
+  if (conn && !skipConn) paramsToAdd.push(['conn', conn]);
+  if (machine && upperMethod === 'GET' && MACHINE_GET_PATHS.has(pathname)) paramsToAdd.push(['on', machine]);
+  if (paramsToAdd.length) {
+    const search = new URLSearchParams(qIdx === -1 ? '' : raw.slice(qIdx + 1));
+    for (const [k, v] of paramsToAdd) {
+      if (!search.has(k)) search.set(k, v);
+    }
+    const qs = search.toString();
+    nextUrl = qs ? `${pathname}?${qs}` : pathname;
+  }
+  let nextBody = body;
+  if (machine && upperMethod === 'POST' && isMachinePostPath(pathname)) {
+    if (nextBody && typeof nextBody === 'object' && !Array.isArray(nextBody)) {
+      if (!('on' in nextBody) || nextBody.on == null || nextBody.on === '') {
+        nextBody = {...nextBody, on: machine};
+      }
+    } else if (nextBody === undefined) {
+      nextBody = {on: machine};
+    }
+  }
+  return {url: nextUrl, body: nextBody};
+}
 async function api(url, method='GET', body) {
+  const req = decorateApiRequest(url, method, body);
   const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
-  if(body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
-  const response=await fetch(url,options); let result; try { result=await response.json(); } catch { result={}; }
+  if(req.body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(req.body); }
+  const response=await fetch(req.url,options); let result; try { result=await response.json(); } catch { result={}; }
   if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
@@ -169,7 +209,7 @@ function suggestSessionName() {
   name.value=launcherSessionName(prefix, cwd.value);
 }
 function launcherSessionName(prefix, cwd) {
-  const folder=String(cwd || '').trim().replace(/\/+$/, '').split('/').pop();
+  const folder=pathBasename(cwd);
   return folder ? `${prefix}-${folder}` : prefix;
 }
 async function openLauncher({skill='', command=false}={}) {
@@ -222,7 +262,7 @@ function renderFleet() {
       heading.append(text('span',role,'fleet-badge')); button.append(heading);
       const detail=document.createElement('small'); detail.append(text('span',status(t),`status ${status(t).replace(/[^a-z]/g,'')}`));
       const spec=modelEffortOf(t); if(spec) detail.append(text('span',spec,'fleet-model'));
-      const folder=String(t.cwd||'').replace(/\/+$/,'').split('/').pop();
+      const folder=pathBasename(t.cwd);
       const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
       detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
       button.append(detail); button.onclick=()=>openTerminal(addr(t)); section.append(button);
@@ -238,8 +278,10 @@ async function refreshFleet() {
     try {
       do {
         refreshFleet.again = false;
+        const gen = typeof connectionGeneration === 'number' ? connectionGeneration : 0;
         try {
           const data=await api(`/api/terminals?all=${$('#show-finished').checked}`);
+          if (typeof connectionGeneration === 'number' && gen !== connectionGeneration) continue;
           state.terminals=data.terminals||[];
           $('#hidden-count').textContent=data.hidden_finished?`(${data.hidden_finished})`:'';
           renderFleet();
@@ -247,7 +289,7 @@ async function refreshFleet() {
         } catch (error) {
           // A caller that overlapped this flight already set again. Swallowing
           // the render error here would drop that coalesced refresh forever.
-          if (!refreshFleet.again) throw error;
+          if (!refreshFleet.again && (typeof connectionGeneration !== 'number' || gen === connectionGeneration)) throw error;
         }
       } while (refreshFleet.again);
     } finally {
@@ -266,16 +308,21 @@ async function health() {
 }
 async function healthRequest() {
   const el = $('#health');
+  const gen = connectionGeneration;
   try {
     const h = await api('/api/health');
+    if (gen !== connectionGeneration) return;
     if (h.stt) { sttController.updateStatus(h.stt); agentChatSTTController.updateStatus(h.stt); }
     const core = h.core || {};
-    const name = core.name || 'Herdr Core';
-    const version = core.version || '';
-    const uptime = core.uptime ?? core.uptime_seconds ?? '—';
+    const name = core.name || core.status?.name || 'Herdr Core';
+    const version = core.version || core.status?.version || '';
+    const uptime = core.uptime ?? core.uptime_seconds ?? core.status?.uptime ?? '—';
     const live = state.terminals.filter(t => !finished(t)).length;
     const done = state.terminals.length - live;
-    const machines = (core.machines || []).length || 0;
+    const machineList = Array.isArray(core.machines)
+      ? core.machines
+      : (Array.isArray(core.machines?.machines) ? core.machines.machines : state.machines);
+    const machines = machineList.length || 0;
     const hostLabel = `${machines} ${machines === 1 ? 'host' : 'hosts'}`;
     const summary = `${name}${version ? ` ${version}` : ''} — Uptime: ${uptime} · Live: ${live} · Finished: ${done} · ${machines} connected ${machines === 1 ? 'machine' : 'machines'}`;
     el.classList.add('is-ok');
@@ -290,7 +337,9 @@ async function healthRequest() {
       text('span', name, 'health-label'),
       text('span', `${live} live · ${hostLabel}`, 'health-meta'),
     );
+    setConnectionStatus('connected');
   } catch (e) {
+    if (gen !== connectionGeneration) return;
     const msg = `Core unavailable: ${e.message}`;
     el.classList.remove('is-ok');
     el.classList.add('is-error');
@@ -304,6 +353,7 @@ async function healthRequest() {
       text('span', 'Core offline', 'health-label'),
       text('span', 'err', 'health-meta'),
     );
+    setConnectionStatus('error', e.message);
   }
 }
 function paneOf(address) {
@@ -441,7 +491,7 @@ function ensureTerminalView(address, hostContainer) {
     head.append(name, mode);
     pane.append(head);
     hostContainer.append(pane);
-    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize);
+    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize, state.conn);
     view.pane = pane;
     view.nameEl = name;
     state.views.set(address, view);
@@ -1294,7 +1344,24 @@ $('#spawn-form').onsubmit=async e=>{
     submit.textContent=prevLabel;
   }
 };
-async function templates() { try {const data=await api('/api/templates');const entries=data.templates||[];for(const t of Array.isArray(entries)?entries:Object.values(entries)) {const name=typeof t==='string'?t:t.name;if(!name)continue;const option=new Option(name,name);option.dataset.argv=JSON.stringify(t.argv||[]);$('#spawn-form').elements.template.add(option);}} catch {} }
+async function templates() {
+  const select = $('#spawn-form')?.elements?.template;
+  if (!select) return;
+  const gen = connectionGeneration;
+  try {
+    const data = await api('/api/templates');
+    if (gen !== connectionGeneration) return;
+    const entries = data.templates || [];
+    select.replaceChildren(new Option('Custom command', ''));
+    for (const t of Array.isArray(entries) ? entries : Object.values(entries)) {
+      const name = typeof t === 'string' ? t : t.name;
+      if (!name) continue;
+      const option = new Option(name, name);
+      option.dataset.argv = JSON.stringify(t.argv || []);
+      select.add(option);
+    }
+  } catch {}
+}
 $('#spawn-form').elements.template.onchange=e=>{try {const argv=JSON.parse(e.target.selectedOptions[0].dataset.argv||'[]');if(argv.length) e.target.form.elements.argv.value=argv.join('\n');} catch {}};
 
 async function loadDevices() {
@@ -2154,6 +2221,7 @@ const sttController = createSTTController({
   notice,
   fetchStatus: () => api('/api/stt/status'),
   getSelectedTerminal: () => state.selected,
+  getConnectionId: () => state.conn,
 });
 const agentChatSTTController = createSTTController({
   micButton: $('#agent-chat-mic'),
@@ -2167,6 +2235,7 @@ const agentChatSTTController = createSTTController({
   },
   notice,
   getSelectedTerminal: () => $('#view-agent-chat').hidden ? null : agentChatTarget()?.id,
+  getConnectionId: () => state.conn,
 });
 async function refreshSTTStatus() {
   agentChatSTTController.updateStatus(await sttController.refreshStatus());
@@ -2226,32 +2295,108 @@ function setupViews() {
   initSystemTabs();
   settingsController.init();
 }
-function stream() {
-  const connection=$('#connection'); let source=null, delay=1000, retry=null;
-  function record(type, data) {
-    if(!state.eventsPaused) { const li=text('li',`${type} ${typeof data==='string'?data:JSON.stringify(data)}`); $('#event-list').prepend(li); while($('#event-list').children.length>100) $('#event-list').lastElementChild.remove(); }
-    refreshFleet().then(health).catch(()=>{}); refreshCenters();
+const eventStream = (() => {
+  let source = null, socket = null, delay = 1000, retry = null, timeout = null, token = 0;
+  function clearHandles() {
+    clearTimeout(retry); retry = null;
+    clearTimeout(timeout); timeout = null;
+    if (source) { try { source.close(); } catch {} source = null; }
+    if (socket) {
+      const old = socket;
+      socket = null;
+      try { old.onopen = old.onmessage = old.onerror = old.onclose = null; old.close(); } catch {}
+    }
   }
-  function fallback() {
-    if(source) return;
-    source=new EventSource('/api/events');
-    source.onopen=()=>{connection.textContent='LIVE';};
-    source.onerror=()=>{connection.textContent='RECONNECTING';};
-    for(const type of ['snapshot','core','resync']) source.addEventListener(type,event=>record(type,event.data));
+  function record(currentToken, type, data) {
+    if (currentToken !== token) return;
+    if (!state.eventsPaused) {
+      const li = text('li', `${type} ${typeof data === 'string' ? data : JSON.stringify(data)}`);
+      $('#event-list').prepend(li);
+      while ($('#event-list').children.length > 100) $('#event-list').lastElementChild.remove();
+    }
+    refreshFleet().then(health).catch(() => {});
+    refreshCenters();
   }
-  function connect() {
-    const scheme=location.protocol==='https:'?'wss:':'ws:'; let socket;
-    try { socket=new WebSocket(`${scheme}//${location.host}/ws/events`); }
-    catch { fallback(); retry=setTimeout(connect,delay); delay=Math.min(delay*2,30000); return; }
-    let opened=false;
-    const timeout=setTimeout(()=>{if(!opened) socket.close();},5000);
-    socket.onopen=()=>{opened=true;clearTimeout(timeout);delay=1000;if(source){source.close();source=null;}connection.textContent='LIVE';};
-    socket.onmessage=event=>{try {const data=JSON.parse(event.data);if(['snapshot','event','resync'].includes(data.type)) record(data.type,data);} catch { /* Ignore malformed frames. */ }};
-    socket.onerror=()=>socket.close();
-    socket.onclose=()=>{clearTimeout(timeout);connection.textContent='RECONNECTING';fallback();clearTimeout(retry);retry=setTimeout(connect,delay);delay=Math.min(delay*2,30000);};
+  function fallback(currentToken) {
+    if (currentToken !== token || source) return;
+    const connection = $('#connection');
+    const sseUrl = withQueryParams('/api/events', {conn: state.conn});
+    const es = new EventSource(sseUrl);
+    source = es;
+    es.onopen = () => {
+      if (currentToken !== token || source !== es) return;
+      connection.textContent = 'LIVE';
+      setConnectionStatus('connected');
+    };
+    es.onerror = () => {
+      if (currentToken !== token || source !== es) return;
+      connection.textContent = 'RECONNECTING';
+      setConnectionStatus('connecting');
+    };
+    for (const type of ['snapshot', 'core', 'resync']) {
+      es.addEventListener(type, event => record(currentToken, type, event.data));
+    }
   }
-  connect();
-}
+  function connect(currentToken) {
+    if (currentToken !== token) return;
+    const connection = $('#connection');
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsPath = withQueryParams('/ws/events', {conn: state.conn});
+    let ws;
+    try { ws = new WebSocket(`${scheme}//${location.host}${wsPath}`); }
+    catch {
+      fallback(currentToken);
+      retry = setTimeout(() => connect(currentToken), delay);
+      delay = Math.min(delay * 2, 30000);
+      return;
+    }
+    socket = ws;
+    let opened = false;
+    timeout = setTimeout(() => { if (!opened && socket === ws) ws.close(); }, 5000);
+    ws.onopen = () => {
+      if (currentToken !== token || socket !== ws) return;
+      opened = true;
+      clearTimeout(timeout); timeout = null;
+      delay = 1000;
+      if (source) { try { source.close(); } catch {} source = null; }
+      connection.textContent = 'LIVE';
+      setConnectionStatus('connected');
+    };
+    ws.onmessage = event => {
+      if (currentToken !== token || socket !== ws) return;
+      try {
+        const data = JSON.parse(event.data);
+        if (['snapshot', 'event', 'resync'].includes(data.type)) record(currentToken, data.type, data);
+      } catch { /* Ignore malformed frames. */ }
+    };
+    ws.onerror = () => { if (socket === ws) ws.close(); };
+    ws.onclose = () => {
+      if (currentToken !== token || socket !== ws) return;
+      socket = null;
+      clearTimeout(timeout); timeout = null;
+      connection.textContent = 'RECONNECTING';
+      setConnectionStatus('connecting');
+      fallback(currentToken);
+      clearTimeout(retry);
+      retry = setTimeout(() => connect(currentToken), delay);
+      delay = Math.min(delay * 2, 30000);
+    };
+  }
+  return {
+    stop() { token += 1; clearHandles(); },
+    restart() {
+      token += 1;
+      const currentToken = token;
+      delay = 1000;
+      clearHandles();
+      const connection = $('#connection');
+      if (connection) connection.textContent = 'CONNECTING';
+      setConnectionStatus('connecting');
+      connect(currentToken);
+    },
+  };
+})();
+function stream() { eventStream.restart(); }
 $('#events-pause').onclick=e=>{state.eventsPaused=!state.eventsPaused;e.currentTarget.textContent=state.eventsPaused?'Resume':'Pause';};$('#events-clear').onclick=()=>$('#event-list').replaceChildren();
 const centers={items:[], plans:[], filter:'pending', planFilter:'all', selected:null, detail:null, view:'plan', inboxKey:'', plansKey:''};
 const inboxOpenState=new Map();
@@ -2272,14 +2417,16 @@ async function refreshInbox() {
     try {
       do {
         refreshInbox.again = false;
+        const gen = typeof connectionGeneration === 'number' ? connectionGeneration : 0;
         try {
           const data=await api('/api/inbox');
+          if (typeof connectionGeneration === 'number' && gen !== connectionGeneration) continue;
           centers.items=data.items||[];
           countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
           const key=JSON.stringify(centers.items);
           if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
         } catch (error) {
-          if (!refreshInbox.again) throw error;
+          if (!refreshInbox.again && (typeof connectionGeneration !== 'number' || gen === connectionGeneration)) throw error;
         }
       } while (refreshInbox.again);
     } finally {
@@ -2363,14 +2510,16 @@ async function refreshPlans() {
     try {
       do {
         refreshPlans.again = false;
+        const gen = typeof connectionGeneration === 'number' ? connectionGeneration : 0;
         try {
           const data=await api('/api/plans');
+          if (typeof connectionGeneration === 'number' && gen !== connectionGeneration) continue;
           centers.plans=data.plans||[];
           countBadge('#plans-badge',data.pending_count ?? centers.plans.filter(p=>p.status==='pending').length);
           const key=JSON.stringify(centers.plans);
           if(key!==centers.plansKey) {centers.plansKey=key;renderPlanList();}
         } catch (error) {
-          if (!refreshPlans.again) throw error;
+          if (!refreshPlans.again && (typeof connectionGeneration !== 'number' || gen === connectionGeneration)) throw error;
         }
       } while (refreshPlans.again);
     } finally {
@@ -2497,9 +2646,11 @@ function renderAgentChat() {
 }
 async function refreshAgentChat(force = false) {
   if (agentChat.flight) return agentChat.flight;
+  const gen = connectionGeneration;
   agentChat.flight = (async () => {
     try {
       const data = await api(force ? '/api/agent-chat?refresh=true' : '/api/agent-chat');
+      if (gen !== connectionGeneration) return;
       agentChat.messages = data.messages || [];
       agentChat.sessions = data.sessions || [];
       agentChat.defaultSession = data.default_session;
@@ -2508,6 +2659,7 @@ async function refreshAgentChat(force = false) {
       const key = JSON.stringify(data);
       if (key !== agentChat.key) {agentChat.key = key; renderAgentChat();}
     } catch (error) {
+      if (gen !== connectionGeneration) return;
       agentChat.error = error.message; renderAgentChat();
     } finally {agentChat.flight = null;}
   })();
@@ -2567,7 +2719,636 @@ window.addEventListener('hashchange', () => {
   const route = resolveInitialRoute();
   if (route.view === 'system' || route.view === 'settings') applyRoute(route);
 });
-setupViews();populateHarnesses().catch(e=>notice(e.message));loadAihead();refreshSTTStatus();applyRoute(resolveInitialRoute());refreshFleet().then(health).catch(e=>notice(e.message));loadRuns();templates();stream();refreshCenters();refreshAgentChat();setInterval(()=>{refreshFleet().then(health).catch(()=>{});refreshCenters();refreshAgentChat();},15000);
+const CONN_STORAGE_KEY = 'cockpit.connectionId';
+const MACHINE_STORAGE_KEY = 'cockpit.machineTarget';
+let lastConnDialogOpener = null;
+
+function slugifyConnectionId(raw) {
+  const slug = String(raw || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
+  if (!slug) return `local-${Date.now().toString(36)}`;
+  return /^[a-z0-9]/.test(slug) ? slug.slice(0, 64) : `c-${slug}`.slice(0, 64);
+}
+function formatConnectionTarget(conn) {
+  if (!conn) return '';
+  const parts = [];
+  if (conn.kind === 'local') {
+    parts.push('Local hc');
+  } else if (conn.kind === 'wsl') {
+    parts.push(`WSL: ${conn.distro || '—'}`);
+    if (conn.user) parts.push(`user: ${conn.user}`);
+  } else if (conn.kind === 'ssh') {
+    const auth = conn.user ? `${conn.user}@` : '';
+    const port = conn.port ? `:${conn.port}` : '';
+    parts.push(`${auth}${conn.host || '—'}${port}`);
+  } else if (conn.kind === 'command') {
+    const cmd = Array.isArray(conn.command) ? conn.command.join(' ') : String(conn.command || '—');
+    parts.push(cmd);
+  }
+  if (conn.session) parts.push(`session: ${conn.session}`);
+  if (conn.remote_os_hint) parts.push(`os: ${conn.remote_os_hint}`);
+  else if (conn.host_profile?.os) {
+    const arch = conn.host_profile.arch ? `/${conn.host_profile.arch}` : '';
+    parts.push(`${conn.host_profile.os}${arch}`);
+  }
+  return parts.join(' · ');
+}
+function formatConnectionErrorHint(errMsg, conn = null) {
+  const msg = String(errMsg || '').trim();
+  const lower = msg.toLowerCase();
+  const hints = [];
+  if (/permission denied|publickey|host key verification|authentication failed|passphrase|batchmode/.test(lower)) {
+    hints.push('SSH uses non-interactive OpenSSH (BatchMode=yes). Ensure your key is loaded in ssh-agent and the host key is trusted.');
+  }
+  if (/hc[:\s].*not found|command not found|not recognized as an internal|no such file or directory.*hc/.test(lower)) {
+    hints.push('Herdr Core (hc) was not found on the remote PATH. Install hc on the target host.');
+  }
+  if (/connection refused|unreachable|timed out|could not resolve|no route to host|name or service not known/.test(lower)) {
+    hints.push('Verify the host is reachable and SSH/network access is available.');
+  }
+  if (/access is denied|elevated|conpty|win32/.test(lower) || (conn?.remote_os_hint === 'windows' && msg)) {
+    hints.push('Windows OpenSSH tip: verify OpenSSH Server is running, hc.exe is on PATH, and match user elevation for admin sessions.');
+  }
+  return hints.join(' ');
+}
+function buildAddConnectionPayload(values) {
+  const kind = String(values.kind || '').trim().toLowerCase();
+  if (!['local', 'wsl', 'ssh', 'command'].includes(kind)) {
+    throw Object.assign(new Error('Choose a valid connection kind.'), {field: 'conn-kind'});
+  }
+  const name = String(values.name || '').trim();
+  const payload = {kind, test: Boolean(values.test)};
+  if (name) payload.name = name;
+
+  if (kind === 'ssh') {
+    const host = String(values.ssh_host || '').trim();
+    const user = String(values.ssh_user || '').trim();
+    const portRaw = String(values.ssh_port ?? '').trim();
+    const osHint = String(values.ssh_remote_os_hint || '').trim();
+    const session = String(values.ssh_session || '').trim();
+    if (!host) throw Object.assign(new Error('SSH host is required.'), {field: 'conn-ssh-host'});
+    if (host.startsWith('-') || /\s/.test(host)) {
+      throw Object.assign(new Error('SSH host must not start with "-" or contain spaces.'), {field: 'conn-ssh-host'});
+    }
+    if (user && (user.startsWith('-') || user.includes('@') || /\s/.test(user))) {
+      throw Object.assign(new Error('SSH user must not start with "-", contain "@", or contain spaces.'), {field: 'conn-ssh-user'});
+    }
+    if (portRaw) {
+      const port = Number(portRaw);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw Object.assign(new Error('SSH port must be a whole number between 1 and 65535.'), {field: 'conn-ssh-port'});
+      }
+      payload.port = port;
+    }
+    if (session.startsWith('-')) {
+      throw Object.assign(new Error('Session name must not start with "-".'), {field: 'conn-ssh-session'});
+    }
+    payload.host = host;
+    if (user) payload.user = user;
+    if (osHint) payload.remote_os_hint = osHint;
+    if (session) payload.session = session;
+  } else if (kind === 'wsl') {
+    const distro = String(values.wsl_distro || '').trim();
+    const user = String(values.wsl_user || '').trim();
+    const session = String(values.wsl_session || '').trim();
+    if (!distro) throw Object.assign(new Error('WSL distro is required (e.g. Ubuntu-24.04).'), {field: 'conn-wsl-distro'});
+    if (distro.startsWith('-')) {
+      throw Object.assign(new Error('WSL distro must not start with "-".'), {field: 'conn-wsl-distro'});
+    }
+    if (user && (user.startsWith('-') || user.includes('@') || /\s/.test(user))) {
+      throw Object.assign(new Error('WSL user must not start with "-", contain "@", or contain spaces.'), {field: 'conn-wsl-user'});
+    }
+    if (session.startsWith('-')) {
+      throw Object.assign(new Error('Session name must not start with "-".'), {field: 'conn-wsl-session'});
+    }
+    payload.distro = distro;
+    if (user) payload.user = user;
+    if (session) payload.session = session;
+  } else if (kind === 'command') {
+    const command = String(values.cmd_command || '').trim();
+    const osHint = String(values.cmd_remote_os_hint || '').trim();
+    const session = String(values.cmd_session || '').trim();
+    if (!command) throw Object.assign(new Error('Custom command is required.'), {field: 'conn-cmd-command'});
+    if (session.startsWith('-')) {
+      throw Object.assign(new Error('Session name must not start with "-".'), {field: 'conn-cmd-session'});
+    }
+    payload.command = command;
+    if (osHint) payload.remote_os_hint = osHint;
+    if (session) payload.session = session;
+  } else if (kind === 'local') {
+    const session = String(values.local_session || '').trim();
+    if (!session) throw Object.assign(new Error('Session name is required for an additional local connection.'), {field: 'conn-local-session'});
+    if (session.startsWith('-')) {
+      throw Object.assign(new Error('Session name must not start with "-".'), {field: 'conn-local-session'});
+    }
+    payload.id = slugifyConnectionId(`local-${session}`);
+    payload.name = name || `Local (${session})`;
+    payload.session = session;
+  }
+  return payload;
+}
+function loadSavedConnectionTarget() {
+  const params = new URLSearchParams(location.search || '');
+  let conn = (params.get('conn') || '').trim();
+  let machine = (params.get('on') || '').trim();
+  try {
+    if (!conn) conn = (localStorage.getItem(CONN_STORAGE_KEY) || '').trim();
+    if (!machine) machine = (localStorage.getItem(MACHINE_STORAGE_KEY) || '').trim();
+  } catch { /* Storage may be unavailable. */ }
+  state.conn = conn;
+  state.machine = machine;
+}
+function persistConnectionTarget() {
+  try {
+    if (state.conn) localStorage.setItem(CONN_STORAGE_KEY, state.conn);
+    else localStorage.removeItem(CONN_STORAGE_KEY);
+    if (state.machine) localStorage.setItem(MACHINE_STORAGE_KEY, state.machine);
+    else localStorage.removeItem(MACHINE_STORAGE_KEY);
+  } catch { /* Storage may be unavailable. */ }
+  try {
+    const url = new URL(location.href);
+    if (state.conn && state.conn !== 'local') url.searchParams.set('conn', state.conn);
+    else url.searchParams.delete('conn');
+    if (state.machine) url.searchParams.set('on', state.machine);
+    else url.searchParams.delete('on');
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    const current = `${location.pathname}${location.search}${location.hash}`;
+    if (next !== current) history.replaceState(null, '', next);
+  } catch { /* History API may be restricted. */ }
+}
+function setConnectionStatus(nextStatus, errorText = '') {
+  const normalized = ['connected', 'connecting', 'error', 'disconnected'].includes(nextStatus) ? nextStatus : 'disconnected';
+  state.connStatus = normalized;
+  state.connError = errorText || '';
+  const active = state.connections.find(c => c.id === state.conn);
+  if (active) {
+    active.status = normalized;
+    if (errorText) active.last_error = errorText;
+    else if (normalized === 'connected') active.last_error = null;
+  }
+  const dot = $('#conn-status-dot');
+  const sr = $('#conn-status-sr');
+  const labels = {connected: 'Connected', connecting: 'Connecting', error: 'Connection error', disconnected: 'Disconnected'};
+  const titleText = errorText ? `${labels[normalized]}: ${errorText}` : labels[normalized];
+  if (dot) {
+    dot.className = `conn-dot is-${normalized}`;
+    dot.title = titleText;
+  }
+  if (sr) sr.textContent = titleText;
+}
+function renderConnectionSwitcher() {
+  const select = $('#conn-select');
+  if (!select) return;
+  const list = state.connections.length ? state.connections : [{id: state.conn || 'local', name: state.conn || 'Local', kind: 'local'}];
+  select.replaceChildren();
+  for (const conn of list) {
+    const suffix = conn.kind && conn.kind !== 'local' ? ` (${conn.kind.toUpperCase()})` : '';
+    select.add(new Option(`${conn.name || conn.id}${suffix}`, conn.id));
+  }
+  if (state.conn && list.some(c => c.id === state.conn)) select.value = state.conn;
+  else if (list.length) select.value = list[0].id;
+  setConnectionStatus(state.connStatus, state.connError);
+}
+function machineEntryName(entry) {
+  if (typeof entry === 'string') return entry.trim();
+  return String(entry?.name || entry?.id || entry?.hostname || '').trim();
+}
+function machineEntryLabel(entry) {
+  if (typeof entry === 'string') return entry.trim();
+  const name = machineEntryName(entry);
+  const meta = [entry?.os, entry?.status].filter(Boolean).join(', ');
+  return meta ? `${name} (${meta})` : name;
+}
+function renderMachineSwitcher() {
+  const row = $('#machine-switcher-row');
+  const select = $('#machine-select');
+  if (!row || !select) return;
+  const peers = (state.machines || []).filter(m => machineEntryName(m));
+  select.replaceChildren(new Option('Local / default', ''));
+  const seen = new Set();
+  for (const peer of peers) {
+    const name = machineEntryName(peer);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    select.add(new Option(machineEntryLabel(peer), name));
+  }
+  if (state.machine && !seen.has(state.machine)) {
+    select.add(new Option(state.machine, state.machine));
+  }
+  select.value = state.machine || '';
+  row.hidden = peers.length === 0 && !state.machine;
+}
+function setConnDialogFeedback({statusMsg = '', errorMsg = ''} = {}) {
+  const statusEl = $('#conn-dialog-status');
+  const errorEl = $('#conn-dialog-error');
+  if (statusEl) {
+    statusEl.textContent = statusMsg;
+    statusEl.hidden = !statusMsg;
+  }
+  if (errorEl) {
+    errorEl.textContent = errorMsg;
+    errorEl.hidden = !errorMsg;
+  }
+}
+function renderConnectionsModal() {
+  const container = $('#conn-list');
+  if (!container) return;
+  container.replaceChildren();
+  const list = state.connections || [];
+  if (!list.length) {
+    container.append(text('p', 'No saved connections.', 'settings-hint'));
+    return;
+  }
+  for (const conn of list) {
+    const isActive = conn.id === state.conn;
+    const card = document.createElement('article');
+    card.className = `conn-card${isActive ? ' is-active' : ''}`;
+    card.dataset.connId = conn.id;
+
+    const top = document.createElement('div');
+    top.className = 'conn-card-top';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'conn-card-title';
+    const connState = isActive ? state.connStatus : (conn.status || 'disconnected');
+    const dot = document.createElement('span');
+    dot.className = `conn-dot is-${connState}`;
+    dot.setAttribute('aria-hidden', 'true');
+    titleWrap.append(
+      dot,
+      text('strong', conn.name || conn.id),
+      text('span', conn.kind || 'local', `conn-kind-badge kind-${conn.kind || 'local'}`),
+    );
+    if (isActive) titleWrap.append(text('span', 'Active', 'chip good'));
+    if (conn.ephemeral) titleWrap.append(text('span', 'CLI', 'chip muted'));
+    const statusPill = text('span', connState, `conn-status-pill status-${connState}`);
+    top.append(titleWrap, statusPill);
+    card.append(top);
+
+    const summary = formatConnectionTarget(conn);
+    if (summary) card.append(text('div', summary, 'conn-card-target'));
+
+    if (conn.last_error) {
+      const hint = formatConnectionErrorHint(conn.last_error, conn);
+      const errText = hint ? `${conn.last_error} — ${hint}` : conn.last_error;
+      card.append(text('p', errText, 'conn-card-error'));
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'conn-card-actions';
+
+    const activateBtn = text('button', isActive ? 'Active' : 'Activate', isActive ? '' : 'primary');
+    activateBtn.type = 'button';
+    activateBtn.disabled = isActive;
+    activateBtn.setAttribute('aria-label', isActive ? `${conn.name} is active` : `Activate connection ${conn.name}`);
+    activateBtn.onclick = async () => {
+      activateBtn.disabled = true;
+      activateBtn.textContent = 'Activating...';
+      setConnDialogFeedback({statusMsg: `Switching to ${conn.name}...`});
+      try {
+        await switchConnection(conn.id, {activateOnServer: true});
+        setConnDialogFeedback({statusMsg: `Switched active connection to ${conn.name}.`});
+      } catch (err) {
+        const hint = formatConnectionErrorHint(err.message, conn);
+        setConnDialogFeedback({errorMsg: hint ? `${err.message} — ${hint}` : err.message});
+      } finally {
+        renderConnectionsModal();
+      }
+    };
+    actions.append(activateBtn);
+
+    const testBtn = text('button', 'Test');
+    testBtn.type = 'button';
+    testBtn.setAttribute('aria-label', `Test connection ${conn.name}`);
+    testBtn.onclick = async () => {
+      testBtn.disabled = true;
+      testBtn.textContent = 'Testing...';
+      setConnDialogFeedback({statusMsg: `Testing ${conn.name}...`});
+      try {
+        const res = await api(`/api/connections/${encodeURIComponent(conn.id)}/test`, 'POST', {});
+        if (res.connection) {
+          const idx = state.connections.findIndex(c => c.id === conn.id);
+          if (idx !== -1) state.connections[idx] = res.connection;
+        }
+        if (res.ok) {
+          if (conn.id === state.conn) {
+            setConnectionStatus('connected');
+            if (Array.isArray(res.connection?.machines)) {
+              state.machines = res.connection.machines;
+              renderMachineSwitcher();
+            }
+          }
+          const osInfo = res.connection?.host_profile?.os ? ` (${res.connection.host_profile.os})` : '';
+          setConnDialogFeedback({statusMsg: `Connected to ${conn.name}${osInfo}.`});
+        } else {
+          if (conn.id === state.conn) setConnectionStatus('error', res.error || 'Connection test failed');
+          const hint = formatConnectionErrorHint(res.error, conn);
+          setConnDialogFeedback({errorMsg: `${conn.name}: ${res.error || 'Connection test failed'}${hint ? ` — ${hint}` : ''}`});
+        }
+      } catch (err) {
+        const hint = formatConnectionErrorHint(err.message, conn);
+        setConnDialogFeedback({errorMsg: `${conn.name}: ${err.message}${hint ? ` — ${hint}` : ''}`});
+      } finally {
+        renderConnectionSwitcher();
+        renderConnectionsModal();
+      }
+    };
+    actions.append(testBtn);
+
+    if (conn.id !== 'local' && conn.removable !== false && !conn.ephemeral) {
+      const removeBtn = text('button', 'Remove', 'danger');
+      removeBtn.type = 'button';
+      removeBtn.setAttribute('aria-label', `Remove connection ${conn.name}`);
+      removeBtn.onclick = async () => {
+        if (!await confirmDeletion(`Remove saved connection "${conn.name}"?`)) return;
+        removeBtn.disabled = true;
+        setConnDialogFeedback({statusMsg: `Removing ${conn.name}...`});
+        try {
+          const wasActive = conn.id === state.conn;
+          const res = await api(`/api/connections/${encodeURIComponent(conn.id)}`, 'DELETE');
+          await refreshConnections();
+          if (wasActive) {
+            await switchConnection(res.active_id || 'local', {activateOnServer: false});
+          }
+          setConnDialogFeedback({statusMsg: `Removed connection ${conn.name}.`});
+        } catch (err) {
+          setConnDialogFeedback({errorMsg: err.message});
+        } finally {
+          renderConnectionSwitcher();
+          renderConnectionsModal();
+        }
+      };
+      actions.append(removeBtn);
+    }
+
+    card.append(actions);
+    container.append(card);
+  }
+}
+function syncConnKindFields() {
+  const kind = $('#conn-kind')?.value || 'ssh';
+  for (const k of ['ssh', 'wsl', 'command', 'local']) {
+    const fs = $(`#conn-fields-${k}`);
+    if (!fs) continue;
+    const active = k === kind;
+    fs.hidden = !active;
+    fs.disabled = !active;
+  }
+  const winHint = $('#conn-win-ssh-hint');
+  if (winHint) winHint.hidden = !(kind === 'ssh' && $('#conn-ssh-os')?.value === 'windows');
+  setConnDialogFeedback({});
+}
+async function refreshConnections() {
+  const data = await api('/api/connections');
+  state.connections = data.connections || [];
+  if (!state.conn || !state.connections.some(c => c.id === state.conn)) {
+    state.conn = data.active_id || state.connections[0]?.id || 'local';
+  }
+  const active = state.connections.find(c => c.id === state.conn);
+  if (active && active.status && state.connStatus === 'disconnected') {
+    state.connStatus = active.status;
+  }
+  persistConnectionTarget();
+  renderConnectionSwitcher();
+  if ($('#connections-dialog')?.open) renderConnectionsModal();
+  return data;
+}
+async function refreshMachines() {
+  const gen = connectionGeneration;
+  try {
+    const data = await api('/api/machines');
+    if (gen !== connectionGeneration) return;
+    state.machines = Array.isArray(data.machines) ? data.machines : [];
+    if (state.machine && !state.machines.some(m => machineEntryName(m) === state.machine)) {
+      state.machine = '';
+      persistConnectionTarget();
+    }
+    renderMachineSwitcher();
+  } catch {
+    if (gen !== connectionGeneration) return;
+    state.machines = [];
+    renderMachineSwitcher();
+  }
+}
+function resetConnectionScopedState() {
+  for (const view of state.views.values()) view.destroy();
+  state.views.clear();
+  state.terminals = [];
+  state.selected = null;
+  state.open = [];
+  state.openedFinished.clear();
+  state.panes = {left: [], right: []};
+  state.active = {left: null, right: null};
+  state.activePane = 'left';
+  renderedPanesLayout = null;
+  splitPaneRefs.left = null;
+  splitPaneRefs.right = null;
+  state.machines = [];
+  state.machine = '';
+  centers.items = [];
+  centers.plans = [];
+  centers.selected = null;
+  centers.detail = null;
+  centers.inboxKey = '';
+  centers.plansKey = '';
+  inboxOpenState.clear();
+  agentChat.messages = [];
+  agentChat.sessions = [];
+  agentChat.selected = '';
+  agentChat.defaultSession = null;
+  agentChat.error = '';
+  agentChat.key = '';
+  agentChat.flight = null;
+  hostHarnessesState.data = null;
+  hostHarnessesState.jobs.clear();
+  hostHarnessesState.prevStatus.clear();
+  if (hostHarnessesState.pollTimer) {
+    clearTimeout(hostHarnessesState.pollTimer);
+    hostHarnessesState.pollTimer = null;
+  }
+  hideHarnessSyncBanner();
+  terminalSkillCheck = null;
+  if ($('#terminal-skills-warning')) $('#terminal-skills-warning').hidden = true;
+  if ($('#event-list')) $('#event-list').replaceChildren();
+  if ($('#plan-detail')) $('#plan-detail').replaceChildren(text('p', 'Select a plan to review.'));
+  countBadge('#inbox-badge', 0);
+  countBadge('#plans-badge', 0);
+  countBadge('#agent-chat-badge', 0);
+  renderFleet();
+  renderTerminals();
+  renderInbox();
+  renderPlanList();
+  renderAgentChat();
+  renderMachineSwitcher();
+}
+async function switchConnection(connId, {activateOnServer = true} = {}) {
+  const nextId = String(connId || '').trim();
+  if (!nextId) return;
+  connectionGeneration += 1;
+  const gen = connectionGeneration;
+  eventStream.stop();
+  resetConnectionScopedState();
+  state.conn = nextId;
+  setConnectionStatus('connecting');
+  persistConnectionTarget();
+  renderConnectionSwitcher();
+  if (activateOnServer) {
+    await api(`/api/connections/${encodeURIComponent(nextId)}/activate`, 'POST', {});
+    if (gen !== connectionGeneration) return;
+  }
+  await refreshConnections().catch(() => {});
+  if (gen !== connectionGeneration) return;
+  eventStream.restart();
+  const active = state.connections.find(c => c.id === state.conn);
+  notice(`Connected target: ${active?.name || state.conn}`);
+  await Promise.allSettled([
+    refreshMachines(),
+    refreshFleet().then(health),
+    refreshCenters(),
+    refreshAgentChat(true),
+    loadAihead(),
+    templates(),
+  ]);
+  if (gen !== connectionGeneration) return;
+  if (!$('#view-terminals')?.hidden) refreshTerminalSkillWarning();
+  if (!$('#view-skills')?.hidden) {
+    loadSkills();
+    loadHostCapabilities(true).catch(() => {});
+    loadRuns();
+  }
+  if (!$('#view-system')?.hidden) ensureSystemTabLoaded(systemState.activeTab).catch(() => {});
+  if ($('#connections-dialog')?.open) renderConnectionsModal();
+}
+async function switchMachine(machineName) {
+  state.machine = String(machineName || '').trim();
+  persistConnectionTarget();
+  renderMachineSwitcher();
+  notice(state.machine ? `Target host peer: ${state.machine}` : 'Target host: Local / default');
+  terminalSkillCheck = null;
+  if (!$('#view-terminals')?.hidden) refreshTerminalSkillWarning();
+  if (!$('#view-skills')?.hidden) loadHostCapabilities(true).catch(e => notice(e.message));
+  if (!$('#view-system')?.hidden && systemState.activeTab === 'harnesses') {
+    loadHostHarnesses(true).catch(e => notice(e.message));
+  }
+}
+function openConnectionsDialog() {
+  const dialog = $('#connections-dialog');
+  if (!dialog) return;
+  lastConnDialogOpener = document.activeElement;
+  setConnDialogFeedback({});
+  syncConnKindFields();
+  renderConnectionsModal();
+  dialog.showModal();
+  $('#connections-dialog-close')?.focus();
+  refreshConnections().catch(err => setConnDialogFeedback({errorMsg: err.message}));
+}
+$('#conn-manage-open')?.addEventListener('click', openConnectionsDialog);
+$('#connections-dialog')?.addEventListener('close', () => {
+  const target = lastConnDialogOpener?.isConnected ? lastConnDialogOpener : $('#conn-manage-open');
+  target?.focus?.();
+});
+$('#conn-refresh-list')?.addEventListener('click', action(async () => {
+  setConnDialogFeedback({statusMsg: 'Refreshing connections...'});
+  await refreshConnections();
+  setConnDialogFeedback({});
+}));
+$('#conn-select')?.addEventListener('change', action(async e => {
+  const nextId = e.currentTarget.value;
+  if (nextId && nextId !== state.conn) await switchConnection(nextId, {activateOnServer: true});
+}));
+$('#machine-select')?.addEventListener('change', action(async e => {
+  await switchMachine(e.currentTarget.value);
+}));
+$('#conn-kind')?.addEventListener('change', syncConnKindFields);
+$('#conn-ssh-os')?.addEventListener('change', () => {
+  const winHint = $('#conn-win-ssh-hint');
+  if (winHint) winHint.hidden = $('#conn-ssh-os').value !== 'windows';
+});
+$('#conn-add-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const submit = $('#conn-add-submit');
+  setConnDialogFeedback({});
+  let payload;
+  try {
+    payload = buildAddConnectionPayload({
+      kind: form.elements.kind.value,
+      name: form.elements.name.value,
+      ssh_host: form.elements.ssh_host.value,
+      ssh_user: form.elements.ssh_user.value,
+      ssh_port: form.elements.ssh_port.value,
+      ssh_remote_os_hint: form.elements.ssh_remote_os_hint.value,
+      ssh_session: form.elements.ssh_session.value,
+      wsl_distro: form.elements.wsl_distro.value,
+      wsl_user: form.elements.wsl_user.value,
+      wsl_session: form.elements.wsl_session.value,
+      cmd_command: form.elements.cmd_command.value,
+      cmd_remote_os_hint: form.elements.cmd_remote_os_hint.value,
+      cmd_session: form.elements.cmd_session.value,
+      local_session: form.elements.local_session.value,
+      test: form.elements.test.checked,
+    });
+  } catch (err) {
+    setConnDialogFeedback({errorMsg: err.message});
+    if (err.field) $(`#${err.field}`)?.focus();
+    return;
+  }
+  const prevLabel = submit.textContent;
+  submit.disabled = true;
+  submit.textContent = payload.test ? 'Adding & testing...' : 'Adding...';
+  setConnDialogFeedback({statusMsg: payload.test ? 'Saving and testing connection...' : 'Saving connection...'});
+  try {
+    const res = await api('/api/connections', 'POST', payload);
+    const added = res.connection;
+    form.reset();
+    syncConnKindFields();
+    await refreshConnections();
+    if (res.test && !res.test.ok) {
+      const hint = formatConnectionErrorHint(res.test.error, added);
+      setConnDialogFeedback({
+        statusMsg: `Saved "${added?.name || payload.name || payload.kind}", but connection test failed.`,
+        errorMsg: `${res.test.error || 'Connection test failed'}${hint ? ` — ${hint}` : ''}`,
+      });
+    } else if (res.test && res.test.ok) {
+      setConnDialogFeedback({statusMsg: `Added and verified "${added?.name || added?.id}".`});
+    } else {
+      setConnDialogFeedback({statusMsg: `Added connection "${added?.name || added?.id}".`});
+    }
+  } catch (err) {
+    const hint = formatConnectionErrorHint(err.message, payload);
+    setConnDialogFeedback({errorMsg: hint ? `${err.message} — ${hint}` : err.message});
+  } finally {
+    submit.disabled = false;
+    submit.textContent = prevLabel;
+  }
+});
+
+async function bootstrapCockpit() {
+  setupViews();
+  loadSavedConnectionTarget();
+  syncConnKindFields();
+  try {
+    await refreshConnections();
+  } catch {
+    state.conn = state.conn || 'local';
+    renderConnectionSwitcher();
+  }
+  await refreshMachines();
+  populateHarnesses().catch(e => notice(e.message));
+  loadAihead();
+  refreshSTTStatus();
+  applyRoute(resolveInitialRoute());
+  refreshFleet().then(health).catch(e => notice(e.message));
+  loadRuns();
+  templates();
+  stream();
+  refreshCenters();
+  refreshAgentChat();
+  setInterval(() => {
+    refreshFleet().then(health).catch(() => {});
+    refreshCenters();
+    refreshAgentChat();
+  }, 15000);
+}
+bootstrapCockpit();
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;

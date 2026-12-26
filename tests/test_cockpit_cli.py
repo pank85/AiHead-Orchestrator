@@ -197,3 +197,99 @@ def test_plan_post_cli_writes_mode_0600_dropin(tmp_path):
     assert detail["views"]["summary"]["content"].strip() == "# Summary"
     assert detail["views"]["spec"]["content"].strip() == "# Spec"
     assert detail["views"]["prompt"]["content"].strip() == "Original user request"
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_cmd"),
+    [
+        ([], None),
+        (["--ssh", "alice@devbox"], ("ssh", "-T", "--", "alice@devbox", "hc", "connect")),
+        (
+            ["--ssh", "devbox", "--session", "work"],
+            ("ssh", "-T", "--", "devbox", "hc", "connect", "--session", "work"),
+        ),
+        (["--wsl", "Ubuntu-24.04"], ("wsl.exe", "-d", "Ubuntu-24.04", "--", "hc", "connect")),
+        (
+            ["--wsl", "Ubuntu", "--session", "dev"],
+            ("wsl.exe", "-d", "Ubuntu", "--", "hc", "connect", "--session", "dev"),
+        ),
+        (
+            ["--via", "fly ssh console -a myapp --pty=false -C"],
+            ("fly", "ssh", "console", "-a", "myapp", "--pty=false", "-C", "hc connect"),
+        ),
+        (
+            ["--via", "docker exec -i mybox hc connect"],
+            ("docker", "exec", "-i", "mybox", "hc", "connect"),
+        ),
+        (
+            ["--via", "docker exec -i mybox hc connect", "--session", "s1"],
+            ("docker", "exec", "-i", "mybox", "hc", "connect", "--session", "s1"),
+        ),
+    ],
+)
+def test_cockpit_cli_target_flags(monkeypatch, extra_args, expected_cmd):
+    configs = []
+
+    class Server:
+        def __init__(self, config):
+            self.port = 12345
+            configs.append(config)
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    class Event:
+        def set(self):
+            pass
+
+        async def wait(self):
+            pass
+
+    monkeypatch.setattr(cockpit, "CockpitServer", Server)
+    monkeypatch.setattr(cockpit.asyncio, "Event", Event)
+    result = CliRunner().invoke(
+        aihead_app,
+        ["cockpit", "--port", "0", "--token", "secret", "--no-open", *extra_args],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(configs) == 1
+    assert configs[0].connect_command == expected_cmd
+
+
+@pytest.mark.parametrize(
+    ("bad_args", "expected_msg"),
+    [
+        (["--ssh", "box", "--wsl", "Ubuntu"], "at most one"),
+        (["--via", "ssh box", "--ssh", "box"], "at most one"),
+        (["--ssh", "box", "--socket", "/tmp/a.sock"], "cannot be combined"),
+        (["--ssh", "   "], "non-empty"),
+        (["--wsl", ""], "non-empty"),
+        (["--via", "   "], "non-empty"),
+    ],
+)
+def test_cockpit_cli_target_flag_validation(bad_args, expected_msg):
+    result = CliRunner().invoke(
+        aihead_app,
+        ["cockpit", "--port", "0", "--token", "secret", "--no-open", *bad_args],
+    )
+    assert result.exit_code != 0
+    assert expected_msg in result.output
+
+
+@pytest.mark.parametrize("platform_name", ["darwin", "win32"])
+@pytest.mark.parametrize("subcmd", ["install", "status", "start", "stop", "restart", "logs"])
+def test_cockpit_service_subcommands_gated_on_non_linux(monkeypatch, platform_name, subcmd):
+    monkeypatch.setattr(cockpit.sys, "platform", platform_name)
+
+    def fail_run(*_args, **_kwargs):
+        raise AssertionError("systemctl must not be invoked on non-Linux platforms")
+
+    monkeypatch.setattr(cockpit.subprocess, "run", fail_run)
+    result = CliRunner().invoke(aihead_app, ["cockpit", "service", subcmd])
+    assert result.exit_code != 0
+    assert "only supported on Linux" in result.output
+    expected_label = "macOS" if platform_name == "darwin" else "Windows"
+    assert expected_label in result.output

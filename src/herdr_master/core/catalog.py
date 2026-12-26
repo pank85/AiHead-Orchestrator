@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass
 from enum import Enum
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
@@ -63,6 +64,38 @@ class InstallTarget:
     kind: str
     path_template: str
     description: str
+    windows_path_template: str | None = None
+
+    def resolve_path(self, *, home: str, skill: str, target_os: str = "linux") -> str:
+        """Resolve this target path for a Unix or Windows host."""
+        return resolve_install_target_path(self, home=home, skill=skill, target_os=target_os)
+
+
+def resolve_install_target_path(
+    target: InstallTarget,
+    *,
+    home: str,
+    skill: str,
+    target_os: str = "linux",
+) -> str:
+    """Resolve an :class:`InstallTarget` path with PurePosixPath or PureWindowsPath."""
+    is_windows = str(target_os).strip().lower() in {"windows", "win32", "nt"}
+    template = (
+        target.windows_path_template
+        if is_windows and target.windows_path_template
+        else target.path_template
+    )
+    rel = template.format(home="", skill=skill).lstrip("/\\")
+    parts = [part for part in re.split(r"[/\\]+", rel) if part]
+    if not parts or ".." in parts:
+        raise CatalogError(f"Invalid skill install target template: {template!r}")
+    if is_windows:
+        if not home or not PureWindowsPath(home).is_absolute():
+            raise CatalogError(f"Invalid Windows home directory: {home!r}")
+        return str(PureWindowsPath(home, *parts))
+    if not home or not PurePosixPath(home).is_absolute():
+        raise CatalogError(f"Invalid Unix home directory: {home!r}")
+    return str(PurePosixPath(home, *parts))
 
 
 @dataclass(frozen=True)
@@ -113,12 +146,20 @@ class HarnessSpec:
     install_targets: tuple[InstallTarget, ...]
 
 
-def _install(harness: str, kind: str, path_template: str, description: str) -> InstallTarget:
+def _install(
+    harness: str,
+    kind: str,
+    path_template: str,
+    description: str,
+    *,
+    windows_path_template: str | None = None,
+) -> InstallTarget:
     return InstallTarget(
         harness=harness,
         kind=kind,
         path_template=path_template,
         description=description,
+        windows_path_template=windows_path_template,
     )
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import io
 import json
 import os
@@ -27,6 +26,8 @@ from herdr_master.core.config import (
     resolve_stt_api_key_env,
     validate_stt_uri,
 )
+
+from .fs_lock import file_lock
 
 MAX_AUDIO_BYTES = 15 * 1024 * 1024
 MAX_TEXT_CHARS = 16384
@@ -137,10 +138,9 @@ class STTSecretsStore:
     @contextmanager
     def _locked(self, *, write: bool = False):
         self.auth_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.auth_dir, 0o700)
-        lock_fd = os.open(self.auth_dir / ".stt_secrets.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        if os.name != "nt":
+            os.chmod(self.auth_dir, 0o700)
+        with file_lock(self.auth_dir / ".stt_secrets.lock", shared=not write):
             path = self.secrets_path
             data: dict[str, Any] = {}
             if path.is_file():
@@ -159,13 +159,15 @@ class STTSecretsStore:
                         suffix=".tmp",
                     )
                     try:
-                        os.fchmod(fd_tmp, 0o600)
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(fd_tmp, 0o600)
                         with os.fdopen(fd_tmp, "w", encoding="utf-8") as stream:
                             json.dump(data, stream)
                             stream.flush()
                             os.fsync(stream.fileno())
                         os.replace(tmp_name, path)
-                        os.chmod(path, 0o600)
+                        if os.name != "nt":
+                            os.chmod(path, 0o600)
                     finally:
                         if os.path.exists(tmp_name):
                             os.unlink(tmp_name)
@@ -174,8 +176,6 @@ class STTSecretsStore:
                         path.unlink()
                     except FileNotFoundError:
                         pass
-        finally:
-            os.close(lock_fd)
 
     def set_api_key(self, api_key: str) -> None:
         if not isinstance(api_key, str) or not api_key.strip():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -16,15 +17,33 @@ from .core_bridge import CockpitError
 
 POLL_SECONDS = 15
 HARNESS_NAMES = {"agy", "claude", "codex", "gemini", "hermes", "kilo", "opencode", "pi"}
+SHELL_NAMES = {"bash", "sh", "zsh", "fish", "dash", "cmd", "powershell", "pwsh"}
 EXCLUDED_NAMES = re.compile(r"(?i)\b(?:app-gate|bg-worker)\b")
 HOST_READER = Path(agent_chat_host.__file__)
+_PYTHON_CANDIDATES: tuple[tuple[str, ...], ...] = (
+    ("python3",),
+    ("python",),
+    ("py", "-3"),
+)
+_PYTHON_PROBE_CODE = "import sys; print(sys.version_info[0])"
+
+
+def _executable_basename(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    base = re.split(r"[/\\]", raw)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
 
 
 def terminal_session(term):
     labels = term.get("labels") or {}
     foreground = term.get("foreground") or {}
-    foreground_name = str(foreground.get("name") or "").rsplit("/", 1)[-1]
-    if term.get("state") == "live" and foreground_name in {"bash", "sh", "zsh", "fish", "dash"}:
+    foreground_name = _executable_basename(foreground.get("name"))
+    if term.get("state") == "live" and foreground_name in SHELL_NAMES:
         return None
     kind = ""
     for value in (
@@ -35,7 +54,7 @@ def terminal_session(term):
         term.get("agent"),
         (term.get("argv") or [None])[0],
     ):
-        name = str(value or "").rsplit("/", 1)[-1].lower()
+        name = _executable_basename(value)
         if name in HARNESS_NAMES or name == "antigravity":
             kind = "agy" if name == "antigravity" else name
             break
@@ -75,8 +94,15 @@ def terminal_session(term):
 class AgentChat:
     def __init__(self, bridge, state_dir: Path):
         self.bridge = bridge
-        socket = str(getattr(bridge, "socket_path", "default"))
-        suffix = hashlib.sha256(socket.encode()).hexdigest()[:16]
+        socket_path = getattr(bridge, "socket_path", None)
+        connect_cmd = getattr(bridge, "connect_command", None)
+        if socket_path is not None:
+            key_source = str(socket_path)
+        elif connect_cmd:
+            key_source = " ".join(str(part) for part in connect_cmd)
+        else:
+            key_source = "default"
+        suffix = hashlib.sha256(key_source.encode()).hexdigest()[:16]
         self.path = state_dir / f"agent-chat-{suffix}.json"
         self.lock = asyncio.Lock()
         self.sessions = {}
@@ -85,6 +111,8 @@ class AgentChat:
         self.last_poll = 0.0
         self._task: asyncio.Task | None = None
         self.error = ""
+        self._python_argv: list[str] | None = None
+        self._python_checked: bool = False
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.messages = data.get("messages", [])[: agent_chat_host.MAX_MESSAGES]
@@ -143,7 +171,55 @@ class AgentChat:
                 sessions[session["id"]] = session
         return sessions
 
-    async def _refresh(self):
+    async def _detect_python(self, *, refresh: bool = False) -> list[str]:
+        if not hasattr(self.bridge, "machine_exec"):
+            return ["python3"]
+        if self._python_checked and (self._python_argv is not None or not refresh):
+            if self._python_argv is not None:
+                return list(self._python_argv)
+            raise CockpitError(
+                "AgentChat transcript scanning is unavailable: Python 3 was not found on the "
+                "target host (tried python3, python, py -3).",
+                status_code=503,
+                code="python_unavailable",
+            )
+        for candidate in _PYTHON_CANDIDATES:
+            try:
+                reply = await self.bridge.machine_exec(
+                    argv=[*candidate, "-c", _PYTHON_PROBE_CODE],
+                    timeout=5.0,
+                )
+            except CockpitError as exc:
+                if exc.code == "core_unavailable" or exc.status_code == 503:
+                    raise
+                continue
+            except OSError:
+                continue
+            if not isinstance(reply, dict) or reply.get("timed_out") or reply.get("code") != 0:
+                continue
+            raw_stdout = reply.get("stdout")
+            if not isinstance(raw_stdout, str):
+                continue
+            try:
+                decoded = base64.b64decode(raw_stdout, validate=True).decode(
+                    "utf-8", errors="replace"
+                )
+            except ValueError:
+                continue
+            if decoded.strip().startswith("3"):
+                self._python_argv = list(candidate)
+                self._python_checked = True
+                return list(candidate)
+        self._python_argv = None
+        self._python_checked = True
+        raise CockpitError(
+            "AgentChat transcript scanning is unavailable: Python 3 was not found on the "
+            "target host (tried python3, python, py -3).",
+            status_code=503,
+            code="python_unavailable",
+        )
+
+    async def _refresh(self, *, refresh: bool = False):
         self.sessions = await self._discover_sessions()
         previous = {
             key: link["transcript"]
@@ -152,11 +228,12 @@ class AgentChat:
         }
         if not self.sessions:
             return
+        python_argv = await self._detect_python(refresh=refresh)
         payload = json.dumps(
             {"terminals": list(self.sessions.values()), "links": previous}
         ).encode()
         result = await self.bridge.exec_with_stdin(
-            ["python3", "-c", HOST_READER.read_text(encoding="utf-8")], payload, timeout=12
+            [*python_argv, "-c", HOST_READER.read_text(encoding="utf-8")], payload, timeout=12
         )
         if result.get("exit_code") != 0:
             raise CockpitError("Could not read host conversation files", status_code=502)
@@ -213,7 +290,7 @@ class AgentChat:
             if refresh or time.monotonic() - self.last_poll >= POLL_SECONDS or not self.last_poll:
                 self.last_poll = time.monotonic()
                 try:
-                    await self._refresh()
+                    await self._refresh(refresh=refresh)
                     self.error = ""
                 except (CockpitError, OSError, ValueError, TypeError, KeyError) as exc:
                     self.error = str(exc)

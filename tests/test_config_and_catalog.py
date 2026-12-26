@@ -16,7 +16,14 @@ from herdr_master.core.available_models import (
     materialize_coder_toggle,
     materialize_toggle,
 )
-from herdr_master.core.catalog import CatalogError, get_harness, normalize_role, validate_mode
+from herdr_master.core.catalog import (
+    CatalogError,
+    InstallTarget,
+    get_harness,
+    normalize_role,
+    resolve_install_target_path,
+    validate_mode,
+)
 from herdr_master.core.config import (
     HerdrMasterConfig,
     load_effective_project_config,
@@ -145,6 +152,37 @@ def test_catalog_harnesses_modes_and_roles() -> None:
         get_harness("nonexistent-harness")
     with pytest.raises(CatalogError):
         validate_mode("invalid-mode")
+
+
+def test_install_target_cross_os_path_resolution() -> None:
+    claude_target = get_harness("claude").install_targets[0]
+    assert (
+        resolve_install_target_path(
+            claude_target, home="/home/alice", skill="aihead", target_os="linux"
+        )
+        == "/home/alice/.claude/commands/aihead.md"
+    )
+    assert (
+        resolve_install_target_path(
+            claude_target, home="C:\\Users\\alice", skill="aihead", target_os="windows"
+        )
+        == "C:\\Users\\alice\\.claude\\commands\\aihead.md"
+    )
+    custom = InstallTarget(
+        harness="custom",
+        kind="skill",
+        path_template="{home}/.config/custom/skills/{skill}/SKILL.md",
+        windows_path_template="{home}\\AppData\\Roaming\\custom\\skills\\{skill}\\SKILL.md",
+        description="Custom",
+    )
+    assert (
+        custom.resolve_path(home="C:\\Users\\alice", skill="ergo", target_os="windows")
+        == "C:\\Users\\alice\\AppData\\Roaming\\custom\\skills\\ergo\\SKILL.md"
+    )
+    assert (
+        custom.resolve_path(home="/Users/alice", skill="ergo", target_os="darwin")
+        == "/Users/alice/.config/custom/skills/ergo/SKILL.md"
+    )
 
 
 def test_available_models_filtering_and_toggle() -> None:
