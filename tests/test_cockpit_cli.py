@@ -105,7 +105,7 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
             "--body-file",
             str(body_file),
             "--role",
-            "herdr-master",
+            "worker",
             "--dropbox-dir",
             str(dropbox),
         ],
@@ -127,24 +127,61 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
     structured = next(item for item in inbox["items"] if item["title"] == "Structured")
     assert structured["options"] == [{"label": "Approve", "value": "yes"}]
     assert structured["recommended"] == "yes"
-    created = service.create_inbox({"kind": "question", "title": "Pick", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "yes"})
+    created = asyncio.run(
+        service.create_inbox(
+            {
+                "kind": "question",
+                "title": "Pick",
+                "body": "Choice",
+                "options": [{"label": "Approve", "value": "yes"}],
+                "recommended": "yes",
+            }
+        )
+    )
     assert created["options"] == [{"label": "Approve", "value": "yes"}]
-    (dropbox / "inbox" / "structured-bad.md").write_text('---\ntitle: Bad recommendation\noptions: [{"label":"Approve","value":"yes"}]\nrecommended: no\n---\n\nChoose\n')
+    (dropbox / "inbox" / "structured-bad.md").write_text(
+        '---\ntitle: Bad recommendation\n'
+        'options: [{"label":"Approve","value":"yes"}]\n'
+        "recommended: no\n---\n\nChoose\n"
+    )
     inbox = asyncio.run(service.list_inbox())
-    assert next(item for item in inbox["items"] if item["title"] == "Bad recommendation")["recommended"] is None
+    bad_rec = next(item for item in inbox["items"] if item["title"] == "Bad recommendation")
+    assert bad_rec["recommended"] is None
     with pytest.raises(ValueError):
-        service.create_inbox({"kind": "question", "title": "Bad", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "no"})
-    assert service.create_inbox({"kind": "question", "title": "By label", "body": "Choice", "options": [{"label": "Approve", "value": "yes"}], "recommended": "Approve"})["recommended"] == "Approve"
+        asyncio.run(
+            service.create_inbox(
+                {
+                    "kind": "question",
+                    "title": "Bad",
+                    "body": "Choice",
+                    "options": [{"label": "Approve", "value": "yes"}],
+                    "recommended": "no",
+                }
+            )
+        )
+    by_label = asyncio.run(
+        service.create_inbox(
+            {
+                "kind": "question",
+                "title": "By label",
+                "body": "Choice",
+                "options": [{"label": "Approve", "value": "yes"}],
+                "recommended": "Approve",
+            }
+        )
+    )
+    assert by_label["recommended"] == "Approve"
     inbox = asyncio.run(service.list_inbox())
     assert next(item for item in inbox["items"] if item["id"] == created["id"])["recommended"] == "yes"
     by_title = {item["title"]: item for item in inbox["items"]}
     assert by_title["Need input: deploy?"]["source_terminal"] == "t78"
     assert by_title["Need input: deploy?"]["body"].strip() == "Should we proceed?"
-    assert by_title["Done"]["source_role"] == "herdr-master"
+    assert by_title["Done"]["source_role"] == "worker"
     assert by_title["Done"]["body"].strip() == "Build succeeded."
 
 
 def test_plan_post_cli_writes_mode_0600_dropin(tmp_path):
+    import asyncio
     from pathlib import Path
 
     from herdr_master.cockpit.services import CockpitServices
@@ -190,7 +227,7 @@ def test_plan_post_cli_writes_mode_0600_dropin(tmp_path):
 
     service = CockpitServices(project_root=tmp_path, bridge=None, dropbox_dir=dropbox)
     plan_id = f"drop:{written.stem}"
-    detail = service.get_plan(plan_id)
+    detail = asyncio.run(service.get_plan(plan_id))
     assert detail["title"] == "Auth Refactor"
     assert detail["source_terminal"] == "t78"
     assert detail["views"]["plan"]["content"].strip() == "# Implementation Plan"

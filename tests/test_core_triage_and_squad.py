@@ -196,16 +196,6 @@ def test_validate_route_core_allows_all_five_workflows() -> None:
     assert council_res.valid is True
     assert not council_res.advisories
 
-    master_plan = RoutingPlan(
-        workflow="herdr-master",
-        target_mode="core",
-        coordinator="pi:openai/gpt-6.1-terra:medium",
-    )
-    assert (
-        validate_route(master_plan, available=available, ratings=ratings, backend="core").valid
-        is True
-    )
-
     # Strict effort certification: prompt-only, flagless, native agy, and omitted effort
     # fail closed.
     uncertified = [
@@ -353,7 +343,7 @@ def test_router_prompt_and_rated_models_map_are_core_aware() -> None:
         routing_profile="balanced",
         backend="core",
     )
-    assert "do NOT choose ergo/council/herdr-master" not in prompt
+    assert "do NOT choose ergo/council" not in prompt
     assert "Core-supported harnesses:" in prompt
     assert '"target_mode": "herdr" | "native" | "core"' in prompt
     for harness in supported_harnesses(mode="core"):

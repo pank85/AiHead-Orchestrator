@@ -736,12 +736,12 @@ def test_inbox_plans_dispatch(tmp_path):
         )
         result, status = await server._dispatch("POST", "/api/plans/clear-non-pending", {}, {})
         assert status == 200 and result == {"deleted_count": 2, "pending_count": 1}
-        assert services.get_plan(pending["id"])["status"] == "pending"
+        assert (await services.get_plan(pending["id"]))["status"] == "pending"
         result, status = await server._dispatch("DELETE", f"/api/plans/{pending['id']}", {}, {})
         assert status == 200 and result == {"deleted": pending["id"]}
         result, status = await server._dispatch("POST", "/api/inbox/clear-non-pending", {}, {})
         assert status == 200 and result == {"deleted_count": 1, "unread_count": 0}
-        new_item = services.create_inbox({"kind": "update", "title": "New", "body": "body"})
+        new_item = await services.create_inbox({"kind": "update", "title": "New", "body": "body"})
         result, status = await server._dispatch("DELETE", f"/api/inbox/{new_item['id']}", {}, {})
         assert status == 200 and result == {"deleted": new_item["id"]}
         for path in ("/api/plans/run:../escape", "/api/plans/run:link"):
@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=22",
-        b"app.js?v=22",
+        b"styles.css?v=23",
+        b"app.js?v=23",
     ):
         assert marker in page
 
@@ -1384,3 +1384,66 @@ async def test_multi_connection_ui_markers_and_static_assets(server):
     assert b"200 OK" in app_js
     assert b"decorateApiRequest" in app_js
     assert b"switchConnection" in app_js
+
+
+@pytest.mark.asyncio
+async def test_remote_inbox_and_plans_server_dispatch(tmp_path):
+    """Async inbox & plans HTTP routes await remote CoreBridge file/exec RPCs."""
+    from herdr_master.cockpit.core_bridge import CockpitError
+    from herdr_master.cockpit.services import CockpitServices
+
+    files: dict[str, str] = {}
+
+    class RemoteBridge:
+        is_remote = True
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {"os": "linux", "arch": "x86_64", "home": "/remote/alice", "shell": "sh"}
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": []}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            if path not in files:
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": files[path]}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            text = data if isinstance(data, str) else data.decode("utf-8")
+            files[path] = text
+            return {"path": path, "bytes": len(text.encode("utf-8"))}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            return {"code": 0, "stdout": "", "stderr": "", "timed_out": False, "truncated": False}
+
+    bridge = RemoteBridge()
+    services = CockpitServices(project_root=tmp_path, bridge=bridge)
+    server = CockpitServer(CockpitConfig(port=0, token="secret"), bridge=bridge, services=services)
+
+    item, status = await server._dispatch(
+        "POST", "/api/inbox", {}, {"kind": "question", "title": "Remote Q", "body": "Body"}
+    )
+    assert status == 201
+    assert "/remote/alice/.herdr-master/cockpit/cockpit_inbox.json" in files
+
+    inbox, status = await server._dispatch("GET", "/api/inbox", {}, {})
+    assert status == 200 and inbox["unread_count"] == 1
+
+    plan, status = await server._dispatch(
+        "POST", "/api/plans", {}, {"title": "Remote Plan", "plan": "# Plan"}
+    )
+    assert status == 201
+    plans, status = await server._dispatch("GET", "/api/plans", {}, {})
+    assert status == 200 and plans["pending_count"] == 1
+    got, status = await server._dispatch("GET", f"/api/plans/{plan['id']}", {}, {})
+    assert status == 200 and got["title"] == "Remote Plan"
+    _, status = await server._dispatch(
+        "POST", f"/api/plans/{plan['id']}/decide", {}, {"decision": "archive"}
+    )
+    assert status == 200
+    cleared, status = await server._dispatch("POST", "/api/plans/clear-non-pending", {}, {})
+    assert status == 200 and cleared == {"deleted_count": 1, "pending_count": 0}
+    deleted, status = await server._dispatch("DELETE", f"/api/inbox/{item['id']}", {}, {})
+    assert status == 200 and deleted == {"deleted": item["id"]}

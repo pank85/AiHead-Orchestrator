@@ -185,7 +185,6 @@ def test_oneshot_effort_and_unsafe_ids():
 
 
 async def test_timeout_kills_descendant_and_retains_both_streams(tmp_path):
-    import os
     pidfile = tmp_path / "child.pid"
     code = ("import subprocess,sys,time; "
             "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
@@ -196,7 +195,11 @@ async def test_timeout_kills_descendant_and_retains_both_streams(tmp_path):
     pid = int(pidfile.read_text())
     for _ in range(100):
         status = f"/proc/{pid}/stat"
-        if not os.path.exists(status) or open(status).read().split()[2] == "Z":
+        try:
+            with open(status) as fh:
+                if fh.read().split()[2] == "Z":
+                    break
+        except (FileNotFoundError, ProcessLookupError):
             break
         await asyncio.sleep(.01)
     else:

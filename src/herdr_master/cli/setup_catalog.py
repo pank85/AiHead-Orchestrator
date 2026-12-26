@@ -433,8 +433,6 @@ def _configured_models(
         add_herdr(cfg.ai_head.binding.kind.value, cfg.ai_head.binding.model)
         if cfg.ergo and cfg.ergo.coordinator:
             add_herdr(cfg.ergo.coordinator.kind.value, cfg.ergo.coordinator.model)
-        if cfg.master_coordinator:
-            add_herdr(cfg.master_coordinator.kind.value, cfg.master_coordinator.model)
         for binding in (cfg.council.coordinator, cfg.council.scout, *cfg.council.members):
             add_herdr(binding.kind.value, binding.model)
 

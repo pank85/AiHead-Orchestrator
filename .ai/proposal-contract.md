@@ -53,10 +53,10 @@ Lexical lenience: a document without a `plan` key but with `workflow` is treated
 | Field | Meaning |
 | :--- | :--- |
 | `schema_version` | `1`. Bump on any breaking shape change. |
-| `workflow` | `ergo`, `orchestration`, `council`, or `direct` (`herdr-master` passes through). Same literals as `RoutingPlan.workflow`, so skill text and runtime cannot drift. |
+| `workflow` | `ergo`, `orchestration`, `council`, or `direct`. Same literals as `RoutingPlan.workflow`, so skill text and runtime cannot drift. |
 | `workflow_source` | `product_default` or whatever layer chose it. The product default is `ergo`. |
 | `mode`, `native_harness` | `herdr` / `core`, and the host harness for a native (`orchestration`) run; `null` otherwise. |
-| `roles[]` | One row per reported role: `role`, `harness`, `model`, `effort`, `source`. For the pipeline workflows (`ergo`, `orchestration`) these are the resolved squad's `scout`, `architect` and `reviewer` rows, sourced from the resolver. For `council`, `direct` and `herdr-master` they come straight from the plan with `source: "override"`: `coordinator`, `scout` and `council_member_N` for `council`; `direct_binding` — plus `direct_reviewer` when the plan names one — for `direct`; `coordinator` for `herdr-master`. An unresolved pipeline route (`gating.valid: false`) falls back to the plan's own role bindings, also `source: "override"`. |
+| `roles[]` | One row per reported role: `role`, `harness`, `model`, `effort`, `source`. For the pipeline workflows (`ergo`, `orchestration`) these are the resolved squad's `scout`, `architect` and `reviewer` rows, sourced from the resolver. For `council` and `direct` they come straight from the plan with `source: "override"`: `coordinator`, `scout` and `council_member_N` for `council`; `direct_binding` — plus `direct_reviewer` when the plan names one — for `direct`. An unresolved pipeline route (`gating.valid: false`) falls back to the plan's own role bindings, also `source: "override"`. |
 | `roles[].source` | Source vocabulary, identical to `ResolvedSquad.to_dict()["sources"]`: `product_default`, `project`, `run_snapshot`, `override`. |
 | `workers.mode` | `balanced`, `quality`, `fast`, or `frugal`. |
 | `workers.source` | Pool-level only — the resolver tracks one source key for the whole worker pool, never per worker. |

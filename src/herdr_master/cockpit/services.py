@@ -264,6 +264,91 @@ _WINDOWS_RESOLVE_DIR_SCRIPT = (
     "}"
 )
 
+_UNIX_DROPBOX_LIST_SCRIPT = r"""
+dir=$1
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 0
+cd -P -- "$dir" 2>/dev/null || exit 0
+for f in *.md; do
+  [ -e "$f" ] || continue
+  [ -L "$f" ] && continue
+  [ -f "$f" ] || continue
+  meta=$(stat -c '%Y %s' -- "$f" 2>/dev/null || stat -f '%m %z' -- "$f" 2>/dev/null || echo '0 0')
+  printf '%s\t%s\0' "$f" "$meta"
+done
+"""
+
+_UNIX_DROPBOX_STAT_SCRIPT = r"""
+dir=$1
+name=$2
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 4
+target="$dir/$name"
+if [ -L "$target" ]; then
+  exit 3
+fi
+[ -f "$target" ] || exit 4
+stat -c '%Y %s' -- "$target" 2>/dev/null || stat -f '%m %z' -- "$target" 2>/dev/null || echo '0 0'
+"""
+
+_UNIX_DROPBOX_DELETE_SCRIPT = r"""
+dir=$1
+name=$2
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 4
+target="$dir/$name"
+if [ -L "$target" ]; then
+  exit 3
+fi
+[ -f "$target" ] || exit 4
+rm -- "$target"
+"""
+
+_WINDOWS_DROPBOX_LIST_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$dir = $env:AIHEAD_DROPBOX_DIR; "
+    "if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }; "
+    "$d = Get-Item -LiteralPath $dir -Force; "
+    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 0 }; "
+    "$files = @(Get-ChildItem -LiteralPath $d.FullName -File -Filter '*.md' -Force "
+    "-ErrorAction SilentlyContinue | "
+    "Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } | "
+    "Sort-Object Name | "
+    "ForEach-Object { "
+    "$ms = [int64](([DateTimeOffset]$_.LastWriteTimeUtc).ToUnixTimeMilliseconds()); "
+    "@{ name = $_.Name; mtime_ms = $ms; size = [int64]$_.Length } "
+    "}); "
+    "ConvertTo-Json -Compress -InputObject $files"
+)
+
+_WINDOWS_DROPBOX_STAT_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$dir = $env:AIHEAD_DROPBOX_DIR; "
+    "$name = $env:AIHEAD_DROPBOX_NAME; "
+    "if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 4 }; "
+    "$d = Get-Item -LiteralPath $dir -Force; "
+    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 4 }; "
+    "$target = Join-Path -Path $d.FullName -ChildPath $name; "
+    "if (-not (Test-Path -LiteralPath $target)) { exit 4 }; "
+    "$item = Get-Item -LiteralPath $target -Force; "
+    "if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
+    "if ($item.PSIsContainer) { exit 4 }; "
+    "$ms = [int64](([DateTimeOffset]$item.LastWriteTimeUtc).ToUnixTimeMilliseconds()); "
+    'Write-Output "$ms $($item.Length)"'
+)
+
+_WINDOWS_DROPBOX_DELETE_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$dir = $env:AIHEAD_DROPBOX_DIR; "
+    "$name = $env:AIHEAD_DROPBOX_NAME; "
+    "if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 4 }; "
+    "$d = Get-Item -LiteralPath $dir -Force; "
+    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 4 }; "
+    "$target = Join-Path -Path $d.FullName -ChildPath $name; "
+    "if (-not (Test-Path -LiteralPath $target)) { exit 4 }; "
+    "$item = Get-Item -LiteralPath $target -Force; "
+    "if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
+    "if ($item.PSIsContainer) { exit 4 }; "
+    "Remove-Item -LiteralPath $item.FullName -Force"
+)
+
 
 def _in_docker() -> bool:
     return Path("/.dockerenv").is_file()
@@ -275,7 +360,7 @@ def _win_is_relative_to(candidate: PureWindowsPath, base: PureWindowsPath) -> bo
     return len(c_parts) >= len(b_parts) and c_parts[: len(b_parts)] == b_parts
 
 
-_SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
+_SKILLS = ("aihead", "ergo", "council", "orchestration")
 _DOCKER_MODEL_PROBE_SPECS: dict[str, tuple[str, float, Any]] = {
     "opencode": ("opencode models", 10.0, _parse_opencode_models),
     "pi": ("pi --list-models", 10.0, _parse_pi_models),
@@ -1605,11 +1690,6 @@ class CockpitServices:
         )
         ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
 
-        master_custom = cfg.master_coordinator is not None
-        master_coord = (
-            cfg.master_coordinator if master_custom and cfg.master_coordinator else squad.scout
-        )
-
         council_members = [
             {
                 "label": m.label or f"council-{idx + 1}",
@@ -1684,10 +1764,6 @@ class CockpitServices:
                     "coordinator": self._binding_dict(cfg.council.coordinator),
                     "scout": self._binding_dict(cfg.council.scout),
                     "members": council_members,
-                },
-                "herdr_master": {
-                    "custom_coordinator": master_custom,
-                    "coordinator": self._binding_dict(master_coord),
                 },
                 "available": {
                     "local": (
@@ -1779,13 +1855,6 @@ class CockpitServices:
                 else squad.scout.model_copy(update={"label": "ergo-coordinator"})
             )
             ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
-
-            master_custom = cfg.master_coordinator is not None
-            master_coord = (
-                cfg.master_coordinator.model_copy(deep=True)
-                if master_custom and cfg.master_coordinator
-                else squad.scout.model_copy(update={"label": "master-coordinator"})
-            )
 
             pending_stt_api_key: str | None = None
             pending_stt_clear_api_key = False
@@ -1999,24 +2068,7 @@ class CockpitServices:
                             )
                         cfg.council.members = members
 
-                # 5. Herdr-Master
-                if "herdr_master" in values:
-                    hm_in = values["herdr_master"]
-                    if not isinstance(hm_in, dict):
-                        raise SetupValidationError(
-                            "herdr_master must be an object.",
-                            field_errors={"herdr_master": "Invalid object."},
-                        )
-                    if "custom_coordinator" in hm_in:
-                        master_custom = bool(hm_in["custom_coordinator"])
-                    if "coordinator" in hm_in and master_custom:
-                        master_coord = self._parse_binding_input(
-                            hm_in["coordinator"],
-                            field_key="herdr_master.coordinator",
-                            label="master-coordinator",
-                        )
-
-                # 6. Available allowlists & coder scopes
+                # 5. Available allowlists & coder scopes
                 if "available" in values:
                     avail_in = values["available"]
                     if avail_in is None:
@@ -2216,8 +2268,6 @@ class CockpitServices:
                     ergo_custom_coordinator=ergo_custom,
                     ergo_coordinator=ergo_coord,
                     ergo_worker_mode=ergo_worker_mode,
-                    master_custom_coordinator=master_custom,
-                    master_coordinator=master_coord,
                     reconcile_orchestration_fn=lambda c: self._reconcile_orchestration(c, catalog),
                 )
             except SetupValidationError as exc:
@@ -2795,7 +2845,7 @@ class CockpitServices:
             result = await self.bridge.exec_probe(probe_argv, **exec_kwargs)
         else:
             reply = await self.bridge.machine_exec(argv=probe_argv, on=on, timeout=15.0)
-            result = CoreBridge._decode_exec_reply(reply, include_empty_stderr_newline=False)
+            result = CoreBridge._decode_exec_reply(reply, separate_stderr=False)
 
         text = str(result.get("text") or "")
         home = profile.get("home") or ""
@@ -3170,7 +3220,6 @@ class CockpitServices:
             "council": getattr(cfg.council, "coordinator", None),
             "orchestration": getattr(cfg.orchestration, "default_harness", None)
             or getattr(cfg.orchestration, "harness", None),
-            "herdr-master": getattr(cfg, "master_coordinator", None),
         }
         if not bindings["ergo"]:
             scout = default_squad_data()["scout"]
@@ -3717,10 +3766,273 @@ class CockpitServices:
                 pass
         return fallback_ms
 
-    def _list_drop_inbox(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+    async def _remote_cockpit_root(self) -> tuple[str, str]:
+        """Resolve and return ``(os_family, '<home>/.herdr-master/cockpit')`` for remote Core."""
+        profile = await self._probe_host_profile()
+        target_os = profile.get("os") or "linux"
+        home = profile.get("home") or ""
+        if not home:
+            raise CockpitError(
+                "Failed to resolve remote host home directory",
+                status_code=502,
+                code="core_rpc_error",
+            )
+        return target_os, self._join_remote_path(target_os, home, ".herdr-master", "cockpit")
+
+    @staticmethod
+    def _join_remote_path(target_os: str, base: str, *parts: str) -> str:
+        if target_os == "windows":
+            return str(PureWindowsPath(base, *parts))
+        return str(PurePosixPath(base, *parts))
+
+    async def _remote_read_text(self, path: str) -> str | None:
+        if not hasattr(self.bridge, "file_read"):
+            raise CockpitError(
+                "Host file read is unavailable on this bridge",
+                status_code=501,
+                code="core_unavailable",
+            )
+        try:
+            reply = await self.bridge.file_read(path)
+        except CockpitError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        if not isinstance(reply, dict):
+            return None
+        if isinstance(reply.get("text"), str):
+            text = reply["text"]
+        elif isinstance(reply.get("data"), str):
+            try:
+                text = base64.b64decode(reply["data"], validate=True).decode(
+                    "utf-8", errors="replace"
+                )
+            except ValueError:
+                return None
+        else:
+            return None
+        if len(text.encode("utf-8")) > MAX_ARTIFACT_BYTES:
+            return None
+        return text
+
+    async def _load_store(self) -> dict[str, Any]:
+        if not self._uses_core_host_fs():
+            return self._store()
+        target_os, root = await self._remote_cockpit_root()
+        store_path = self._join_remote_path(target_os, root, "cockpit_inbox.json")
+        text = await self._remote_read_text(store_path)
+        if not text or not text.strip():
+            return {}
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    async def _save_store_async(self, store: dict[str, Any]) -> None:
+        if not self._uses_core_host_fs():
+            self._save_store(store)
+            return
+        if not hasattr(self.bridge, "file_write"):
+            raise CockpitError(
+                "Host file write is unavailable on this bridge",
+                status_code=501,
+                code="core_unavailable",
+            )
+        target_os, root = await self._remote_cockpit_root()
+        store_path = self._join_remote_path(target_os, root, "cockpit_inbox.json")
+        await self.bridge.file_write(store_path, json.dumps(store))
+
+    async def _read_referenced_file_async(self, raw_path: str | None) -> tuple[str, str | None]:
+        if not self._uses_core_host_fs():
+            return self._read_referenced_file(raw_path)
+        if not raw_path or not isinstance(raw_path, str) or "\x00" in raw_path:
+            return "", None
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return "", None
+        resolved = cleaned
+        if cleaned == "~" or cleaned.startswith(("~/", "~\\")):
+            profile = await self._probe_host_profile()
+            target_os = profile.get("os") or "linux"
+            home = profile.get("home") or None
+            expanded = self._remote_path(cleaned, home, target_os=target_os)
+            if not expanded:
+                return "", None
+            resolved = expanded
+        try:
+            text = await self._remote_read_text(resolved)
+        except CockpitError as exc:
+            if exc.code == "core_unavailable" or exc.status_code == 503:
+                raise
+            return "", None
+        if text is None:
+            return "", None
+        return text, resolved
+
+    async def _remote_iter_drop_files(
+        self, subdir: str
+    ) -> tuple[str, list[tuple[str, str, str, int]]]:
+        target_os, root = await self._remote_cockpit_root()
+        drop_dir = self._join_remote_path(target_os, root, subdir)
+        entries: list[tuple[str, int, int]] = []
+        if target_os == "windows":
+            code, raw_stdout = await self._host_exec_bytes(
+                ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_DROPBOX_LIST_SCRIPT],
+                env={"AIHEAD_DROPBOX_DIR": drop_dir},
+                timeout=10.0,
+            )
+            if code == 0 and raw_stdout.strip():
+                try:
+                    parsed = json.loads(raw_stdout.decode("utf-8", errors="replace"))
+                except ValueError:
+                    parsed = []
+                raw_items = (
+                    [parsed]
+                    if isinstance(parsed, dict)
+                    else (parsed if isinstance(parsed, list) else [])
+                )
+                for entry in raw_items:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                        continue
+                    try:
+                        mtime_ms = int(entry.get("mtime_ms") or 0)
+                        size = int(entry.get("size") or 0)
+                    except (TypeError, ValueError):
+                        mtime_ms, size = 0, 0
+                    entries.append((entry["name"], mtime_ms, size))
+        else:
+            code, raw_stdout = await self._host_exec_bytes(
+                ["sh", "-c", _UNIX_DROPBOX_LIST_SCRIPT, "sh", drop_dir],
+                cwd="/",
+                timeout=10.0,
+            )
+            if code == 0 and raw_stdout:
+                for raw_record in raw_stdout.split(b"\0"):
+                    if not raw_record:
+                        continue
+                    record = raw_record.decode("utf-8", errors="replace")
+                    if "\t" not in record:
+                        continue
+                    name, meta = record.split("\t", 1)
+                    parts = meta.split()
+                    try:
+                        mtime_ms = int(parts[0]) * 1000 if parts else 0
+                        size = int(parts[1]) if len(parts) > 1 else 0
+                    except ValueError:
+                        mtime_ms, size = 0, 0
+                    entries.append((name, mtime_ms, size))
+
+        entries.sort(key=lambda item: item[0])
+        results: list[tuple[str, str, str, int]] = []
+        seen: set[str] = set()
+        for name, mtime_ms, size in entries:
+            if not name.endswith(".md") or size > MAX_ARTIFACT_BYTES:
+                continue
+            stem = name[:-3]
+            if not stem or stem in seen:
+                continue
+            try:
+                self._validate_drop_stem(stem)
+            except CockpitError:
+                continue
+            if target_os == "windows" and ":" in stem:
+                continue
+            file_path = self._join_remote_path(target_os, drop_dir, name)
+            try:
+                content = await self._remote_read_text(file_path)
+            except CockpitError as exc:
+                if exc.code == "core_unavailable" or exc.status_code == 503:
+                    raise
+                continue
+            if content is None:
+                continue
+            seen.add(stem)
+            results.append((stem, file_path, content, mtime_ms))
+        return target_os, results
+
+    async def _remote_read_drop_file(
+        self, subdir: str, stem: str
+    ) -> tuple[str, str, str, int, str] | None:
+        self._validate_drop_stem(stem)
+        target_os, root = await self._remote_cockpit_root()
+        if target_os == "windows" and ":" in stem:
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        drop_dir = self._join_remote_path(target_os, root, subdir)
+        filename = f"{stem}.md"
+        if target_os == "windows":
+            code, raw_stdout = await self._host_exec_bytes(
+                ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_DROPBOX_STAT_SCRIPT],
+                env={"AIHEAD_DROPBOX_DIR": drop_dir, "AIHEAD_DROPBOX_NAME": filename},
+                timeout=10.0,
+            )
+            scale = 1
+        else:
+            code, raw_stdout = await self._host_exec_bytes(
+                ["sh", "-c", _UNIX_DROPBOX_STAT_SCRIPT, "sh", drop_dir, filename],
+                cwd="/",
+                timeout=10.0,
+            )
+            scale = 1000
+        if code == 3:
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        if code != 0:
+            return None
+        parts = raw_stdout.decode("utf-8", errors="replace").strip().split()
+        try:
+            mtime_ms = int(parts[0]) * scale if parts else 0
+            size = int(parts[1]) if len(parts) > 1 else 0
+        except ValueError:
+            mtime_ms, size = 0, 0
+        if size > MAX_ARTIFACT_BYTES:
+            return None
+        file_path = self._join_remote_path(target_os, drop_dir, filename)
+        content = await self._remote_read_text(file_path)
+        if content is None:
+            return None
+        return stem, file_path, content, mtime_ms, target_os
+
+    async def _unlink_drop_file_async(self, subdir: str, stem: str) -> bool:
+        if not self._uses_core_host_fs():
+            return self._unlink_drop_file(subdir, stem)
+        self._validate_drop_stem(stem)
+        target_os, root = await self._remote_cockpit_root()
+        if target_os == "windows" and ":" in stem:
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        drop_dir = self._join_remote_path(target_os, root, subdir)
+        filename = f"{stem}.md"
+        if target_os == "windows":
+            code, _ = await self._host_exec_bytes(
+                ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_DROPBOX_DELETE_SCRIPT],
+                env={"AIHEAD_DROPBOX_DIR": drop_dir, "AIHEAD_DROPBOX_NAME": filename},
+                timeout=10.0,
+            )
+        else:
+            code, _ = await self._host_exec_bytes(
+                ["sh", "-c", _UNIX_DROPBOX_DELETE_SCRIPT, "sh", drop_dir, filename],
+                cwd="/",
+                timeout=10.0,
+            )
+        if code == 0:
+            return True
+        if code == 4:
+            return False
+        if code == 3:
+            raise CockpitError("Forbidden drop-box path", status_code=403, code="path_forbidden")
+        raise CockpitError(
+            f"Failed to delete drop-box file (exit {code})",
+            status_code=502,
+            code="core_rpc_error",
+        )
+
+    def _build_drop_inbox_items(
+        self,
+        entries: list[tuple[str, Any, str, int]],
+        store: dict[str, Any],
+    ) -> list[dict[str, Any]]:
         drop_states = store.get("drop_states", {})
         items: list[dict[str, Any]] = []
-        for stem, _path, text, mtime_ms in self._iter_drop_files("inbox"):
+        for stem, _path, text, mtime_ms in entries:
             meta, body = self._parse_frontmatter(text)
             item_id = f"drop:{stem}"
             state = drop_states.get(item_id, {})
@@ -3747,6 +4059,60 @@ class CockpitServices:
                 }
             )
         return items
+
+    def _list_drop_inbox(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._build_drop_inbox_items(self._iter_drop_files("inbox"), store)
+
+    async def _list_drop_inbox_async(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+        if not self._uses_core_host_fs():
+            return self._list_drop_inbox(store)
+        _, entries = await self._remote_iter_drop_files("inbox")
+        return self._build_drop_inbox_items(entries, store)
+
+    async def _build_drop_plan_async(
+        self,
+        stem: str,
+        path: Path | str,
+        text: str,
+        mtime_ms: int,
+        store: dict[str, Any],
+        *,
+        target_os: str | None = None,
+    ) -> dict[str, Any]:
+        meta, body = self._parse_frontmatter(text)
+        plan_id = f"drop:{stem}"
+        valid_statuses = {"pending", "approved_by_ai", "approved", "changes_requested", "archived"}
+        meta_status = meta.get("status", "pending")
+        if meta_status not in valid_statuses:
+            meta_status = "pending"
+        decision = store.get("plan_decisions", {}).get(plan_id, {})
+        summary_text, sp = await self._read_referenced_file_async(meta.get("summary_path"))
+        spec_text, xp = await self._read_referenced_file_async(meta.get("spec_path"))
+        prompt_text, up = await self._read_referenced_file_async(meta.get("prompt_path"))
+        pp = str(path)
+
+        def _basename(p: str) -> str:
+            if target_os == "windows":
+                return PureWindowsPath(p).name
+            if target_os is not None:
+                return PurePosixPath(p).name
+            return Path(p).name
+
+        return {
+            "id": plan_id,
+            "title": meta.get("title") or stem,
+            "status": decision.get("status", meta_status),
+            "source_role": meta.get("source_role") or "aihead",
+            "source_terminal": meta.get("source_terminal") or None,
+            "source_name": meta.get("source_name") or stem,
+            "created_ms": self._parse_created_ms(meta, mtime_ms),
+            "decision_note": decision.get("decision_note"),
+            "views": self._views(body, summary_text, spec_text, prompt_text, [pp, sp, xp, up]),
+            "artifacts": [
+                {"name": _basename(p), "path": p}
+                for p in dict.fromkeys(p for p in (pp, sp, xp, up) if p)
+            ],
+        }
 
     def _build_drop_plan(
         self, stem: str, path: Path, text: str, mtime_ms: int, store: dict[str, Any]
@@ -3784,6 +4150,17 @@ class CockpitServices:
             for stem, path, text, mtime_ms in self._iter_drop_files("plans")
         ]
 
+    async def _list_drop_plans_async(self, store: dict[str, Any]) -> list[dict[str, Any]]:
+        if not self._uses_core_host_fs():
+            return self._list_drop_plans(store)
+        target_os, entries = await self._remote_iter_drop_files("plans")
+        return [
+            await self._build_drop_plan_async(
+                stem, path, text, mtime_ms, store, target_os=target_os
+            )
+            for stem, path, text, mtime_ms in entries
+        ]
+
     def _drop_plan(self, stem: str) -> dict[str, Any] | None:
         target = self._find_drop_file("plans", stem)
         if target is None:
@@ -3793,10 +4170,22 @@ class CockpitServices:
             return None
         return self._build_drop_plan(stem, target, loaded[0], loaded[1], self._store())
 
+    async def _drop_plan_async(self, stem: str) -> dict[str, Any] | None:
+        if not self._uses_core_host_fs():
+            return self._drop_plan(stem)
+        loaded = await self._remote_read_drop_file("plans", stem)
+        if loaded is None:
+            return None
+        found_stem, file_path, content, mtime_ms, target_os = loaded
+        store = await self._load_store()
+        return await self._build_drop_plan_async(
+            found_stem, file_path, content, mtime_ms, store, target_os=target_os
+        )
+
     async def list_inbox(self, *, internal=False):
-        store = self._store()
+        store = await self._load_store()
         items = list(store.get("inbox", []))
-        items.extend(self._list_drop_inbox(store))
+        items.extend(await self._list_drop_inbox_async(store))
         listing = await self.bridge.list_terminals(all_terminals=False)
         live_terminals = [
             t
@@ -3893,7 +4282,7 @@ class CockpitServices:
                 return value
         return None
 
-    def create_inbox(self, data):
+    async def create_inbox(self, data):
         if data.get("kind") not in {"question", "update", "blocker"}:
             raise ValueError("Invalid inbox kind")
         if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("title", "body")):
@@ -3919,9 +4308,9 @@ class CockpitServices:
             "reply": None,
             "replied_ms": None,
         }
-        store = self._store()
+        store = await self._load_store()
         store.setdefault("inbox", []).append(item)
-        self._save_store(store)
+        await self._save_store_async(store)
         return item
 
     async def _find_inbox(self, item_id):
@@ -3930,13 +4319,13 @@ class CockpitServices:
                 if item["id"] == item_id:
                     return item
         else:
-            for item in self._store().get("inbox", []):
+            for item in (await self._load_store()).get("inbox", []):
                 if item["id"] == item_id:
                     return item
         raise CockpitError("Inbox item not found", status_code=404, code="not_found")
 
-    def _update_inbox(self, item, **updates):
-        store = self._store()
+    async def _update_inbox(self, item, **updates):
+        store = await self._load_store()
         if item["id"].startswith("live:"):
             store.setdefault("live_states", {})[item["source_terminal"]] = {
                 "turn": item.get("_turn"),
@@ -3950,7 +4339,7 @@ class CockpitServices:
                 if saved["id"] == item["id"]:
                     saved.update(updates)
                     break
-        self._save_store(store)
+        await self._save_store_async(store)
         item.update(updates)
         item.pop("_turn", None)
         return item
@@ -3975,45 +4364,49 @@ class CockpitServices:
         )
         if item_id.startswith("live:") and not delivery["sent"]:
             raise CockpitError(delivery["error"], status_code=502, code="delivery_failed")
-        item = self._update_inbox(item, status="answered", reply=text, replied_ms=self._now())
+        item = await self._update_inbox(
+            item, status="answered", reply=text, replied_ms=self._now()
+        )
         return {"item": item, "delivered": delivery["sent"], "delivery": delivery}
 
     async def dismiss_inbox(self, item_id):
-        return {"item": self._update_inbox(await self._find_inbox(item_id), status="dismissed")}
+        return {
+            "item": await self._update_inbox(await self._find_inbox(item_id), status="dismissed")
+        }
 
     async def delete_inbox_item(self, item_id):
         if item_id.startswith("drop:"):
             stem = item_id[5:]
-            if not self._unlink_drop_file("inbox", stem):
+            if not await self._unlink_drop_file_async("inbox", stem):
                 raise CockpitError("Inbox item not found", status_code=404, code="not_found")
-            store = self._store()
+            store = await self._load_store()
             store.get("drop_states", {}).pop(item_id, None)
-            self._save_store(store)
+            await self._save_store_async(store)
             return {"deleted": item_id}
         item = await self._find_inbox(item_id)
-        store = self._store()
+        store = await self._load_store()
         if item_id.startswith("live:"):
             addr = item["source_terminal"]
             store.setdefault("dismissed_live", {})[addr] = item.get("_turn")
             store.get("live_states", {}).pop(addr, None)
         else:
             store["inbox"] = [i for i in store.get("inbox", []) if i["id"] != item_id]
-        self._save_store(store)
+        await self._save_store_async(store)
         return {"deleted": item_id}
 
     async def clear_non_pending_inbox(self):
-        store = self._store()
+        store = await self._load_store()
         items = store.get("inbox", [])
         kept = [item for item in items if item["status"] == "pending"]
         deleted_count = len(items) - len(kept)
         store["inbox"] = kept
-        for drop_item in self._list_drop_inbox(store):
+        for drop_item in await self._list_drop_inbox_async(store):
             if drop_item["status"] != "pending":
                 stem = drop_item["id"][5:]
-                if self._unlink_drop_file("inbox", stem):
+                if await self._unlink_drop_file_async("inbox", stem):
                     store.get("drop_states", {}).pop(drop_item["id"], None)
                     deleted_count += 1
-        self._save_store(store)
+        await self._save_store_async(store)
         listing = await self.list_inbox()
         return {"deleted_count": deleted_count, "unread_count": listing["unread_count"]}
 
@@ -4097,14 +4490,15 @@ class CockpitServices:
             ],
         }
 
-    def list_plans(self):
-        store = self._store()
+    async def list_plans(self):
+        store = await self._load_store()
         plans = list(store.get("plans", []))
-        plans.extend(self._list_drop_plans(store))
-        for run in self.list_runs()["runs"]:
-            plan = self._run_plan(run["run_id"])
-            if plan:
-                plans.append(plan)
+        plans.extend(await self._list_drop_plans_async(store))
+        if not self._uses_core_host_fs():
+            for run in self.list_runs()["runs"]:
+                plan = self._run_plan(run["run_id"])
+                if plan:
+                    plans.append(plan)
         plans.sort(key=lambda p: p.get("created_ms") or 0, reverse=True)
         rows = []
         for plan in plans:
@@ -4113,36 +4507,37 @@ class CockpitServices:
             rows.append(row)
         return {"pending_count": sum(p["status"] == "pending" for p in plans), "plans": rows}
 
-    def get_plan(self, plan_id):
+    async def get_plan(self, plan_id):
         if plan_id.startswith("run:"):
-            plan = self._run_plan(plan_id[4:])
-            if plan:
-                return plan
+            if not self._uses_core_host_fs():
+                plan = self._run_plan(plan_id[4:])
+                if plan:
+                    return plan
         elif plan_id.startswith("drop:"):
-            plan = self._drop_plan(plan_id[5:])
+            plan = await self._drop_plan_async(plan_id[5:])
             if plan:
                 return plan
         else:
-            for plan in self._store().get("plans", []):
+            for plan in (await self._load_store()).get("plans", []):
                 if plan["id"] == plan_id:
                     return plan
         raise CockpitError("Plan not found", status_code=404, code="not_found")
 
-    def delete_plan(self, plan_id):
-        store = self._store()
+    async def delete_plan(self, plan_id):
+        store = await self._load_store()
         plans = store.get("plans", [])
         if any(plan["id"] == plan_id for plan in plans):
             store["plans"] = [plan for plan in plans if plan["id"] != plan_id]
-            self._save_store(store)
+            await self._save_store_async(store)
             return {"deleted": plan_id}
         if plan_id.startswith("drop:"):
             stem = plan_id[5:]
-            if self._unlink_drop_file("plans", stem):
+            if await self._unlink_drop_file_async("plans", stem):
                 store.get("plan_decisions", {}).pop(plan_id, None)
-                self._save_store(store)
+                await self._save_store_async(store)
                 return {"deleted": plan_id}
             raise CockpitError("Plan not found", status_code=404, code="not_found")
-        if plan_id.startswith("run:"):
+        if plan_id.startswith("run:") and not self._uses_core_host_fs():
             run_id = plan_id[4:]
             root = self.project_root / ".orchestration"
             if (not run_id or run_id == "." or "/" in run_id or ".." in run_id or "\x00" in run_id
@@ -4155,18 +4550,21 @@ class CockpitServices:
             if target.is_dir() and self._run_plan(run_id):
                 shutil.rmtree(target)
                 store.get("plan_decisions", {}).pop(plan_id, None)
-                self._save_store(store)
+                await self._save_store_async(store)
                 return {"deleted": plan_id}
         raise CockpitError("Plan not found", status_code=404, code="not_found")
 
-    def clear_non_pending_plans(self):
-        listing = self.list_plans()
+    async def clear_non_pending_plans(self):
+        listing = await self.list_plans()
         ids = [p["id"] for p in listing["plans"] if p["status"] != "pending"]
         for plan_id in ids:
-            self.delete_plan(plan_id)
-        return {"deleted_count": len(ids), "pending_count": self.list_plans()["pending_count"]}
+            await self.delete_plan(plan_id)
+        return {
+            "deleted_count": len(ids),
+            "pending_count": (await self.list_plans())["pending_count"],
+        }
 
-    def create_plan(self, data):
+    async def create_plan(self, data):
         if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("title", "plan")):
             raise ValueError("title and plan are required")
         if data.get("source_role", "aihead") not in {"aihead", "herdr-master", "ergo", "council"}:
@@ -4189,9 +4587,9 @@ class CockpitServices:
             ),
             "artifacts": [],
         }
-        store = self._store()
+        store = await self._load_store()
         store.setdefault("plans", []).append(plan)
-        self._save_store(store)
+        await self._save_store_async(store)
         return plan
 
     async def decide_plan(self, plan_id, decision, note=""):
@@ -4202,9 +4600,9 @@ class CockpitServices:
         }
         if decision not in statuses or not isinstance(note, str):
             raise ValueError("Invalid decision or note")
-        plan = self.get_plan(plan_id)
+        plan = await self.get_plan(plan_id)
         plan.update(status=statuses[decision], decision_note=note)
-        store = self._store()
+        store = await self._load_store()
         if plan_id.startswith(("run:", "drop:")):
             store.setdefault("plan_decisions", {})[plan_id] = {
                 "status": plan["status"],
@@ -4215,7 +4613,7 @@ class CockpitServices:
                 if saved["id"] == plan_id:
                     store["plans"][index] = plan
                     break
-        self._save_store(store)
+        await self._save_store_async(store)
         delivery = {"sent": False}
         if decision != "archive" and plan.get("source_terminal"):
             prefix = "APPROVED" if decision == "approve" else "REVISE"

@@ -231,7 +231,7 @@ Plain `/ergo` and master-forwarded Ergo jobs execute in Herdr mode.
 
 ### Workspace & Session Adoption (No Duplicate Workspaces, No Blanket Closes)
 - **Bootstrap Context Version 1**:
-  When launched by a parent orchestrator (such as `launch_ergo` or `/herdr-master`), the orchestrator passes a JSON bootstrap context:
+  When launched by a parent orchestrator (such as `/aihead`), the orchestrator passes a JSON bootstrap context:
   `{ "schema_version": 1, "entrypoint": "ergo", "intent": "...", "origin_cwd": "...", "session": "...", "workspace_id": "...", "owns_workspace": false, "squad": {...}, "worktree": "...", "run_dir": "..." }`
 - **Adoption & Ownership Rules**:
   - **Bootstrap `owns_workspace` is the ONLY ownership signal**: Do not set or infer `owns_workspace = false` merely because `workspace_id` is present. Read the bootstrap boolean `owns_workspace` directly.
@@ -256,8 +256,8 @@ Plain `/ergo` and master-forwarded Ergo jobs execute in Herdr mode.
 5. **Non-Blocking Parent Rule**: Parent sessions (including the Ergo Orchestrator) NEVER block or wait in polling loops after spawning/prompting children — return immediately after spawning/prompting a role tab and resume when the child sends its `herdr agent prompt <ORCHESTRATOR_PANE_ID> "..."` notification. For parallel `INDEPENDENT` tasks, start and prompt all coder tabs in the same turn and return immediately; verify completion via `herdr agent get/read` plus expected summary files when notified.
    **Same-turn handoff**: When a child reports completion or a blocker, act in that same turn. Verifying a summary and spawning the next role are actions, not a closing sentence. Do not end the turn on "I'll verify" or "I'll start the reviewer." If the next role is the Reviewer, create the tab, start the agent, register it, prompt it, and confirm `agent_status` is `working` plus the expected model in the footer before reporting that review started. A pane that exists but is idle with no prompt is not a running review.
 6. **Strict One-Level-Up Hierarchy (NEVER Skip Levels)**:
-   - **Level 3 workers (Scout, Architect, Coders, Reviewer)** notify **ONLY** the Level 2 Ergo Orchestrator (`ORCHESTRATOR_PANE_ID` = `$HERDR_PANE_ID`) via `herdr agent prompt <ORCHESTRATOR_PANE_ID> ...` for BOTH `"user/decision needed"` (questions, blockers) AND `"completed"` (stage/task finished) — **NEVER AiHead or Herdr-Master directly!**
-   - **Level 2 (Ergo Orchestrator)** sends decisions, approval requests, blockers, and untagged completion reports only to the concrete direct-parent pane stated in its own first prompt (normally AiHead or Herdr-Master Coordinator). Use that exact pane ID as the `herdr agent prompt` target; `HERDR_PARENT_PANE_ID` and bootstrap metadata may corroborate but must never replace the first-prompt target. If that pane is absent, ambiguous, or conflicts with metadata, STOP and report the blocker without prompting any pane.
+   - **Level 3 workers (Scout, Architect, Coders, Reviewer)** notify **ONLY** the Level 2 Ergo Orchestrator (`ORCHESTRATOR_PANE_ID` = `$HERDR_PANE_ID`) via `herdr agent prompt <ORCHESTRATOR_PANE_ID> ...` for BOTH `"user/decision needed"` (questions, blockers) AND `"completed"` (stage/task finished) — **NEVER AiHead directly!**
+   - **Level 2 (Ergo Orchestrator)** sends decisions, approval requests, blockers, and untagged completion reports only to the concrete direct-parent pane stated in its own first prompt (normally AiHead). Use that exact pane ID as the `herdr agent prompt` target; `HERDR_PARENT_PANE_ID` and bootstrap metadata may corroborate but must never replace the first-prompt target. If that pane is absent, ambiguous, or conflicts with metadata, STOP and report the blocker without prompting any pane.
 7. On Reviewer fix cycles, send fix prompts to the **existing** coder tabs rather than opening duplicate tabs.
 
 ---
@@ -343,7 +343,7 @@ Track one checklist item per step and complete in order:
 
 ### Step 1: Isolation (`WORKTREE`), Branch (`ergo/<run-id>`), `RUN_DIR`, Snapshot & Preflight
 1. **Adoption or Creation of Worktree/Branch**:
-   - If a parent orchestrator provided `worktree` and `run_dir` (e.g. forwarded by `/herdr-master` or bootstrap context), **adopt** them directly.
+   - If a parent orchestrator provided `worktree` and `run_dir` (e.g. forwarded via bootstrap context), **adopt** them directly.
    - Otherwise:
      - Require a clean working tree (`git status --porcelain` empty; if dirty and delegated, prompt the exact pane from this coordinator's first prompt with `herdr agent prompt <direct-parent-pane-id-from-first-prompt>`; if that pane is missing or uncertain, STOP as above; only if genuinely standalone ask the user to commit/stash).
      - If already inside an `ergo/*` worktree (`git rev-parse --git-dir` ≠ `--git-common-dir` and branch matches `ergo/*`), reuse it and keep its branch.
@@ -476,7 +476,7 @@ Every 600 seconds the watcher checks only confirmed registered children. Positiv
 
 ### Step 7: Land — Sync `<TARGET_BRANCH>` & Single Squash Commit (MANDATORY squash-merge; NEVER run `git reset --hard`)
 Only after the Reviewer verdict is **APPROVED**; for a delegated run preserve the assigned scope:
-*(Note: If running as a delegated child session under `/herdr-master` with explicit worktree/branch constraints, commit once on the assigned worktree branch and stop as instructed by `/herdr-master`; master alone integrates into `develop`).* Otherwise, the orchestrator MUST squash-merge the completed work:
+*(Note: If running as a delegated child session under a parent orchestrator with explicit worktree/branch constraints, commit once on the assigned worktree branch and stop as instructed by the parent; the parent alone integrates into `develop`).* Otherwise, the orchestrator MUST squash-merge the completed work:
 1. Delete `RUN_DIR` (after copying `.orchestration/carryover.md` to canonical checkout if present), then in `WORKTREE` on `ergo/<run-id>`:
    `git add -A` and create **exactly one** `git commit -m "<one-line summary>"` (body: plan task list).
 2. **Resolve `TARGET_BRANCH`** in the canonical checkout: `develop` > `main` > `master`.

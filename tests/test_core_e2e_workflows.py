@@ -50,7 +50,7 @@ HARNESS_MODELS = {
     "hermes": "openai/gpt-5",
     "kilo": "kilo-fast",
 }
-WORKFLOWS = ("ergo", "council", "herdr-master", "orchestration")
+WORKFLOWS = ("ergo", "council", "orchestration")
 FORBIDDEN_BYPASS_FLAGS = {
     "--yolo",
     "--dangerously-skip-permissions",
@@ -475,11 +475,8 @@ def test_e2e_core_ergo_adapter_launch_send_kill_over_fake_core(
             scout="agy:gemini-4-hydrogen-low:low",
             council_members=["agy:gemini-4-neon-medium:medium", "pi:xai/grok-4.7:medium"],
         ),
-        RoutingPlan(
-            workflow="herdr-master", target_mode="core", coordinator="pi:xai/grok-4.7:medium"
-        ),
     ],
-    ids=["direct", "orchestration", "ergo", "council", "herdr-master"],
+    ids=["direct", "orchestration", "ergo", "council"],
 )
 def test_e2e_validate_route_core_plans(plan: RoutingPlan) -> None:
     result = validate_route(plan, backend="core")
@@ -545,7 +542,7 @@ def test_e2e_resolve_squad_core_mode_is_hermetic(tmp_path: Path) -> None:
 
 def test_e2e_skills_and_cli_core_capabilities() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    for skill_name in ("aihead", "ergo", "council", "herdr-master", "orchestration"):
+    for skill_name in ("aihead", "ergo", "council", "orchestration"):
         text = (repo_root / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
         assert "Core" in text
         assert "HC_TERMINAL_ID" in text

@@ -137,8 +137,6 @@ def validate_and_build_setup_config(
     ergo_custom_coordinator: bool,
     ergo_coordinator: HarnessBinding,
     ergo_worker_mode: str,
-    master_custom_coordinator: bool,
-    master_coordinator: HarnessBinding,
     reconcile_orchestration_fn: Optional[Callable[[HerdrMasterConfig], None]] = None,
 ) -> Tuple[HerdrMasterConfig, Squad]:
     """Validate all setup sections and return a validated ``(cfg, squad)`` pair.
@@ -151,7 +149,6 @@ def validate_and_build_setup_config(
     out_cfg = cfg.model_copy(deep=True)
     out_squad = squad.model_copy(deep=True)
     ergo_coord = ergo_coordinator.model_copy(deep=True)
-    master_coord = master_coordinator.model_copy(deep=True)
 
     clear_redundant_herdr_efforts(
         [
@@ -161,7 +158,6 @@ def validate_and_build_setup_config(
             out_squad.architect,
             out_squad.reviewer,
             ergo_coord,
-            master_coord,
             out_cfg.council.coordinator,
             out_cfg.council.scout,
             *out_cfg.council.members,
@@ -322,24 +318,7 @@ def validate_and_build_setup_config(
     except ValueError as exc:
         raise SetupValidationError(str(exc), field_errors={"council.members": str(exc)}) from exc
 
-    # 5. Herdr-Master
-    if master_custom_coordinator:
-        try:
-            kind, model, effort = resolve_coordinator_binding(
-                master_coord.kind,
-                master_coord.model,
-                master_coord.effort,
-            )
-            describe_core_agent(kind.value, model, effort.value if effort else None, "master")
-        except ValueError as exc:
-            raise SetupValidationError(
-                str(exc), field_errors={"herdr_master.coordinator": str(exc)}
-            ) from exc
-        out_cfg.master_coordinator = HarnessBinding(kind=kind, model=model, effort=effort)
-    else:
-        out_cfg.master_coordinator = None
-
-    # 6. Speech-to-Text (preserve sparse field set and extra keys)
+    # 5. Speech-to-Text (preserve sparse field set and extra keys)
     stt_explicit = set(out_cfg.stt.model_fields_set) | set((out_cfg.stt.model_extra or {}).keys())
     if stt_explicit:
         stt_raw = {k: v for k, v in out_cfg.stt.model_dump().items() if k in stt_explicit}

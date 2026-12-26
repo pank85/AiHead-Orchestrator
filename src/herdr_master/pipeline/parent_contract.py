@@ -130,7 +130,7 @@ def compose_first_prompt(
 
 PLAN_APPROVAL_POLICY = (
     "Only AiHead or the human user may explicitly approve a specific gated plan. "
-    "Ergo, Orchestration, Council and Herdr-Master coordinators must submit the gated "
+    "Ergo, Orchestration and Council coordinators must submit the gated "
     "plan to their exact direct parent and wait for explicit approval from AiHead or "
     "the human, relayed through that parent if needed. An intentional root asks the human "
     "directly. Coordinator self-approval, internal consensus, silence and ordinary technical "

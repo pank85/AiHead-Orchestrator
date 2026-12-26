@@ -6,7 +6,7 @@ Phased pipeline for **one major job**, run inside Herdr Core as cross-harness ag
 Scout → Architect → parallel specialist Coders → blind Reviewer → single squash commit.
 
 - Skill source: [`skills/ergo/SKILL.md`](../../skills/ergo/SKILL.md)
-- Related: [`/herdr-master`](herdr-master.md) · [`/orchestration`](orchestration.md)
+- Related: [`/orchestration`](orchestration.md)
 
 ---
 
@@ -14,7 +14,7 @@ Scout → Architect → parallel specialist Coders → blind Reviewer → single
 
 | Use `/ergo` | Use something else |
 | :--- | :--- |
-| One large feature or migration, multiple files | Several parallel jobs → [`/herdr-master`](herdr-master.md) |
+| One large feature or migration, multiple files | Ambiguous architecture/RFC planning → `/council` |
 | You want a different model per role (cross-harness) | No Herdr installed → [`/orchestration`](orchestration.md) |
 | You want a plan you approve before code is written | A one-line fix → plain agent prompt |
 
@@ -201,5 +201,4 @@ Everything the run produces is under `RUN_DIR` — inspect those files if a stag
 ## See also
 
 - [`/orchestration`](orchestration.md) — same pipeline on host subagents only
-- [`/herdr-master`](herdr-master.md) — many jobs, one worktree each
 - [Orchestration pipeline spec](../../ai_docs/03_ORCHESTRATION_AND_ERGO_PIPELINE.md)

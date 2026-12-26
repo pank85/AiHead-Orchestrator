@@ -51,7 +51,6 @@ class DeprecatedGroup(typer.core.TyperGroup):
             "ergo": "--ergo",
             "council": "--council",
             "orchestration": "--orchestration",
-            "master": "--herdr-master",
             "aihead": "--task",
             "head": "--task",
             "tui": "--tui",
@@ -83,17 +82,14 @@ aihead_app = typer.Typer(
     no_args_is_help=False,
     add_completion=True,
 )
-master_app = typer.Typer(help="Manage and launch Herdr Master orchestrators (Multiple Jobs).")
 pipeline_app = typer.Typer(help="Manage and run cross-harness Ergo pipelines (Single Major Job).")
 core_app = typer.Typer(help="Inspect the separate experimental Herdr Core backend.")
 
-app.add_typer(master_app, name="master")
 app.add_typer(pipeline_app, name="pipeline")
 app.add_typer(skills_app, name="skills")
 app.add_typer(catalog_app, name="catalog")
 app.add_typer(persona_app, name="persona")
 app.add_typer(worker_app, name="worker")
-aihead_app.add_typer(master_app, name="master")
 aihead_app.add_typer(pipeline_app, name="pipeline")
 aihead_app.add_typer(skills_app, name="skills")
 aihead_app.add_typer(catalog_app, name="catalog")
@@ -510,7 +506,7 @@ def init(
     console.print("[green]✓[/green] Initializing Herdr-Master in current workspace...")
     console.print(f"  • Target integration branch: [cyan]{target_branch}[/cyan]")
     console.print(f"  • Herdr session: [cyan]{session}[/cyan]")
-    console.print("[green]✓[/green] Ready. Use 'aihead master start' or '/herdr-master' in a pane.")
+    console.print("[green]✓[/green] Ready. Use 'aihead' or '/aihead' in a pane.")
 
 
 @app.command()
@@ -528,36 +524,6 @@ def status():
     if socket:
         console.print(f"  • Socket: [cyan]{socket}[/cyan]")
     console.print("Run [yellow]aihead core terminals[/yellow] to inspect active Core terminals.")
-
-
-@master_app.command("start")
-def master_start(
-    ctx: typer.Context,
-    name: str = typer.Option("master-coordinator", help="Master orchestrator agent name"),
-    harness: Optional[str] = typer.Option(None, "--harness", help=_HARNESS_HELP),
-    model: Optional[str] = typer.Option(None, "--model", help=_MODEL_HELP),
-    effort: Optional[str] = typer.Option(None, "--effort", help=_EFFORT_HELP),
-    task: Optional[str] = typer.Option(None, "--task", "-t", help="Initial task/job for master"),
-    session: Optional[str] = typer.Option(None, "--session", help=_SESSION_HELP),
-    attach: bool = typer.Option(
-        True, "--attach/--no-attach", help="Attach to Herdr if outside Herdr"
-    ),
-    frozen_run_reference: Optional[str] = typer.Option(
-        None, "--frozen-run-reference", help=_FROZEN_REF_HELP
-    ),
-):
-    """Launch a new Herdr Master orchestrator for multiple jobs."""
-    carried = _carried_frozen_run(frozen_run_reference)
-    _launch_core_workflow_cli(
-        skill="herdr-master",
-        intent=task or "",
-        harness=harness,
-        model=model,
-        effort=effort,
-        session=session,
-        attach=attach,
-        frozen_run=carried,
-    )
 
 
 @pipeline_app.command("ergo")
@@ -1460,9 +1426,6 @@ def launch_standalone_aihead(
     orchestration: Optional[str] = typer.Option(
         None, "--orchestration", help="Start Orchestration in a new Herdr workspace."
     ),
-    herdr_master: bool = typer.Option(
-        False, "--herdr-master", help="Start Herdr Master in a new Herdr workspace."
-    ),
     harness: Optional[str] = typer.Option(
         None,
         "--harness",
@@ -1573,8 +1536,6 @@ def launch_standalone_aihead(
         )
         if value is not None
     ]
-    if herdr_master:
-        skills.append(("herdr-master", None))
     if backend == "core" and (setup or menu):
         _abort("Core backend does not support --setup or --menu.")
     if backend == "core" and (session is not None or workspace is not None or split or secondary):

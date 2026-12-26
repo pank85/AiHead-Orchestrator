@@ -962,7 +962,7 @@ def test_launch_core_workflow_authorizes_the_effective_effort_variant(
     assert len(spawned) == 1
 
 
-@pytest.mark.parametrize("skill", ["ergo", "council", "herdr-master", "orchestration"])
+@pytest.mark.parametrize("skill", ["ergo", "council", "orchestration"])
 def test_launch_core_workflow_all_skills_and_native_gate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, skill: str
 ) -> None:
@@ -1047,7 +1047,6 @@ def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:
         "aihead core work",
         "aihead core ergo",
         "aihead council-state",
-        "Core Herdr-Master",
         "/orchestration",
         "route_verified",
         "query-file",
@@ -1141,10 +1140,6 @@ def test_cli_core_capabilities_and_workflow_routes(
             "orchestration",
         ),
         (
-            ["--backend", "core", "--herdr-master", "--no-attach", "--cwd", str(tmp_path)],
-            "herdr-master",
-        ),
-        (
             [
                 "--backend", "core", "ergo", "Ship API",
                 "--coordinator", "pi:openai/gpt-6-luna", "--no-attach",
@@ -1159,7 +1154,6 @@ def test_cli_core_capabilities_and_workflow_routes(
             ],
             "orchestration",
         ),
-        (["--backend", "core", "master", "start", "--no-attach"], "herdr-master"),
     ):
         res = runner.invoke(aihead_app, args)
         assert res.exit_code == 0, f"{args} failed: {res.output}"
@@ -1184,11 +1178,9 @@ def test_cli_core_capabilities_and_workflow_routes(
         "ergo",
         "council",
         "orchestration",
-        "herdr-master",
         "ergo",
         "council",
         "orchestration",
-        "herdr-master",
     ]
 
 

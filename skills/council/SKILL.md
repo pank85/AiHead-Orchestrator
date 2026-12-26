@@ -44,8 +44,8 @@ The Council operates with a strictly partitioned roster:
      Every prompt sent to the Scout or any Council Member (in Step 1 Scout discovery, Step 2 Round 0 drafting, Step 3 cross-review feedback and plan revision, and Step 4 fallback voting) **MUST** explicitly provide `COORDINATOR_PANE_ID` (`$HERDR_PANE_ID` / child's `$HERDR_PARENT_PANE_ID`) and instruct the child to notify **ONLY** its verified Council Coordinator. Apply these routes:
      - **Completed**: **Launcher-tagged Herdr:** use the current assignment's first-prompt `parent_contract complete` command with `<Scout|Member-ID> finished: <artifact path / selected plan / ballot>` as its message. **Untagged Herdr shell:** send `herdr agent prompt <COORDINATOR_PANE_ID> "<Scout|Member-ID> finished: <artifact path / selected plan / ballot>"` to the verified direct parent, correlated to the exact launch/assignment. **Native:** return the same payload through the exact invoking supervisor's native result channel; no Herdr command. Apply the receiving completion gate before advancing.
      - **User / Decision / Blocker Needed**: `herdr agent prompt <COORDINATOR_PANE_ID> "<Scout|Member-ID> blocked/decision needed: <question or blocker>"`
-     Level 3 workers **NEVER notify AiHead, Herdr-Master, or the user directly!**
-   - **Level 2 (`Council Coordinator`) -> Level 1 (`AiHead` or `Herdr-Master`)**:
+     Level 3 workers **NEVER notify AiHead or the user directly!**
+   - **Level 2 (`Council Coordinator`) -> Level 1 (`AiHead`)**:
      The Coordinator routes decisions and untagged messages to the concrete direct-parent pane named in its own first prompt; `HERDR_PARENT_PANE_ID` / bootstrap `parent_pane_id` is context only and must never replace that pane as the notification target. Use the decision and transport-specific terminal routes in Step 5.
 
 ---

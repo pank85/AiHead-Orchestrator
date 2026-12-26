@@ -396,8 +396,8 @@ def inbox_post(
     if not title.strip():
         typer.echo("--title must be non-empty", err=True)
         raise typer.Exit(1)
-    if role not in {"aihead", "herdr-master", "worker"}:
-        typer.echo("Invalid --role (expected aihead, herdr-master, or worker)", err=True)
+    if role not in {"aihead", "worker"}:
+        typer.echo("Invalid --role (expected aihead or worker)", err=True)
         raise typer.Exit(1)
     if (body is None) == (body_file is None):
         typer.echo("Provide exactly one of --body or --body-file", err=True)
@@ -461,8 +461,8 @@ def plan_post(
     if not title.strip():
         typer.echo("--title must be non-empty", err=True)
         raise typer.Exit(1)
-    if role not in {"aihead", "herdr-master", "ergo", "council"}:
-        typer.echo("Invalid --role (expected aihead, herdr-master, ergo, or council)", err=True)
+    if role not in {"aihead", "ergo", "council"}:
+        typer.echo("Invalid --role (expected aihead, ergo, or council)", err=True)
         raise typer.Exit(1)
     if plan.is_symlink() or not plan.is_file():
         typer.echo(f"Plan file not found: {plan}", err=True)

@@ -72,20 +72,6 @@ def resolve_coordinator_binding(
     return HarnessKind(spec.kind), model_text, effort_level
 
 
-def resolve_master_binding(harness=None, model=None, effort=None, *, config_path=None):
-    """Use the configured master binding unless explicitly overridden."""
-    configured = load_effective_project_config(config_path).master_coordinator
-    if configured is not None:
-        if harness is not None and _kind_name(harness) != configured.kind.value:
-            return resolve_coordinator_binding(harness, model, effort)
-        return resolve_coordinator_binding(
-            harness or configured.kind,
-            model if model is not None else configured.model,
-            effort if effort is not None else configured.effort,
-        )
-    return resolve_coordinator_binding(harness, model, effort)
-
-
 def resolve_ergo_coordinator(
     override: str | None = None, *, config_path=None
 ) -> HarnessBinding | None:

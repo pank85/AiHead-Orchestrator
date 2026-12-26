@@ -26,11 +26,6 @@ def test_load_core_backend_overlay_for_workflow_skills() -> None:
     assert "hc send" in council_overlay
     assert "hc kill" in council_overlay
 
-    master_overlay = load_core_backend_overlay("herdr-master")
-    assert "HC_TERMINAL_ID" in master_overlay
-    assert "hc send" in master_overlay
-    assert "hc kill" in master_overlay
-
     orch_overlay = load_core_backend_overlay("orchestration")
     assert "supports_native=True" in orch_overlay
     assert "hc send" in orch_overlay
@@ -51,13 +46,6 @@ def test_non_overlapping_skills_describe_core_only_boundaries() -> None:
     assert "STOP and report that Council is not yet supported" not in council
     assert "Core-only runtime" in council
 
-    master = load_skill_body("herdr-master")
-    assert "backends/core.md" in master
-    assert "Herdr-Master workflows are not yet Core-compatible" not in master
-    assert "Core-only runtime" in master
-    # No orphan fragment from the Core-boundary rewrite.
-    assert "legacy Herdr workspaces. The legacy workflow below remains available" not in master
-
     orch = load_skill_body("orchestration")
     assert "Core boundary" in orch
     assert "HC_TERMINAL_ID" in orch
@@ -66,6 +54,6 @@ def test_non_overlapping_skills_describe_core_only_boundaries() -> None:
 
 def test_pyproject_wheel_force_include_has_core_overlays() -> None:
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    for skill in ("ergo", "council", "herdr-master", "orchestration"):
+    for skill in ("ergo", "council", "orchestration"):
         rel = f'"skills/{skill}/backends/core.md" = "herdr_master/_skills/{skill}/backends/core.md"'
         assert rel in pyproject

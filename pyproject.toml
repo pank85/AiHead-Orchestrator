@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "herdr-master"
-version = "0.5.0"
+version = "0.5.1"
 description = "Universal multi-master, multi-worker cross-harness AI orchestrator and TUI built on Herdr"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -63,7 +63,6 @@ dev = [
 ]
 
 [project.scripts]
-herdr-master = "herdr_master.cli.main:app"
 herdm = "herdr_master.cli.main:app"
 aihead = "herdr_master.cli.main:aihead_app"
 aihead-pin-authority = "herdr_master.pin_authority.service:main"
@@ -78,8 +77,6 @@ packages = ["src/herdr_master"]
 "skills/ergo/SKILL.md" = "herdr_master/_skills/ergo/SKILL.md"
 "skills/ergo/backends/core.md" = "herdr_master/_skills/ergo/backends/core.md"
 "scripts/herdr-ask.sh" = "herdr_master/_scripts/herdr-ask.sh"
-"skills/herdr-master/SKILL.md" = "herdr_master/_skills/herdr-master/SKILL.md"
-"skills/herdr-master/backends/core.md" = "herdr_master/_skills/herdr-master/backends/core.md"
 "skills/orchestration/SKILL.md" = "herdr_master/_skills/orchestration/SKILL.md"
 "skills/orchestration/backends/core.md" = "herdr_master/_skills/orchestration/backends/core.md"
 "skills/orchestration/harnesses/agy.md" = "herdr_master/_skills/orchestration/harnesses/agy.md"

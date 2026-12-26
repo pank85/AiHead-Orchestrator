@@ -162,7 +162,7 @@ For standalone runs:
 
 ## 5. Standalone Execution vs. Master Delegation
 
-| Behavior | Standalone Run | Delegated Run (under `/herdr-master` or `/aihead`) |
+| Behavior | Standalone Run | Delegated Run (under `/aihead`) |
 | :--- | :--- | :--- |
 | **Workspace & Worktree** | Creates temporary worktree `orchestration/<run-id>`. | Adopts worktree, branch, and `RUN_DIR` provided by parent. |
 | **Plan Approval Gate** | Satisfied by AiHead or human operator. | Must submit plan to direct parent via `herdr agent prompt`. |

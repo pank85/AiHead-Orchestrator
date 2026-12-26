@@ -397,7 +397,7 @@ def test_orchestration_requires_native_target_mode(isolated_home: Path) -> None:
 
 
 def test_disabled_harness_blocks_a_non_squad_workflow(isolated_home: Path) -> None:
-    """council/direct/herdr-master resolve no squad, so the disabled flag must reach them."""
+    """council/direct resolve no squad, so the disabled flag must reach them."""
     plan = RoutingPlan(
         workflow="council",
         target_mode="herdr",

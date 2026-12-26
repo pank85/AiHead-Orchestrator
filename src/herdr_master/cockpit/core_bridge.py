@@ -622,7 +622,7 @@ class CoreBridge:
         return await self._rpc("terminal.run", params)
 
     @staticmethod
-    def _decode_exec_reply(reply: Any, *, include_empty_stderr_newline: bool) -> dict[str, Any]:
+    def _decode_exec_reply(reply: Any, *, separate_stderr: bool = False) -> dict[str, Any]:
         if not isinstance(reply, dict):
             raise CockpitError(
                 "Invalid machine.exec response: expected a JSON object",
@@ -640,15 +640,20 @@ class CoreBridge:
                 status_code=502,
                 code="core_rpc_error",
             ) from exc
-        if include_empty_stderr_newline:
-            output = b"\n".join((stdout_raw, stderr_raw))
-        elif stdout_raw and stderr_raw:
+        code = reply.get("code")
+        exit_code = code if code is not None else -1
+        if separate_stderr:
+            return {
+                "exit_code": exit_code,
+                "text": stdout_raw.decode(errors="replace"),
+                "stderr": stderr_raw.decode(errors="replace"),
+            }
+        if stdout_raw and stderr_raw:
             output = stdout_raw + b"\n" + stderr_raw
         else:
             output = stdout_raw or stderr_raw
-        code = reply.get("code")
         return {
-            "exit_code": code if code is not None else -1,
+            "exit_code": exit_code,
             "text": output.decode(errors="replace"),
         }
 
@@ -657,19 +662,25 @@ class CoreBridge:
     ) -> dict[str, Any]:
         """Run a short-lived one-shot command on the connected Core host."""
         reply = await self.machine_exec(argv=argv, on=on, timeout=max(1.0, float(timeout)))
-        return self._decode_exec_reply(reply, include_empty_stderr_newline=False)
+        return self._decode_exec_reply(reply, separate_stderr=False)
 
     async def exec_with_stdin(
-        self, argv: list[str], payload: bytes, *, timeout: int = 20
+        self,
+        argv: list[str],
+        payload: bytes,
+        *,
+        timeout: int = 20,
+        on: str | None = None,
     ) -> dict[str, Any]:
-        """Run a command on the Core host without putting its input in argv."""
+        """Run a command on the Core host or a peer machine without putting its input in argv."""
         reply = await self.machine_exec(
             argv=argv,
-            cwd=None if (os.name == "nt" or self.is_remote) else "/",
+            cwd=None if (os.name == "nt" or self.is_remote or on is not None) else "/",
             input=payload,
+            on=on,
             timeout=float(timeout),
         )
-        return self._decode_exec_reply(reply, include_empty_stderr_newline=True)
+        return self._decode_exec_reply(reply, separate_stderr=True)
 
     def _publish(self, event):
         self._events.append(event)

@@ -67,11 +67,10 @@ evidence: "Finalization & Plan Artifact"
 ### COUNCIL-7 Strict one-level-up reporting
 
 Members and Scout report only to the Coordinator; the Coordinator reports only
-to its direct parent. Level-3 workers never contact AiHead, Herdr-Master, or
-the user directly.
+to its direct parent. Level-3 workers never contact AiHead or the user directly.
 
 evidence: "Strict One-Level-Up Hierarchy (NEVER Skip Levels!)"
-evidence: "NEVER notify AiHead, Herdr-Master, or the user directly"
+evidence: "NEVER notify AiHead or the user directly"
 
 ### COUNCIL-8 Non-blocking parents
 

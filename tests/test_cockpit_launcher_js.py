@@ -419,7 +419,7 @@ const state = {
     codex: ['gpt-5.4'],
   },
   aihead: {
-    available_skills: ['ergo', 'orchestration', 'council', 'herdr-master', 'direct'],
+    available_skills: ['ergo', 'orchestration', 'council', 'direct'],
     disabled_harnesses: ['gemini'],
     available_models: {core: {claude: ['sonnet', 'opus']}},
     known_harness_models: {
@@ -497,7 +497,7 @@ async function run() {
 
   // 4. Skills toggles & last-skill guard
   const skillBoxes = $('#run-config-skills').children.map(lbl => lbl.children[0]);
-  assert.equal(skillBoxes.length, 5);
+  assert.equal(skillBoxes.length, 4);
   assert.equal(skillBoxes.every(cb => cb.checked), true);
   // Uncheck all except 'ergo'
   for (let i = 1; i < skillBoxes.length; i++) skillBoxes[i].click();

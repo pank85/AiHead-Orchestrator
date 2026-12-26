@@ -7,7 +7,7 @@ Scout → Architect → plan you approve → parallel specialist Coders → blin
 commit.
 
 - Skill source: [`skills/orchestration/SKILL.md`](../../skills/orchestration/SKILL.md)
-- Related: [`/ergo`](ergo.md) · [`/herdr-master`](herdr-master.md)
+- Related: [`/ergo`](ergo.md)
 
 ---
 
@@ -15,7 +15,7 @@ commit.
 
 | Use `/orchestration` | Use something else |
 | :--- | :--- |
-| You want a reviewed, planned multi-file change | One parallel master job → [`/herdr-master`](herdr-master.md) |
+| You want a reviewed, planned multi-file change | Ambiguous architecture/RFC planning → `/council` |
 | No Herdr installed, or you do not want one | You need a specific model per role across harnesses → [`/ergo`](ergo.md) |
 | The work should stay inside this agent and its subagents | A one-line fix → plain agent prompt |
 
@@ -85,10 +85,10 @@ aihead skills list        # confirm each endpoint shows Active
 
 ## Running it as a delegated job
 
-`/herdr-master` can hand a job to this skill in its own tab:
+`/aihead` (or another parent coordinator) can hand a job to this skill in its own session:
 
 ```
-/herdr-master do this job with orchestration
+aihead --orchestration "do this job"
 ```
 
 That tab then runs the full pipeline on its own harness's subagents. The child:
@@ -122,4 +122,3 @@ the child — delegation is not a shortcut.
 ## See also
 
 - [`/ergo`](ergo.md) — the Herdr-hosted version of this pipeline
-- [`/herdr-master`](herdr-master.md) — multiple jobs, each in its own tab

@@ -123,8 +123,6 @@ def build_core_aihead_prompt(
         "and `aihead worker dispatch`.\n"
         "- Council deliberation: `aihead council-state` state-gate commands paired with Core child "
         "terminals (`hc run --bg`, `hc send`, `hc wait`, `hc read`).\n"
-        "- Core Herdr-Master: isolated git worktrees with Core child terminals, direct-parent "
-        "`$HC_TERMINAL_ID` reporting, Master Final Review Gate, and owned-only `hc kill`.\n"
         "- Native `/orchestration`: available when this host exposes a native subagent tool "
         "(agy, pi, claude, opencode); report parent decisions via `hc send <direct-parent>`.\n"
         "LIMITATIONS & SAFETY:\n"
