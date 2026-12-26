@@ -5,14 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
-import subprocess
-import tarfile
 import tempfile
 import threading
 import time
@@ -20,7 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from pydantic import ValidationError
@@ -54,6 +52,7 @@ from herdr_master.core.catalog import (
     default_squad_data,
     get_harness,
     normalize_effort,
+    resolve_install_target_path,
     supported_harnesses,
 )
 from herdr_master.core.config import (
@@ -119,12 +118,14 @@ from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 from .agent_chat import AgentChat
-from .core_bridge import CockpitError, CoreBridge, _resolve_executable
+from .core_bridge import CockpitError, CoreBridge, probe_host_profile_via_exec
 from .harness_ops import (
     HOST_PATH_PREFIX,
+    WINDOWS_PATH_PREFIX,
     HarnessJob,
     HarnessJobManager,
     list_harness_recipes,
+    normalize_os_family,
     sanitize_version_line,
 )
 from .stt import (
@@ -137,22 +138,141 @@ from .stt import (
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
 UNSET: Any = object()
-_BROWSE_PRIVATE_TREES = tuple(map(Path, ("/dev", "/etc", "/proc", "/run", "/sys")))
-_CONTAINER_BROWSE_TREES = (Path("/app"), Path("/data/home"))
-# Verify the physical cwd before listing it. Use NUL records and retain one
-# extra visible entry to report truncation without overflowing hc's output cap.
-_HOST_BROWSE_LIST = r'''
-cd -P -- "$1" || exit 1
+_BROWSE_PRIVATE_TREES = tuple(map(PurePosixPath, ("/dev", "/etc", "/proc", "/run", "/sys")))
+_CONTAINER_BROWSE_TREES = (PurePosixPath("/app"), PurePosixPath("/data/home"))
+
+# Portable POSIX sh physical canonicalizer (works on Linux, macOS, BSD without GNU realpath -mz).
+_UNIX_CANONICALIZE_SCRIPT = r"""
+target=$1
+if [ -d "$target" ]; then
+  phys=$(cd -P -- "$target" 2>/dev/null && pwd -P) || exit 2
+  printf '%s\0' "$phys"
+  exit 0
+fi
+cur=$target
+tail=""
+hops=0
+while [ "$cur" != "/" ] && [ "$cur" != "." ] && [ ! -d "$cur" ]; do
+  hops=$((hops + 1))
+  [ "$hops" -le 40 ] || exit 2
+  base=${cur##*/}
+  if [ -L "$cur" ]; then
+    link=$(readlink "$cur" 2>/dev/null || true)
+    case "$link" in
+      /*) cur=$link ;;
+      "") exit 2 ;;
+      *)
+        parent=${cur%/*}
+        [ -z "$parent" ] && parent="/"
+        cur="$parent/$link"
+        ;;
+    esac
+    continue
+  fi
+  if [ -n "$tail" ]; then
+    tail="$base/$tail"
+  else
+    tail="$base"
+  fi
+  parent=${cur%/*}
+  [ -z "$parent" ] && parent="/"
+  cur=$parent
+done
+phys=$(cd -P -- "$cur" 2>/dev/null && pwd -P) || exit 2
+if [ -n "$tail" ]; then
+  if [ "$phys" = "/" ]; then
+    printf '/%s\0' "$tail"
+  else
+    printf '%s/%s\0' "$phys" "$tail"
+  fi
+else
+  printf '%s\0' "$phys"
+fi
+"""
+
+# Portable POSIX sh directory listing (no bash, no GNU find -printf / head -z).
+_UNIX_BROWSE_LIST_SCRIPT = r"""
+cd -P -- "$1" 2>/dev/null || exit 1
+[ -r . ] || exit 1
 actual=$(pwd -P && printf .) || exit 1
-[[ "$actual" = "$1"$'\n.' ]] || exit 1
-find -P . -maxdepth 1 -mindepth 1 -type d ! -name '.*' -printf '%f\0' | head -z -n "$2"
-statuses=("${PIPESTATUS[@]}")
-(( (statuses[0] == 0 || statuses[0] == 141) && statuses[1] == 0 ))
-'''
+expected=$(printf '%s\n.' "$1")
+[ "$actual" = "$expected" ] || exit 1
+max=$2
+count=0
+for entry in *; do
+  [ -e "$entry" ] || continue
+  [ -L "$entry" ] && continue
+  [ -d "$entry" ] || continue
+  printf '%s\0' "$entry"
+  count=$((count + 1))
+  [ "$count" -ge "$max" ] && break
+done
+"""
+
+_UNIX_RESOLVE_DIR_SCRIPT = r"""
+if [ -d "$1" ]; then
+  phys=$(cd -P -- "$1" 2>/dev/null && pwd -P) || { printf 'MISSING\0'; exit 0; }
+  printf '%s\0' "$phys"
+else
+  printf 'MISSING\0'
+fi
+"""
+
+_UNIX_SYMLINK_CHECK_SCRIPT = r"""
+home=$1
+shift
+for rel in "$@"; do
+  p=$home
+  rest=$rel
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      */*) comp=${rest%%/*}; rest=${rest#*/} ;;
+      *) comp=$rest; rest= ;;
+    esac
+    p="$p/$comp"
+    if [ -L "$p" ]; then
+      printf '%s\n' "$rel"
+      break
+    fi
+  done
+done
+"""
+
+_WINDOWS_BROWSE_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$p = $env:AIHEAD_TARGET; "
+    "$max = [int]$env:AIHEAD_LIMIT; "
+    "$item = Get-Item -LiteralPath $p -Force; "
+    "if (-not $item.PSIsContainer) { exit 2 }; "
+    "if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
+    "$dirs = @(Get-ChildItem -LiteralPath $item.FullName -Directory -Force -ErrorAction Stop | "
+    "Where-Object { "
+    "-not $_.Name.StartsWith('.') -and "
+    "-not ($_.Attributes -band [System.IO.FileAttributes]::Hidden) -and "
+    "-not ($_.Attributes -band [System.IO.FileAttributes]::System) -and "
+    "-not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) "
+    "} | Select-Object -First $max -ExpandProperty Name); "
+    "ConvertTo-Json -Compress -InputObject @{ path = $item.FullName; directories = $dirs }"
+)
+
+_WINDOWS_RESOLVE_DIR_SCRIPT = (
+    "$p = $env:AIHEAD_TARGET; "
+    "if (Test-Path -LiteralPath $p -PathType Container) { "
+    "[Console]::Out.Write((Get-Item -LiteralPath $p -Force).FullName) "
+    "} else { "
+    "[Console]::Out.Write('MISSING') "
+    "}"
+)
 
 
 def _in_docker() -> bool:
     return Path("/.dockerenv").is_file()
+
+
+def _win_is_relative_to(candidate: PureWindowsPath, base: PureWindowsPath) -> bool:
+    c_parts = tuple(part.casefold() for part in candidate.parts)
+    b_parts = tuple(part.casefold() for part in base.parts)
+    return len(c_parts) >= len(b_parts) and c_parts[: len(b_parts)] == b_parts
 
 
 _SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
@@ -196,6 +316,8 @@ class CockpitServices:
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
+        self._host_capabilities_by_machine: dict[str, dict[str, Any]] = {}
+        self._fallback_host_profiles: dict[str, dict[str, str]] = {}
         self._live_models_cache: dict[str, tuple[list[ChoiceOption], int]] = {}
         self._live_models_cache_lock = threading.Lock()
         self._model_discovery_locks: dict[str, threading.Lock] = {
@@ -211,6 +333,25 @@ class CockpitServices:
 
     def _on_harness_job_complete(self, _job: HarnessJob) -> None:
         self._host_capabilities = None
+        self._host_capabilities_by_machine.clear()
+
+    def _uses_core_host_fs(self, *, on: str | None = None) -> bool:
+        """True when host probing/browsing/path resolution must go through hc."""
+        return on is not None or _in_docker() or getattr(self.bridge, "is_remote", False) is True
+
+    async def _probe_host_profile(
+        self, *, on: str | None = None, refresh: bool = False
+    ) -> dict[str, str]:
+        if hasattr(self.bridge, "probe_host_profile"):
+            return await self.bridge.probe_host_profile(on=on, refresh=refresh)
+        if hasattr(self.bridge, "machine_exec"):
+            key = on or ""
+            if not refresh and key in self._fallback_host_profiles:
+                return dict(self._fallback_host_profiles[key])
+            profile = await probe_host_profile_via_exec(self.bridge.machine_exec, on=on)
+            self._fallback_host_profiles[key] = dict(profile)
+            return dict(profile)
+        raise CockpitError("Host OS probe is unavailable on this bridge", status_code=501)
 
     def start(self) -> None:
         self.agent_chat.start()
@@ -510,25 +651,27 @@ class CockpitServices:
             "inspectors": inspectors,
         }
 
-    async def list_folders(self) -> dict[str, Any]:
+    async def list_folders(self, *, on: str | None = None) -> dict[str, Any]:
         cfg = load_effective_project_config(self.project_root)
         configured_default = cfg.projects.default_folder
-        docker = _in_docker()
+        use_host = self._uses_core_host_fs(on=on)
         configured_favorites = [f.path for f in cfg.projects.favorites]
-        if docker:
-            # Never expand a host home path using the container's HOME.
+        if use_host:
+            # Never expand a remote/host home path using the local/container HOME.
             raw_paths = [configured_default, *configured_favorites]
-            host_home = None
+            host_home: str | None = None
+            target_os = "linux"
             if self._needs_host_home(raw_paths):
                 try:
-                    host_home = await asyncio.to_thread(self._host_home)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass  # Absolute suggestions still work if host HOME is unavailable.
-            default_path = self._host_path(configured_default, host_home)
-            default = str(default_path) if default_path else ""
+                    profile = await self._probe_host_profile(on=on)
+                    host_home = profile.get("home") or None
+                    target_os = profile.get("os") or "linux"
+                except (CockpitError, OSError, ValueError):
+                    pass  # Absolute suggestions still work if host profile is unavailable.
+            default = self._remote_path(configured_default, host_home, target_os=target_os) or ""
             favorites = list(dict.fromkeys(
-                str(folder) for raw in configured_favorites
-                if (folder := self._host_path(raw, host_home)) is not None
+                folder for raw in configured_favorites
+                if (folder := self._remote_path(raw, host_home, target_os=target_os)) is not None
             ))
         else:
             default = str(Path(configured_default).expanduser()) if configured_default else str(
@@ -549,63 +692,139 @@ class CockpitServices:
         return list(dict.fromkeys(t["cwd"] for t in listing.get("terminals", []) if t.get("cwd")))
 
     @staticmethod
-    def _browse_visible(path: Path) -> bool:
-        return not any(part.startswith(".") for part in path.parts) and not any(
-            path.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
+    def _browse_visible(path: Path | PurePosixPath) -> bool:
+        posix = PurePosixPath(path) if isinstance(path, Path) else path
+        return not any(part.startswith(".") for part in posix.parts) and not any(
+            posix.is_relative_to(tree) for tree in _BROWSE_PRIVATE_TREES
         )
 
-    def _host_browse_exec(self, cwd: Path, *argv: str) -> list[str]:
-        env = os.environ.copy()
-        env.pop("HC_SESSION", None)
-        env["HC_SOCKET"] = str(self.bridge.socket_path)
-        result = subprocess.run(
-            [_resolve_executable(self.executable), "exec", "--json", "--cwd", str(cwd),
-             "--timeout", "5", *argv],
-            env=env, capture_output=True, check=True, timeout=7,
+    @staticmethod
+    def _windows_browse_visible(path: PureWindowsPath) -> bool:
+        if not path.is_absolute() or not path.drive or len(path.parts) <= 1:
+            return False
+        if ".." in path.parts:
+            return False
+        return not any(part.startswith(".") for part in path.parts[1:])
+
+    async def _host_exec_bytes(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        on: str | None = None,
+        timeout: float = 5.0,
+    ) -> tuple[int, bytes]:
+        if not hasattr(self.bridge, "machine_exec"):
+            raise CockpitError(
+                "Host command execution is unavailable on this bridge",
+                status_code=501,
+                code="core_unavailable",
+            )
+        reply = await self.bridge.machine_exec(
+            argv=argv, cwd=cwd, env=env, on=on, timeout=timeout
         )
-        reply = json.loads(result.stdout)
-        if (not isinstance(reply, dict) or reply.get("code") != 0
-                or reply.get("timed_out") or reply.get("truncated")
-                or not isinstance(reply.get("stdout"), str)):
+        if not isinstance(reply, dict):
             raise ValueError("Host command did not complete successfully")
-        output = base64.b64decode(reply["stdout"], validate=True)
+        if reply.get("timed_out"):
+            raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
+        if reply.get("truncated") or not isinstance(reply.get("stdout"), str):
+            raise ValueError("Host command did not complete successfully")
+        code = reply.get("code")
+        if not isinstance(code, int):
+            raise ValueError("Host command returned no exit code")
+        return code, base64.b64decode(reply["stdout"], validate=True)
+
+    async def _host_browse_records(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None = "/",
+        on: str | None = None,
+    ) -> list[str]:
+        code, output = await self._host_exec_bytes(argv, cwd=cwd, on=on, timeout=5.0)
+        if code != 0:
+            raise ValueError(f"Host command exited with status {code}")
         if not output:
             return []
         if not output.endswith(b"\0"):
             raise ValueError("Incomplete host folder response")
-        return [os.fsdecode(record) for record in output[:-1].split(b"\0")]
+        return [
+            record.decode("utf-8", errors="surrogateescape")
+            for record in output[:-1].split(b"\0")
+        ]
 
     @staticmethod
     def _needs_host_home(paths: list[str | None]) -> bool:
-        return any(raw and (raw == "~" or raw.startswith("~/")) for raw in paths)
-
-    def _host_home(self) -> Path:
-        home, = self._host_browse_exec(Path("/"), "sh", "-c", r'printf "%s\0" "$HOME"')
-        if not Path(home).is_absolute():
-            raise ValueError("Host home is not absolute")
-        return Path(home)
+        return any(
+            raw and (raw == "~" or raw.startswith(("~/", "~\\")))
+            for raw in paths
+        )
 
     @staticmethod
-    def _host_path(raw: str | None, home: Path | None) -> Path | None:
+    def _host_path(raw: str | None, home: PurePosixPath | Path | None) -> PurePosixPath | None:
         if not raw or "\0" in raw:
             return None
         if raw == "~" or raw.startswith("~/"):
-            return home.joinpath(*Path(raw).parts[1:]) if home else None
-        path = Path(raw)
+            if home is None:
+                return None
+            base = PurePosixPath(home)
+            tail = [part for part in raw[2:].split("/") if part]
+            return base.joinpath(*tail)
+        path = PurePosixPath(raw)
         return path if path.is_absolute() else None
 
-    async def browse_folders(self, path: str | None) -> dict[str, Any]:
-        """List folders on the Core host in Docker and on the local filesystem otherwise."""
-        if not _in_docker():
+    @staticmethod
+    def _windows_host_path(raw: str | None, home: PureWindowsPath | None) -> PureWindowsPath | None:
+        if not raw or "\0" in raw:
+            return None
+        if raw == "~" or raw.startswith(("~/", "~\\")):
+            if home is None:
+                return None
+            tail = [part for part in re.split(r"[/\\]+", raw[2:]) if part]
+            return home.joinpath(*tail)
+        path = PureWindowsPath(raw)
+        return path if path.is_absolute() and path.drive else None
+
+    @classmethod
+    def _remote_path(
+        cls, raw: str | None, home: str | None, *, target_os: str = "linux"
+    ) -> str | None:
+        if not raw or "\0" in raw:
+            return None
+        if target_os == "windows":
+            win_home = PureWindowsPath(home) if home else None
+            resolved = cls._windows_host_path(raw, win_home)
+            return str(resolved) if resolved is not None else None
+        unix_home = PurePosixPath(home) if home else None
+        resolved_u = cls._host_path(raw, unix_home)
+        return str(resolved_u) if resolved_u is not None else None
+
+    async def browse_folders(self, path: str | None, *, on: str | None = None) -> dict[str, Any]:
+        """List folders on the Core host (remote/Docker/peer/Windows) or local filesystem."""
+        use_host = self._uses_core_host_fs(on=on) or (
+            os.name == "nt" and hasattr(self.bridge, "machine_exec")
+        )
+        if not use_host:
             cfg = await asyncio.to_thread(load_effective_project_config, self.project_root)
             return await asyncio.to_thread(self._browse_local_folders, path, cfg.projects)
         try:
-            return await asyncio.to_thread(self._browse_host_folders, path)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            return await self._browse_host_folders(path, on=on)
+        except CockpitError as exc:
+            if exc.code == "folder_forbidden":
+                raise
             raise CockpitError(
                 "This folder is not available from the Cockpit. It may be missing, "
                 "unreadable, or the host hc connection may be unavailable.",
-                status_code=404, code="folder_unavailable",
+                status_code=404,
+                code="folder_unavailable",
+            ) from None
+        except (OSError, ValueError):
+            raise CockpitError(
+                "This folder is not available from the Cockpit. It may be missing, "
+                "unreadable, or the host hc connection may be unavailable.",
+                status_code=404,
+                code="folder_unavailable",
             ) from None
 
     def _browse_local_folders(self, path: str | None, projects: ProjectsConfig) -> dict[str, Any]:
@@ -700,32 +919,91 @@ class CockpitServices:
             "truncated": truncated,
         }
 
-    def _browse_host_folders(self, path: str | None) -> dict[str, Any]:
-        def visible(candidate: Path) -> bool:
-            return candidate.anchor == "/" and self._browse_visible(candidate) and not any(
-                candidate.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES
-            )
-
+    async def _browse_host_folders(
+        self, path: str | None, *, on: str | None = None
+    ) -> dict[str, Any]:
         forbidden = CockpitError(
             "This folder is not available from the Cockpit: private path or outside "
-            "the host home folder.", status_code=403, code="folder_forbidden",
+            "the host home folder.",
+            status_code=403,
+            code="folder_forbidden",
         )
+        cleaned_path = path.strip() if isinstance(path, str) else ""
+        if cleaned_path:
+            if "\0" in cleaned_path:
+                raise forbidden
+            # Reject obviously unsafe/private/relative paths before any host I/O.
+            if not self._needs_host_home([cleaned_path]):
+                is_win_abs = PureWindowsPath(cleaned_path).is_absolute() and bool(
+                    PureWindowsPath(cleaned_path).drive
+                )
+                is_unix_abs = cleaned_path.startswith("/")
+                if not is_win_abs and not is_unix_abs:
+                    raise forbidden
+                if is_unix_abs:
+                    candidate_unix = PurePosixPath(cleaned_path)
+                    if (
+                        candidate_unix.root != "/"
+                        or "//" in cleaned_path
+                        or ".." in candidate_unix.parts
+                        or not self._browse_visible(candidate_unix)
+                        or any(
+                            candidate_unix.is_relative_to(tree)
+                            for tree in _CONTAINER_BROWSE_TREES
+                        )
+                    ):
+                        raise forbidden
+                elif is_win_abs:
+                    if not self._windows_browse_visible(PureWindowsPath(cleaned_path)):
+                        raise forbidden
+
+        profile = await self._probe_host_profile(on=on)
+        target_os = profile.get("os") or "linux"
+        home_str = profile.get("home") or ""
+        if target_os == "windows":
+            return await self._browse_windows_host_folders(
+                cleaned_path or None, home_str=home_str, on=on, forbidden=forbidden
+            )
+        return await self._browse_unix_host_folders(
+            cleaned_path or None, home_str=home_str, on=on, forbidden=forbidden
+        )
+
+    async def _browse_unix_host_folders(
+        self,
+        path: str | None,
+        *,
+        home_str: str,
+        on: str | None,
+        forbidden: CockpitError,
+    ) -> dict[str, Any]:
+        def visible(candidate: PurePosixPath) -> bool:
+            return (
+                candidate.root == "/"
+                and ".." not in candidate.parts
+                and self._browse_visible(candidate)
+                and not any(candidate.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES)
+            )
+
         tilde_path = self._needs_host_home([path])
-        requested = None
-        if path and path.strip() and not tilde_path:
+        requested: PurePosixPath | None = None
+        if path and not tilde_path:
             requested = self._host_path(path, None)
             if requested is None or not visible(requested):
                 raise forbidden
 
-        def resolve(folder: Path) -> Path:
-            raw, = self._host_browse_exec(Path("/"), "realpath", "-mz", "--", str(folder))
-            return Path(raw)
+        async def resolve(folder: PurePosixPath) -> PurePosixPath:
+            (raw,) = await self._host_browse_records(
+                ["sh", "-c", _UNIX_CANONICALIZE_SCRIPT, "cockpit-realpath", str(folder)],
+                cwd="/",
+                on=on,
+            )
+            return PurePosixPath(raw)
 
-        home = self._host_home()
-        if home == Path("/") or not visible(home):
+        home = PurePosixPath(home_str)
+        if home == PurePosixPath("/") or not visible(home):
             raise forbidden
-        base = resolve(home)
-        if base == Path("/") or not visible(base):
+        base = await resolve(home)
+        if base == PurePosixPath("/") or not visible(base):
             raise forbidden
 
         if tilde_path:
@@ -739,17 +1017,24 @@ class CockpitServices:
             ):
                 raise forbidden
             if requested not in (home, base):
-                # -m lets us reject escaping symlinks even when their targets are missing.
-                current = resolve(requested)
+                current = await resolve(requested)
 
-        def allowed(candidate: Path) -> bool:
+        def allowed(candidate: PurePosixPath) -> bool:
             return visible(candidate) and candidate.is_relative_to(base)
 
         if not allowed(current):
             raise forbidden
-        names = self._host_browse_exec(
-            Path("/"), "bash", "-c", _HOST_BROWSE_LIST, "cockpit-browse", str(current),
-            str(MAX_BROWSE_ENTRIES + 1),
+        names = await self._host_browse_records(
+            [
+                "sh",
+                "-c",
+                _UNIX_BROWSE_LIST_SCRIPT,
+                "cockpit-browse",
+                str(current),
+                str(MAX_BROWSE_ENTRIES + 1),
+            ],
+            cwd="/",
+            on=on,
         )
         directories = []
         for name in names:
@@ -766,17 +1051,108 @@ class CockpitServices:
             "truncated": truncated,
         }
 
-    def _resolve_host_dir(self, target: Path) -> Path:
+    async def _browse_windows_host_folders(
+        self,
+        path: str | None,
+        *,
+        home_str: str,
+        on: str | None,
+        forbidden: CockpitError,
+    ) -> dict[str, Any]:
+        base = PureWindowsPath(home_str)
+        if not self._windows_browse_visible(base):
+            raise forbidden
+
+        def allowed(candidate: PureWindowsPath) -> bool:
+            return self._windows_browse_visible(candidate) and _win_is_relative_to(candidate, base)
+
+        target = base
+        if path:
+            requested = self._windows_host_path(path, base)
+            if requested is None or not allowed(requested):
+                raise forbidden
+            target = requested
+
+        code, raw_stdout = await self._host_exec_bytes(
+            ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_BROWSE_SCRIPT],
+            env={
+                "AIHEAD_TARGET": str(target),
+                "AIHEAD_LIMIT": str(MAX_BROWSE_ENTRIES + 1),
+            },
+            on=on,
+            timeout=5.0,
+        )
+        if code == 3:
+            raise forbidden
+        if code != 0:
+            raise ValueError(f"Windows folder browse exited with status {code}")
+        payload = json.loads(raw_stdout.decode("utf-8", errors="replace") or "{}")
+        if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
+            raise ValueError("Invalid Windows folder browse payload")
+        actual = PureWindowsPath(payload["path"])
+        if not allowed(actual):
+            raise forbidden
+        raw_dirs = payload.get("directories")
+        if isinstance(raw_dirs, str):
+            names = [raw_dirs]
+        elif isinstance(raw_dirs, list):
+            names = [item for item in raw_dirs if isinstance(item, str)]
+        else:
+            names = []
+        directories = []
+        for name in names:
+            if (
+                name
+                and not name.startswith(".")
+                and "/" not in name
+                and "\\" not in name
+                and allowed(actual / name)
+            ):
+                directories.append({"name": name, "path": str(actual / name)})
+        truncated = len(directories) > MAX_BROWSE_ENTRIES
+        directories = directories[:MAX_BROWSE_ENTRIES]
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        parent = actual.parent
+        return {
+            "path": str(actual),
+            "parent": str(parent) if parent != actual and allowed(parent) else None,
+            "directories": directories,
+            "truncated": truncated,
+        }
+
+    async def _resolve_host_dir(
+        self, target: str, *, target_os: str = "linux", on: str | None = None
+    ) -> Path:
         try:
-            records = self._host_browse_exec(
-                Path("/"),
-                "sh",
-                "-c",
-                'if [ -d "$1" ]; then realpath -ez -- "$1"; else printf "MISSING\\0"; fi',
-                "cockpit-cwd",
-                str(target),
+            if target_os == "windows":
+                code, raw = await self._host_exec_bytes(
+                    ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_RESOLVE_DIR_SCRIPT],
+                    env={"AIHEAD_TARGET": target},
+                    on=on,
+                    timeout=5.0,
+                )
+                if code != 0:
+                    raise ValueError(f"Host directory check exited with status {code}")
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text or text == "MISSING" or not PureWindowsPath(text).is_absolute():
+                    raise CockpitError(
+                        "Working directory does not exist", status_code=400, code="bad_request"
+                    )
+                return Path(text)
+            records = await self._host_browse_records(
+                ["sh", "-c", _UNIX_RESOLVE_DIR_SCRIPT, "cockpit-cwd", target],
+                cwd="/",
+                on=on,
             )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        except CockpitError as exc:
+            if exc.status_code == 400:
+                raise
+            raise CockpitError(
+                f"Core host is unavailable: {exc}",
+                status_code=503,
+                code="core_unavailable",
+            ) from exc
+        except (OSError, ValueError) as exc:
             raise CockpitError(
                 f"Core host is unavailable: {exc}",
                 status_code=503,
@@ -786,20 +1162,20 @@ class CockpitServices:
             raise CockpitError(
                 "Working directory does not exist", status_code=400, code="bad_request"
             )
-        resolved = Path(records[0])
+        resolved = PurePosixPath(records[0])
         if not resolved.is_absolute():
             raise CockpitError(
                 "Working directory does not exist", status_code=400, code="bad_request"
             )
-        return resolved
+        return Path(str(resolved))
 
-    async def _resolve_launch_cwd(self, cwd: str | None) -> Path:
+    async def _resolve_launch_cwd(self, cwd: str | None, *, on: str | None = None) -> Path:
         if cwd is not None and not isinstance(cwd, str):
             raise CockpitError(
                 "Working directory does not exist", status_code=400, code="bad_request"
             )
         cleaned = cwd.strip() if isinstance(cwd, str) else ""
-        if not _in_docker():
+        if not self._uses_core_host_fs(on=on):
             if not cleaned:
                 return self.project_root
             try:
@@ -812,68 +1188,74 @@ class CockpitServices:
                 "Working directory does not exist", status_code=400, code="bad_request"
             )
 
-        host_home: Path | None = None
+        profile: dict[str, str] | None = None
+
+        async def get_profile() -> dict[str, str]:
+            nonlocal profile
+            if profile is None:
+                try:
+                    profile = await self._probe_host_profile(on=on)
+                except (CockpitError, OSError, ValueError) as exc:
+                    raise CockpitError(
+                        f"Core host is unavailable: {exc}",
+                        status_code=503,
+                        code="core_unavailable",
+                    ) from exc
+            return profile
+
         if cleaned:
             if "\0" in cleaned:
                 raise CockpitError(
                     "Working directory does not exist", status_code=400, code="bad_request"
                 )
-            if self._needs_host_home([cleaned]):
-                try:
-                    host_home = await asyncio.to_thread(self._host_home)
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    raise CockpitError(
-                        f"Core host is unavailable: {exc}",
-                        status_code=503,
-                        code="core_unavailable",
-                    ) from exc
-            target = self._host_path(cleaned, host_home)
+            host_profile = await get_profile()
+            target_os = host_profile.get("os") or "linux"
+            host_home = host_profile.get("home") or None
+            target = self._remote_path(cleaned, host_home, target_os=target_os)
             if target is None:
                 raise CockpitError(
                     "Working directory does not exist", status_code=400, code="bad_request"
                 )
-            return await asyncio.to_thread(self._resolve_host_dir, target)
+            return await self._resolve_host_dir(target, target_os=target_os, on=on)
 
         cfg = await asyncio.to_thread(load_effective_project_config, self.project_root)
         configured_default = cfg.projects.default_folder
+        host_profile = await get_profile()
+        target_os = host_profile.get("os") or "linux"
+        host_home = host_profile.get("home") or None
         if configured_default:
-            if self._needs_host_home([configured_default]):
-                try:
-                    host_home = await asyncio.to_thread(self._host_home)
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    raise CockpitError(
-                        f"Core host is unavailable: {exc}",
-                        status_code=503,
-                        code="core_unavailable",
-                    ) from exc
-            default_target = self._host_path(configured_default, host_home)
+            default_target = self._remote_path(configured_default, host_home, target_os=target_os)
             if default_target is not None:
                 try:
-                    return await asyncio.to_thread(self._resolve_host_dir, default_target)
+                    return await self._resolve_host_dir(
+                        default_target, target_os=target_os, on=on
+                    )
                 except CockpitError as exc:
                     if exc.status_code != 400:
                         raise
 
-        if not any(self.project_root.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES):
+        if target_os != "windows" and not any(
+            PurePosixPath(self.project_root).is_relative_to(tree)
+            for tree in _CONTAINER_BROWSE_TREES
+        ):
             try:
-                return await asyncio.to_thread(self._resolve_host_dir, self.project_root)
+                return await self._resolve_host_dir(
+                    str(self.project_root), target_os=target_os, on=on
+                )
             except CockpitError as exc:
                 if exc.status_code != 400:
                     raise
 
-        if host_home is None:
-            try:
-                host_home = await asyncio.to_thread(self._host_home)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                raise CockpitError(
-                    f"Core host is unavailable: {exc}",
-                    status_code=503,
-                    code="core_unavailable",
-                ) from exc
-        return host_home
+        if not host_home:
+            raise CockpitError(
+                "Core host is unavailable: failed to resolve home directory",
+                status_code=503,
+                code="core_unavailable",
+            )
+        return Path(host_home)
 
     def _effective_config_path_for_launch(self, resolved_cwd: Path) -> Path:
-        if _in_docker() or self._explicit_config_path or self.config_path.is_file():
+        if self._uses_core_host_fs() or self._explicit_config_path or self.config_path.is_file():
             return self.config_path
         return find_project_config_path(resolved_cwd) or self.config_path
 
@@ -1860,17 +2242,42 @@ class CockpitServices:
 
         return self.get_settings()
 
-    async def _probe_harness_models_via_host(self, kind_key: str) -> list[ChoiceOption]:
+    async def _probe_harness_models_via_host(
+        self, kind_key: str, *, on: str | None = None
+    ) -> list[ChoiceOption]:
         cmd, timeout, parser = _DOCKER_MODEL_PROBE_SPECS[kind_key]
-        script = (
-            f"{HOST_PATH_PREFIX}; "
-            "printf '__AIHEAD_MODELS_START__\\n'; "
-            f"{{ {cmd}; }} 2>/dev/null; "
-            "rc=$?; "
-            "printf '\\n__AIHEAD_MODELS_END__:%s\\n' \"$rc\"; "
-            "exit $rc"
-        )
-        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=timeout)
+        target_os = "linux"
+        if hasattr(self.bridge, "probe_host_profile") or hasattr(self.bridge, "machine_exec"):
+            try:
+                profile = await self._probe_host_profile(on=on)
+                target_os = profile.get("os") or "linux"
+            except Exception:
+                target_os = "linux"
+        if target_os == "windows":
+            ps_script = (
+                f"{WINDOWS_PATH_PREFIX}; "
+                "Write-Output '__AIHEAD_MODELS_START__'; "
+                f"{cmd} 2>$null; "
+                "$rc = $LASTEXITCODE; "
+                "if ($null -eq $rc) { $rc = 0 }; "
+                "Write-Output \"__AIHEAD_MODELS_END__:$rc\"; "
+                "exit $rc"
+            )
+            argv = ["powershell.exe", "-NoProfile", "-Command", ps_script]
+        else:
+            script = (
+                f"{HOST_PATH_PREFIX}; "
+                "printf '__AIHEAD_MODELS_START__\\n'; "
+                f"{{ {cmd}; }} 2>/dev/null; "
+                "rc=$?; "
+                "printf '\\n__AIHEAD_MODELS_END__:%s\\n' \"$rc\"; "
+                "exit $rc"
+            )
+            argv = ["sh", "-lc", script]
+        exec_kwargs: dict[str, Any] = {"timeout": timeout}
+        if on is not None:
+            exec_kwargs["on"] = on
+        result = await self.bridge.exec_probe(argv, **exec_kwargs)
         text = str(result.get("text") or "")
         lines: list[str] = []
         in_block = False
@@ -1986,9 +2393,9 @@ class CockpitServices:
                 if include_disabled or kind.value not in effective.disabled_harnesses
             ]
 
-        use_docker_probe = _in_docker() and hasattr(self.bridge, "exec_probe")
+        use_host_probe = self._uses_core_host_fs() and hasattr(self.bridge, "exec_probe")
         docker_targets = [
-            h for h in target_harnesses if use_docker_probe and h in _DOCKER_MODEL_PROBE_SPECS
+            h for h in target_harnesses if use_host_probe and h in _DOCKER_MODEL_PROBE_SPECS
         ]
         local_targets = [h for h in target_harnesses if h not in docker_targets]
 
@@ -2252,64 +2659,146 @@ class CockpitServices:
 
     # The existing launch helpers resolve their own hc endpoint from the process environment;
     # an explicitly pinned bridge socket is not propagated by those helpers.
-    async def discover_host_capabilities(self, *, refresh: bool = False) -> dict[str, Any]:
+    async def discover_host_capabilities(
+        self, *, refresh: bool = False, on: str | None = None
+    ) -> dict[str, Any]:
         """Probe the connected Core host via `hc` for installed harnesses, versions, and tools."""
-        if self._host_capabilities is not None and not refresh:
-            return dict(self._host_capabilities)
-        if not hasattr(self.bridge, "exec_probe"):
+        cache_key = on or ""
+        if not refresh:
+            if on is None and self._host_capabilities is not None:
+                return dict(self._host_capabilities)
+            if cache_key in self._host_capabilities_by_machine:
+                return dict(self._host_capabilities_by_machine[cache_key])
+        if not hasattr(self.bridge, "exec_probe") and not hasattr(self.bridge, "machine_exec"):
             raise CockpitError("Host discovery is unavailable on this bridge", status_code=501)
-        harness_list = " ".join(kind.value for kind in HarnessKind)
-        skill_checks = []
-        for kind in HarnessKind:
-            targets = get_harness(kind.value).install_targets
-            for skill in CANONICAL_SKILLS:
-                checks = []
-                for target in targets:
-                    relative = target.path_template.format(home="", skill=skill).lstrip("/")
-                    checks.append(f'[ -s "$HOME"/{shlex.quote(relative)} ]')
-                if checks:
-                    skill_checks.append(
-                        f'if command -v {shlex.quote(kind.value)} >/dev/null 2>&1 '
-                        f'&& ! {{ {" || ".join(checks)}; }}; then '
-                        f"printf 'MISSING_SKILL:%s=%s\\n' {shlex.quote(kind.value)} "
-                        f'{shlex.quote(skill)}; fi; '
-                    )
-        script = (
-            f"{HOST_PATH_PREFIX}; "
-            'vdir=$(mktemp -d "${TMPDIR:-/tmp}/aihead-ver-XXXXXX" 2>/dev/null || true); '
-            '[ -n "$vdir" ] && trap \'rm -rf "$vdir"\' EXIT; '
-            "printf '__AIHEAD_PROBE_START__\\n'; "
-            "printf 'HOME=%s\\n' \"$HOME\"; "
-            "printf 'HOST=%s\\n' \"$(hostname 2>/dev/null || echo unknown)\"; "
-            "for t in npm curl git; do "
-            "if command -v \"$t\" >/dev/null 2>&1; then printf 'TOOL:%s=1\\n' \"$t\"; "
-            "else printf 'TOOL:%s=0\\n' \"$t\"; fi; "
-            "done; "
-            "has_timeout=0; command -v timeout >/dev/null 2>&1 && has_timeout=1; "
-            f"for h in {harness_list}; do "
-            "p=$(command -v \"$h\" 2>/dev/null || true); "
-            "if [ -n \"$p\" ]; then "
-            "printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
-            "if [ -n \"$vdir\" ]; then "
-            "(if [ \"$has_timeout\" = 1 ]; then "
-            "v=$(timeout 2 \"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
-            "else "
-            "v=$(\"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
-            "fi; "
-            "[ -n \"$v\" ] && printf 'VERSION:%s=%s\\n' \"$h\" \"$v\" > \"$vdir/$h\") & "
-            "fi; "
-            "fi; "
-            "done; "
-            "wait; "
-            f"if [ -n \"$vdir\" ]; then for h in {harness_list}; do "
-            "[ -f \"$vdir/$h\" ] && cat \"$vdir/$h\"; "
-            "done; rm -rf \"$vdir\"; fi; "
-            + "".join(skill_checks)
-            + "printf '__AIHEAD_PROBE_END__\\n'"
-        )
-        result = await self.bridge.exec_probe(["sh", "-lc", script], timeout=15.0)
+
+        profile: dict[str, str] = {"os": "linux", "arch": "", "home": "", "shell": "sh"}
+        if hasattr(self.bridge, "probe_host_profile") or hasattr(self.bridge, "machine_exec"):
+            try:
+                profile = await self._probe_host_profile(on=on, refresh=refresh)
+            except CockpitError as exc:
+                if exc.code == "core_unavailable" or exc.status_code == 503:
+                    raise
+                if not hasattr(self.bridge, "exec_probe"):
+                    raise
+
+        target_os = profile.get("os") or "linux"
+        os_family = normalize_os_family(target_os)
+
+        if os_family == "windows":
+            skill_checks_ps: list[str] = []
+            for kind in HarnessKind:
+                targets = get_harness(kind.value).install_targets
+                if not targets:
+                    continue
+                for skill in CANONICAL_SKILLS:
+                    rel_checks = []
+                    for target in targets:
+                        tmpl = target.windows_path_template or target.path_template
+                        rel = tmpl.format(home="", skill=skill).lstrip("/\\").replace("/", "\\")
+                        rel_checks.append(
+                            f"((Test-Path -LiteralPath (Join-Path $homeDir '{rel}') "
+                            "-PathType Leaf) -and "
+                            f"(Get-Item -LiteralPath (Join-Path $homeDir '{rel}')).Length -gt 0)"
+                        )
+                    if rel_checks:
+                        cond = " -or ".join(rel_checks)
+                        skill_checks_ps.append(
+                            f"if ($found.ContainsKey('{kind.value}') -and -not ({cond})) {{ "
+                            f"Write-Output 'MISSING_SKILL:{kind.value}={skill}' }}"
+                        )
+            harness_array = ",".join(f"'{kind.value}'" for kind in HarnessKind)
+            ps_script = (
+                f"{WINDOWS_PATH_PREFIX}; "
+                "$homeDir = $env:USERPROFILE; "
+                "Write-Output '__AIHEAD_PROBE_START__'; "
+                "Write-Output \"HOME=$homeDir\"; "
+                "Write-Output \"HOST=$env:COMPUTERNAME\"; "
+                "foreach ($t in @('npm','curl','git')) { "
+                "$cmd = Get-Command $t -ErrorAction SilentlyContinue; "
+                "if ($cmd) { Write-Output \"TOOL:$t=1\" } else { Write-Output \"TOOL:$t=0\" } "
+                "}; "
+                "$found = @{}; "
+                f"foreach ($h in @({harness_array})) {{ "
+                "$cmd = Get-Command $h -ErrorAction SilentlyContinue; "
+                "if ($cmd -and $cmd.Source) { "
+                "$found[$h] = $cmd.Source; "
+                "Write-Output \"HARNESS:$h=$($cmd.Source)\"; "
+                "try { "
+                "$v = (& $cmd.Source --version 2>&1 | Select-Object -First 1) -as [string]; "
+                "if ($v) { Write-Output \"VERSION:$h=$v\" } "
+                "} catch {} "
+                "} "
+                "}; "
+                + "; ".join(skill_checks_ps)
+                + ("; " if skill_checks_ps else "")
+                + "Write-Output '__AIHEAD_PROBE_END__'"
+            )
+            probe_argv = ["powershell.exe", "-NoProfile", "-Command", ps_script]
+        else:
+            harness_list = " ".join(kind.value for kind in HarnessKind)
+            skill_checks = []
+            for kind in HarnessKind:
+                targets = get_harness(kind.value).install_targets
+                for skill in CANONICAL_SKILLS:
+                    checks = []
+                    for target in targets:
+                        relative = target.path_template.format(home="", skill=skill).lstrip("/")
+                        checks.append(f'[ -s "$HOME"/{shlex.quote(relative)} ]')
+                    if checks:
+                        skill_checks.append(
+                            f'if command -v {shlex.quote(kind.value)} >/dev/null 2>&1 '
+                            f'&& ! {{ {" || ".join(checks)}; }}; then '
+                            f"printf 'MISSING_SKILL:%s=%s\\n' {shlex.quote(kind.value)} "
+                            f'{shlex.quote(skill)}; fi; '
+                        )
+            script = (
+                f"{HOST_PATH_PREFIX}; "
+                'vdir=$(mktemp -d "${TMPDIR:-/tmp}/aihead-ver-XXXXXX" 2>/dev/null || true); '
+                '[ -n "$vdir" ] && trap \'rm -rf "$vdir"\' EXIT; '
+                "printf '__AIHEAD_PROBE_START__\\n'; "
+                "printf 'HOME=%s\\n' \"$HOME\"; "
+                "printf 'HOST=%s\\n' \"$(hostname 2>/dev/null || echo unknown)\"; "
+                "for t in npm curl git; do "
+                "if command -v \"$t\" >/dev/null 2>&1; then printf 'TOOL:%s=1\\n' \"$t\"; "
+                "else printf 'TOOL:%s=0\\n' \"$t\"; fi; "
+                "done; "
+                "has_timeout=0; command -v timeout >/dev/null 2>&1 && has_timeout=1; "
+                f"for h in {harness_list}; do "
+                "p=$(command -v \"$h\" 2>/dev/null || true); "
+                "if [ -n \"$p\" ]; then "
+                "printf 'HARNESS:%s=%s\\n' \"$h\" \"$p\"; "
+                "if [ -n \"$vdir\" ]; then "
+                "(if [ \"$has_timeout\" = 1 ]; then "
+                "v=$(timeout 2 \"$p\" --version 2>&1 </dev/null "
+                "| head -n 1 | tr '\\r' ' ' || true); "
+                "else "
+                "v=$(\"$p\" --version 2>&1 </dev/null | head -n 1 | tr '\\r' ' ' || true); "
+                "fi; "
+                "[ -n \"$v\" ] && printf 'VERSION:%s=%s\\n' \"$h\" \"$v\" > \"$vdir/$h\") & "
+                "fi; "
+                "fi; "
+                "done; "
+                "wait; "
+                f"if [ -n \"$vdir\" ]; then for h in {harness_list}; do "
+                "[ -f \"$vdir/$h\" ] && cat \"$vdir/$h\"; "
+                "done; rm -rf \"$vdir\"; fi; "
+                + "".join(skill_checks)
+                + "printf '__AIHEAD_PROBE_END__\\n'"
+            )
+            probe_argv = ["sh", "-lc", script]
+
+        if hasattr(self.bridge, "exec_probe"):
+            exec_kwargs: dict[str, Any] = {"timeout": 15.0}
+            if on is not None:
+                exec_kwargs["on"] = on
+            result = await self.bridge.exec_probe(probe_argv, **exec_kwargs)
+        else:
+            reply = await self.bridge.machine_exec(argv=probe_argv, on=on, timeout=15.0)
+            result = CoreBridge._decode_exec_reply(reply, include_empty_stderr_newline=False)
+
         text = str(result.get("text") or "")
-        home = ""
+        home = profile.get("home") or ""
         hostname = ""
         harnesses: dict[str, str] = {}
         versions: dict[str, str] = {}
@@ -2356,6 +2845,9 @@ class CockpitServices:
         payload = {
             "hostname": hostname or "unknown",
             "home": home,
+            "os": target_os,
+            "os_family": os_family,
+            "arch": profile.get("arch") or "",
             "harnesses": harnesses,
             "versions": versions,
             "tools": tools,
@@ -2363,18 +2855,23 @@ class CockpitServices:
             "missing_skills": missing_skills if complete and home else None,
             "discovered_at": int(time.time()),
         }
-        self._host_capabilities = payload
+        self._host_capabilities_by_machine[cache_key] = payload
+        if on is None:
+            self._host_capabilities = payload
         return dict(payload)
 
-    async def list_host_harnesses(self, *, refresh: bool = False) -> dict[str, Any]:
+    async def list_host_harnesses(
+        self, *, refresh: bool = False, on: str | None = None
+    ) -> dict[str, Any]:
         """Return catalog harnesses enriched with host detection, versions, recipes, and jobs."""
-        caps = await self.discover_host_capabilities(refresh=refresh)
+        caps = await self.discover_host_capabilities(refresh=refresh, on=on)
         detected = caps.get("harnesses") or {}
         versions = caps.get("versions") or {}
         tools = caps.get("tools") or {}
         missing_skills_map = caps.get("missing_skills") or {}
+        os_family = normalize_os_family(caps.get("os_family") or caps.get("os"))
         items: list[dict[str, Any]] = []
-        for recipe in list_harness_recipes():
+        for recipe in list_harness_recipes(os_family=os_family):
             path_val = detected.get(recipe.kind)
             installed = bool(path_val)
             missing_install = [
@@ -2392,13 +2889,16 @@ class CockpitServices:
                     "missing_skills": list(missing_skills_map.get(recipe.kind) or []),
                     "missing_install_prerequisites": missing_install,
                     "missing_update_prerequisites": missing_update,
-                    "active_job": self._harness_jobs.active_job_for(recipe.kind),
-                    "last_job": self._harness_jobs.latest_job_for(recipe.kind),
+                    "active_job": self._harness_jobs.active_job_for(recipe.kind, on=on),
+                    "last_job": self._harness_jobs.latest_job_for(recipe.kind, on=on),
                 }
             )
         return {
             "hostname": caps.get("hostname") or "unknown",
             "home": caps.get("home") or "",
+            "os": caps.get("os") or "linux",
+            "os_family": os_family,
+            "arch": caps.get("arch") or "",
             "tools": tools,
             "detected_count": caps.get("detected_count", len(detected)),
             "discovered_at": caps.get("discovered_at"),
@@ -2406,11 +2906,33 @@ class CockpitServices:
             "jobs": self._harness_jobs.list_jobs(),
         }
 
-    async def start_harness_op(self, kind: str, action: str) -> dict[str, Any]:
+    async def start_harness_op(
+        self, kind: str, action: str, *, on: str | None = None
+    ) -> dict[str, Any]:
         """Launch an allowlisted install or update job for a harness on the connected host."""
-        tools = (self._host_capabilities or {}).get("tools")
+        cache_key = on or ""
+        caps = (
+            self._host_capabilities_by_machine.get(cache_key)
+            or (self._host_capabilities if on is None else None)
+            or {}
+        )
+        os_name = caps.get("os_family") or caps.get("os")
+        if not os_name and (
+            hasattr(self.bridge, "probe_host_profile") or hasattr(self.bridge, "machine_exec")
+        ):
+            try:
+                profile = await self._probe_host_profile(on=on)
+                os_name = profile.get("os")
+            except CockpitError:
+                os_name = None
+        os_family = normalize_os_family(os_name)
+        tools = caps.get("tools")
         return await self._harness_jobs.start_operation(
-            kind, action, host_tools=tools if isinstance(tools, dict) else None
+            kind,
+            action,
+            host_tools=tools if isinstance(tools, dict) else None,
+            os_family=os_family,
+            on=on,
         )
 
     async def list_harness_jobs(self) -> dict[str, Any]:
@@ -2446,11 +2968,20 @@ class CockpitServices:
         harnesses: list[str] | None = None,
         skills: list[str] | None = None,
         all_harnesses: bool = False,
+        on: str | None = None,
     ) -> dict[str, Any]:
-        """Bundle canonical rendered skills and extract them into $HOME on the hc host."""
-        if not all(hasattr(self.bridge, method) for method in ("exec_probe", "exec_with_stdin")):
+        """Write rendered canonical skills atomically via ``file.write`` on the target host."""
+        if not hasattr(self.bridge, "file_write"):
             raise CockpitError("Host skill sync is unavailable on this bridge", status_code=501)
-        caps = await self.discover_host_capabilities(refresh=True)
+        caps = await self.discover_host_capabilities(refresh=True, on=on)
+        home = str(caps.get("home") or "").strip()
+        target_os = str(caps.get("os") or "").strip().lower()
+        if not home or not target_os:
+            profile = await self._probe_host_profile(on=on, refresh=True)
+            home = home or profile["home"]
+            target_os = target_os or profile["os"]
+        os_family = normalize_os_family(target_os)
+
         known_kinds = {kind.value for kind in HarnessKind}
         if harnesses is not None:
             target_harnesses = [h for h in harnesses if isinstance(h, str) and h in known_kinds]
@@ -2471,64 +3002,79 @@ class CockpitServices:
         if not target_skills:
             raise CockpitError("No valid skills selected", code="bad_request")
 
-        buf = io.BytesIO()
-        installed_paths: list[str] = []
-        seen_rel: set[str] = set()
-        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
-            for skill_name in target_skills:
-                for harness_kind in target_harnesses:
-                    spec = get_harness(harness_kind)
-                    if not spec.install_targets:
+        candidates: list[tuple[str, str, bytes]] = []
+        seen_paths: set[str] = set()
+        for skill_name in target_skills:
+            for harness_kind in target_harnesses:
+                spec = get_harness(harness_kind)
+                if not spec.install_targets:
+                    continue
+                rendered = skill_resources.render_skill_for_harness(skill_name, harness_kind)
+                data = rendered.encode("utf-8")
+                for target in spec.install_targets:
+                    full_path = resolve_install_target_path(
+                        target,
+                        home=home,
+                        skill=skill_name,
+                        target_os=target_os,
+                    )
+                    rel = target.path_template.format(home="", skill=skill_name).lstrip("/\\")
+                    if full_path in seen_paths:
                         continue
-                    rendered = skill_resources.render_skill_for_harness(skill_name, harness_kind)
-                    data = rendered.encode("utf-8")
-                    for target in spec.install_targets:
-                        formatted = target.path_template.format(
-                            home="", skill=skill_name
-                        ).lstrip("/")
-                        rel = Path(formatted)
-                        if rel.is_absolute() or ".." in rel.parts or not formatted:
-                            continue
-                        if formatted in seen_rel:
-                            continue
-                        seen_rel.add(formatted)
-                        info = tarfile.TarInfo(name=formatted)
-                        info.size = len(data)
-                        info.mode = 0o644
-                        archive.addfile(info, io.BytesIO(data))
-                        installed_paths.append(formatted)
+                    seen_paths.add(full_path)
+                    candidates.append((rel, full_path, data))
 
-        if not installed_paths:
+        if not candidates:
             raise CockpitError("No skill install targets matched", code="bad_request")
 
-        # Skip members whose path (or any parent directory) is already a symlink:
-        # those point at the canonical skill source (dev installs), and sandboxed
-        # hosts reject writing through absolute symlinks (EXDEV "Invalid cross-device link").
-        script = (
-            't=$(mktemp) && cat > "$t" && : > "$t.skip" && '
-            'tar -tzf "$t" | while IFS= read -r f; do p="$HOME"; '
-            'for c in $(printf %s "$f" | tr / " "); do p="$p/$c"; '
-            'if [ -L "$p" ]; then printf "%s\\n" "$f" >> "$t.skip"; break; fi; done; done; '
-            'tar -xzf "$t" -C "$HOME" -X "$t.skip"; rc=$?; rm -f "$t" "$t.skip"; '
-            '[ $rc -eq 0 ] && printf "__AIHEAD_SYNC_OK__\\n"'
-        )
-        result = await self.bridge.exec_with_stdin(["sh", "-c", script], buf.getvalue(), timeout=20)
-        text = str(result.get("text") or "")
-        exit_code = result.get("exit_code", 0)
-        if exit_code not in (0, None) or "__AIHEAD_SYNC_OK__" not in text:
-            raise CockpitError(
-                f"Host skill install failed (exit={exit_code}): {text.strip()[:240]}",
-                status_code=502,
-                code="host_sync_failed",
+        skipped_rel: set[str] = set()
+        if os_family == "unix" and hasattr(self.bridge, "machine_exec"):
+            # Pre-check via machine_exec so dev symlinked skill repos are never overwritten.
+            code, raw_stdout = await self._host_exec_bytes(
+                [
+                    "sh",
+                    "-c",
+                    _UNIX_SYMLINK_CHECK_SCRIPT,
+                    "cockpit-symlink-check",
+                    home,
+                    *(rel for rel, _full, _data in candidates),
+                ],
+                cwd="/",
+                on=on,
+                timeout=10.0,
             )
+            if code != 0:
+                raise CockpitError(
+                    f"Host symlink pre-check failed (exit={code})",
+                    status_code=502,
+                    code="host_sync_failed",
+                )
+            skipped_rel = {
+                line.strip()
+                for line in raw_stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            }
+
+        installed_paths: list[str] = []
+        skipped_paths: list[str] = []
+        for rel, full_path, data in candidates:
+            if rel in skipped_rel:
+                skipped_paths.append(full_path)
+                continue
+            await self.bridge.file_write(full_path, data, on=on)
+            installed_paths.append(full_path)
+
         self._host_capabilities = None
+        self._host_capabilities_by_machine.clear()
         return {
             "ok": True,
             "hostname": caps.get("hostname") or "unknown",
-            "home": caps.get("home") or "",
+            "home": home,
+            "os": target_os,
             "harnesses": target_harnesses,
             "skills": target_skills,
             "installed_paths": installed_paths,
+            "skipped_paths": skipped_paths,
             "count": len(installed_paths),
         }
 
@@ -2555,7 +3101,7 @@ class CockpitServices:
             backend="core",
             config_path=effective_config_path,
             cwd=resolved_cwd,
-            verify_cwd=not _in_docker(),
+            verify_cwd=not self._uses_core_host_fs(),
             kind=kind,
             model=model,
             effort=effort,
@@ -2726,7 +3272,7 @@ class CockpitServices:
             skill,
             intent,
             cwd=resolved_cwd,
-            verify_cwd=not _in_docker(),
+            verify_cwd=not self._uses_core_host_fs(),
             config_path=effective_config_path,
             harness=harness,
             model=model,

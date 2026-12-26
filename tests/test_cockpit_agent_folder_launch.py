@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import base64
-import json
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,10 +15,27 @@ from herdr_master.cockpit.services import CockpitServices
 from herdr_master.core.catalog import HarnessKind
 
 
-def _hc_reply(*records: str, **overrides) -> subprocess.CompletedProcess:
+def _exec_records(*records: str, **overrides) -> dict:
     output = b"".join(record.encode("utf-8") + b"\0" for record in records)
-    reply = {"code": 0, "stdout": base64.b64encode(output).decode(), **overrides}
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(reply).encode())
+    return {
+        "code": 0,
+        "stdout": base64.b64encode(output).decode(),
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+        **overrides,
+    }
+
+
+def _exec_text(text: str, **overrides) -> dict:
+    return {
+        "code": 0,
+        "stdout": base64.b64encode(text.encode("utf-8")).decode(),
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+        **overrides,
+    }
 
 
 def _patch_dockerenv(monkeypatch: pytest.MonkeyPatch, present: bool) -> None:
@@ -109,21 +124,24 @@ async def test_docker_ensure_aihead_and_launch_workflow_host_paths(monkeypatch):
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
 
-    run = Mock(
+    machine_exec = AsyncMock(
         side_effect=[
-            _hc_reply("/host/repo"),
-            _hc_reply("/home/operator"),
-            _hc_reply("/home/operator/projects/app"),
+            _exec_text("Linux x86_64\n/home/operator\n"),
+            _exec_records("/host/repo"),
+            _exec_records("/home/operator/projects/app"),
         ]
     )
-    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run)
 
     head = AsyncMock(return_value=Result())
     workflow = AsyncMock(return_value=Result())
     monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", head)
     monkeypatch.setattr("herdr_master.cockpit.services.launch_core_workflow", workflow)
 
-    bridge = SimpleNamespace(socket_path=Path("/core.sock"), label_terminal=AsyncMock())
+    bridge = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=machine_exec,
+        label_terminal=AsyncMock(),
+    )
     service = CockpitServices(project_root=Path("/data/home"), bridge=bridge)
     monkeypatch.setattr(
         service, "_resolve_host_harness_executable", AsyncMock(return_value="/host/bin/pi")
@@ -142,16 +160,22 @@ async def test_docker_ensure_aihead_and_launch_workflow_host_paths(monkeypatch):
 @pytest.mark.asyncio
 async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
-    bridge = SimpleNamespace(socket_path=Path("/core.sock"))
 
     # 1. Valid default_folder on host wins.
     cfg_default = SimpleNamespace(projects=SimpleNamespace(default_folder="~/work"))
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg_default
     )
-    run = Mock(side_effect=[_hc_reply("/home/operator"), _hc_reply("/home/operator/work")])
-    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run)
-    service = CockpitServices(project_root=Path("/data/home"), bridge=bridge)
+    bridge1 = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=AsyncMock(
+            side_effect=[
+                _exec_text("Linux x86_64\n/home/operator\n"),
+                _exec_records("/home/operator/work"),
+            ]
+        ),
+    )
+    service = CockpitServices(project_root=Path("/data/home"), bridge=bridge1)
     assert await service._resolve_launch_cwd(None) == Path("/home/operator/work")
 
     # 2. Missing default_folder + /data/home project_root skips /data/home -> host $HOME.
@@ -159,18 +183,33 @@ async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg_missing
     )
-    run2 = Mock(side_effect=[_hc_reply("MISSING"), _hc_reply("/home/operator")])
-    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run2)
-    assert await service._resolve_launch_cwd("   ") == Path("/home/operator")
+    bridge2 = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=AsyncMock(
+            side_effect=[
+                _exec_text("Linux x86_64\n/home/operator\n"),
+                _exec_records("MISSING"),
+            ]
+        ),
+    )
+    service2 = CockpitServices(project_root=Path("/data/home"), bridge=bridge2)
+    assert await service2._resolve_launch_cwd("   ") == Path("/home/operator")
 
     # 3. project_root outside _CONTAINER_BROWSE_TREES and valid on host is used.
     cfg_none = SimpleNamespace(projects=SimpleNamespace(default_folder=None))
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg_none
     )
-    run3 = Mock(side_effect=[_hc_reply("/host/mounted/proj")])
-    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run3)
-    service_host_root = CockpitServices(project_root=Path("/host/mounted/proj"), bridge=bridge)
+    bridge3 = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=AsyncMock(
+            side_effect=[
+                _exec_text("Linux x86_64\n/home/operator\n"),
+                _exec_records("/host/mounted/proj"),
+            ]
+        ),
+    )
+    service_host_root = CockpitServices(project_root=Path("/host/mounted/proj"), bridge=bridge3)
     # Note: __init__ calls resolve() on project_root, so override for container simulation.
     service_host_root.project_root = Path("/host/mounted/proj")
     assert await service_host_root._resolve_launch_cwd(None) == Path("/host/mounted/proj")
@@ -179,7 +218,14 @@ async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
 @pytest.mark.asyncio
 async def test_docker_missing_folder_400_and_unavailable_hc_503(monkeypatch):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
-    bridge = SimpleNamespace(socket_path=Path("/core.sock"))
+    machine_exec = AsyncMock(
+        side_effect=[
+            _exec_text("Linux x86_64\n/home/operator\n"),
+            _exec_records("MISSING"),
+            CockpitError("core offline", status_code=503, code="core_unavailable"),
+        ]
+    )
+    bridge = SimpleNamespace(socket_path=Path("/core.sock"), machine_exec=machine_exec)
     service = CockpitServices(project_root=Path("/data/home"), bridge=bridge)
 
     for bad in ("relative/path", "/host/\0bad"):
@@ -188,20 +234,12 @@ async def test_docker_missing_folder_400_and_unavailable_hc_503(monkeypatch):
         assert exc_bad.value.status_code == 400
         assert exc_bad.value.code == "bad_request"
 
-    monkeypatch.setattr(
-        "herdr_master.cockpit.services.subprocess.run",
-        Mock(return_value=_hc_reply("MISSING")),
-    )
     with pytest.raises(CockpitError) as exc_missing:
         await service._resolve_launch_cwd("/host/missing")
     assert exc_missing.value.status_code == 400
     assert exc_missing.value.code == "bad_request"
     assert "Working directory does not exist" in str(exc_missing.value)
 
-    monkeypatch.setattr(
-        "herdr_master.cockpit.services.subprocess.run",
-        Mock(side_effect=subprocess.CalledProcessError(1, ["hc"])),
-    )
     with pytest.raises(CockpitError) as exc_unavail:
         await service._resolve_launch_cwd("/host/repo")
     assert exc_unavail.value.status_code == 503
@@ -221,14 +259,20 @@ async def test_docker_launch_workflow_resolves_default_harness_from_config(monke
         projects=SimpleNamespace(default_folder=None),
     )
     monkeypatch.setattr("herdr_master.cockpit.services.load_project_config", lambda _: cfg)
-    monkeypatch.setattr(
-        "herdr_master.cockpit.services.subprocess.run",
-        Mock(side_effect=[_hc_reply("/host/repo"), _hc_reply("/host/repo")]),
-    )
     workflow = AsyncMock(return_value=Result())
     monkeypatch.setattr("herdr_master.cockpit.services.launch_core_workflow", workflow)
 
-    bridge = SimpleNamespace(socket_path=Path("/core.sock"), label_terminal=AsyncMock())
+    bridge = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=AsyncMock(
+            side_effect=[
+                _exec_text("Linux x86_64\n/home/operator\n"),
+                _exec_records("/host/repo"),
+                _exec_records("/host/repo"),
+            ]
+        ),
+        label_terminal=AsyncMock(),
+    )
     service = CockpitServices(project_root=Path("/data/home"), bridge=bridge)
     resolver = AsyncMock(return_value="/host/bin/codex")
     monkeypatch.setattr(service, "_resolve_host_harness_executable", resolver)
@@ -254,14 +298,13 @@ async def test_docker_launch_worker_uses_host_resolved_cwd(monkeypatch):
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
-    monkeypatch.setattr(
-        "herdr_master.cockpit.services.subprocess.run",
-        Mock(return_value=_hc_reply("/home/operator")),
-    )
     delegate = AsyncMock(return_value=Result())
     monkeypatch.setattr("herdr_master.cockpit.services.delegate_core_task", delegate)
 
-    bridge = SimpleNamespace(socket_path=Path("/core.sock"))
+    bridge = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=AsyncMock(return_value=_exec_text("Linux x86_64\n/home/operator\n")),
+    )
     service = CockpitServices(project_root=Path("/data/home"), bridge=bridge)
     monkeypatch.setattr(
         service, "_resolve_host_harness_executable", AsyncMock(return_value="/host/bin/pi")

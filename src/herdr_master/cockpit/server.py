@@ -36,6 +36,7 @@ class CockpitConfig:
     auth_dir: Path | None = None
     behind_proxy: bool = False
     public_origin: str | None = None
+    connect_command: tuple[str, ...] | None = None
 
 
 def validate_bind_config(config: CockpitConfig) -> CockpitConfig:
@@ -103,6 +104,7 @@ class CockpitServer:
                 session=self.config.session,
                 executable=self.config.executable,
                 rpc_timeout=self.config.rpc_timeout,
+                connect_command=self.config.connect_command,
             )
         if self.services is None:
             from .services import CockpitServices

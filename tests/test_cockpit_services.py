@@ -1,13 +1,11 @@
 import ast
 import asyncio
 import base64
-import io
 import json
 import os
 import random
 import shutil
 import subprocess
-import tarfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +19,14 @@ from herdr_master.cockpit.core_bridge import (
     _resolve_executable,
     resolve_cockpit_socket,
 )
-from herdr_master.cockpit.services import MAX_ARTIFACT_BYTES, MAX_BROWSE_ENTRIES, CockpitServices
+from herdr_master.cockpit.services import (
+    _UNIX_BROWSE_LIST_SCRIPT,
+    _UNIX_CANONICALIZE_SCRIPT,
+    _UNIX_SYMLINK_CHECK_SCRIPT,
+    MAX_ARTIFACT_BYTES,
+    MAX_BROWSE_ENTRIES,
+    CockpitServices,
+)
 
 
 def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypatch):
@@ -91,7 +96,7 @@ async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("docker", [False, True])
-def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
+def test_list_folders(tmp_path, monkeypatch, docker):
     is_file = Path.is_file
     monkeypatch.setattr(
         Path, "is_file", lambda path: docker if path == Path("/.dockerenv") else is_file(path)
@@ -106,7 +111,12 @@ def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
+    machine_exec = AsyncMock(
+        return_value=_exec_reply_text("Linux x86_64\n/host/home\n")
+    )
     bridge = SimpleNamespace(
+        socket_path=Path("/core.sock"),
+        machine_exec=machine_exec,
         list_terminals=AsyncMock(
             return_value={
                 "terminals": [
@@ -116,10 +126,8 @@ def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
                     {},
                 ]
             }
-        )
+        ),
     )
-    bridge.socket_path = Path("/core.sock")
-    hc_exec.side_effect = [_hc_reply("/host/home")]
     home = Path("/host/home") if docker else Path.home()
     service = CockpitServices(project_root=project, bridge=bridge)
     result = asyncio.run(service.list_folders())
@@ -130,13 +138,46 @@ def test_list_folders(tmp_path, monkeypatch, docker, hc_exec):
         "recent": ["/one", "/two"],
     }
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
-    assert hc_exec.call_count == int(docker)
+    assert machine_exec.await_count == int(docker)
     cfg.projects.default_folder = None
     cfg.projects.favorites = []
     result = asyncio.run(service.list_folders())
     assert result["default_folder"] == ("" if docker else str(project.resolve()))
     assert result["shell_default_folder"] == result["default_folder"]
-    assert hc_exec.call_count == int(docker)
+    assert machine_exec.await_count == int(docker)
+
+
+def test_list_folders_remote_windows_without_docker(tmp_path, monkeypatch):
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    cfg = SimpleNamespace(
+        projects=SimpleNamespace(
+            default_folder="~/work",
+            favorites=[SimpleNamespace(path="~/repos/app"), SimpleNamespace(path="D:\\code")],
+        )
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+
+    async def fake_exec(*, argv=None, **_kwargs):
+        if argv and argv[0] == "sh":
+            raise CockpitError("sh not found", status_code=502, code="core_rpc_error")
+        return _exec_reply_text("Windows_NT\r\nC:\\Users\\alice\r\nAMD64\r\n")
+
+    bridge = SimpleNamespace(
+        is_remote=True,
+        socket_path=None,
+        machine_exec=AsyncMock(side_effect=fake_exec),
+        list_terminals=AsyncMock(return_value={"terminals": [{"cwd": "C:\\Users\\alice\\work"}]}),
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    result = asyncio.run(service.list_folders())
+    assert result == {
+        "default_folder": "C:\\Users\\alice\\work",
+        "shell_default_folder": "C:\\Users\\alice\\work",
+        "favorites": ["C:\\Users\\alice\\repos\\app", "D:\\code"],
+        "recent": ["C:\\Users\\alice\\work"],
+    }
 
 
 def test_launcher_merge_request_checkbox_visibility_and_payload():
@@ -282,9 +323,11 @@ async def test_launch_agent_uses_core_argv_without_a_skill(tmp_path, monkeypatch
 
 
 @pytest.fixture
-def folder_browser(tmp_path, monkeypatch, hc_exec):
+def folder_browser(tmp_path, monkeypatch):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
-    hc_exec.side_effect = AssertionError("Native browsing must not call hc")
+    bridge = SimpleNamespace(
+        machine_exec=AsyncMock(side_effect=AssertionError("Native browsing must not call hc"))
+    )
     project, default, favorite = (tmp_path / name for name in ("project", "default", "favorite"))
     for folder in (project, default, favorite):
         folder.mkdir()
@@ -296,7 +339,7 @@ def folder_browser(tmp_path, monkeypatch, hc_exec):
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
-    return CockpitServices(project_root=project, bridge=object()), project, default, favorite
+    return CockpitServices(project_root=project, bridge=bridge), project, default, favorite
 
 
 def test_browse_folders_lists_visible_directories_and_parent(folder_browser):
@@ -373,21 +416,31 @@ def test_browse_folders_caps_entries(folder_browser):
     assert len(result["directories"]) == MAX_BROWSE_ENTRIES
 
 
-def _hc_reply(*records, **overrides):
+def _exec_reply_records(*records, **overrides):
     output = b"".join(os.fsencode(record) + b"\0" for record in records)
-    reply = {"code": 0, "stdout": base64.b64encode(output).decode(), **overrides}
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(reply).encode())
+    return {
+        "code": 0,
+        "stdout": base64.b64encode(output).decode(),
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+        **overrides,
+    }
+
+
+def _exec_reply_text(text: str, **overrides):
+    return {
+        "code": 0,
+        "stdout": base64.b64encode(text.encode("utf-8")).decode(),
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+        **overrides,
+    }
 
 
 @pytest.fixture
-def hc_exec(monkeypatch):
-    run = Mock()
-    monkeypatch.setattr("herdr_master.cockpit.services.subprocess.run", run)
-    return run
-
-
-@pytest.fixture
-def docker_browser(monkeypatch, hc_exec):
+def docker_browser(monkeypatch):
     cfg = SimpleNamespace(projects=SimpleNamespace(
         default_folder="/host/work", favorites=[SimpleNamespace(path="/other/favorite")],
     ))
@@ -395,22 +448,27 @@ def docker_browser(monkeypatch, hc_exec):
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
-    monkeypatch.setenv("HC_SESSION", "other-session")
+    machine_exec = AsyncMock()
     service = CockpitServices(
-        project_root=Path("/data/home"), bridge=SimpleNamespace(
-            socket_path=Path("/core.sock"), list_terminals=AsyncMock(return_value={"terminals": []}),
-        ), executable="/usr/local/bin/hc",
+        project_root=Path("/data/home"),
+        bridge=SimpleNamespace(
+            socket_path=Path("/core.sock"),
+            machine_exec=machine_exec,
+            list_terminals=AsyncMock(return_value={"terminals": []}),
+        ),
+        executable="/usr/local/bin/hc",
     )
-    return service, hc_exec
+    return service, machine_exec
 
 
 def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
     service, run = docker_browser
     monkeypatch.setattr(os, "scandir", Mock(side_effect=AssertionError("Container scan")))
     run.side_effect = [
-        _hc_reply("/home/alias"), _hc_reply("/home/pank"),
-        _hc_reply("/home/pank/work/child"),
-        _hc_reply("Zulu", "alpha\nnew line", ".secret", "../escape", "/etc"),
+        _exec_reply_text("Linux x86_64\n/home/alias\n"),
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records("/home/pank/work/child"),
+        _exec_reply_records("Zulu", "alpha\nnew line", ".secret", "../escape", "/etc"),
     ]
     assert asyncio.run(service.browse_folders("~/work/child")) == {
         "path": "/home/pank/work/child", "parent": "/home/pank/work",
@@ -420,18 +478,17 @@ def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
         ],
         "truncated": False,
     }
-    home, resolve_base, resolve_child, listing = run.call_args_list
-    assert home.args[0] == [
-        "/usr/local/bin/hc", "exec", "--json", "--cwd", "/", "--timeout", "5",
-        "sh", "-c", r'printf "%s\0" "$HOME"',
-    ]
-    assert resolve_base.args[0][7:] == ["realpath", "-mz", "--", "/home/alias"]
-    assert resolve_child.args[0][7:] == ["realpath", "-mz", "--", "/home/alias/work/child"]
-    assert listing.args[0][3:5] == ["--cwd", "/"]
-    assert "find -P ." in listing.args[0][9]
-    assert listing.args[0][-2:] == ["/home/pank/work/child", str(MAX_BROWSE_ENTRIES + 1)]
-    assert listing.kwargs["env"]["HC_SOCKET"] == "/core.sock"
-    assert "HC_SESSION" not in listing.kwargs["env"]
+    probe, resolve_base, resolve_child, listing = run.await_args_list
+    assert probe.kwargs["argv"][:2] == ["sh", "-c"]
+    assert "uname -sm" in probe.kwargs["argv"][2]
+    assert resolve_base.kwargs["argv"][:2] == ["sh", "-c"]
+    assert "realpath" not in resolve_base.kwargs["argv"][2]
+    assert resolve_base.kwargs["argv"][-1] == "/home/alias"
+    assert resolve_child.kwargs["argv"][-1] == "/home/alias/work/child"
+    assert listing.kwargs["argv"][:2] == ["sh", "-c"]
+    assert "find -P" not in listing.kwargs["argv"][2]
+    assert listing.kwargs["cwd"] == "/"
+    assert listing.kwargs["argv"][-2:] == ["/home/pank/work/child", str(MAX_BROWSE_ENTRIES + 1)]
 
 
 def test_docker_browse_home_and_entry_cap(docker_browser, monkeypatch):
@@ -439,8 +496,9 @@ def test_docker_browse_home_and_entry_cap(docker_browser, monkeypatch):
     monkeypatch.setenv("HOME", "/data/home")
     service.bridge.list_terminals.side_effect = AssertionError("No terminal inventory needed")
     run.side_effect = [
-        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
-        _hc_reply(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
     ]
     result = asyncio.run(service.browse_folders(None))
     assert result["path"] == "/home/pank"
@@ -453,11 +511,17 @@ def test_docker_browse_navigates_beyond_recent_folders(docker_browser):
     service, run = docker_browser
     service.bridge.list_terminals.return_value = {"terminals": [{"cwd": "/home/pank/work"}]}
     run.side_effect = [
-        _hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply("work", "elsewhere"),
-        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
-        _hc_reply("/home/pank/elsewhere"), _hc_reply("nested"),
-        _hc_reply("/home/pank"), _hc_reply("/home/pank"),
-        _hc_reply("/home/pank/elsewhere/nested"), _hc_reply(),
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records("work", "elsewhere"),
+        # Second call reuses cached OS profile -> resolve base, resolve child, list
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records("/home/pank/elsewhere"),
+        _exec_reply_records("nested"),
+        # Third call reuses cached OS profile
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records("/home/pank/elsewhere/nested"),
+        _exec_reply_records(),
     ]
     base = asyncio.run(service.browse_folders(None))
     assert base["parent"] is None
@@ -479,17 +543,20 @@ def test_docker_browse_rejects_private_or_invalid_paths_without_host_io(docker_b
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(path))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    run.assert_not_called()
+    run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("path", ["/", "/home", "/home/pank-sibling", "~/../pank"])
 def test_docker_browse_rejects_paths_outside_base(docker_browser, path):
     service, run = docker_browser
-    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank")]
+    run.side_effect = [
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records("/home/pank"),
+    ]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(path))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.call_count == 2  # Resolve the base, not the rejected path.
+    assert run.await_count == 2  # Probe + resolve base, not the rejected path.
 
 
 @pytest.mark.parametrize("canonical", [
@@ -497,38 +564,173 @@ def test_docker_browse_rejects_paths_outside_base(docker_browser, path):
 ])
 def test_docker_browse_rejects_host_realpath_escape(docker_browser, canonical):
     service, run = docker_browser
-    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply(canonical)]
+    run.side_effect = [
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records(canonical),
+    ]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders("/home/pank/link"))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.call_count == 3  # Do not list the rejected path.
+    assert run.await_count == 3  # Do not list the rejected path.
 
 
 @pytest.mark.parametrize("canonical", ["/", "/data/home", "/app", "/etc"])
 def test_docker_browse_rejects_unsafe_base(docker_browser, canonical):
     service, run = docker_browser
-    run.side_effect = [_hc_reply("/home/pank"), _hc_reply(canonical)]
+    run.side_effect = [
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records(canonical),
+    ]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(None))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.call_count == 2
+    assert run.await_count == 2
 
 
 @pytest.mark.parametrize(("name", "failure"), [
-    ("missing", _hc_reply(code=1, stderr="private error details: missing")),
-    ("unreadable", _hc_reply(code=1, stderr="private error details")),
-    ("no-hc", FileNotFoundError("private error details")),
-    ("timeout", subprocess.TimeoutExpired("hc", 7)),
-    ("truncated", _hc_reply("partial", truncated=True)),
+    (
+        "missing",
+        _exec_reply_records(
+            code=1, stderr=base64.b64encode(b"private error details: missing").decode()
+        ),
+    ),
+    (
+        "unreadable",
+        _exec_reply_records(code=1, stderr=base64.b64encode(b"private error details").decode()),
+    ),
+    ("no-hc", CockpitError("private error details", status_code=503, code="core_unavailable")),
+    ("timeout", _exec_reply_records(timed_out=True)),
+    ("truncated", _exec_reply_records("partial", truncated=True)),
 ])
 def test_docker_browse_unavailable(docker_browser, name, failure):
     service, run = docker_browser
     requested = f"/home/pank/{name}"
-    run.side_effect = [_hc_reply("/home/pank"), _hc_reply("/home/pank"), _hc_reply(requested), failure]
+    run.side_effect = [
+        _exec_reply_text("Linux x86_64\n/home/pank\n"),
+        _exec_reply_records("/home/pank"),
+        _exec_reply_records(requested),
+        failure,
+    ]
     with pytest.raises(CockpitError, match="not available from the Cockpit") as exc:
         asyncio.run(service.browse_folders(requested))
     assert (exc.value.status_code, exc.value.code) == (404, "folder_unavailable")
     assert "private error details" not in str(exc.value)
+
+
+def test_windows_browse_folders_via_powershell_and_remote_bridge(tmp_path, monkeypatch):
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    calls: list[dict] = []
+
+    async def fake_exec(*, argv=None, env=None, on=None, **_kwargs):
+        calls.append({"argv": list(argv or []), "env": dict(env or {}), "on": on})
+        if argv and argv[0] == "sh":
+            raise CockpitError("sh missing", status_code=502, code="core_rpc_error")
+        if argv and argv[0] == "cmd.exe":
+            return _exec_reply_text("Windows_NT\r\nC:\\Users\\alice\r\nAMD64\r\n")
+        target = (env or {}).get("AIHEAD_TARGET", "")
+        if target.lower().endswith("\\reparse"):
+            return _exec_reply_text("", code=3)
+        if target.lower().endswith("\\work"):
+            return _exec_reply_text(
+                json.dumps(
+                    {"path": "C:\\Users\\alice\\work", "directories": ["Zulu", "alpha", ".git"]}
+                )
+            )
+        return _exec_reply_text(
+            json.dumps({"path": "C:\\Users\\alice", "directories": ["work", "Projects"]})
+        )
+
+    bridge = SimpleNamespace(
+        is_remote=True,
+        socket_path=None,
+        machine_exec=AsyncMock(side_effect=fake_exec),
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+
+    root = asyncio.run(service.browse_folders(None))
+    assert root == {
+        "path": "C:\\Users\\alice",
+        "parent": None,
+        "directories": [
+            {"name": "Projects", "path": "C:\\Users\\alice\\Projects"},
+            {"name": "work", "path": "C:\\Users\\alice\\work"},
+        ],
+        "truncated": False,
+    }
+    assert calls[-1]["argv"][0] == "powershell.exe"
+    assert calls[-1]["env"]["AIHEAD_TARGET"] == "C:\\Users\\alice"
+
+    child = asyncio.run(service.browse_folders("~/work"))
+    assert child == {
+        "path": "C:\\Users\\alice\\work",
+        "parent": "C:\\Users\\alice",
+        "directories": [
+            {"name": "alpha", "path": "C:\\Users\\alice\\work\\alpha"},
+            {"name": "Zulu", "path": "C:\\Users\\alice\\work\\Zulu"},
+        ],
+        "truncated": False,
+    }
+
+    # Outside home and hidden paths rejected with 403
+    for bad in ("C:\\Windows\\System32", "C:\\Users\\alice\\.ssh", "C:\\Users\\alice\\reparse"):
+        with pytest.raises(CockpitError) as exc:
+            asyncio.run(service.browse_folders(bad))
+        assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
+
+
+def test_unix_portable_sh_browse_and_symlink_scripts_real_sh(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX /bin/sh verification runs on Unix hosts")
+    root = tmp_path / "home"
+    root.mkdir()
+    (root / "Zulu").mkdir()
+    (root / "alpha\nline").mkdir()
+    (root / ".hidden").mkdir()
+    (root / "regular-file").write_text("hi")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "dirlink").symlink_to(outside, target_is_directory=True)
+
+    # Canonicalize resolves symlink target physically
+    canon = subprocess.run(
+        ["sh", "-c", _UNIX_CANONICALIZE_SCRIPT, "test", str(root / "dirlink")],
+        check=True,
+        capture_output=True,
+    )
+    assert canon.stdout == os.fsencode(str(outside.resolve())) + b"\0"
+
+    # Listing returns only visible non-symlink directories (preserving newlines)
+    listed = subprocess.run(
+        ["sh", "-c", _UNIX_BROWSE_LIST_SCRIPT, "test", str(root.resolve()), "10"],
+        check=True,
+        capture_output=True,
+    )
+    names = [r.decode() for r in listed.stdout[:-1].split(b"\0")]
+    assert sorted(names) == ["Zulu", "alpha\nline"]
+
+    # Symlink pre-check detects both symlinked parent dirs and symlinked files
+    skills_src = tmp_path / "repo-skills"
+    skills_src.mkdir()
+    (root / ".pi" / "agent").mkdir(parents=True)
+    (root / ".pi" / "agent" / "skills").symlink_to(skills_src, target_is_directory=True)
+    (root / ".claude" / "commands").mkdir(parents=True)
+    (root / ".claude" / "commands" / "aihead.md").write_text("regular")
+    check = subprocess.run(
+        [
+            "sh",
+            "-c",
+            _UNIX_SYMLINK_CHECK_SCRIPT,
+            "test",
+            str(root),
+            ".pi/agent/skills/aihead/SKILL.md",
+            ".claude/commands/aihead.md",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert check.stdout.splitlines() == [".pi/agent/skills/aihead/SKILL.md"]
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):
@@ -1447,7 +1649,7 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     rendered = {}
 
     def render(skill, harness):
-        # Distinct text keeps the compressed archive above Linux's 128 KiB per-arg limit.
+        # Distinct text keeps payloads large without relying on tar/argv.
         content = f"# {skill} ({harness})\n" + base64.b64encode(rng.randbytes(64 * 1024)).decode()
         rendered[(skill, harness)] = content.encode()
         return content
@@ -1455,7 +1657,8 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     monkeypatch.setattr(
         "herdr_master.cockpit.services.skill_resources.render_skill_for_harness", render
     )
-    archive_contents = {}
+    written_files: dict[str, bytes] = {}
+    symlink_rel = ".pi/agent/skills/ergo/SKILL.md"
     exec_calls = []
 
     class FakeClient:
@@ -1472,20 +1675,17 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
             on=None,
             timeout=None,
         ):
-            exec_calls.append((argv, cwd, timeout))
-            assert input is not None and len(input) > 128 * 1024
-            with tarfile.open(fileobj=io.BytesIO(input), mode="r:gz") as archive:
-                for member in archive:
-                    assert member.isfile()
-                    archive_contents[member.name] = archive.extractfile(member).read()
-            return {
-                "code": 0,
-                "stdout": base64.b64encode(b"__AIHEAD_SYNC_OK__\n").decode(),
-                "stderr": "",
-                "timed_out": False,
-                "truncated": False,
-                "ms": 5,
-            }
+            exec_calls.append((list(argv or []), cwd, on, timeout))
+            if argv and len(argv) >= 3 and "uname -sm" in argv[2]:
+                return _exec_reply_text("Linux x86_64\n/home/hostuser\n")
+            if argv and len(argv) >= 4 and argv[3] == "cockpit-symlink-check":
+                return _exec_reply_text(f"{symlink_rel}\n")
+            raise AssertionError(f"Unexpected machine_exec argv: {argv}")
+
+        async def file_write(self, path, data, *, cwd=None, on=None, timeout=None):
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            written_files[path] = raw
+            return {"path": path, "bytes": len(raw)}
 
         async def aclose(self):
             pass
@@ -1496,6 +1696,8 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     caps = asyncio.run(service.discover_host_capabilities())
     assert caps["hostname"] == "dev-box"
     assert caps["home"] == "/home/hostuser"
+    assert caps["os"] == "linux"
+    assert caps["os_family"] == "unix"
     assert caps["harnesses"] == {
         "agy": "/home/hostuser/.local/bin/agy",
         "pi": "/home/hostuser/.pi/agent/bin/pi",
@@ -1515,46 +1717,99 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     assert sync["hostname"] == "dev-box"
     assert sync["home"] == "/home/hostuser"
     assert set(sync["harnesses"]) == {"agy", "pi"}
-    assert sync["count"] == len(archive_contents) > 0
-    assert set(sync["installed_paths"]) == archive_contents.keys()
-    assert set(archive_contents.values()) == set(rendered.values())
-    assert all(not Path(p).is_absolute() and p.endswith("SKILL.md") for p in archive_contents)
+    skipped_full = f"/home/hostuser/{symlink_rel}"
+    assert sync["skipped_paths"] == [skipped_full]
+    assert skipped_full not in written_files
+    assert sync["count"] == len(written_files) == len(rendered) - 1
+    assert set(sync["installed_paths"]) == written_files.keys()
+    assert all(p.startswith("/home/hostuser/") and p.endswith("SKILL.md") for p in written_files)
+    # Every written file matches rendered bytes
+    assert written_files["/home/hostuser/.pi/agent/skills/aihead/SKILL.md"] == rendered[
+        ("aihead", "pi")
+    ]
     assert exec_probe.await_count == 2  # Initial capability probe and install refresh only.
+    assert any(argv[3] == "cockpit-symlink-check" for argv, *_ in exec_calls if len(argv) >= 4)
 
-    assert len(exec_calls) == 1
-    argv, cwd, timeout = exec_calls[0]
-    assert argv[:2] == ["sh", "-c"]
-    assert argv[-1].startswith("t=$(mktemp)") and "__AIHEAD_SYNC_OK__" in argv[-1]
-    assert cwd == "/"
-    assert timeout == 20.0
+
+@pytest.mark.asyncio
+async def test_install_skills_to_host_windows_uses_pure_windows_path_and_skips_symlink_check(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.skill_resources.render_skill_for_harness",
+        lambda skill, harness: f"# {skill} for {harness}\n",
+    )
+    writes: list[tuple[str, bytes, str | None]] = []
+    exec_argvs: list[list[str]] = []
+
+    class FakeWinBridge:
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {
+                "os": "windows",
+                "arch": "x86_64",
+                "home": "C:\\Users\\alice",
+                "shell": "powershell",
+            }
+
+        async def machine_exec(self, *, argv=None, on=None, **_kwargs):
+            exec_argvs.append(list(argv or []))
+            return _exec_reply_text(
+                "__AIHEAD_PROBE_START__\n"
+                "HOME=C:\\Users\\alice\n"
+                "HOST=WIN-DEV\n"
+                "HARNESS:claude=C:\\Users\\alice\\.local\\bin\\claude.exe\n"
+                "__AIHEAD_PROBE_END__\n"
+            )
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            writes.append((path, raw, on))
+            return {"path": path, "bytes": len(raw)}
+
+    service = CockpitServices(project_root=tmp_path, bridge=FakeWinBridge())
+    sync = await service.install_skills_to_host(
+        harnesses=["claude"], skills=["aihead"], on="winbox"
+    )
+    assert sync["ok"] is True
+    assert sync["os"] == "windows"
+    assert sync["skipped_paths"] == []
+    assert sync["installed_paths"] == ["C:\\Users\\alice\\.claude\\commands\\aihead.md"]
+    assert writes == [
+        ("C:\\Users\\alice\\.claude\\commands\\aihead.md", b"# aihead for claude\n", "winbox")
+    ]
+    # No POSIX sh symlink check invoked on Windows
+    assert not any(argv and argv[0] == "sh" for argv in exec_argvs)
 
 
 @pytest.mark.parametrize(
-    ("outcome", "status", "code", "message"),
+    ("phase", "outcome", "status", "code", "message"),
     [
         (
-            {"code": 2, "stdout": "", "stderr": base64.b64encode(b"tar failed\n").decode()},
+            "symlink",
+            {"code": 2, "stdout": "", "stderr": base64.b64encode(b"check failed\n").decode()},
             502,
             "host_sync_failed",
-            "tar failed",
+            "symlink pre-check failed",
         ),
-        ({"code": None, "timed_out": True}, 504, "probe_timeout", "timed out"),
+        ("symlink", {"code": None, "timed_out": True}, 504, "probe_timeout", "timed out"),
         (
+            "write",
             ("rpc_error", -32000, "socket unavailable", {"kind": "unavailable"}),
             503,
             "core_unavailable",
             "socket unavailable",
         ),
         (
-            ("rpc_error", -32000, "cannot start sh", {"kind": "spawn_failed"}),
+            "write",
+            ("rpc_error", -32000, "permission denied", {"kind": "io_error"}),
             502,
             "core_rpc_error",
-            "cannot start sh",
+            "permission denied",
         ),
     ],
 )
 async def test_install_skills_to_host_errors(
-    tmp_path, monkeypatch, outcome, status, code, message
+    tmp_path, monkeypatch, phase, outcome, status, code, message
 ):
     from herdr_master.herdr.core_client import CoreRPCError
 
@@ -1562,15 +1817,26 @@ async def test_install_skills_to_host_errors(
     monkeypatch.setattr("herdr_master.cockpit.core_bridge.pin_endpoint", lambda path: endpoint)
     bridge = CoreBridge(socket_path=endpoint.socket_path)
     service = CockpitServices(project_root=tmp_path, bridge=bridge)
-    monkeypatch.setattr(service, "discover_host_capabilities", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        service,
+        "discover_host_capabilities",
+        AsyncMock(return_value={"home": "/home/u", "os": "linux"}),
+    )
 
     class FakeClient:
         connected = True
 
         async def machine_exec(self, **kwargs):
-            if isinstance(outcome, tuple) and outcome[0] == "rpc_error":
+            if phase == "symlink":
+                if isinstance(outcome, tuple) and outcome[0] == "rpc_error":
+                    raise CoreRPCError(outcome[1], outcome[2], outcome[3])
+                return outcome
+            return _exec_reply_text("")
+
+        async def file_write(self, path, data, **kwargs):
+            if phase == "write" and isinstance(outcome, tuple) and outcome[0] == "rpc_error":
                 raise CoreRPCError(outcome[1], outcome[2], outcome[3])
-            return outcome
+            return {"path": path, "bytes": len(data)}
 
         async def aclose(self):
             pass

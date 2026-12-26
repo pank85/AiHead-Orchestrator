@@ -507,3 +507,124 @@ async def test_encoded_peer_terminal_websocket_route(tmp_path: Path):
         assert pty.closed
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_probe_host_profile_unix_windows_fallback_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from herdr_master.cockpit.core_bridge import CockpitError
+
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    calls: list[tuple[list[str] | None, str | None]] = []
+
+    def _b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    async def fake_machine_exec(*, argv=None, on=None, timeout=None, **_kwargs):
+        calls.append((list(argv) if argv else None, on))
+        if on == "mac":
+            return {"code": 0, "stdout": _b64("Darwin arm64\n/Users/alice\n"), "stderr": ""}
+        if on == "win":
+            if argv and argv[0] == "sh":
+                raise CockpitError("sh not found", status_code=502, code="core_rpc_error")
+            return {
+                "code": 0,
+                "stdout": _b64("Windows_NT\r\nC:\\Users\\alice\r\nAMD64\r\n"),
+                "stderr": "",
+            }
+        if on == "gitbash":
+            if argv and argv[0] == "sh":
+                return {
+                    "code": 0,
+                    "stdout": _b64("MINGW64_NT-10.0 x86_64\n/c/Users/bob\n"),
+                    "stderr": "",
+                }
+            return {
+                "code": 0,
+                "stdout": _b64("Windows_NT\r\nC:\\Users\\bob\r\nARM64\r\n"),
+                "stderr": "",
+            }
+        return {"code": 0, "stdout": _b64("Linux x86_64\n/home/dev\n"), "stderr": ""}
+
+    monkeypatch.setattr(bridge, "machine_exec", fake_machine_exec)
+
+    # Local Linux probe + cache hit
+    linux = await bridge.probe_host_profile()
+    assert linux == {"os": "linux", "arch": "x86_64", "home": "/home/dev", "shell": "sh"}
+    assert await bridge.probe_host_profile() == linux
+    assert len(calls) == 1
+    assert calls[0][0][:2] == ["sh", "-c"]
+    assert "$HOME" in calls[0][0][2]
+
+    # macOS peer target
+    mac = await bridge.probe_host_profile(on="mac")
+    assert mac == {"os": "darwin", "arch": "arm64", "home": "/Users/alice", "shell": "sh"}
+
+    # Windows fallback when sh fails to spawn
+    win = await bridge.probe_host_profile(on="win")
+    assert win == {
+        "os": "windows",
+        "arch": "x86_64",
+        "home": "C:\\Users\\alice",
+        "shell": "powershell",
+    }
+    assert await bridge.probe_host_profile(on="win") == win  # Cached per machine
+
+    # Windows fallback when Git Bash sh returns MINGW64_NT
+    gitbash = await bridge.probe_host_profile(on="gitbash")
+    assert gitbash == {
+        "os": "windows",
+        "arch": "arm64",
+        "home": "C:\\Users\\bob",
+        "shell": "powershell",
+    }
+
+    # refresh=True re-probes
+    before = len(calls)
+    await bridge.probe_host_profile(refresh=True)
+    assert len(calls) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_core_bridge_connect_command_and_run_terminal_on_machine(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    bridge = CoreBridge(connect_command=["ssh", "-T", "--", "winbox", "hc", "connect"])
+    assert bridge.is_remote is True
+    assert bridge.endpoint is None
+    assert bridge.socket_path is None
+
+    rpc_calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method: str, params=None, *, timeout=None):
+        rpc_calls.append((method, dict(params or {})))
+        return {"address": "winbox/t1"}
+
+    async def fake_profile(*, on=None, refresh=False):
+        return {
+            "os": "windows",
+            "arch": "x86_64",
+            "home": "C:\\Users\\alice",
+            "shell": "powershell",
+        }
+
+    monkeypatch.setattr(bridge, "_rpc", fake_rpc)
+    monkeypatch.setattr(bridge, "probe_host_profile", fake_profile)
+
+    await bridge.run_terminal(
+        argv=["powershell.exe", "-Command", "claude update"],
+        cwd="~/projects/demo",
+        on="winbox",
+        keep=True,
+        no_parent=True,
+    )
+    assert rpc_calls[-1][0] == "terminal.run"
+    assert rpc_calls[-1][1]["on"] == "winbox"
+    assert rpc_calls[-1][1]["cwd"] == "C:\\Users\\alice\\projects\\demo"
+    assert rpc_calls[-1][1]["keep"] is True
+    assert rpc_calls[-1][1]["no_parent"] is True

@@ -7,8 +7,8 @@ import base64
 import os
 import shutil
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from pathlib import Path
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from herdr_master.herdr.core_client import (
@@ -131,6 +131,123 @@ _READ_ONLY_METHODS = frozenset(
     }
 )
 
+_POSIX_OS_PROBE_ARGV = ("sh", "-c", 'uname -sm; printf "%s\\n" "$HOME"')
+_WINDOWS_OS_PROBE_ARGV = (
+    "cmd.exe",
+    "/d",
+    "/c",
+    "echo %OS%&echo %USERPROFILE%&echo %PROCESSOR_ARCHITECTURE%",
+)
+
+
+def _normalize_arch(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned in {"amd64", "x86_64", "x64"}:
+        return "x86_64"
+    if cleaned in {"arm64", "aarch64"}:
+        return "arm64"
+    if cleaned in {"i386", "i686", "x86"}:
+        return "x86"
+    return cleaned
+
+
+def _decode_exec_stdout(reply: Any) -> tuple[int, str] | None:
+    if not isinstance(reply, dict) or reply.get("timed_out"):
+        return None
+    raw_stdout = reply.get("stdout")
+    if not isinstance(raw_stdout, str):
+        return None
+    try:
+        decoded = base64.b64decode(raw_stdout, validate=True).decode(errors="replace")
+    except ValueError:
+        return None
+    code = reply.get("code")
+    return (code if isinstance(code, int) else -1), decoded
+
+
+def _parse_posix_os_probe(stdout: str) -> dict[str, str] | None:
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    parts = lines[0].split()
+    if not parts:
+        return None
+    sysname = parts[0].lower()
+    if sysname == "linux":
+        os_name = "linux"
+    elif sysname == "darwin":
+        os_name = "darwin"
+    else:
+        return None
+    arch = _normalize_arch(parts[1]) if len(parts) > 1 else ""
+    home = lines[-1]
+    if not home.startswith("/"):
+        return None
+    return {"os": os_name, "arch": arch, "home": home, "shell": "sh"}
+
+
+def _parse_windows_os_probe(stdout: str) -> dict[str, str] | None:
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    os_line = lines[0]
+    home_line = lines[1]
+    arch_line = lines[2] if len(lines) > 2 else ""
+    if "windows" not in os_line.lower() or os_line.upper() == "%OS%":
+        return None
+    if not home_line or home_line.upper() == "%USERPROFILE%":
+        return None
+    if not PureWindowsPath(home_line).is_absolute():
+        return None
+    arch = "" if arch_line.upper() == "%PROCESSOR_ARCHITECTURE%" else _normalize_arch(arch_line)
+    return {"os": "windows", "arch": arch, "home": home_line, "shell": "powershell"}
+
+
+async def probe_host_profile_via_exec(
+    machine_exec: Callable[..., Awaitable[dict[str, Any]]],
+    *,
+    on: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, str]:
+    """Probe target machine OS, arch, home, and shell via ``machine.exec``."""
+    try:
+        posix_reply = await machine_exec(
+            argv=list(_POSIX_OS_PROBE_ARGV),
+            on=on,
+            timeout=timeout,
+        )
+    except CockpitError as exc:
+        if exc.code == "core_unavailable" or exc.status_code == 503:
+            raise
+        posix_reply = None
+    decoded_posix = _decode_exec_stdout(posix_reply)
+    if decoded_posix is not None and decoded_posix[0] == 0:
+        parsed = _parse_posix_os_probe(decoded_posix[1])
+        if parsed is not None:
+            return parsed
+
+    try:
+        win_reply = await machine_exec(
+            argv=list(_WINDOWS_OS_PROBE_ARGV),
+            on=on,
+            timeout=timeout,
+        )
+    except CockpitError as exc:
+        if exc.code == "core_unavailable" or exc.status_code == 503:
+            raise
+        win_reply = None
+    decoded_win = _decode_exec_stdout(win_reply)
+    if decoded_win is not None and decoded_win[0] == 0:
+        parsed = _parse_windows_os_probe(decoded_win[1])
+        if parsed is not None:
+            return parsed
+
+    raise CockpitError(
+        "Failed to probe target host OS profile",
+        status_code=502,
+        code="core_rpc_error",
+    )
+
 
 class CoreBridge:
     def __init__(
@@ -140,15 +257,27 @@ class CoreBridge:
         session: str | None = None,
         executable: str = "hc",
         rpc_timeout: float = 10.0,
+        connect_command: Sequence[str] | None = None,
     ) -> None:
         self.endpoint: CoreEndpoint | None
         self.socket_path: Path | None
         self.session: str | None
-        if os.name == "nt":
+        self.connect_command: tuple[str, ...] | None
+        if connect_command is not None:
+            cmd = tuple(connect_command)
+            if not cmd:
+                raise ValueError("connect_command must not be empty")
+            self.connect_command = cmd
+            self.endpoint = None
+            self.socket_path = None
+            self.session = session
+        elif os.name == "nt":
+            self.connect_command = None
             self.endpoint = None
             self.socket_path = Path(socket_path) if socket_path is not None else None
             self.session = session or os.environ.get("HC_SESSION") or "default"
         else:
+            self.connect_command = None
             self.endpoint = resolve_cockpit_socket(socket_path, session)
             self.socket_path = self.endpoint.socket_path
             self.session = session
@@ -162,8 +291,20 @@ class CoreBridge:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._snapshot: dict[str, Any] | None = None
         self._host_home: Path | None = None
+        self._host_profiles: dict[str, dict[str, str]] = {}
+
+    @property
+    def is_remote(self) -> bool:
+        return getattr(self, "connect_command", None) is not None
 
     async def _open(self) -> FramedCoreClient:
+        if self.connect_command is not None:
+            client = FramedCoreClient(
+                command=self.connect_command,
+                rpc_timeout=self.rpc_timeout,
+            )
+            await client.connect()
+            return client
         if self.endpoint is not None and self.socket_path is not None:
             if pin_endpoint(self.socket_path) != self.endpoint:
                 raise CoreClientError("pinned core socket was replaced")
@@ -350,6 +491,21 @@ class CoreBridge:
             retry_on_disconnect=False,
         )
 
+    async def probe_host_profile(
+        self, *, on: str | None = None, refresh: bool = False
+    ) -> dict[str, str]:
+        """Probe and cache target machine OS/arch/home/shell profile."""
+        profiles = getattr(self, "_host_profiles", None)
+        if profiles is None:
+            profiles = {}
+            self._host_profiles = profiles
+        key = on or ""
+        if not refresh and key in profiles:
+            return dict(profiles[key])
+        profile = await probe_host_profile_via_exec(self.machine_exec, on=on)
+        profiles[key] = dict(profile)
+        return dict(profile)
+
     async def _resolve_host_home(self) -> Path:
         cached = getattr(self, "_host_home", None)
         if cached is not None:
@@ -383,12 +539,15 @@ class CoreBridge:
         parent=None,
         no_parent=False,
         keep=False,
+        on: str | None = None,
     ):
         params: dict[str, Any] = {"no_parent": no_parent, "keep": keep}
         if argv is not None:
             params["argv"] = argv
         if line is not None:
             params["line"] = line
+        if on is not None:
+            params["on"] = on
         effective_labels = dict(labels) if isinstance(labels, dict) else {}
         if isinstance(name, str) and name.strip():
             # Keep user-facing display names in aihead.name so herdr-core's strict
@@ -403,7 +562,21 @@ class CoreBridge:
                     "Invalid working directory", status_code=400, code="bad_request"
                 )
             if cleaned_cwd:
-                if Path("/.dockerenv").is_file():
+                if on is not None or self.is_remote:
+                    if cleaned_cwd == "~" or cleaned_cwd.startswith(("~/", "~\\")):
+                        profile = await self.probe_host_profile(on=on)
+                        tail_parts = [
+                            part
+                            for part in cleaned_cwd[2:].replace("\\", "/").split("/")
+                            if part
+                        ]
+                        if profile["os"] == "windows":
+                            params["cwd"] = str(PureWindowsPath(profile["home"], *tail_parts))
+                        else:
+                            params["cwd"] = str(PurePosixPath(profile["home"], *tail_parts))
+                    else:
+                        params["cwd"] = cleaned_cwd
+                elif Path("/.dockerenv").is_file():
                     if cleaned_cwd == "~" or cleaned_cwd.startswith("~/"):
                         host_home = await self._resolve_host_home()
                         params["cwd"] = str(host_home.joinpath(*Path(cleaned_cwd).parts[1:]))
@@ -448,9 +621,11 @@ class CoreBridge:
             "text": output.decode(errors="replace"),
         }
 
-    async def exec_probe(self, argv: list[str], *, timeout: float = 15.0) -> dict[str, Any]:
+    async def exec_probe(
+        self, argv: list[str], *, timeout: float = 15.0, on: str | None = None
+    ) -> dict[str, Any]:
         """Run a short-lived one-shot command on the connected Core host."""
-        reply = await self.machine_exec(argv=argv, timeout=max(1.0, float(timeout)))
+        reply = await self.machine_exec(argv=argv, on=on, timeout=max(1.0, float(timeout)))
         return self._decode_exec_reply(reply, include_empty_stderr_newline=False)
 
     async def exec_with_stdin(
