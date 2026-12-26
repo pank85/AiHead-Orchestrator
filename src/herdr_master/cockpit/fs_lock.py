@@ -11,16 +11,24 @@ _IS_WINDOWS = os.name == "nt"
 
 if _IS_WINDOWS:
     import msvcrt  # type: ignore[import-not-found]
+
+    fcntl = None  # type: ignore[assignment]
 else:
-    import fcntl
+    msvcrt = None  # type: ignore[assignment]
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX platforms
+        fcntl = None  # type: ignore[assignment]
 
 
 def _lock_fd(fd: int, *, shared: bool) -> None:
     if _IS_WINDOWS:
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-    else:
+    elif fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    else:
+        raise RuntimeError("Advisory file locking is unavailable on this platform")
 
 
 def _unlock_fd(fd: int) -> None:
@@ -28,7 +36,7 @@ def _unlock_fd(fd: int) -> None:
         if _IS_WINDOWS:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
+        elif fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass

@@ -210,6 +210,47 @@ def test_core_bridge_windows_init_does_not_require_unix_socket(monkeypatch: pyte
     assert bridge.session == "win-session"
 
 
+def test_core_bridge_posix_init_without_xdg_or_socket_falls_back_to_framed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if core_bridge.os.name == "nt":
+        pytest.skip("POSIX fallback test")
+    for key in ("XDG_RUNTIME_DIR", "HC_SOCKET", "HC_TERMINAL_SOCKET", "HC_SESSION"):
+        monkeypatch.delenv(key, raising=False)
+
+    # Unset XDG_RUNTIME_DIR falls back cleanly to framed hc connect --session default.
+    bridge = CoreBridge()
+    assert bridge.endpoint is None
+    assert bridge.socket_path is None
+    assert bridge.session == "default"
+
+    # Explicit session with unset XDG_RUNTIME_DIR preserves the requested session.
+    custom = CoreBridge(session="dev")
+    assert custom.endpoint is None
+    assert custom.socket_path is None
+    assert custom.session == "dev"
+
+    # Existing XDG_RUNTIME_DIR without a running Core socket also falls back cleanly.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    missing_sock_bridge = CoreBridge()
+    assert missing_sock_bridge.endpoint is None
+    assert missing_sock_bridge.socket_path is None
+    assert missing_sock_bridge.session == "default"
+
+    # Explicit --socket, ambiguous HC_SOCKET, and invalid HC_SESSION still fail closed.
+    with pytest.raises(core_client.CoreClientError, match="socket path is missing"):
+        CoreBridge(socket_path=tmp_path / "missing.sock")
+
+    monkeypatch.setenv("HC_SOCKET", str(tmp_path / "ambiguous.sock"))
+    with pytest.raises(core_client.CoreClientError, match="ambiguous endpoint"):
+        CoreBridge()
+    monkeypatch.delenv("HC_SOCKET")
+
+    monkeypatch.setenv("HC_SESSION", "../bad")
+    with pytest.raises(core_client.CoreClientError, match="explicit socket required"):
+        CoreBridge()
+
+
 @pytest.mark.asyncio
 async def test_core_bridge_framed_attach_events_exec_file_and_put(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

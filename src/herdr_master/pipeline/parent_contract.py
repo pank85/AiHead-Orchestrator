@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import fcntl
 import hashlib
 import inspect
 import json
@@ -17,10 +16,54 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 from herdr_master.herdr.socket import HerdrRPCError
+
+_IS_WINDOWS = os.name == "nt"
+
+if _IS_WINDOWS:
+    import msvcrt  # type: ignore[import-not-found]
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    msvcrt = None  # type: ignore[assignment]
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX platforms
+        fcntl = None  # type: ignore[assignment]
+
+
+@contextmanager
+def _ledger_lock(run_dir: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock on ``.parent-ledger.lock``."""
+    lock_path = run_dir / ".parent-ledger.lock"
+    fd = os.open(os.fspath(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if _IS_WINDOWS:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            raise RuntimeError("Advisory file locking is unavailable on this platform.")
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if _IS_WINDOWS:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                elif fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 class ParentRouteError(ValueError):
@@ -368,8 +411,7 @@ def _matches_generation(expected: str, observed: str) -> bool:
 def send_terminal_completion(run_dir: Path, token: str, message: str) -> str:
     """Serialize completion against reassignment to avoid stale sends."""
     _check_private_dir(run_dir)
-    with (run_dir / ".parent-ledger.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _ledger_lock(run_dir):
         return _send_terminal_completion_locked(run_dir, token, message)
 
 
@@ -466,8 +508,7 @@ def _register_child(
 ) -> str:
     ledger = run_dir / "children.tsv"
     row = "\t".join((pane_id, role, tab_id, "", "", "", "running", "", generation, COMPLETION_GATE))
-    with (run_dir / ".parent-ledger.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _ledger_lock(run_dir):
         lines = ledger.read_text(encoding="utf-8").splitlines() if ledger.exists() else []
         for line in lines:
             fields = line.split("\t")
@@ -509,8 +550,7 @@ def assign_child(run_dir: Path, launch_token: str) -> str:
     _verify_completion_agent(_herdr_completion_rpc(endpoint, "get", values["child_pane_id"]),
                              values["child_pane_id"], values["child_generation"], "agent_info")
     scope = {"version": COMPLETION_GATE, **values}
-    with (run_dir / ".parent-ledger.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _ledger_lock(run_dir):
         if launch.get("assignment_id") != _current_assignment(run_dir, scope):
             raise RuntimeError("Cannot reassign from a stale launch token.")
         ledger = run_dir / "children.tsv"

@@ -278,9 +278,30 @@ class CoreBridge:
             self.session = session or os.environ.get("HC_SESSION") or "default"
         else:
             self.connect_command = None
-            self.endpoint = resolve_cockpit_socket(socket_path, session)
-            self.socket_path = self.endpoint.socket_path
-            self.session = session
+            try:
+                self.endpoint = resolve_cockpit_socket(socket_path, session)
+            except CoreClientError as exc:
+                # When no explicit socket or terminal socket is pinned, allow framed
+                # ``hc connect`` to resolve or start Core on demand (e.g. when
+                # XDG_RUNTIME_DIR is unset or local Core is not yet running).
+                if (
+                    socket_path is None
+                    and not (session is None and os.environ.get("HC_TERMINAL_SOCKET"))
+                    and not (session is None and os.environ.get("HC_SOCKET"))
+                    and str(exc)
+                    in {
+                        "XDG_RUNTIME_DIR must be absolute to map HC_SESSION",
+                        "socket path is missing",
+                    }
+                ):
+                    self.endpoint = None
+                    self.socket_path = None
+                    self.session = session or os.environ.get("HC_SESSION") or "default"
+                else:
+                    raise
+            else:
+                self.socket_path = self.endpoint.socket_path
+                self.session = session
         self.executable = executable
         self.rpc_timeout = rpc_timeout
         self._lock = asyncio.Lock()

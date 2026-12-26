@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import http.client
 import os
-import selectors
+import queue
 import signal
 import subprocess
 import sys
-import time
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,31 +18,64 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SIDECAR_SCRIPT = REPO_ROOT / "desktop" / "sidecar" / "aihead_cockpit_sidecar.py"
 
 
-def _read_ready_line(proc: subprocess.Popen[str], timeout: float = 15.0) -> str:
-    """Read stdout lines until READY is seen or timeout/EOF occurs."""
-    assert proc.stdout is not None
-    deadline = time.monotonic() + timeout
-    if sys.platform == "win32":
-        line = proc.stdout.readline()
-        return line.strip()
+def _stderr_diagnostics(proc: subprocess.Popen[str]) -> str:
+    """Terminate if still running and return exit code + captured stderr for diagnostics."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+    stderr_text = ""
+    if proc.stderr is not None:
+        try:
+            stderr_text = proc.stderr.read().strip()
+        except OSError:
+            stderr_text = ""
+    return f"returncode={proc.returncode}, stderr={stderr_text!r}"
 
-    selector = selectors.DefaultSelector()
-    selector.register(proc.stdout, selectors.EVENT_READ)
+
+def _read_ready_line(proc: subprocess.Popen[str], timeout: float = 15.0) -> str:
+    """Read stdout lines until READY is seen or timeout/EOF occurs (cross-platform)."""
+    assert proc.stdout is not None
+    result_queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    result_queue.put(("eof", ""))
+                    return
+                stripped = line.strip()
+                if stripped:
+                    result_queue.put(("line", stripped))
+                    return
+        except (OSError, ValueError) as exc:
+            result_queue.put(("error", str(exc)))
+
+    thread = threading.Thread(target=_reader, name="sidecar-ready-reader", daemon=True)
+    thread.start()
     try:
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            events = selector.select(timeout=remaining)
-            if not events:
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            stripped = line.strip()
-            if stripped:
-                return stripped
-    finally:
-        selector.close()
-    raise TimeoutError("Timed out waiting for READY line from Cockpit sidecar")
+        kind, payload = result_queue.get(timeout=timeout)
+    except queue.Empty as exc:
+        diag = _stderr_diagnostics(proc)
+        raise TimeoutError(
+            f"Timed out waiting for READY line from Cockpit sidecar ({diag})"
+        ) from exc
+
+    if kind == "line":
+        return payload
+    diag = _stderr_diagnostics(proc)
+    if kind == "eof":
+        raise TimeoutError(
+            f"Cockpit sidecar closed stdout before emitting READY ({diag})"
+        )
+    raise RuntimeError(
+        f"Failed reading READY line from Cockpit sidecar: {payload} ({diag})"
+    )
 
 
 def _http_request(
@@ -67,8 +100,19 @@ def _base_env(tmp_path: Path, token: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(tmp_path)
     env["USERPROFILE"] = str(tmp_path)
+    env["APPDATA"] = str(tmp_path / "appdata")
+    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
     env["PYTHONUNBUFFERED"] = "1"
-    env.pop("AIHEAD_COCKPIT_TOKEN", None)
+    for key in list(env):
+        if key.startswith("AIHEAD_COCKPIT_") or key in {
+            "XDG_RUNTIME_DIR",
+            "HC_SOCKET",
+            "HC_TERMINAL_SOCKET",
+            "HC_SESSION",
+            "HC_TERMINAL_ID",
+            "HC_SCOPE",
+        }:
+            env.pop(key, None)
     if token is not None:
         env["AIHEAD_COCKPIT_TOKEN"] = token
     return env
@@ -219,3 +263,60 @@ def test_sidecar_rejects_non_loopback_host(tmp_path: Path):
     )
     assert result.returncode == 1
     assert "ERROR:" in result.stderr
+
+
+def test_read_ready_line_includes_stderr_on_early_exit(tmp_path: Path):
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SIDECAR_SCRIPT),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--project",
+            str(tmp_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_base_env(tmp_path, token="short"),
+    )
+    try:
+        with pytest.raises(TimeoutError, match="Remote binding requires"):
+            _read_ready_line(proc, timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_sidecar_and_server_import_without_posix_stdlib_modules():
+    probe = (
+        "import importlib.util, sys\n"
+        "POSIX_ONLY = {'fcntl', 'pty', 'termios', 'pwd', 'grp', 'resource'}\n"
+        "class BlockPosix:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname.split('.')[0] in POSIX_ONLY:\n"
+        "            raise ModuleNotFoundError(f'Blocked: {fullname}', name=fullname)\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, BlockPosix())\n"
+        "for m in list(sys.modules):\n"
+        "    if m.split('.')[0] in POSIX_ONLY:\n"
+        "        sys.modules.pop(m, None)\n"
+        "import herdr_master.cockpit.server\n"
+        "import herdr_master.cockpit.services\n"
+        "spec = importlib.util.spec_from_file_location('sidecar', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe, str(SIDECAR_SCRIPT)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
