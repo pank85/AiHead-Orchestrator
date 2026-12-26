@@ -150,7 +150,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{el.classList.toggle('active',el.dataset.view===name); el.setAttribute('aria-selected',String(el.dataset.view===name)); el.tabIndex=el.dataset.view===name?0:-1;}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -169,11 +169,60 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona','system'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings(); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona','system'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings({restoreFocus: Boolean(fleetSettingsWrap?.contains(document.activeElement))}); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
-function closeFleetSettings() { if(!fleetSettingsWrap || !fleetSettingsToggle) return; fleetSettingsWrap.classList.remove('open'); fleetSettingsToggle.setAttribute('aria-expanded','false'); }
+function fleetSettingsItems() {
+  return fleetSettingsMenu ? [...fleetSettingsMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')] : [];
+}
+function closeFleetSettings({restoreFocus = false} = {}) {
+  if(!fleetSettingsWrap || !fleetSettingsToggle) return;
+  const wasOpen = fleetSettingsWrap.classList.contains('open');
+  fleetSettingsWrap.classList.remove('open');
+  fleetSettingsToggle.setAttribute('aria-expanded','false');
+  if (restoreFocus && wasOpen) fleetSettingsToggle.focus();
+}
+function openFleetSettings(focusTarget = null) {
+  if(!fleetSettingsWrap || !fleetSettingsToggle) return;
+  fleetSettingsWrap.classList.add('open');
+  fleetSettingsToggle.setAttribute('aria-expanded','true');
+  const items = fleetSettingsItems();
+  if (focusTarget === 'first') items[0]?.focus();
+  else if (focusTarget === 'last') items.at(-1)?.focus();
+}
 if(fleetSettingsWrap && fleetSettingsToggle && fleetSettingsMenu) {
-  fleetSettingsToggle.addEventListener('click',e=>{ e.stopPropagation(); const open=fleetSettingsWrap.classList.toggle('open'); fleetSettingsToggle.setAttribute('aria-expanded',String(open)); });
+  fleetSettingsToggle.addEventListener('click',e=>{
+    e.stopPropagation();
+    if (fleetSettingsWrap.classList.contains('open')) closeFleetSettings();
+    else openFleetSettings();
+  });
+  fleetSettingsToggle.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      openFleetSettings(e.key === 'ArrowUp' ? 'last' : 'first');
+    }
+  });
+  fleetSettingsMenu.addEventListener('keydown', e => {
+    const items = fleetSettingsItems();
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items.at(-1)?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFleetSettings({restoreFocus: true});
+    }
+  });
   document.addEventListener('click',e=>{ if(fleetSettingsWrap.classList.contains('open') && !fleetSettingsWrap.contains(e.target)) closeFleetSettings(); });
 }
 let fontSize = loadTerminalFontSize();
@@ -3271,10 +3320,10 @@ async function selectConnectionTarget(rawValue) {
     await switchMachine('');
   }
 }
-function openConnectionsDialog() {
+function openConnectionsDialog(opener = document.activeElement) {
   const dialog = $('#connections-dialog');
   if (!dialog) return;
-  lastConnDialogOpener = document.activeElement;
+  lastConnDialogOpener = opener;
   setConnDialogFeedback({});
   syncConnKindFields();
   renderConnectionsModal();
@@ -3282,9 +3331,13 @@ function openConnectionsDialog() {
   $('#connections-dialog-close')?.focus();
   refreshConnections().catch(err => setConnDialogFeedback({errorMsg: err.message}));
 }
-$('#conn-manage-open')?.addEventListener('click', openConnectionsDialog);
+$('#conn-manage-open')?.addEventListener('click', () => {
+  closeFleetSettings();
+  openConnectionsDialog($('#fleet-settings-toggle'));
+});
 $('#connections-dialog')?.addEventListener('close', () => {
-  const target = lastConnDialogOpener?.isConnected ? lastConnDialogOpener : $('#conn-manage-open');
+  const fallback = $('#fleet-settings-toggle') || $('#conn-manage-open');
+  const target = lastConnDialogOpener?.isConnected ? lastConnDialogOpener : fallback;
   target?.focus?.();
 });
 $('#conn-refresh-list')?.addEventListener('click', action(async () => {

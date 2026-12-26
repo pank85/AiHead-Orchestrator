@@ -1208,7 +1208,7 @@ def test_frontend_connection_switch_resets_state_and_restarts_event_stream():
     ]
     switch_js = app_source[
         app_source.index("function resetConnectionScopedState() {") : app_source.index(
-            "function openConnectionsDialog() {"
+            "function openConnectionsDialog("
         )
     ]
 
