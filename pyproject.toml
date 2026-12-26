@@ -76,6 +76,7 @@ packages = ["src/herdr_master"]
 "skills/council/backends/core.md" = "herdr_master/_skills/council/backends/core.md"
 "skills/ergo/SKILL.md" = "herdr_master/_skills/ergo/SKILL.md"
 "skills/ergo/backends/core.md" = "herdr_master/_skills/ergo/backends/core.md"
+"skills/expertcreator/SKILL.md" = "herdr_master/_skills/expertcreator/SKILL.md"
 "scripts/herdr-ask.sh" = "herdr_master/_scripts/herdr-ask.sh"
 "skills/orchestration/SKILL.md" = "herdr_master/_skills/orchestration/SKILL.md"
 "skills/orchestration/backends/core.md" = "herdr_master/_skills/orchestration/backends/core.md"

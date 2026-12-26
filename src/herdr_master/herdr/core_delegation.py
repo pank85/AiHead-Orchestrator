@@ -291,7 +291,7 @@ def _effective_core_model(kind: str, model: str, effort: str | None) -> str:
 def _build_core_launch_argv(
     *,
     kind: str,
-    model: str,
+    model: str | None = None,
     effort: str | None,
     executable: str,
     prompt: str,
@@ -331,7 +331,7 @@ def _build_core_launch_argv(
 async def _build_core_launch_argv_async(
     *,
     kind: str,
-    model: str,
+    model: str | None = None,
     effort: str | None,
     executable: str,
     prompt: str,
@@ -351,9 +351,11 @@ async def _build_core_launch_argv_async(
     use_remote_target = bridge is not None and (
         getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
     )
-    if spec.core.prompt_delivery == "query_file" and use_remote_target and hasattr(
-        bridge, "file_write"
-    ):
+    if spec.core.prompt_delivery == "query_file" and use_remote_target:
+        if not hasattr(bridge, "file_write"):
+            raise CoreDelegationError(
+                f"Harness {spec.kind!r} requires remote file_write support for query_file delivery"
+            )
         try:
             query_path = await write_remote_core_query_file(
                 bridge, prompt, prefix=prefix, query_dir=query_dir, on=on

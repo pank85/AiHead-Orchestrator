@@ -57,3 +57,50 @@ def test_pyproject_wheel_force_include_has_core_overlays() -> None:
     for skill in ("ergo", "council", "orchestration"):
         rel = f'"skills/{skill}/backends/core.md" = "herdr_master/_skills/{skill}/backends/core.md"'
         assert rel in pyproject
+
+
+def test_expertcreator_skill_bundled_and_cockpit_expert_hooks_present() -> None:
+    from herdr_master.core.catalog import CANONICAL_SKILLS
+
+    assert "expertcreator" in CANONICAL_SKILLS
+    body = load_skill_body("expertcreator")
+    assert "aihead cockpit expert-post" in body
+    assert "aihead cockpit expert-list --json" in body
+    assert "--instructions-file" in body
+
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert (
+        '"skills/expertcreator/SKILL.md" = "herdr_master/_skills/expertcreator/SKILL.md"'
+        in pyproject
+    )
+    spec_text = (REPO_ROOT / "desktop" / "sidecar" / "aihead-cockpit.spec").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        '("skills/expertcreator/SKILL.md", "herdr_master/_skills/expertcreator")'
+        in spec_text
+    )
+
+    for skill in ("aihead", "ergo", "orchestration", "council"):
+        skill_text = load_skill_body(skill)
+        assert "aihead cockpit expert-list --json" in skill_text
+        assert "aihead cockpit expert-show" in skill_text
+
+
+def test_expertcreator_skill_install_and_remove(isolated_home: Path) -> None:
+    from typer.testing import CliRunner
+
+    from herdr_master.cli.main import aihead_app
+
+    runner = CliRunner()
+    res_install = runner.invoke(aihead_app, ["skills", "install", "--harness", "agy", "--force"])
+    assert res_install.exit_code == 0, res_install.output
+
+    installed = (
+        isolated_home / ".gemini" / "antigravity-cli" / "skills" / "expertcreator" / "SKILL.md"
+    )
+    assert installed.exists()
+
+    res_remove = runner.invoke(aihead_app, ["skills", "remove"])
+    assert res_remove.exit_code == 0, res_remove.output
+    assert not installed.exists()

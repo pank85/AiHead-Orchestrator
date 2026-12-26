@@ -14,7 +14,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
-CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead")
+CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead", "expertcreator")
 LaunchMode = Literal["herdr", "native", "core"]
 PromptDelivery = Literal["positional_sep", "flag", "query_file"]
 
@@ -1393,7 +1393,7 @@ def _core_bypass_error(kind: str) -> CatalogError:
 
 def build_core_argv(
     kind: str,
-    model: str,
+    model: str | None = None,
     effort: str | None = None,
     *,
     executable: str,
@@ -1404,7 +1404,9 @@ def build_core_argv(
     """Build the full argv for a Herdr Core terminal launch.
 
     Ordinary launches keep ``skip_permissions=False`` and never emit
-    permission-bypass flags or shell wrappers.
+    permission-bypass flags or shell wrappers. When ``model`` is ``None`` or
+    empty, model selection flags are omitted so the harness uses its own default
+    model while still honoring effort and prompt delivery.
     """
     spec = get_harness(kind)
     if not spec.supports_core or spec.core is None:
@@ -1412,18 +1414,38 @@ def build_core_argv(
     exe = str(executable).strip()
     if not exe:
         raise CatalogError(f"Harness '{spec.kind}' requires a non-empty executable.")
+    if skip_permissions:
+        raise _core_bypass_error(spec.kind)
     policy = spec.core
     effort_key = normalize_effort(effort)
-    if not skip_permissions and any(
+    if model is not None and not isinstance(model, str):
+        raise CatalogError(f"Harness '{spec.kind}' model must be a string or None.")
+    if any(
         isinstance(item, str) and item.strip() in CORE_BYPASS_FLAGS for item in (model, effort)
     ):
         raise _core_bypass_error(spec.kind)
-    agent_args = list(
-        build_agent_args(spec.kind, model, effort_key, skip_permissions=skip_permissions)
-    )
-    if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
-        agent_args.extend([policy.effort_flag, effort_key])
-    if not skip_permissions and any(item in CORE_BYPASS_FLAGS for item in agent_args):
+
+    cleaned_model = model.strip() if isinstance(model, str) else ""
+    if cleaned_model:
+        agent_args = list(
+            build_agent_args(
+                spec.kind, cleaned_model, effort_key, skip_permissions=skip_permissions
+            )
+        )
+        if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
+            agent_args.extend([policy.effort_flag, effort_key])
+    else:
+        agent_args = []
+        if effort_key:
+            if policy.effort_flag:
+                agent_args.extend([policy.effort_flag, effort_key])
+            elif not policy.prompt_effort:
+                raise CatalogError(
+                    f"Harness {spec.kind} has no effort flag and no prompt-effort recipe. "
+                    "Omit effort or choose agy, pi, claude, opencode, hermes, or kilo."
+                )
+
+    if any(item in CORE_BYPASS_FLAGS for item in agent_args):
         raise _core_bypass_error(spec.kind)
 
     if policy.prompt_delivery == "query_file":
