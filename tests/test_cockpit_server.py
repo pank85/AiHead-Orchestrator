@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=23",
-        b"app.js?v=23",
+        b"styles.css?v=24",
+        b"app.js?v=24",
     ):
         assert marker in page
 
@@ -1384,6 +1384,13 @@ async def test_multi_connection_ui_markers_and_static_assets(server):
     assert b"200 OK" in app_js
     assert b"decorateApiRequest" in app_js
     assert b"switchConnection" in app_js
+    assert b"fleetHostInfo" in app_js
+    assert b"fleet-host-group" in app_js
+
+    styles_css = await request(server, "/static/styles.css", headers=headers)
+    assert b"200 OK" in styles_css
+    assert b".fleet-host-group" in styles_css
+    assert b".fleet-host-header" in styles_css
 
 
 @pytest.mark.asyncio

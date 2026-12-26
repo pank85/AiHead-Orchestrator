@@ -11,11 +11,15 @@ use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, Url, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_updater::UpdaterExt;
 
 const SIDECAR_BASENAME: &str = "aihead-cockpit";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const STARTUP_UPDATE_DELAY: Duration = Duration::from_secs(4);
 const MAX_STDERR_LINES: usize = 40;
+const RELEASES_PAGE_URL: &str = "https://github.com/pank85/AiHead-Orchestrator/releases";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -403,10 +407,179 @@ fn launch_sidecar_and_navigate(app: AppHandle) {
     }
 }
 
+struct UpdaterState {
+    configured: bool,
+    checking: AtomicBool,
+}
+
+impl UpdaterState {
+    fn new(configured: bool) -> Self {
+        Self {
+            configured,
+            checking: AtomicBool::new(false),
+        }
+    }
+}
+
+struct CheckingGuard {
+    app: AppHandle,
+}
+
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        self.app
+            .state::<UpdaterState>()
+            .checking
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+fn is_valid_updater_pubkey(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 32 {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if trimmed.starts_with('<')
+        || upper.starts_with("YOUR_")
+        || upper.starts_with("REPLACE_")
+        || upper.starts_with("PLACEHOLDER")
+        || upper.starts_with("TODO")
+    {
+        return false;
+    }
+    true
+}
+
+fn configured_updater_pubkey(config: &tauri::Config) -> Option<String> {
+    let pubkey = config
+        .plugins
+        .0
+        .get("updater")?
+        .get("pubkey")?
+        .as_str()?
+        .trim();
+    if is_valid_updater_pubkey(pubkey) {
+        Some(pubkey.to_string())
+    } else {
+        None
+    }
+}
+
+async fn confirm_update_dialog(app: &AppHandle, version: &str) -> bool {
+    let app_clone = app.clone();
+    let prompt = format!("Version {version} is available. Update now?");
+    tauri::async_runtime::spawn_blocking(move || {
+        app_clone
+            .dialog()
+            .message(prompt)
+            .title("AiHead Cockpit — Update Available")
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Update now".to_string(),
+                "Later".to_string(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn check_and_apply_update(app: &AppHandle, interactive: bool) -> Result<(), String> {
+    let updater = app
+        .updater()
+        .map_err(|err| format!("Updater initialization failed: {err}"))?;
+    let maybe_update = updater
+        .check()
+        .await
+        .map_err(|err| format!("Unable to reach update server: {err}"))?;
+
+    let Some(update) = maybe_update else {
+        if interactive {
+            let current_version = app.package_info().version.to_string();
+            app.dialog()
+                .message(format!(
+                    "You are running the latest version (v{current_version})."
+                ))
+                .title("AiHead Cockpit — Up to Date")
+                .kind(MessageDialogKind::Info)
+                .show(|_| {});
+        }
+        return Ok(());
+    };
+
+    let version = update.version.clone();
+    if !confirm_update_dialog(app, &version).await {
+        return Ok(());
+    }
+
+    // Download, verify the signature, and install the update package.
+    let app_for_finish = app.clone();
+    update
+        .download_and_install(
+            |_, _| {},
+            move || {
+                // Stop the bundled sidecar cleanly once download finishes so
+                // the Windows installer can replace binaries/aihead-cockpit.exe
+                // without file lock conflicts.
+                app_for_finish.state::<SidecarState>().stop();
+            },
+        )
+        .await
+        .map_err(|err| format!("Failed to download or install v{version}: {err}"))?;
+
+    app.state::<SidecarState>().stop();
+    app.restart()
+}
+
+fn trigger_update_check(app: AppHandle, interactive: bool) {
+    {
+        let state = app.state::<UpdaterState>();
+        if !state.configured {
+            if interactive {
+                app.dialog()
+                    .message(format!(
+                        "Automatic updates are not configured in this build.\n\n\
+                         Download releases from:\n{RELEASES_PAGE_URL}"
+                    ))
+                    .title("AiHead Cockpit — Updates")
+                    .kind(MessageDialogKind::Info)
+                    .show(|_| {});
+            }
+            return;
+        }
+
+        if state
+            .checking
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let guard_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = CheckingGuard { app: guard_app };
+        if let Err(err) = check_and_apply_update(&app, interactive).await {
+            eprintln!("[aihead-cockpit] Update check failed: {err}");
+            if interactive {
+                app.dialog()
+                    .message(format!("Could not check for updates:\n{err}"))
+                    .title("AiHead Cockpit — Update Check Failed")
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
+        }
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open", "Open AiHead Cockpit", true, None::<&str>)?;
+    let update_item =
+        MenuItem::with_id(app, "check_updates", "Check for Updates", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_item, &update_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
         .tooltip("AiHead Cockpit")
@@ -414,6 +587,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "open" => focus_main_window(app_handle),
+            "check_updates" => trigger_update_check(app_handle.clone(), true),
             "quit" => {
                 app_handle.state::<SidecarState>().stop();
                 app_handle.exit(0);
@@ -442,11 +616,29 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(SidecarState::new())
         .setup(|app| {
+            let updater_configured = configured_updater_pubkey(app.config()).is_some();
+            if updater_configured {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
+            app.manage(UpdaterState::new(updater_configured));
             setup_tray(app)?;
-            let handle = app.handle().clone();
-            thread::spawn(move || launch_sidecar_and_navigate(handle));
+
+            let sidecar_handle = app.handle().clone();
+            thread::spawn(move || launch_sidecar_and_navigate(sidecar_handle));
+
+            if updater_configured {
+                let update_handle = app.handle().clone();
+                thread::spawn(move || {
+                    thread::sleep(STARTUP_UPDATE_DELAY);
+                    if !update_handle.state::<SidecarState>().is_shutting_down() {
+                        trigger_update_check(update_handle, false);
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -499,5 +691,18 @@ mod tests {
         let base = parse_ready_url("READY http://127.0.0.1:54321").unwrap();
         let authed = build_authenticated_url(&base, "abc123").unwrap();
         assert_eq!(authed.as_str(), "http://127.0.0.1:54321/?token=abc123");
+    }
+
+    #[test]
+    fn validates_updater_pubkey_configuration() {
+        assert!(!is_valid_updater_pubkey(""));
+        assert!(!is_valid_updater_pubkey("   "));
+        assert!(!is_valid_updater_pubkey("short"));
+        assert!(!is_valid_updater_pubkey("<PASTE_PUBLIC_KEY_HERE_LONG_STRING>"));
+        assert!(!is_valid_updater_pubkey("YOUR_TAURI_SIGNING_PUBLIC_KEY_PLACEHOLDER"));
+        assert!(!is_valid_updater_pubkey("REPLACE_WITH_TAURI_MINISIGN_PUBKEY"));
+        assert!(is_valid_updater_pubkey(
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyMzQ1Njc4OTBBQkNERUY="
+        ));
     }
 }
