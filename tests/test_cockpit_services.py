@@ -40,8 +40,6 @@ def test_resolve_executable_falls_back_only_for_executable_hc(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
-    monkeypatch.delenv("HC_SOCKET", raising=False)
-    monkeypatch.setenv("HC_SESSION", "unwanted")
     monkeypatch.setattr(
         "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
         lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
@@ -49,31 +47,20 @@ async def test_put_file_private_sanitized_and_size(tmp_path, monkeypatch):
     bridge = CoreBridge(socket_path=tmp_path / "core.sock")
     seen = {}
 
-    async def spawn(*args, **kwargs):
-        path = Path(args[3])
-        seen.update(
-            name=path.name,
-            data=path.read_bytes(),
-            mode=path.stat().st_mode & 0o777,
-            env=kwargs["env"],
-            path=path,
-        )
+    class FakeClient:
+        connected = True
 
-        class Process:
-            returncode = 0
+        async def terminal_put(self, terminal, name, data):
+            seen.update(terminal=terminal, name=name, data=data)
+            return {"path": f"/remote/{name}", "bytes": len(data)}
 
-            async def communicate(self):
-                return b"/remote/image.png\n", b""
+        async def aclose(self):
+            pass
 
-        return Process()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(bridge, "_open", AsyncMock(return_value=FakeClient()))
     result = await bridge.put_file("t1", "../../image.png", b"image")
     assert result == {"path": "/remote/image.png", "filename": "image.png", "size": 5}
-    assert seen["name"] == "image.png" and seen["data"] == b"image"
-    assert seen["mode"] == 0o600 and not seen["path"].exists()
-    assert seen["env"]["HC_SOCKET"] == str(bridge.socket_path)
-    assert "HC_SESSION" not in seen["env"]
+    assert seen == {"terminal": "t1", "name": "image.png", "data": b"image"}
     with pytest.raises(CockpitError) as error:
         await bridge.put_file("t1", "x", b"x" * (10 * 1024 * 1024 + 1))
     assert error.value.status_code == 413
@@ -88,16 +75,17 @@ async def test_put_file_parses_json_stdout_path(tmp_path, monkeypatch):
     bridge = CoreBridge(socket_path=tmp_path / "core.sock")
     expected_path = "/home/pank/.local/state/herdr-core/default/files/t78/foo.png"
 
-    async def spawn(*args, **kwargs):
-        class Process:
-            returncode = 0
+    class FakeClient:
+        connected = True
 
-            async def communicate(self):
-                return json.dumps({"bytes": 2, "path": expected_path}).encode() + b"\n", b""
+        async def terminal_put(self, terminal, name, data):
+            assert (terminal, name, data) == ("t78", "foo.png", b"hi")
+            return {"bytes": 2, "path": expected_path}
 
-        return Process()
+        async def aclose(self):
+            pass
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(bridge, "_open", AsyncMock(return_value=FakeClient()))
     result = await bridge.put_file("t78", "foo.png", b"hi")
     assert result == {"path": expected_path, "filename": "foo.png", "size": 2}
 
@@ -645,39 +633,42 @@ def test_skill_default_bindings(tmp_path, monkeypatch):
     assert skills["herdr-master"]["source"] == "unset"
 
 
-def test_rpc_and_events(tmp_path):
+def test_rpc_and_events(tmp_path, monkeypatch):
     async def run():
         calls = []
 
-        async def handler(reader, writer):
-            try:
-                while line := await reader.readline():
-                    request = json.loads(line)
-                    method = request["method"]
-                    calls.append(method)
-                    result = (
-                        {"seq": 1, "terminals": []}
-                        if method == "events.subscribe"
-                        else {"method": method}
-                    )
-                    writer.write(
-                        (
-                            json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
-                            + "\n"
-                        ).encode()
-                    )
-                    await writer.drain()
-                    if method == "events.subscribe":
-                        writer.write(b'{"jsonrpc":"2.0","method":"missed","params":{}}\n')
-                        await writer.drain()
-            finally:
-                writer.close()
-                await writer.wait_closed()
+        class FakeEventStream:
+            def __init__(self):
+                self.snapshot = {"seq": 1, "terminals": [], "channel": 1}
+
+            def __aiter__(self):
+                async def gen():
+                    yield {"jsonrpc": "2.0", "method": "missed", "params": {}}
+
+                return gen()
+
+            async def aclose(self):
+                pass
+
+        class FakeClient:
+            connected = True
+
+            async def call(self, method, params=None, *, timeout=None):
+                calls.append(method)
+                return {"method": method}
+
+            async def subscribe_events(self, params=None, *, timeout=None):
+                calls.append("events.subscribe")
+                return FakeEventStream()
+
+            async def aclose(self):
+                self.connected = False
 
         path = tmp_path / "core.sock"
-        server = await asyncio.start_unix_server(handler, path=str(path))
+        server = await asyncio.start_unix_server(lambda r, w: None, path=str(path))
         os.chmod(path, 0o600)
         bridge = CoreBridge(socket_path=path)
+        monkeypatch.setattr(bridge, "_open", AsyncMock(return_value=FakeClient()))
         try:
             assert (await bridge.get_terminal("t1"))["method"] == "terminal.get"
             assert (await bridge.send_terminal("t1", "hello"))["method"] == "terminal.send"
@@ -710,35 +701,31 @@ def test_rpc_and_events(tmp_path):
     asyncio.run(run())
 
 
-def test_read_only_reconnects_but_mutation_never_retries(tmp_path):
+def test_read_only_reconnects_but_mutation_never_retries(tmp_path, monkeypatch):
+    from herdr_master.herdr.core_client import CoreClientError
+
     async def run():
         calls = []
 
-        async def handler(reader, writer):
-            try:
-                while line := await reader.readline():
-                    request = json.loads(line)
-                    method = request["method"]
-                    calls.append(method)
-                    if method == "terminal.send" or calls.count(method) == 1:
-                        break
-                    writer.write(
-                        (
-                            json.dumps(
-                                {"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}}
-                            )
-                            + "\n"
-                        ).encode()
-                    )
-                    await writer.drain()
-            finally:
-                writer.close()
-                await writer.wait_closed()
+        class FakeClient:
+            def __init__(self):
+                self.connected = True
+
+            async def call(self, method, params=None, *, timeout=None):
+                calls.append(method)
+                if method == "terminal.send" or calls.count(method) == 1:
+                    self.connected = False
+                    raise CoreClientError("framed connection closed")
+                return {"ok": True}
+
+            async def aclose(self):
+                self.connected = False
 
         path = tmp_path / "core.sock"
-        server = await asyncio.start_unix_server(handler, path=str(path))
+        server = await asyncio.start_unix_server(lambda r, w: None, path=str(path))
         os.chmod(path, 0o600)
         bridge = CoreBridge(socket_path=path)
+        monkeypatch.setattr(bridge, "_open", AsyncMock(side_effect=lambda: FakeClient()))
         try:
             assert await bridge.get_terminal("t1") == {"ok": True}
             assert calls.count("terminal.get") == 2
@@ -1469,19 +1456,41 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
         "herdr_master.cockpit.services.skill_resources.render_skill_for_harness", render
     )
     archive_contents = {}
+    exec_calls = []
 
-    async def communicate(payload):
-        assert len(payload) > 128 * 1024
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-            for member in archive:
-                assert member.isfile()
-                archive_contents[member.name] = archive.extractfile(member).read()
-        return json.dumps({
-            "code": 0, "stdout": base64.b64encode(b"__AIHEAD_SYNC_OK__\n").decode(), "stderr": "",
-        }).encode(), b""
+    class FakeClient:
+        connected = True
 
-    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0, communicate=communicate))
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        async def machine_exec(
+            self,
+            *,
+            argv=None,
+            line=None,
+            cwd=None,
+            env=None,
+            input=None,
+            on=None,
+            timeout=None,
+        ):
+            exec_calls.append((argv, cwd, timeout))
+            assert input is not None and len(input) > 128 * 1024
+            with tarfile.open(fileobj=io.BytesIO(input), mode="r:gz") as archive:
+                for member in archive:
+                    assert member.isfile()
+                    archive_contents[member.name] = archive.extractfile(member).read()
+            return {
+                "code": 0,
+                "stdout": base64.b64encode(b"__AIHEAD_SYNC_OK__\n").decode(),
+                "stderr": "",
+                "timed_out": False,
+                "truncated": False,
+                "ms": 5,
+            }
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(bridge, "_open", AsyncMock(return_value=FakeClient()))
     service = CockpitServices(project_root=tmp_path, bridge=bridge)
 
     caps = asyncio.run(service.discover_host_capabilities())
@@ -1512,43 +1521,61 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
     assert all(not Path(p).is_absolute() and p.endswith("SKILL.md") for p in archive_contents)
     assert exec_probe.await_count == 2  # Initial capability probe and install refresh only.
 
-    spawn.assert_awaited_once()
-    argv, kwargs = spawn.call_args
-    assert argv[:-1] == (
-        "test-hc", "exec", "--json", "--stdin", "--cwd", "/", "--timeout", "20", "--", "sh", "-c",
-    )
-    assert argv[-1].startswith('t=$(mktemp)') and '__AIHEAD_SYNC_OK__' in argv[-1]
-    assert kwargs["stdin"] == asyncio.subprocess.PIPE
-    assert kwargs["env"]["HC_SOCKET"] == str(socket_path)
-    assert "HC_SESSION" not in kwargs["env"]
-    assert "HC_TERMINAL_SOCKET" not in kwargs["env"]
+    assert len(exec_calls) == 1
+    argv, cwd, timeout = exec_calls[0]
+    assert argv[:2] == ["sh", "-c"]
+    assert argv[-1].startswith("t=$(mktemp)") and "__AIHEAD_SYNC_OK__" in argv[-1]
+    assert cwd == "/"
+    assert timeout == 20.0
 
 
 @pytest.mark.parametrize(
-    ("reply", "returncode", "status", "code", "message"),
+    ("outcome", "status", "code", "message"),
     [
-        ({"code": 2, "stdout": "", "stderr": base64.b64encode(b"tar failed\n").decode()},
-         0, 502, "host_sync_failed", "tar failed"),
-        ({"code": None, "timed_out": True}, 0, 504, "probe_timeout", "timed out"),
-        ({"error": {"kind": "unavailable", "message": "socket unavailable"}},
-         5, 503, "core_unavailable", "socket unavailable"),
-        ({"error": {"kind": "spawn_failed", "message": "cannot start sh"}},
-         1, 502, "core_rpc_error", "cannot start sh"),
+        (
+            {"code": 2, "stdout": "", "stderr": base64.b64encode(b"tar failed\n").decode()},
+            502,
+            "host_sync_failed",
+            "tar failed",
+        ),
+        ({"code": None, "timed_out": True}, 504, "probe_timeout", "timed out"),
+        (
+            ("rpc_error", -32000, "socket unavailable", {"kind": "unavailable"}),
+            503,
+            "core_unavailable",
+            "socket unavailable",
+        ),
+        (
+            ("rpc_error", -32000, "cannot start sh", {"kind": "spawn_failed"}),
+            502,
+            "core_rpc_error",
+            "cannot start sh",
+        ),
     ],
 )
 async def test_install_skills_to_host_errors(
-    tmp_path, monkeypatch, reply, returncode, status, code, message
+    tmp_path, monkeypatch, outcome, status, code, message
 ):
+    from herdr_master.herdr.core_client import CoreRPCError
+
     endpoint = SimpleNamespace(socket_path=tmp_path / "core.sock")
     monkeypatch.setattr("herdr_master.cockpit.core_bridge.pin_endpoint", lambda path: endpoint)
     bridge = CoreBridge(socket_path=endpoint.socket_path)
     service = CockpitServices(project_root=tmp_path, bridge=bridge)
     monkeypatch.setattr(service, "discover_host_capabilities", AsyncMock(return_value={}))
-    process = SimpleNamespace(
-        returncode=returncode,
-        communicate=AsyncMock(return_value=(json.dumps(reply).encode(), b"")),
-    )
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+
+    class FakeClient:
+        connected = True
+
+        async def machine_exec(self, **kwargs):
+            if isinstance(outcome, tuple) and outcome[0] == "rpc_error":
+                raise CoreRPCError(outcome[1], outcome[2], outcome[3])
+            return outcome
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(bridge, "_open", AsyncMock(return_value=FakeClient()))
 
     with pytest.raises(CockpitError, match=message) as error:
         await service.install_skills_to_host(harnesses=["pi"], skills=["aihead"])

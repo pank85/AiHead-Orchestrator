@@ -294,20 +294,22 @@ class CockpitServer:
             except ValueError:
                 raise HTTPError(400, "Malformed request") from None
             parsed = urlsplit(target)
-            path, query = unquote(parsed.path), parse_qs(parsed.query, keep_blank_values=True)
-            parts = path.split("/")
+            raw_path = parsed.path
+            raw_segments = [unquote(seg) for seg in raw_path.split("/")]
+            path, query = unquote(raw_path), parse_qs(parsed.query, keep_blank_values=True)
             is_put = (
                 method == "POST"
-                and len(parts) == 5
-                and parts[1:3] == ["api", "terminals"]
-                and bool(parts[3])
-                and parts[4] == "put"
+                and len(raw_segments) == 5
+                and raw_segments[0] == ""
+                and raw_segments[1:3] == ["api", "terminals"]
+                and bool(raw_segments[3])
+                and raw_segments[4] == "put"
             )
             is_stt_transcribe = method == "POST" and path == "/api/stt/transcribe"
             if length > (15 * 1024 * 1024 if (is_put or is_stt_transcribe) else _LIMIT):
                 raise HTTPError(413, "Body too large")
             body = await reader.readexactly(length)
-            ws = path.startswith("/ws/")
+            ws = raw_path.startswith("/ws/")
             self._check_host_origin(headers, method, ws)
             header_auth, cookie_auth = self._auth(headers)
             if method == "GET" and path in _PUBLIC_INSTALL_ASSETS:
@@ -431,7 +433,7 @@ class CockpitServer:
             elif method == "GET" and path == "/api/events":
                 await self._sse(writer)
             elif ws and method == "GET":
-                await self._websocket(reader, writer, path, query, headers)
+                await self._websocket(reader, writer, path, query, headers, raw_path=raw_path)
             elif is_stt_transcribe:
                 language = query.get("language", [None])[0]
                 content_type = headers.get("content-type", "")
@@ -443,7 +445,9 @@ class CockpitServer:
                 await self._json(writer, 200, result)
             else:
                 try:
-                    result, status = await self._dispatch(method, path, query, self._body(body))
+                    result, status = await self._dispatch(
+                        method, path, query, self._body(body), raw_path=raw_path
+                    )
                 except PersonaLaunchError:
                     raise
                 except (KeyError, TypeError, ValueError) as exc:
@@ -546,8 +550,11 @@ class CockpitServer:
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _dispatch(self, method, path, query, data):
+    async def _dispatch(self, method, path, query, data, *, raw_path=None):
         b, s = self.bridge, self.services
+        raw_segments = [
+            unquote(seg) for seg in (raw_path if raw_path is not None else path).split("/")
+        ]
 
         def q(k, default=None):
             return query.get(k, [default])[0]
@@ -615,17 +622,25 @@ class CockpitServer:
                     return s.create_inbox(data), 201
             if path == "/api/inbox/clear-non-pending" and method == "POST":
                 return await s.clear_non_pending_inbox(), 200
-            if path.startswith("/api/inbox/") and method == "DELETE":
-                return await s.delete_inbox_item(path[len("/api/inbox/") :]), 200
-            if path.startswith("/api/inbox/") and method == "POST":
-                parts = path[len("/api/inbox/") :].split("/")
-                if len(parts) == 2 and parts[0]:
-                    if parts[1] == "reply":
-                        return await s.reply_inbox(
-                            parts[0], data.get("text"), data.get("force", False)
-                        ), 200
-                    if parts[1] == "dismiss":
-                        return await s.dismiss_inbox(parts[0]), 200
+            if (
+                len(raw_segments) == 4
+                and raw_segments[:3] == ["", "api", "inbox"]
+                and raw_segments[3]
+                and method == "DELETE"
+            ):
+                return await s.delete_inbox_item(raw_segments[3]), 200
+            if (
+                len(raw_segments) == 5
+                and raw_segments[:3] == ["", "api", "inbox"]
+                and raw_segments[3]
+                and method == "POST"
+            ):
+                if raw_segments[4] == "reply":
+                    return await s.reply_inbox(
+                        raw_segments[3], data.get("text"), data.get("force", False)
+                    ), 200
+                if raw_segments[4] == "dismiss":
+                    return await s.dismiss_inbox(raw_segments[3]), 200
             if path == "/api/plans":
                 if method == "GET":
                     return s.list_plans(), 200
@@ -702,11 +717,15 @@ class CockpitServer:
                 return s.list_runs(), 200
             if path == "/api/runs/artifact":
                 return s.read_artifact(q("path", "")), 200
-        if path.startswith("/api/terminals/"):
-            parts = path[len("/api/terminals/") :].split("/")
-            addr = parts[0]
-            action = parts[1] if len(parts) == 2 else ""
-            if len(parts) > 2 or not addr:
+        if (
+            len(raw_segments) >= 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "terminals"]
+        ):
+            tail = raw_segments[3:]
+            addr = tail[0]
+            action = tail[1] if len(tail) == 2 else ""
+            if len(tail) > 2 or not addr:
                 raise HTTPError(404, "Not found", "not_found")
             if method == "GET" and not action:
                 return await b.get_terminal(addr), 200
@@ -880,15 +899,23 @@ class CockpitServer:
             await asyncio.gather(pending, return_exceptions=True)
             await events.aclose()
 
-    async def _websocket(self, reader, writer, path, query, headers):
-        if path != "/ws/events" and not path.startswith("/ws/terminals/"):
+    async def _websocket(self, reader, writer, path, query, headers, *, raw_path=None):
+        raw_segments = [
+            unquote(seg) for seg in (raw_path if raw_path is not None else path).split("/")
+        ]
+        is_events = raw_segments == ["", "ws", "events"]
+        is_terminal = (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["ws", "terminals"]
+            and bool(raw_segments[3])
+        )
+        if not is_events and not is_terminal:
             raise HTTPError(404, "Not found", "not_found")
         addr = None
         cols, rows = 120, 36
-        if path != "/ws/events":
-            addr = path[len("/ws/terminals/") :]
-            if not addr or "/" in addr:
-                raise HTTPError(404, "Not found", "not_found")
+        if is_terminal:
+            addr = raw_segments[3]
             try:
                 cols = int(query.get("cols", ["120"])[0])
                 rows = int(query.get("rows", ["36"])[0])
@@ -954,7 +981,7 @@ class CockpitServer:
                     pass
 
             heartbeat = asyncio.create_task(ping_loop())
-            if path == "/ws/events":
+            if is_events:
 
                 async def forward():
                     async for event in self.bridge.subscribe_events():
@@ -1009,7 +1036,7 @@ class CockpitServer:
                     break
                 if opcode == 9:
                     await send(payload, 10)
-                elif opcode in {1, 2} and path != "/ws/events":
+                elif opcode in {1, 2} and not is_events:
                     data = json.loads(payload)
                     kind = data.get("type")
                     if kind == "input" and pty:

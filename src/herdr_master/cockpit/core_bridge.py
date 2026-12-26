@@ -1,20 +1,13 @@
-"""Pinned Core RPC, event fanout and optional interactive attach."""
+"""Cross-OS Core RPC, event fanout, file/exec helpers and framed terminal attach."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import fcntl
-import json
 import os
-import pty
 import shutil
-import signal
-import struct
-import tempfile
-import termios
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +15,14 @@ from herdr_master.herdr.core_client import (
     CoreClientError,
     CoreEndpoint,
     CoreRPCError,
-    open_pinned_endpoint,
     pin_endpoint,
     resolve_pinned_socket,
     resolve_session_socket,
+)
+from herdr_master.herdr.framed_client import (
+    FramedAttachStream,
+    FramedCoreClient,
+    FramedEventStream,
 )
 
 
@@ -59,6 +56,19 @@ class PtyAttachUnavailableError(CockpitError):
     pass
 
 
+def _rpc_error_to_cockpit(exc: CoreRPCError) -> CockpitError:
+    message = str(exc)
+    kind = exc.data.get("kind") if isinstance(exc.data, dict) else None
+    if kind == "unavailable":
+        return CockpitError(message, status_code=503, code="core_unavailable")
+    missing = (
+        kind in {"not_found", "machine_unknown"}
+        or "not found" in message.lower()
+        or "unknown terminal" in message.lower()
+    )
+    return CockpitError(message, status_code=404 if missing else 502, code="core_rpc_error")
+
+
 def resolve_cockpit_socket(
     socket_path: str | Path | None = None,
     session: str | None = None,
@@ -79,59 +89,33 @@ def resolve_cockpit_socket(
 
 
 class PtyAttachSession:
-    def __init__(self, fd: int, process: asyncio.subprocess.Process) -> None:
-        self.fd = fd
-        self.process = process
-        self.closed = False
-        os.set_blocking(fd, False)
+    """Interactive terminal attach session backed by a framed ``terminal.attach`` channel."""
+
+    def __init__(self, stream: FramedAttachStream) -> None:
+        self._stream = stream
+
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+    @property
+    def channel(self) -> int:
+        return self._stream.channel
 
     async def read_chunks(self) -> AsyncIterator[bytes]:
-        loop = asyncio.get_running_loop()
-        while not self.closed:
-            ready = loop.create_future()
-            loop.add_reader(
-                self.fd, lambda future=ready: not future.done() and future.set_result(None)
-            )
-            try:
-                await ready
-                try:
-                    data = os.read(self.fd, 65536)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                yield data
-            finally:
-                loop.remove_reader(self.fd)
+        async for chunk in self._stream.read_chunks():
+            yield chunk
 
     def write(self, data: bytes) -> None:
-        os.write(self.fd, data)
+        self._stream.write(data)
 
     def resize(self, cols: int, rows: int) -> None:
-        cols, rows = max(20, min(500, cols)), max(5, min(200, rows))
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        if self.process.returncode is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGWINCH)
-            except ProcessLookupError:
-                pass
+        clamped_cols = max(20, min(500, cols))
+        clamped_rows = max(5, min(200, rows))
+        self._stream.resize(clamped_cols, clamped_rows)
 
     async def aclose(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        os.close(self.fd)
-        if self.process.returncode is None:
-            try:
-                self.process.send_signal(signal.SIGHUP)
-                await asyncio.wait_for(self.process.wait(), 1)
-            except asyncio.TimeoutError:
-                self.process.terminate()
-            except ProcessLookupError:
-                pass
-        await self.process.wait()
+        await self._stream.aclose()
 
 
 _READ_ONLY_METHODS = frozenset(
@@ -143,6 +127,7 @@ _READ_ONLY_METHODS = frozenset(
         "terminal.read",
         "templates.list",
         "machine.list",
+        "file.read",
     }
 )
 
@@ -156,58 +141,100 @@ class CoreBridge:
         executable: str = "hc",
         rpc_timeout: float = 10.0,
     ) -> None:
-        self.endpoint = resolve_cockpit_socket(socket_path, session)
-        self.socket_path = self.endpoint.socket_path
+        self.endpoint: CoreEndpoint | None
+        self.socket_path: Path | None
+        self.session: str | None
+        if os.name == "nt":
+            self.endpoint = None
+            self.socket_path = Path(socket_path) if socket_path is not None else None
+            self.session = session or os.environ.get("HC_SESSION") or "default"
+        else:
+            self.endpoint = resolve_cockpit_socket(socket_path, session)
+            self.socket_path = self.endpoint.socket_path
+            self.session = session
         self.executable = executable
         self.rpc_timeout = rpc_timeout
         self._lock = asyncio.Lock()
-        self._conn = None
-        self._event_conn = None
-        self._task = None
+        self._conn: FramedCoreClient | None = None
+        self._event_stream: FramedEventStream | None = None
+        self._task: asyncio.Task[None] | None = None
         self._events: deque[dict[str, Any]] = deque(maxlen=100)
-        self._subscribers: set[asyncio.Queue] = set()
-        self._snapshot = None
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._snapshot: dict[str, Any] | None = None
         self._host_home: Path | None = None
 
-    async def _open(self):
-        return await open_pinned_endpoint(self.endpoint, timeout=self.rpc_timeout)
+    async def _open(self) -> FramedCoreClient:
+        if self.endpoint is not None and self.socket_path is not None:
+            if pin_endpoint(self.socket_path) != self.endpoint:
+                raise CoreClientError("pinned core socket was replaced")
+        client = FramedCoreClient(
+            executable=_resolve_executable(self.executable),
+            socket_path=self.socket_path,
+            session=self.session if self.socket_path is None else None,
+            rpc_timeout=self.rpc_timeout,
+        )
+        await client.connect()
+        return client
 
-    async def _rpc(self, method: str, params: dict | None = None) -> dict[str, Any]:
+    async def _ensure_client(self) -> FramedCoreClient:
         async with self._lock:
-            for attempt in range(2):
-                try:
-                    if self._conn is not None and (
-                        self._conn._closed
-                        or self._conn._reader.at_eof()
-                        or self._conn._writer.is_closing()
-                    ):
-                        await self._conn.aclose()
-                        self._conn = None
-                    if self._conn is None:
-                        self._conn = await self._open()
-                    return await self._conn.call(method, params)
-                except CoreRPCError as exc:
-                    message = str(exc)
-                    missing = (
-                        "not found" in message.lower() or "unknown terminal" in message.lower()
-                    )
-                    raise CockpitError(
-                        message, status_code=404 if missing else 502, code="core_rpc_error"
-                    ) from exc
-                except (CoreClientError, OSError) as exc:
-                    if self._conn is not None:
-                        await self._conn.aclose()
-                        self._conn = None
-                    if method not in _READ_ONLY_METHODS or attempt:
-                        raise CockpitError(
-                            str(exc), status_code=503, code="core_unavailable"
-                        ) from exc
-            raise AssertionError("unreachable")
+            if self._conn is not None and not self._conn.connected:
+                stale = self._conn
+                self._conn = None
+                await stale.aclose()
+            if self._conn is None:
+                self._conn = await self._open()
+            return self._conn
+
+    async def _reset_client(self, failed: FramedCoreClient) -> None:
+        to_close: FramedCoreClient | None = None
+        async with self._lock:
+            if self._conn is failed:
+                self._conn = None
+                to_close = failed
+        if to_close is not None:
+            await to_close.aclose()
+
+    async def _call_client(
+        self,
+        op: Callable[[FramedCoreClient], Awaitable[Any]],
+        *,
+        retry_on_disconnect: bool = False,
+    ) -> Any:
+        for attempt in range(2):
+            client: FramedCoreClient | None = None
+            try:
+                client = await self._ensure_client()
+                return await op(client)
+            except CoreRPCError as exc:
+                raise _rpc_error_to_cockpit(exc) from exc
+            except (CoreClientError, OSError) as exc:
+                if client is not None:
+                    await self._reset_client(client)
+                if not retry_on_disconnect or attempt:
+                    raise CockpitError(str(exc), status_code=503, code="core_unavailable") from exc
+        raise AssertionError("unreachable")
+
+    async def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._call_client(
+            lambda client: client.call(method, params, timeout=timeout),
+            retry_on_disconnect=method in _READ_ONLY_METHODS,
+        )
 
     async def status(self):
         status = await self._rpc("server.status")
         machines = await self.list_machines()
-        return {"status": status, "machines": machines, "socket_path": str(self.socket_path)}
+        return {
+            "status": status,
+            "machines": machines,
+            "socket_path": str(self.socket_path) if self.socket_path is not None else "",
+        }
 
     async def list_terminals(self, *, all_terminals=True, labels=None):
         return await self._rpc(
@@ -224,49 +251,23 @@ class CoreBridge:
     async def send_terminal(self, address, text, *, force=False):
         return await self._rpc("terminal.send", {"terminal": address, "text": text, "force": force})
 
+    async def terminal_put(self, address: str, name: str, data: bytes) -> dict[str, Any]:
+        return await self._call_client(
+            lambda client: client.terminal_put(address, name, data),
+            retry_on_disconnect=False,
+        )
+
     async def put_file(self, address: str, filename: str, content: bytes) -> dict:
         if len(content) > 10 * 1024 * 1024:
             raise CockpitError("File too large", status_code=413, code="file_too_large")
         safe_name = filename.replace("\\", "/").replace("\0", "").split("/")[-1]
         if safe_name in {"", ".", ".."}:
             safe_name = "paste.png"
-        env = os.environ.copy()
-        env.pop("HC_SESSION", None)
-        env["HC_SOCKET"] = str(self.socket_path)
-        try:
-            with tempfile.TemporaryDirectory(prefix="cockpit-put-") as directory:
-                path = Path(directory) / safe_name
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(content)
-                process = await asyncio.create_subprocess_exec(
-                    _resolve_executable(self.executable),
-                    "put",
-                    address,
-                    str(path),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                )
-                stdout, stderr = await process.communicate()
-                if process.returncode:
-                    raise CockpitError(
-                        stderr.decode(errors="replace").strip() or "hc put failed", status_code=502
-                    )
-                raw_output = stdout.decode(errors="replace").strip()
-                landed = raw_output
-                if raw_output.startswith("{"):
-                    try:
-                        parsed = json.loads(raw_output)
-                        if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
-                            landed = parsed["path"].strip()
-                    except ValueError:
-                        pass
-                if not landed:
-                    raise CockpitError("hc put returned no path", status_code=502)
-                return {"path": landed, "filename": safe_name, "size": len(content)}
-        except OSError as exc:
-            raise CockpitError(str(exc), status_code=503, code="core_unavailable") from exc
+        result = await self.terminal_put(address, safe_name, content)
+        landed = str(result.get("path") or "").strip() if isinstance(result, dict) else ""
+        if not landed:
+            raise CockpitError("terminal.put returned no path", status_code=502)
+        return {"path": landed, "filename": safe_name, "size": len(content)}
 
     async def send_keys(self, address, keys):
         return await self._rpc("terminal.keys", {"terminal": address, "keys": keys})
@@ -291,6 +292,63 @@ class CoreBridge:
 
     async def list_machines(self):
         return await self._rpc("machine.list")
+
+    async def machine_exec(
+        self,
+        argv: list[str] | None = None,
+        *,
+        line: str | None = None,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        input: bytes | None = None,
+        on: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._call_client(
+            lambda client: client.machine_exec(
+                argv=argv,
+                line=line,
+                cwd=cwd,
+                env=env,
+                input=input,
+                on=on,
+                timeout=timeout,
+            ),
+            retry_on_disconnect=False,
+        )
+
+    async def file_read(
+        self,
+        path: str,
+        *,
+        cwd: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+        on: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._call_client(
+            lambda client: client.file_read(
+                path,
+                cwd=cwd,
+                offset=offset,
+                limit=limit,
+                on=on,
+            ),
+            retry_on_disconnect=True,
+        )
+
+    async def file_write(
+        self,
+        path: str,
+        data: bytes | str,
+        *,
+        cwd: str | None = None,
+        on: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._call_client(
+            lambda client: client.file_write(path, data, cwd=cwd, on=on),
+            retry_on_disconnect=False,
+        )
 
     async def _resolve_host_home(self) -> Path:
         cached = getattr(self, "_host_home", None)
@@ -359,118 +417,53 @@ class CoreBridge:
             params["parent"] = parent
         return await self._rpc("terminal.run", params)
 
-    async def exec_probe(self, argv: list[str], *, timeout: float = 15.0) -> dict[str, Any]:
-        """Run a short-lived one-shot command on the connected Core host and clean it up."""
-        created = await self.run_terminal(
-            argv=argv,
-            no_parent=True,
-            keep=True,
-            labels={"aihead.probe": "1"},
-        )
-        address = str(
-            created.get("address")
-            or created.get("addr")
-            or created.get("id")
-            or (created.get("terminal") or {}).get("address")
-            or ""
-        ).strip()
-        if not address:
-            raise CockpitError("Core did not return a terminal address for host probe", status_code=502)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(1.0, float(timeout))
-        exit_code: int | None = None
-        finished = False
+    @staticmethod
+    def _decode_exec_reply(reply: Any, *, include_empty_stderr_newline: bool) -> dict[str, Any]:
+        if not isinstance(reply, dict):
+            raise CockpitError(
+                "Invalid machine.exec response: expected a JSON object",
+                status_code=502,
+                code="core_rpc_error",
+            )
+        if reply.get("timed_out"):
+            raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
         try:
-            while loop.time() < deadline:
-                info = await self.get_terminal(address)
-                term = info.get("terminal") if isinstance(info.get("terminal"), dict) else info
-                if term.get("state") == "finished" or term.get("exit_code") is not None:
-                    exit_code = term.get("exit_code")
-                    finished = True
-                    break
-                await asyncio.sleep(0.15)
-            if not finished:
-                try:
-                    await self.kill_terminal(address)
-                except Exception:
-                    pass
-                raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
-            read = await self.read_terminal(address, lines=500)
-            return {
-                "exit_code": exit_code if exit_code is not None else 0,
-                "text": str(read.get("text") or ""),
-            }
-        finally:
-            try:
-                await self.remove_terminal(address)
-            except Exception:
-                pass
+            stdout_raw = base64.b64decode(reply["stdout"], validate=True)
+            stderr_raw = base64.b64decode(reply["stderr"], validate=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CockpitError(
+                f"Invalid machine.exec response: {exc}",
+                status_code=502,
+                code="core_rpc_error",
+            ) from exc
+        if include_empty_stderr_newline:
+            output = b"\n".join((stdout_raw, stderr_raw))
+        elif stdout_raw and stderr_raw:
+            output = stdout_raw + b"\n" + stderr_raw
+        else:
+            output = stdout_raw or stderr_raw
+        code = reply.get("code")
+        return {
+            "exit_code": code if code is not None else -1,
+            "text": output.decode(errors="replace"),
+        }
+
+    async def exec_probe(self, argv: list[str], *, timeout: float = 15.0) -> dict[str, Any]:
+        """Run a short-lived one-shot command on the connected Core host."""
+        reply = await self.machine_exec(argv=argv, timeout=max(1.0, float(timeout)))
+        return self._decode_exec_reply(reply, include_empty_stderr_newline=False)
 
     async def exec_with_stdin(
         self, argv: list[str], payload: bytes, *, timeout: int = 20
     ) -> dict[str, Any]:
         """Run a command on the Core host without putting its input in argv."""
-        env = os.environ.copy()
-        for key in ("HC_SESSION", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"):
-            env.pop(key, None)
-        env["HC_SOCKET"] = str(self.socket_path)
-        try:
-            if pin_endpoint(self.socket_path) != self.endpoint:
-                raise CoreClientError("pinned core socket was replaced")
-            process = await asyncio.create_subprocess_exec(
-                _resolve_executable(self.executable),
-                "exec", "--json", "--stdin", "--cwd", "/", "--timeout", str(timeout),
-                "--", *argv,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-        except (CoreClientError, OSError) as exc:
-            raise CockpitError(str(exc), status_code=503, code="core_unavailable") from exc
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(payload), timeout + 5)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            await process.wait()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            raise CockpitError(
-                "Host command timed out", status_code=504, code="probe_timeout"
-            ) from exc
-
-        try:
-            reply = json.loads(stdout)
-            if not isinstance(reply, dict):
-                raise ValueError("expected a JSON object")
-            error = reply.get("error")
-            if isinstance(error, dict):
-                unavailable = error.get("kind") == "unavailable"
-                raise CockpitError(
-                    error.get("message") or "hc exec failed",
-                    status_code=503 if unavailable else 502,
-                    code="core_unavailable" if unavailable else "core_rpc_error",
-                )
-            if process.returncode or "code" not in reply:
-                raise ValueError("hc exec failed")
-            if reply.get("timed_out"):
-                raise CockpitError("Host command timed out", status_code=504, code="probe_timeout")
-            output = b"\n".join(
-                base64.b64decode(reply[key], validate=True) for key in ("stdout", "stderr")
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise CockpitError(
-                stderr.decode(errors="replace").strip() or f"Invalid hc exec response: {exc}",
-                status_code=502,
-                code="core_rpc_error",
-            ) from exc
-        return {
-            "exit_code": reply["code"] if reply["code"] is not None else -1,
-            "text": output.decode(errors="replace"),
-        }
+        reply = await self.machine_exec(
+            argv=argv,
+            cwd="/" if os.name != "nt" else None,
+            input=payload,
+            timeout=float(timeout),
+        )
+        return self._decode_exec_reply(reply, include_empty_stderr_newline=True)
 
     def _publish(self, event):
         self._events.append(event)
@@ -486,7 +479,7 @@ class CoreBridge:
         return list(self._events)
 
     async def subscribe_events(self):
-        queue = asyncio.Queue(maxsize=256)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         self._subscribers.add(queue)
         snapshot = self._snapshot
         history = list(self._events)
@@ -512,16 +505,16 @@ class CoreBridge:
         delays = (0.25, 1, 2, 5)
         failures = 0
         while True:
+            client: FramedCoreClient | None = None
+            stream: FramedEventStream | None = None
             try:
-                self._event_conn = await self._open()
-                snapshot = await self._event_conn.call("events.subscribe", {"docs": True})
-                self._snapshot = {"type": "snapshot", **snapshot}
+                client = await self._ensure_client()
+                stream = await client.subscribe_events()
+                self._event_stream = stream
+                failures = 0
+                self._snapshot = {"type": "snapshot", **stream.snapshot}
                 self._publish(self._snapshot)
-                while True:
-                    line = await self._event_conn._reader.readline()
-                    if not line:
-                        raise CoreClientError("event stream closed")
-                    msg = json.loads(line)
+                async for msg in stream:
                     method = msg.get("method", "")
                     params = msg.get("params", {})
                     event = (
@@ -532,22 +525,29 @@ class CoreBridge:
                     if method == "missed" or method.endswith(".missed"):
                         raise CoreClientError("missed events")
                     self._publish(event)
+                raise CoreClientError("event stream closed")
             except asyncio.CancelledError:
                 raise
             except (CoreClientError, OSError, ValueError, TypeError) as exc:
                 self._publish({"type": "resync", "reason": str(exc)})
+                if client is not None and not client.connected:
+                    await self._reset_client(client)
                 await asyncio.sleep(delays[min(failures, len(delays) - 1)])
                 failures += 1
             finally:
-                if self._event_conn is not None:
-                    await self._event_conn.aclose()
-                    self._event_conn = None
+                if stream is not None:
+                    await stream.aclose()
+                    if self._event_stream is stream:
+                        self._event_stream = None
 
     async def stop(self):
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        if self._event_stream is not None:
+            await self._event_stream.aclose()
+            self._event_stream = None
         async with self._lock:
             if self._conn is not None:
                 await self._conn.aclose()
@@ -556,39 +556,20 @@ class CoreBridge:
     async def open_pty_attach(
         self, address: str, *, cols: int = 120, rows: int = 36
     ) -> PtyAttachSession:
-        master, slave = pty.openpty()
-        env = os.environ.copy()
-        for key in ("HC_SESSION", "HC_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"):
-            env.pop(key, None)
-        env.update(HC_TERMINAL_SOCKET=str(self.socket_path), TERM="xterm-256color")
+        clamped_cols = max(20, min(500, cols))
+        clamped_rows = max(5, min(200, rows))
+        client: FramedCoreClient | None = None
         try:
-            fcntl.ioctl(
-                master,
-                termios.TIOCSWINSZ,
-                struct.pack("HHHH", max(5, min(200, rows)), max(20, min(500, cols)), 0, 0),
-            )
-            process = await asyncio.create_subprocess_exec(
-                _resolve_executable(self.executable),
-                "attach",
-                address,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-                env=env,
-            )
-        except (OSError, ValueError) as exc:
-            os.close(master)
+            client = await self._ensure_client()
+            stream = await client.attach(address, cols=clamped_cols, rows=clamped_rows)
+        except CoreRPCError as exc:
             raise PtyAttachUnavailableError(
                 str(exc), status_code=503, code="attach_unavailable"
             ) from exc
-        finally:
-            os.close(slave)
-        session = PtyAttachSession(master, process)
-        await asyncio.sleep(0.1)
-        if process.returncode is not None:
-            await session.aclose()
+        except (CoreClientError, OSError) as exc:
+            if client is not None and not client.connected:
+                await self._reset_client(client)
             raise PtyAttachUnavailableError(
-                "hc attach exited immediately", status_code=503, code="attach_unavailable"
-            )
-        return session
+                str(exc), status_code=503, code="attach_unavailable"
+            ) from exc
+        return PtyAttachSession(stream)
