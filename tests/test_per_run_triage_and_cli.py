@@ -129,7 +129,7 @@ def test_build_router_prompt_restricts_allowed_skills() -> None:
     assert "- direct:" in prompt
     assert "- ergo:" in prompt
     assert "- council:" not in prompt
-    assert "- herdr-master:" not in prompt
+    assert "- orchestration:" not in prompt
 
 
 def test_validate_route_enforces_allowed_skills_and_env_fallback(

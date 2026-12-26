@@ -33,8 +33,6 @@ _SKILL_FILES = (
     ("skills/council/backends/core.md", "herdr_master/_skills/council/backends"),
     ("skills/ergo/SKILL.md", "herdr_master/_skills/ergo"),
     ("skills/ergo/backends/core.md", "herdr_master/_skills/ergo/backends"),
-    ("skills/herdr-master/SKILL.md", "herdr_master/_skills/herdr-master"),
-    ("skills/herdr-master/backends/core.md", "herdr_master/_skills/herdr-master/backends"),
     ("skills/orchestration/SKILL.md", "herdr_master/_skills/orchestration"),
     ("skills/orchestration/backends/core.md", "herdr_master/_skills/orchestration/backends"),
     ("skills/orchestration/harnesses/agy.md", "herdr_master/_skills/orchestration/harnesses"),

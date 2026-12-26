@@ -2,7 +2,7 @@ id = "pank85.aihead-cockpit"
 name = "AiHead"
 version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "Autonomous AiHead orchestration for Herdr workspaces & Herdr Core — multi-harness pipelines (/ergo, /council, /orchestration, /herdr-master), persona-human-architect reviewer, and optional zero-dependency Web Cockpit (xterm.js, Inbox, Plans, Bitwarden TOTP)."
+description = "Autonomous AiHead orchestration for Herdr workspaces & Herdr Core — multi-harness pipelines (/ergo, /council, /orchestration), persona-human-architect reviewer, and optional zero-dependency Web Cockpit (xterm.js, Inbox, Plans, Bitwarden TOTP)."
 platforms = ["linux", "macos"]
 
 [[panes]]
@@ -10,13 +10,6 @@ id = "head"
 title = "AiHead"
 placement = "tab"
 command = ["herdm", "head"]
-platforms = ["linux", "macos"]
-
-[[panes]]
-id = "master"
-title = "New Master"
-placement = "tab"
-command = ["aihead", "--herdr-master"]
 platforms = ["linux", "macos"]
 
 [[panes]]
@@ -66,13 +59,6 @@ id = "head"
 title = "AiHead"
 contexts = ["workspace"]
 command = ["herdr", "plugin", "pane", "open", "--plugin", "pank85.aihead-cockpit", "--entrypoint", "head", "--placement", "tab", "--focus"]
-platforms = ["linux", "macos"]
-
-[[actions]]
-id = "master"
-title = "New Master"
-contexts = ["workspace"]
-command = ["herdr", "plugin", "pane", "open", "--plugin", "pank85.aihead-cockpit", "--entrypoint", "master", "--placement", "tab", "--focus"]
 platforms = ["linux", "macos"]
 
 [[actions]]

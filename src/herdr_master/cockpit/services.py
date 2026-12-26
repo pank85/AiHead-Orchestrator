@@ -275,7 +275,7 @@ def _win_is_relative_to(candidate: PureWindowsPath, base: PureWindowsPath) -> bo
     return len(c_parts) >= len(b_parts) and c_parts[: len(b_parts)] == b_parts
 
 
-_SKILLS = ("aihead", "ergo", "council", "orchestration", "herdr-master")
+_SKILLS = ("aihead", "ergo", "council", "orchestration")
 _DOCKER_MODEL_PROBE_SPECS: dict[str, tuple[str, float, Any]] = {
     "opencode": ("opencode models", 10.0, _parse_opencode_models),
     "pi": ("pi --list-models", 10.0, _parse_pi_models),
@@ -1605,11 +1605,6 @@ class CockpitServices:
         )
         ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
 
-        master_custom = cfg.master_coordinator is not None
-        master_coord = (
-            cfg.master_coordinator if master_custom and cfg.master_coordinator else squad.scout
-        )
-
         council_members = [
             {
                 "label": m.label or f"council-{idx + 1}",
@@ -1684,10 +1679,6 @@ class CockpitServices:
                     "coordinator": self._binding_dict(cfg.council.coordinator),
                     "scout": self._binding_dict(cfg.council.scout),
                     "members": council_members,
-                },
-                "herdr_master": {
-                    "custom_coordinator": master_custom,
-                    "coordinator": self._binding_dict(master_coord),
                 },
                 "available": {
                     "local": (
@@ -1779,13 +1770,6 @@ class CockpitServices:
                 else squad.scout.model_copy(update={"label": "ergo-coordinator"})
             )
             ergo_worker_mode = cfg.ergo.worker_mode if cfg.ergo is not None else "inherit"
-
-            master_custom = cfg.master_coordinator is not None
-            master_coord = (
-                cfg.master_coordinator.model_copy(deep=True)
-                if master_custom and cfg.master_coordinator
-                else squad.scout.model_copy(update={"label": "master-coordinator"})
-            )
 
             pending_stt_api_key: str | None = None
             pending_stt_clear_api_key = False
@@ -1999,24 +1983,7 @@ class CockpitServices:
                             )
                         cfg.council.members = members
 
-                # 5. Herdr-Master
-                if "herdr_master" in values:
-                    hm_in = values["herdr_master"]
-                    if not isinstance(hm_in, dict):
-                        raise SetupValidationError(
-                            "herdr_master must be an object.",
-                            field_errors={"herdr_master": "Invalid object."},
-                        )
-                    if "custom_coordinator" in hm_in:
-                        master_custom = bool(hm_in["custom_coordinator"])
-                    if "coordinator" in hm_in and master_custom:
-                        master_coord = self._parse_binding_input(
-                            hm_in["coordinator"],
-                            field_key="herdr_master.coordinator",
-                            label="master-coordinator",
-                        )
-
-                # 6. Available allowlists & coder scopes
+                # 5. Available allowlists & coder scopes
                 if "available" in values:
                     avail_in = values["available"]
                     if avail_in is None:
@@ -2216,8 +2183,6 @@ class CockpitServices:
                     ergo_custom_coordinator=ergo_custom,
                     ergo_coordinator=ergo_coord,
                     ergo_worker_mode=ergo_worker_mode,
-                    master_custom_coordinator=master_custom,
-                    master_coordinator=master_coord,
                     reconcile_orchestration_fn=lambda c: self._reconcile_orchestration(c, catalog),
                 )
             except SetupValidationError as exc:
@@ -3170,7 +3135,6 @@ class CockpitServices:
             "council": getattr(cfg.council, "coordinator", None),
             "orchestration": getattr(cfg.orchestration, "default_harness", None)
             or getattr(cfg.orchestration, "harness", None),
-            "herdr-master": getattr(cfg, "master_coordinator", None),
         }
         if not bindings["ergo"]:
             scout = default_squad_data()["scout"]

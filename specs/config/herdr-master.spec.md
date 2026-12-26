@@ -23,7 +23,6 @@ Root configuration: one section per concern, plus optional coordinator bindings.
 | council | - | `CouncilConfig` section |
 | ai_head | - | `AiHeadConfig` section |
 | stt | - | `STTConfig` section |
-| master_coordinator | null | binding for the Herdr-Master coordinator |
 | ergo | null | optional root-level Ergo section |
 
 ## Precedence

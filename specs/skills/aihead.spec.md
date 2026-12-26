@@ -19,7 +19,7 @@ reports completed work. It never implements the job itself.
 | --- | --- |
 | Director (this session) | triage, route selection, plan approval, user communication |
 | Job workers | every actual job, launched as a new background terminal/workspace |
-| Coordinator children | pipelines (`/ergo`, `/orchestration`, `/council`, `/herdr-master`) that report one level up |
+| Coordinator children | pipelines (`/ergo`, `/orchestration`, `/council`) that report one level up |
 
 ## Requirements
 

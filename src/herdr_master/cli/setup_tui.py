@@ -86,7 +86,6 @@ SECTIONS: Tuple[Tuple[str, str], ...] = (
     ("ergo", "ergo"),
     ("orchestration", "orchestration"),
     ("council", "council"),
-    ("herdr-master", "herdr-master"),
     ("models", "Available"),
     ("harnesses", "Harnesses"),
 )
@@ -253,22 +252,7 @@ class SetupTuiApp:
         self.ergo_worker_mode: str = (
             loaded_cfg.ergo.worker_mode if loaded_cfg.ergo is not None else "inherit"
         )
-
-        if loaded_cfg.master_coordinator is not None:
-            self.master_custom_coordinator = True
-            self.master_coordinator = loaded_cfg.master_coordinator.model_copy(deep=True)
-        else:
-            self._use_inherited_master()
         self._clear_redundant_herdr_efforts()
-
-    def _inherited_master_preview(self) -> HarnessBinding:
-        """Scout copy for an unset master coordinator. Not a launch binding."""
-        return self.squad.scout.model_copy(update={"label": "master-coordinator"})
-
-    def _use_inherited_master(self) -> None:
-        """Represent unset/reset without the explicit-binding resolver."""
-        self.master_custom_coordinator = False
-        self.master_coordinator = self._inherited_master_preview()
 
     def _clear_redundant_herdr_efforts(self) -> None:
         """Drop effort that an agy Herdr slug already encodes.
@@ -283,7 +267,6 @@ class SetupTuiApp:
                 self.squad.architect,
                 self.squad.reviewer,
                 self.ergo_coordinator,
-                self.master_coordinator,
                 self.cfg.council.coordinator,
                 self.cfg.council.scout,
                 *self.cfg.council.members,
@@ -1470,33 +1453,6 @@ class SetupTuiApp:
                 )
             return rows
 
-        if section == "herdr-master":
-            if not self.master_custom_coordinator:
-                self.master_coordinator = self._inherited_master_preview()
-            rows = [
-                FieldRow(
-                    key="master.mode",
-                    group="Master Coordinator",
-                    label="Override Mode",
-                    kind="choice",
-                    value_text=(
-                        "Custom" if self.master_custom_coordinator else "Default (inherit Scout)"
-                    ),
-                    options=[
-                        ChoiceOption(
-                            False,
-                            "Default (inherit Scout)",
-                            "leave unset; launch inherits Scout",
-                        ),
-                        ChoiceOption(True, "Custom", "persist explicit [master_coordinator]"),
-                    ],
-                    current_value=self.master_custom_coordinator,
-                    hint="Choose Default (unset) or Custom master coordinator",
-                )
-            ]
-            rows.extend(self._binding_rows("master", "Master Coordinator", self.master_coordinator))
-            return rows
-
         if section == "models":
             return self._available_rows()
 
@@ -1658,15 +1614,6 @@ class SetupTuiApp:
                     member.enabled = bool(value)
                 else:
                     self._apply_binding_change(member, attr, value)
-
-        elif root == "master":
-            if parts[1] == "mode":
-                self.master_custom_coordinator = bool(value)
-                if not self.master_custom_coordinator:
-                    self._use_inherited_master()
-            else:
-                self.master_custom_coordinator = True
-                self._apply_binding_change(self.master_coordinator, parts[1], value)
 
         elif root == "harness":
             kind = parts[1].strip().lower()
@@ -1987,8 +1934,6 @@ class SetupTuiApp:
                 except (ValueError, IndexError):
                     pass
             return self.cfg.council.coordinator.kind.value, "herdr"
-        if root == "master":
-            return self.master_coordinator.kind.value, "herdr"
         if root == "pool":
             if len(parts) >= 2:
                 try:
@@ -2063,8 +2008,6 @@ class SetupTuiApp:
             ergo_custom_coordinator=self.ergo_custom_coordinator,
             ergo_coordinator=self.ergo_coordinator,
             ergo_worker_mode=self.ergo_worker_mode,
-            master_custom_coordinator=self.master_custom_coordinator,
-            master_coordinator=self.master_coordinator,
             reconcile_orchestration_fn=self._reconcile_orchestration,
         )
 
@@ -2358,11 +2301,6 @@ class SetupTuiApp:
         elif section == "council":
             enabled = sum(1 for m in self.cfg.council.members if m.enabled)
             text = f"{enabled} members"
-        elif section == "herdr-master":
-            if not self.master_custom_coordinator:
-                text = "default (scout)"
-            else:
-                text = f"{self.master_coordinator.kind.value}:{self.master_coordinator.model}"
         elif section == "models":
             text = self._available_enabled_summary()
         elif section == "harnesses":

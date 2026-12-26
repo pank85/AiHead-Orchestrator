@@ -5,7 +5,7 @@
 Instead of relying on static hardcoded squads or guessing from model names, AiHead combines **three tightly integrated autonomous systems**:
 
 1. **Incremental Model Evaluation Registry (`[models.ratings]`)** — Scores every enabled model across 6 normalized dimensions (`intelligence`, `coding`, `agentic`, `speed`, `cost_efficiency`, `context_handling`) plus billing tier (`free` / `subscription` / `api`), context window, family, and effort support using zero-auth public benchmarks + a batched harness evaluator fallback for preview/custom models.
-2. **Two-Stage Read-Only Smart Triage (`Mini-Scout → Strong Router → Validation Gate`)** — Automatically surveys the codebase with a cheap, fast model, decides the optimal workflow (`/ergo`, `/council`, `/orchestration`, `/herdr-master`, or `direct`), harnesses, models, and effort levels with a strong reasoning model, and deterministically validates every binding before dispatching.
+2. **Two-Stage Read-Only Smart Triage (`Mini-Scout → Strong Router → Validation Gate`)** — Automatically surveys the codebase with a cheap, fast model, decides the optimal workflow (`/ergo`, `/council`, `/orchestration`, or `direct`), harnesses, models, and effort levels with a strong reasoning model, and deterministically validates every binding before dispatching.
 3. **Dynamic Rated Architect Worker Selection** — Static worker-pool settings are gone from Ergo and Orchestration. The Architect receives a live, rated `ALLOWED CODER MODELS` pool ranked by your active optimization profile (`balanced` | `quality` | `fast` | `frugal`) and assigns the best model and effort per task dynamically.
 
 ## Fully Autonomous Mode Architecture
@@ -48,7 +48,6 @@ flowchart TD
         Dispatch --> Orch["/orchestration<br/>(Single-harness native · same-harness rated workers)"]
         Dispatch --> Ergo["/ergo<br/>(Cross-harness Herdr · all-harness rated workers)"]
         Dispatch --> Council["/council<br/>(Multi-family consensus planning only)"]
-        Dispatch --> Master["/herdr-master<br/>(Parallel multi-job coordinator)"]
     end
 ```
 
@@ -66,7 +65,7 @@ Instead of having AiHead scan files in its main conversation or guess a workflow
    - Surveys git status, touched modules, coupling, test framework, ambiguity, and multi-job structure, outputting a compact `TriageScoutReport` JSON.
 3. **Stage-2 Strong Routing Decider (Read-Only)**:
    - Combines your request, `TriageScoutReport`, the compact rated-models table, and `ai_head.routing_profile` into a `RoutingPlan` JSON selecting:
-     - **Workflow**: `direct` | `orchestration` | `ergo` | `council` | `herdr-master`
+     - **Workflow**: `direct` | `orchestration` | `ergo` | `council`
      - **Role bindings & efforts**: strictly from `[models.available]`, resolved by the shared selection policy within the profile's hard effort ceilings (a desired effort that is not legal falls to the nearest legal lower effort that meets the floor, else the least higher within the ceiling; no fallback relaxes a hard bound)
      - **Worker selection mode**: `balanced` | `quality` | `fast` | `frugal`
 4. **Deterministic Validation Gate (`aihead catalog validate-route`)**:
@@ -103,7 +102,6 @@ In `frugal`, the deterministic picks use the rating registry as a coarse capabil
 | [**`/orchestration`**](../skills/orchestration/README.md) | Cohesive small–medium task where one native harness covers all roles strongly. | 100% single-harness native subagents (`agy`, `pi`, `claude`, `opencode`); Architect picks same-harness rated workers. | Blind reviewer gate; parent integrates. |
 | [**`/ergo`**](../skills/ergo/README.md) | Complex feature, cross-module refactor, or high-rigor work benefiting from cross-harness diversity. | Isolated Git worktree & Herdr workspace; Architect picks rated workers across all enabled harnesses. | Plan Approval Gate + up to 3 adversarial Reviewer fix loops + squash-merge. |
 | [**`/council`**](../skills/council/README.md) | High ambiguity, major RFC, or architectural trade-offs needing consensus before coding. | Coordinator + Scout + ≥2 Council Members from distinct model families (max 5 cycles). | Produces `final_plan.md` only; zero code edits. |
-| [**`/herdr-master`**](../skills/herdr-master/README.md) | Multiple decoupled tasks or parallel workstreams across repos/folders. | One Herdr job workspace per workstream + async watchers. | Serial final review and squash-merge into `develop`. |
 
 ---
 
@@ -120,6 +118,6 @@ After the first confirmed child is registered, the spawning coordinator starts o
 - **User-facing inspection tabs**: Approved plans (`Plan: <short>`), completion summaries (`Update: <short>`), escalations (`Info: <short>`), and blocking questions (`Q: <short>`) open in interactive tabs in the coordinator workspace.
 - **Zero fabricated models**: Every automated routing decision passes through `validate_route()` against `[models.available]` and `core/catalog.py`.
 - **Mandatory MR/PR delivery & cleanup**: Completed feature branches are delivered as an MR/PR targeting `develop` (or the explicit base) once review and tests pass, with the spec summary/link and handoff in the body. AiHead never auto-merges. The source branch is preserved until merged; owned worktrees, agents, and tabs are cleaned up after delivery.
-- **Herdr Core (`--backend core`)**: Implemented and simulated-verified (isolated `FakeCore` + fake executables) across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`) for Core AiHead, `aihead core capabilities`, `aihead core work`, and Core workflow dispatch (`--ergo`, `--council`, `--orchestration` on native-capable hosts, `--herdr-master`). Live-agent verification is still pending: `route_verified=false` for every harness until a real interactive launch is confirmed.
+- **Herdr Core (`--backend core`)**: Implemented and simulated-verified (isolated `FakeCore` + fake executables) across all 8 catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`) for Core AiHead, `aihead core capabilities`, `aihead core work`, and Core workflow dispatch (`--ergo`, `--council`, `--orchestration` on native-capable hosts). Live-agent verification is still pending: `route_verified=false` for every harness until a real interactive launch is confirmed.
 
 [Back to documentation index](../README.md#documentation-index)

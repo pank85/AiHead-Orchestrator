@@ -11,7 +11,7 @@ uv venv
 source .venv/bin/activate
 uv pip install -e .
 
-# Install all 5 canonical skills (/aihead, /ergo, /orchestration, /council, /herdr-master)
+# Install all 4 canonical skills (/aihead, /ergo, /orchestration, /council)
 # across detected harnesses (agy, pi, claude, opencode, hermes, codex, kilo)
 aihead install
 
@@ -70,7 +70,6 @@ aihead --backend core ergo "<intent>"     # Dispatch /ergo via Herdr Core (suppo
 aihead --ergo "<intent>"                  # Dispatch /ergo via Herdr Core
 aihead --orchestration "<intent>"         # Dispatch /orchestration (native-capable hosts)
 aihead --council "<intent>"               # Dispatch /council deliberation via Herdr Core
-aihead --herdr-master                     # Dispatch /herdr-master multi-job coordinator via Herdr Core
 aihead triage --task "<req>" [--profile balanced|quality|fast|frugal] [--dry-run] [--json]
 ```
 

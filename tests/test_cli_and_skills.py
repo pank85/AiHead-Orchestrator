@@ -180,7 +180,7 @@ def test_setup_tui_worker_tier_picker_and_save_stays_open(isolated_home: Path) -
         native_models={},
     )
     app = SetupTuiApp(config_path=cfg_path, catalog=catalog)
-    app.handle_key("6")
+    app.handle_key("5")
     assert app.current_section == "models"
     app.focus_pane = "options"
     rows = app._current_rows()
@@ -251,8 +251,8 @@ def test_setup_tui_harnesses_tab_and_agy_grouped_models(isolated_home: Path) -> 
     rendered = app.render(width=100, height=30)
     assert "~/.herdr-master.toml" in rendered
 
-    # [6] Available groups agy effort variants into base models
-    app.handle_key("6")
+    # [5] Available groups agy effort variants into base models
+    app.handle_key("5")
     model_rows = [r for r in app._current_rows() if r.key.startswith("available.toggle.")]
     assert [r.label for r in model_rows] == ["gemini-4-neon", "claude-opus-5-5"]
     assert "T2 Everyday" in model_rows[0].badge
@@ -267,8 +267,8 @@ def test_setup_tui_harnesses_tab_and_agy_grouped_models(isolated_home: Path) -> 
     assert app.cfg.models.available is not None
     assert app.cfg.models.available.herdr["agy"] == ["claude-opus-5-5-high"]
 
-    # [7] Harnesses shows installed/not installed and toggles harness on/off
-    app.handle_key("7")
+    # [6] Harnesses shows installed/not installed and toggles harness on/off
+    app.handle_key("6")
     assert app.current_section == "harnesses"
     h_rows = app._current_rows()
     assert len(h_rows) >= 7
@@ -493,14 +493,13 @@ def test_aihead_skill_text_names_the_proposal_protocol() -> None:
     assert "no skill" in text
 
 
-def test_aihead_and_herdr_master_restrict_user_tabs_to_questions_plans_and_summaries() -> None:
+def test_aihead_restricts_user_tabs_to_questions_plans_and_summaries() -> None:
     from herdr_master.pipeline.ai_head import build_interactive_ai_head_prompt
 
     aihead_skill = load_skill_body("aihead")
-    master_skill = load_skill_body("herdr-master")
     interactive_prompt = build_interactive_ai_head_prompt()
 
-    for doc in (aihead_skill, master_skill, interactive_prompt):
+    for doc in (aihead_skill, interactive_prompt):
         assert "Q: <short>" in doc
         assert "Plan: <short>" in doc
         assert "Update: <short>" in doc
@@ -567,7 +566,7 @@ def test_persona_native_descriptor_only(monkeypatch, tmp_path):
     run.assert_not_awaited()
 
 
-@pytest.mark.parametrize("skill", ["aihead", "ergo", "herdr-master"])
+@pytest.mark.parametrize("skill", ["aihead", "ergo"])
 def test_persona_route_in_composed_skills(skill):
     text = render_skill_for_harness(skill, "pi")
     assert "aihead persona config human-architect --json" in text

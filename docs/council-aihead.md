@@ -350,16 +350,15 @@ AiHead supports durable Markdown lessons and operational preference flags under 
 
 AiHead serves not only as an architectural and UX advisor, but as an active **workflow recommendation and orchestration engine**. When presented with a task or user objective, AiHead analyzes project topology, problem complexity, ambiguity, and model requirements to guide the operator or autonomous supervisor to the optimal execution workflow.
 
-### The 4 Core Workflows
+### The 3 Core Workflows
 
-Herdr-Master provides four complementary workflows designed for distinct operational envelopes:
+AiHead Orchestrator provides three complementary workflows designed for distinct operational envelopes:
 
 ```mermaid
 flowchart TD
     UserReq["User Objective / Intent"] --> AssessNode{"Assess Scale, Ambiguity<br/>& Subtask Structure"}
 
     AssessNode -- "Ambiguous requirements,<br/>architectural trade-offs, RFCs" --> FlowCouncil["/council<br/>AI Council Consensus Deliberation"]
-    AssessNode -- "Multiple distinct tasks,<br/>parallel decoupled jobs" --> FlowMaster["/herdr-master<br/>Master Tab & Worktree Orchestrator"]
     AssessNode -- "Substantial feature development,<br/>best-of-breed cross-harness models" --> FlowErgo["/ergo<br/>Cross-Harness Multi-Agent Pipeline"]
     AssessNode -- "Fast, cohesive single-task,<br/>single-harness ecosystem" --> FlowOrch["/orchestration<br/>Single-Harness Native Pipeline"]
 ```
@@ -399,16 +398,6 @@ flowchart TD
   - Complex, ambiguous, or high-stakes system architecture, database migrations, security redesigns, or RFCs that require multi-model consensus and adversarial critique before any code is written.
   - Resolving contentious architectural debates without bias from a single model family.
 
-#### 4. `/herdr-master` — Master Orchestrator
-- **Topology**: 1 Master Coordinator. Each job gets its own Herdr workspace; sub-jobs of that job stay in that workspace. User questions and updates open as tabs in the coordinator workspace.
-- **Execution Mechanism**: Communicates via the Herdr socket, spawning isolated tabs for each job, launching native async watchers to monitor completion without busy-waiting, enforcing the Master Final Review Gate, and serially squash-merging into `develop`.
-- **Key Characteristics**:
-  - Can forward subtasks into `/ergo` or `/orchestration` tabs.
-  - Native async watchers (`herdr agent wait`) eliminate polling CPU waste.
-  - Master Final Review Gate blocks integration if any child introduces regressions or cross-job conflicts.
-- **When to Choose (Best For)**:
-  - Coordinating multiple distinct tasks, decoupled microservice updates, or parallel small jobs that must progress concurrently in isolated worktrees before serial integration into `develop`.
-
 ---
 
 ### Workflow Comparison Matrix
@@ -418,7 +407,6 @@ flowchart TD
 | **`/orchestration`** | Native subagents | No (Single harness) | **No** (100% Free) | Reviewed commit on branch | Fast, cohesive tasks within a single ecosystem |
 | **`/ergo`** | Tabs & Worktrees | **Yes** (Best-of-breed) | Yes (Default) / No (`--native`) | Reviewed commit on branch | Rigorous feature engineering across specialized models |
 | **`/council`** | Deliberation rounds | **Yes** (Multi-member) | Optional (CLI state-gate) | Authoritative `final_plan.md` | Ambiguous, complex, high-stakes planning & RFCs |
-| **`/herdr-master`** | Multi-tab coordinator | **Yes** (Delegated jobs) | **Yes** (Workspace tabs) | Serial squash into `develop` | Coordinating multiple distinct parallel jobs |
 
 ---
 

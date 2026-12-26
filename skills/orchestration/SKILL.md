@@ -75,7 +75,7 @@ For every Scout, Architect, Coder, Reviewer, authorized replacement, and fix-ver
 
 ### Delegated from a master orchestrator
 
-A parent master (for example `/herdr-master`) may hand you this job in a **new tab**, with a bootstrap context naming the worktree, the branch, the run directory, and whether the workspace is adopted. When that context is present:
+A parent orchestrator (for example `/aihead`) may hand you this job in a **new session**, with a bootstrap context naming the worktree, the branch, the run directory, and whether the workspace is adopted. When that context is present:
 
 - **Adopt, never recreate.** Use the supplied worktree, branch, and `RUN_DIR` and skip the creation step in §1. The parent owns them; asking the user to confirm paths it already chose is noise.
 - **Never land into the integration branch.** Do §8 step 1 only — one commit on the assigned branch — then stop. Do not checkout, squash-merge, or commit to `develop`, `main`, or `master`. The parent runs its own final review and integrates.
@@ -117,8 +117,8 @@ When running delegated under a parent orchestrator:
 - **Non-Blocking Parent & Strict One-Level-Up Hierarchy**:
   - Parent sessions NEVER block or wait in polling loops — they return immediately after spawning/prompting children.
   - Each child notifies **ONLY** the level immediately above it, **NEVER skipping levels**:
-    - **Level 3 (Scout, Architect, Coders, Reviewer)** are native subagents of this Level 2 orchestrator and report **ONLY** to this orchestrator via native subagent return/message — they **NEVER** call `herdr` or notify AiHead / Herdr-Master directly!
-    - **Level 2 (this `/orchestration` orchestrator)** notifies **ONLY** the direct Level 1 parent pane named in this coordinator's first prompt (typically AiHead or Herdr-Master Coordinator) for **BOTH** `"user/decision needed"` (approval gates, questions, blockers, dirty tree, `unitTestsMode`) **AND** `"completed"` (pipeline finished). Use the concrete first-prompt pane, never the environment variable as a target; missing or conflicting identity fails closed.
+    - **Level 3 (Scout, Architect, Coders, Reviewer)** are native subagents of this Level 2 orchestrator and report **ONLY** to this orchestrator via native subagent return/message — they **NEVER** call `herdr` or notify AiHead directly!
+    - **Level 2 (this `/orchestration` orchestrator)** notifies **ONLY** the direct Level 1 parent pane named in this coordinator's first prompt (typically AiHead) for **BOTH** `"user/decision needed"` (approval gates, questions, blockers, dirty tree, `unitTestsMode`) **AND** `"completed"` (pipeline finished). Use the concrete first-prompt pane, never the environment variable as a target; missing or conflicting identity fails closed.
 1. A known delegated run uses its assigned worktree, branch and run directory and retains no-integration/no-cleanup restrictions. Only a genuinely standalone invocation may use standalone routing or landing. If delegation status or parent ID is missing, ambiguous, or conflicts with the assignment, STOP and report the blocker without guessing a pane.
 2. Send the plan, its run and version, and the child pane ID to the exact pane from this coordinator's first prompt with `herdr agent prompt <direct-parent-pane-id-from-first-prompt> "<approval request>"`. The parent reviews the exact plan, requests revisions as needed, or relays explicit AiHead or human approval to the recorded child pane with the run, plan version, and approver provenance. Wait for an explicit decision; no Coder starts before approval. A changed plan requires fresh approval. If the pane or decision is unavailable, STOP.
 3. Route routine questions and completion or blocker reports to the direct parent in the same way. Destructive operations, security bypasses, and out-of-scope actions still require explicit user approval; the parent obtains it before authorizing the child.

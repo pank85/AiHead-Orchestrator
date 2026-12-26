@@ -33,10 +33,9 @@ Never maintain a hand-written fallback table; query the catalog.
 | --- | --- |
 | Ergo pane host binding | `pipeline/launcher.py` → `launch_ergo()`; host = coordinator binding, fallback `squad.scout` |
 | Coordinator normalization | `pipeline/launcher.py` → `resolve_coordinator_binding()` (raises rather than inventing a model for a harness with no product binding) |
-| Master coordinator | `pipeline/launcher.py` → `resolve_master_binding()` (config `[master_coordinator]`) |
 | CLI entry points | `cli/main.py` → `run_ergo()` (`aihead ergo`) and `_launch_skill()` (`aihead --ergo` delegation) |
 | Per-skill wizard | `cli/aihead_setup.py` → `run_skill_setup()` (prompts per skill, validates, saves once) and `run_aihead_setup()` (squad roles only) |
-| Config models | `core/config.py` → `HerdrMasterConfig`, `CouncilConfig`, `AiHeadConfig`, `master_coordinator` |
+| Config models | `core/config.py` → `HerdrMasterConfig`, `CouncilConfig`, `AiHeadConfig` |
 
 `HarnessBinding` values are written either as a slug string or as a table. String form needs a
 `model_validator(mode="before")` on the section model that calls
@@ -68,7 +67,7 @@ Keep `HerdrMasterConfig` additions `Optional` so an unset section is dropped by
 ## Adding a new binding key — checklist
 
 1. Config model + string coercion; field on `HerdrMasterConfig`.
-2. Resolver helper next to `resolve_master_binding` returning `None` when unset, so the
+2. Resolver helper next to `resolve_ergo_coordinator` returning `None` when unset, so the
    launcher falls back to the previous binding and default behavior does not change.
 3. Wire **every** call site of the launcher (`run_ergo` *and* `_launch_skill`); a new flag
    alone leaves the delegation path on the old binding.
