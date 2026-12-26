@@ -1201,6 +1201,11 @@ def test_frontend_connection_switch_resets_state_and_restarts_event_stream():
             "$('#events-pause').onclick="
         )
     ]
+    switcher_js = app_source[
+        app_source.index("function encodeConnectionOption(") : app_source.index(
+            "function setConnDialogFeedback("
+        )
+    ]
     switch_js = app_source[
         app_source.index("function resetConnectionScopedState() {") : app_source.index(
             "function openConnectionsDialog() {"
@@ -1215,8 +1220,34 @@ const destroyed = [];
 const wsHistory = [];
 const esHistory = [];
 const apiCalls = [];
+class FakeOption {{
+  constructor(label, value) {{
+    this.tag = 'option';
+    this.textContent = label;
+    this.value = value;
+  }}
+}}
+globalThis.Option = FakeOption;
+globalThis.document = {{
+  createElement(tag) {{
+    return {{
+      tag,
+      label: '',
+      children: [],
+      append(...nodes) {{ this.children.push(...nodes); }},
+    }};
+  }},
+}};
+const connSelect = {{
+  children: [],
+  value: '',
+  replaceChildren(...nodes) {{ this.children = [...nodes]; }},
+  add(opt) {{ this.children.push(opt); }},
+  append(...nodes) {{ this.children.push(...nodes); }},
+}};
 const dom = {{
   '#connection': {{ textContent: '' }},
+  '#conn-select': connSelect,
   '#event-list': {{
     children: ['old-event'],
     replaceChildren() {{ this.children = []; }},
@@ -1242,6 +1273,8 @@ let connStatus = 'connected';
 const state = {{
   conn: 'local',
   machine: 'old-peer',
+  connStatus: 'connected',
+  connError: '',
   connections: [
     {{ id: 'local', name: 'Local', kind: 'local', status: 'connected' }},
     {{ id: 'gpu', name: 'GPU Box', kind: 'ssh', host: 'gpu.lan', status: 'disconnected' }},
@@ -1282,10 +1315,8 @@ const hostHarnessesState = {{
   pollTimer: null,
 }};
 const systemState = {{ activeTab: 'harnesses' }};
-const setConnectionStatus = s => {{ connStatus = s; }};
+const setConnectionStatus = s => {{ connStatus = s; state.connStatus = s; }};
 const persistConnectionTarget = () => {{}};
-const renderConnectionSwitcher = () => {{}};
-const renderMachineSwitcher = () => {{}};
 const renderFleet = () => {{}};
 const renderTerminals = () => {{}};
 const renderInbox = () => {{}};
@@ -1336,14 +1367,15 @@ globalThis.EventSource = class FakeES {{
 }};
 
 {stream_js}
+{switcher_js}
 {switch_js}
 
-// Start on local, then switch to gpu
+// Start on local, then switch to gpu via unified select value
 stream();
 assert.equal(wsHistory.length, 1);
 assert.equal(wsHistory[0].url, 'ws://127.0.0.1:7420/ws/events?conn=local');
 
-await switchConnection('gpu', {{ activateOnServer: true }});
+await selectConnectionTarget('conn:gpu');
 
 assert.equal(destroyed.length, 1);
 assert.equal(destroyed[0], 'old-t1');
@@ -1352,6 +1384,11 @@ assert.equal(wsHistory.length, 2);
 assert.equal(wsHistory[1].url, 'ws://127.0.0.1:7420/ws/events?conn=gpu');
 assert.equal(state.conn, 'gpu');
 assert.equal(state.machine, '');
+assert.equal(connSelect.value, 'conn:gpu');
+// No peers yet: dropdown contains only saved connection options and no optgroup
+assert.equal(connSelect.children.length, 2);
+assert.equal(connSelect.children[0].value, 'conn:local');
+assert.equal(connSelect.children[1].value, 'conn:gpu');
 assert.deepEqual(state.terminals, []);
 assert.equal(state.selected, null);
 assert.deepEqual(centers.items, []);
@@ -1364,11 +1401,31 @@ assert.ok(apiCalls.includes('fleet:gpu'));
 assert.ok(apiCalls.includes('centers:gpu'));
 assert.ok(apiCalls.includes('chat:gpu'));
 
-// Switch machine peer without tearing down event stream
-await switchMachine('win-peer');
+// When active connection has hc peers, render optional Peers optgroup
+state.machines = [{{ name: 'win-peer', os: 'windows', status: 'online' }}];
+renderConnectionSwitcher();
+assert.equal(connSelect.children.length, 3);
+assert.equal(connSelect.children[2].tag, 'optgroup');
+assert.equal(connSelect.children[2].label, 'Peers (via GPU Box)');
+assert.equal(connSelect.children[2].children[0].value, 'peer:win-peer');
+assert.equal(connSelect.children[2].children[0].textContent, 'win-peer (windows, online)');
+assert.equal(connSelect.value, 'conn:gpu');
+
+// Selecting a peer keeps active connection and sets state.machine without tearing down event stream
+await selectConnectionTarget('peer:win-peer');
+assert.equal(state.conn, 'gpu');
 assert.equal(state.machine, 'win-peer');
+assert.equal(connSelect.value, 'peer:win-peer');
 assert.equal(wsHistory.length, 2);
 assert.ok(apiCalls.includes('skills-warn:gpu:win-peer'));
+
+// Re-selecting the active connection clears state.machine without tearing down event stream
+await selectConnectionTarget('conn:gpu');
+assert.equal(state.conn, 'gpu');
+assert.equal(state.machine, '');
+assert.equal(connSelect.value, 'conn:gpu');
+assert.equal(wsHistory.length, 2);
+assert.ok(apiCalls.includes('skills-warn:gpu:'));
 
 eventStream.stop();
 assert.equal(wsHistory[1].closed, true);

@@ -11,26 +11,22 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <script src="/static/pwa.js" defer></script>
   <link rel="stylesheet" href="/static/vendor/xterm.css">
-  <link rel="stylesheet" href="/static/styles.css?v=20">
+  <link rel="stylesheet" href="/static/styles.css?v=21">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
-  <script type="module" src="/static/app.js?v=20"></script>
+  <script type="module" src="/static/app.js?v=21"></script>
 </head>
 <body>
 <div class="shell">
 <aside id="fleet" aria-label="Fleet sidebar">
   <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite">CONNECTING</span></div><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar">&laquo;</button></div>
-  <div id="conn-switcher" class="conn-switcher" role="region" aria-label="Connection and machine target">
+  <div id="conn-switcher" class="conn-switcher" role="region" aria-label="Connection target">
     <div class="conn-switcher-row">
       <span id="conn-status-dot" class="conn-dot is-connecting" title="Connecting" aria-hidden="true"></span>
       <span id="conn-status-sr" class="sr-only" role="status" aria-live="polite">Connecting</span>
-      <label class="sr-only" for="conn-select">Active connection</label>
-      <select id="conn-select" aria-label="Active connection"><option value="local">Local</option></select>
+      <label class="conn-label" for="conn-select" title="Active hc connection or peer">hc</label>
+      <select id="conn-select" aria-label="Connection"><option value="conn:local">Local</option></select>
       <button id="conn-manage-open" type="button" class="conn-manage-btn" aria-haspopup="dialog" aria-controls="connections-dialog" aria-label="Manage connections" title="Manage connections">Manage</button>
-    </div>
-    <div id="machine-switcher-row" class="conn-switcher-row machine-switcher-row" hidden>
-      <label class="machine-label" for="machine-select">Host</label>
-      <select id="machine-select" aria-label="Target machine peer"><option value="">Local / default</option></select>
     </div>
   </div>
   <nav aria-label="Primary views" class="fleet-nav navigation" role="tablist">

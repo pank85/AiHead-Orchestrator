@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=20",
-        b"app.js?v=20",
+        b"styles.css?v=21",
+        b"app.js?v=21",
     ):
         assert marker in page
 
@@ -1336,8 +1336,6 @@ async def test_multi_connection_ui_markers_and_static_assets(server):
         b'id="conn-select"',
         b'id="conn-status-dot"',
         b'id="conn-manage-open"',
-        b'id="machine-switcher-row"',
-        b'id="machine-select"',
         b'id="connections-dialog"',
         b'aria-modal="true"',
         b'id="conn-list"',
@@ -1350,6 +1348,9 @@ async def test_multi_connection_ui_markers_and_static_assets(server):
         b"ssh-agent",
     ):
         assert marker in page, f"Missing marker in /: {marker!r}"
+    # Single unified connection/peer selector: redundant second host dropdown must be absent
+    assert b'id="machine-switcher-row"' not in page
+    assert b'id="machine-select"' not in page
     # Ensure zero password inputs inside the connections dialog (zero-secret profile design)
     dialog_start = page.index(b'<dialog id="connections-dialog"')
     dialog_end = page.index(b"</dialog>", dialog_start)
