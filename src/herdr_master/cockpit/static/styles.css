@@ -1855,11 +1855,8 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
 #agent-chat-filters button { display: inline-flex; align-items: center; gap: .45rem; }
 #agent-chat-filters .status, .agent-chat-message-header .status { margin-right: 0; }
 
-/* Multi-connection & machine peer switcher */
+/* Unified connection & peer switcher */
 .conn-switcher {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
   padding-bottom: 7px;
   margin-bottom: 7px;
   border-bottom: 1px solid var(--border-subtle);
@@ -1869,6 +1866,14 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   align-items: center;
   gap: 5px;
   min-width: 0;
+}
+.conn-label {
+  flex-shrink: 0;
+  margin: 0;
+  font: 700 0.64rem monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
 }
 .conn-switcher-row select {
   flex: 1 1 auto;
@@ -1885,14 +1890,6 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   padding: 0 0.5rem;
   font-size: 0.72rem;
   white-space: nowrap;
-}
-.machine-label {
-  flex-shrink: 0;
-  margin: 0;
-  font: 700 0.64rem monospace;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-muted);
 }
 .conn-dot {
   flex-shrink: 0;

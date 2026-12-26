@@ -2895,18 +2895,21 @@ function setConnectionStatus(nextStatus, errorText = '') {
   }
   if (sr) sr.textContent = titleText;
 }
-function renderConnectionSwitcher() {
-  const select = $('#conn-select');
-  if (!select) return;
-  const list = state.connections.length ? state.connections : [{id: state.conn || 'local', name: state.conn || 'Local', kind: 'local'}];
-  select.replaceChildren();
-  for (const conn of list) {
-    const suffix = conn.kind && conn.kind !== 'local' ? ` (${conn.kind.toUpperCase()})` : '';
-    select.add(new Option(`${conn.name || conn.id}${suffix}`, conn.id));
+function encodeConnectionOption(connId) {
+  return `conn:${String(connId || '').trim()}`;
+}
+function encodePeerOption(machineName) {
+  return `peer:${String(machineName || '').trim()}`;
+}
+function parseConnectionTargetValue(rawValue) {
+  const value = String(rawValue || '');
+  if (value.startsWith('peer:')) {
+    return {type: 'peer', value: value.slice(5).trim()};
   }
-  if (state.conn && list.some(c => c.id === state.conn)) select.value = state.conn;
-  else if (list.length) select.value = list[0].id;
-  setConnectionStatus(state.connStatus, state.connError);
+  if (value.startsWith('conn:')) {
+    return {type: 'conn', value: value.slice(5).trim()};
+  }
+  return {type: 'conn', value: value.trim()};
 }
 function machineEntryName(entry) {
   if (typeof entry === 'string') return entry.trim();
@@ -2918,24 +2921,47 @@ function machineEntryLabel(entry) {
   const meta = [entry?.os, entry?.status].filter(Boolean).join(', ');
   return meta ? `${name} (${meta})` : name;
 }
-function renderMachineSwitcher() {
-  const row = $('#machine-switcher-row');
-  const select = $('#machine-select');
-  if (!row || !select) return;
-  const peers = (state.machines || []).filter(m => machineEntryName(m));
-  select.replaceChildren(new Option('Local / default', ''));
-  const seen = new Set();
-  for (const peer of peers) {
+function renderConnectionSwitcher() {
+  const select = $('#conn-select');
+  if (!select) return;
+  const list = state.connections.length ? state.connections : [{id: state.conn || 'local', name: state.conn || 'Local', kind: 'local'}];
+  const activeConn = list.find(c => c.id === state.conn) || list[0];
+  const activeConnId = activeConn?.id || state.conn || 'local';
+  const activeConnLabel = activeConn?.name || activeConnId;
+
+  select.replaceChildren();
+  for (const conn of list) {
+    const suffix = conn.kind && conn.kind !== 'local' ? ` (${conn.kind.toUpperCase()})` : '';
+    select.add(new Option(`${conn.name || conn.id}${suffix}`, encodeConnectionOption(conn.id)));
+  }
+
+  const peerEntries = [];
+  const seenPeers = new Set();
+  for (const peer of state.machines || []) {
     const name = machineEntryName(peer);
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    select.add(new Option(machineEntryLabel(peer), name));
+    if (!name || seenPeers.has(name)) continue;
+    seenPeers.add(name);
+    peerEntries.push({name, label: machineEntryLabel(peer)});
   }
-  if (state.machine && !seen.has(state.machine)) {
-    select.add(new Option(state.machine, state.machine));
+  if (state.machine && !seenPeers.has(state.machine)) {
+    seenPeers.add(state.machine);
+    peerEntries.push({name: state.machine, label: state.machine});
   }
-  select.value = state.machine || '';
-  row.hidden = peers.length === 0 && !state.machine;
+  if (peerEntries.length > 0) {
+    const peerGroup = document.createElement('optgroup');
+    peerGroup.label = `Peers (via ${activeConnLabel})`;
+    for (const peer of peerEntries) {
+      peerGroup.append(new Option(peer.label, encodePeerOption(peer.name)));
+    }
+    select.append(peerGroup);
+  }
+
+  if (state.machine && seenPeers.has(state.machine)) {
+    select.value = encodePeerOption(state.machine);
+  } else {
+    select.value = encodeConnectionOption(activeConnId);
+  }
+  setConnectionStatus(state.connStatus, state.connError);
 }
 function setConnDialogFeedback({statusMsg = '', errorMsg = ''} = {}) {
   const statusEl = $('#conn-dialog-status');
@@ -3033,7 +3059,7 @@ function renderConnectionsModal() {
             setConnectionStatus('connected');
             if (Array.isArray(res.connection?.machines)) {
               state.machines = res.connection.machines;
-              renderMachineSwitcher();
+              renderConnectionSwitcher();
             }
           }
           const osInfo = res.connection?.host_profile?.os ? ` (${res.connection.host_profile.os})` : '';
@@ -3121,11 +3147,11 @@ async function refreshMachines() {
       state.machine = '';
       persistConnectionTarget();
     }
-    renderMachineSwitcher();
+    renderConnectionSwitcher();
   } catch {
     if (gen !== connectionGeneration) return;
     state.machines = [];
-    renderMachineSwitcher();
+    renderConnectionSwitcher();
   }
 }
 function resetConnectionScopedState() {
@@ -3177,7 +3203,7 @@ function resetConnectionScopedState() {
   renderInbox();
   renderPlanList();
   renderAgentChat();
-  renderMachineSwitcher();
+  renderConnectionSwitcher();
 }
 async function switchConnection(connId, {activateOnServer = true} = {}) {
   const nextId = String(connId || '').trim();
@@ -3220,13 +3246,29 @@ async function switchConnection(connId, {activateOnServer = true} = {}) {
 async function switchMachine(machineName) {
   state.machine = String(machineName || '').trim();
   persistConnectionTarget();
-  renderMachineSwitcher();
-  notice(state.machine ? `Target host peer: ${state.machine}` : 'Target host: Local / default');
+  renderConnectionSwitcher();
+  const active = state.connections.find(c => c.id === state.conn);
+  notice(state.machine ? `Target host peer: ${state.machine}` : `Target host: ${active?.name || state.conn || 'Local'}`);
   terminalSkillCheck = null;
   if (!$('#view-terminals')?.hidden) refreshTerminalSkillWarning();
   if (!$('#view-skills')?.hidden) loadHostCapabilities(true).catch(e => notice(e.message));
   if (!$('#view-system')?.hidden && systemState.activeTab === 'harnesses') {
     loadHostHarnesses(true).catch(e => notice(e.message));
+  }
+}
+async function selectConnectionTarget(rawValue) {
+  const target = parseConnectionTargetValue(rawValue);
+  if (target.type === 'peer') {
+    if (target.value !== state.machine) {
+      await switchMachine(target.value);
+    }
+    return;
+  }
+  if (!target.value) return;
+  if (target.value !== state.conn) {
+    await switchConnection(target.value, {activateOnServer: true});
+  } else if (state.machine) {
+    await switchMachine('');
   }
 }
 function openConnectionsDialog() {
@@ -3251,11 +3293,7 @@ $('#conn-refresh-list')?.addEventListener('click', action(async () => {
   setConnDialogFeedback({});
 }));
 $('#conn-select')?.addEventListener('change', action(async e => {
-  const nextId = e.currentTarget.value;
-  if (nextId && nextId !== state.conn) await switchConnection(nextId, {activateOnServer: true});
-}));
-$('#machine-select')?.addEventListener('change', action(async e => {
-  await switchMachine(e.currentTarget.value);
+  await selectConnectionTarget(e.currentTarget.value);
 }));
 $('#conn-kind')?.addEventListener('change', syncConnKindFields);
 $('#conn-ssh-os')?.addEventListener('change', () => {
