@@ -574,8 +574,18 @@ kbd {
 .fleet-host-group.is-single-host > .fleet-host-header .fleet-host-name {
   color: var(--text-muted);
 }
+.fleet-host-role {
+  flex-shrink: 0;
+  padding: 0.03rem 0.3rem;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--accent);
+  font: 700 0.56rem monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
 .fleet-host-count {
-  margin-left: auto;
   flex-shrink: 0;
   padding: 0.04rem 0.36rem;
   border-radius: 999px;
