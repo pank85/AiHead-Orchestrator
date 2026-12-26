@@ -240,11 +240,19 @@ aside > :not(.fleet-list) {
   background: #162a3d;
   color: var(--text-primary);
 }
+.fleet-footer {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 0.55rem;
+}
 .fleet-settings-wrap {
   position: relative;
+  flex-shrink: 0;
   margin-left: auto;
 }
-.fleet-nav .fleet-settings-toggle {
+.fleet-settings-toggle {
   border: 1px solid #33425a;
   border-radius: 5px;
   background: #1b273a;
@@ -253,9 +261,9 @@ aside > :not(.fleet-list) {
   line-height: 1;
   color: var(--text-muted);
 }
-.fleet-nav .fleet-settings-toggle:hover,
-.fleet-nav .fleet-settings-toggle.has-active,
-.fleet-nav .fleet-settings-toggle[aria-expanded="true"] {
+.fleet-settings-toggle:hover,
+.fleet-settings-toggle.has-active,
+.fleet-settings-toggle[aria-expanded="true"] {
   border-color: var(--accent);
   color: var(--accent);
 }
@@ -268,17 +276,17 @@ aside > :not(.fleet-list) {
   align-items: stretch;
   gap: 4px;
   position: absolute;
-  top: calc(100% + 6px);
+  bottom: calc(100% + 6px);
   right: 0;
   z-index: 8;
-  min-width: 140px;
+  min-width: 170px;
   padding: 6px;
   background: #141e2d;
   border: 1px solid #33425a;
   border-radius: 6px;
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 -10px 24px rgba(0, 0, 0, 0.45);
 }
-.fleet-settings-menu button[role="tab"] {
+.fleet-settings-menu button {
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
@@ -287,15 +295,21 @@ aside > :not(.fleet-list) {
   text-align: left;
   font: 600 0.78rem "Trebuchet MS", sans-serif;
   letter-spacing: 0;
+  white-space: nowrap;
 }
-.fleet-settings-menu button[role="tab"]:hover {
+.fleet-settings-menu button:hover {
   background: #1b273a;
   color: var(--text-primary);
 }
-.fleet-settings-menu button[role="tab"].active {
+.fleet-settings-menu button.active {
   border-color: var(--accent);
   background: #162a3d;
   color: var(--text-primary);
+}
+.fleet-settings-divider {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--border-subtle);
 }
 .fleet-heading {
   display: flex;
@@ -527,14 +541,15 @@ kbd {
   color: var(--status-error);
 }
 .events {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 0.55rem;
+  flex: 1 1 auto;
+  min-width: 0;
   font: 0.67rem monospace;
   color: var(--text-muted);
 }
 .events summary {
   cursor: pointer;
   letter-spacing: 0.1em;
+  line-height: 28px;
 }
 .events .live-dot {
   color: var(--status-done);
@@ -1883,13 +1898,6 @@ body { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; display: 
   font-size: 0.74rem;
   background: #111b2a;
   border-color: #2b3a52;
-}
-.conn-manage-btn {
-  flex-shrink: 0;
-  height: 28px;
-  padding: 0 0.5rem;
-  font-size: 0.72rem;
-  white-space: nowrap;
 }
 .conn-dot {
   flex-shrink: 0;
