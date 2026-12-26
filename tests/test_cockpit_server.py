@@ -1286,8 +1286,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=21",
-        b"app.js?v=21",
+        b"styles.css?v=22",
+        b"app.js?v=22",
     ):
         assert marker in page
 
@@ -1348,9 +1348,27 @@ async def test_multi_connection_ui_markers_and_static_assets(server):
         b"ssh-agent",
     ):
         assert marker in page, f"Missing marker in /: {marker!r}"
-    # Single unified connection/peer selector: redundant second host dropdown must be absent
+    # Single unified connection/peer selector: no second host dropdown or top Manage button
     assert b'id="machine-switcher-row"' not in page
     assert b'id="machine-select"' not in page
+    switcher_start = page.index(b'<div id="conn-switcher"')
+    switcher_end = page.index(b"<nav ", switcher_start)
+    switcher_html = page[switcher_start:switcher_end]
+    assert b'id="conn-manage-open"' not in switcher_html
+
+    # Combined Settings & Manage Connections menu lives in the sidebar footer next to Event Stream
+    footer_start = page.index(b'<div class="fleet-footer">')
+    footer_end = page.index(b"</aside>", footer_start)
+    footer_html = page[footer_start:footer_end]
+    for footer_marker in (
+        b'<details class="events">',
+        b'id="fleet-settings-toggle"',
+        b'id="fleet-settings-menu"',
+        b'role="menu"',
+        b'id="conn-manage-open"',
+        b'id="tab-settings"',
+    ):
+        assert footer_marker in footer_html, f"Missing marker in footer: {footer_marker!r}"
     # Ensure zero password inputs inside the connections dialog (zero-secret profile design)
     dialog_start = page.index(b'<dialog id="connections-dialog"')
     dialog_end = page.index(b"</dialog>", dialog_start)
