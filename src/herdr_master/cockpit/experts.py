@@ -487,6 +487,26 @@ def render_expert_markdown(expert: Expert) -> str:
     return f"---\n{frontmatter}\n---\n\n{body}"
 
 
+def build_expert_prompt(expert: Expert, *, task: str | None = None) -> str:
+    """Assemble the initial session prompt injecting Expert instructions and optional task."""
+    body = expert.instructions.strip()
+    cleaned_task = task.strip() if isinstance(task, str) else ""
+    if cleaned_task:
+        footer = f"---\nTask:\n{cleaned_task}"
+    else:
+        footer = (
+            "---\n"
+            "Confirm you have loaded these Expert instructions in 1-2 short sentences "
+            "and ask the user what they would like to work on."
+        )
+    return (
+        f"# Expert: {expert.name} ({expert.id})\n\n"
+        "Follow the Expert instructions below for this session.\n\n"
+        f"{body}\n\n"
+        f"{footer}"
+    )
+
+
 def _split_markdown_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     if not isinstance(content, str):
         raise CockpitError(

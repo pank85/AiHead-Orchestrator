@@ -4,7 +4,7 @@ import {createSTTController} from './stt.js?v=20';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
-const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], models:{}, aihead:null, conn:'', machine:'', connections:[], machines:[], connStatus:'connecting', connError:''};
+const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], experts:[], models:{}, aihead:null, conn:'', machine:'', connections:[], machines:[], connStatus:'connecting', connError:''};
 let connectionGeneration = 0;
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
 const label = t => {
@@ -104,7 +104,11 @@ const MACHINE_GET_PATHS = new Set(['/api/host/capabilities', '/api/host/harnesse
 const MACHINE_POST_PATHS = new Set(['/api/host/skills/install', '/api/terminals', '/api/agents/launch', '/api/aihead/ensure', '/api/workflows/launch', '/api/workers/launch']);
 function isMachinePostPath(pathname) {
   if (MACHINE_POST_PATHS.has(pathname)) return true;
+  if (/^\/api\/experts\/[^/]+\/launch$/.test(pathname)) return true;
   return /^\/api\/host\/harnesses\/[^/]+\/(?:install|update)$/.test(pathname);
+}
+function isExpertLaunchPath(pathname) {
+  return /^\/api\/experts\/[^/]+\/launch$/.test(pathname);
 }
 function decorateApiRequest(url, method, body) {
   const raw = String(url);
@@ -113,11 +117,14 @@ function decorateApiRequest(url, method, body) {
   const upperMethod = String(method || 'GET').toUpperCase();
   const conn = typeof state !== 'undefined' ? String(state.conn || '').trim() : '';
   const machine = typeof state !== 'undefined' ? String(state.machine || '').trim() : '';
-  const skipConn = pathname === '/api/connections' || pathname.startsWith('/api/connections/') || pathname.startsWith('/api/auth/');
+  const isExpertMeta = (pathname === '/api/experts' || pathname.startsWith('/api/experts/')) && !isExpertLaunchPath(pathname);
+  const skipConn = pathname === '/api/connections' || pathname.startsWith('/api/connections/') || pathname.startsWith('/api/auth/') || isExpertMeta;
   let nextUrl = raw;
   const paramsToAdd = [];
   if (conn && !skipConn) paramsToAdd.push(['conn', conn]);
-  if (machine && upperMethod === 'GET' && MACHINE_GET_PATHS.has(pathname)) paramsToAdd.push(['on', machine]);
+  if (machine && ((upperMethod === 'GET' && MACHINE_GET_PATHS.has(pathname)) || (upperMethod === 'POST' && isExpertLaunchPath(pathname)))) {
+    paramsToAdd.push(['on', machine]);
+  }
   if (paramsToAdd.length) {
     const search = new URLSearchParams(qIdx === -1 ? '' : raw.slice(qIdx + 1));
     for (const [k, v] of paramsToAdd) {
@@ -150,7 +157,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -169,7 +176,7 @@ resizer.addEventListener('pointermove',e=>{if(resizer.hasPointerCapture(e.pointe
 resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
 resizer.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight') {e.preventDefault();setFleetWidth(fleetWidth+(e.key==='ArrowRight'?20:-20));}});
 setFleetWidth(fleetWidth);syncFleet();
-document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona','system'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings({restoreFocus: Boolean(fleetSettingsWrap?.contains(document.activeElement))}); $$('.events[open]').forEach(d=>d.open=false); } });
+document.addEventListener('keydown',e=>{ if(e.altKey && /^[1-8]$/.test(e.key)) { e.preventDefault(); switchView(['terminals','inbox','plans','skills','settings','persona','system','experts'][+e.key-1]); } else if(e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase()==='m' && (!$('#view-terminals').hidden || !$('#view-agent-chat').hidden)) { e.preventDefault(); if(!$('#view-agent-chat').hidden) agentChatSTTController.toggle(); else if(state.selected) sttController.toggle(); } else if(e.key==='/' && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !document.activeElement.classList.contains('terminal-screen')) { e.preventDefault(); if(fleetMedia.matches) {fleet.classList.add('open');syncFleet();} else if(shell.classList.contains('fleet-collapsed')) toggleFleet(); $('#fleet-search').focus(); } else if(e.key==='Escape') { if(agentChatSTTController.isActive()) { e.preventDefault(); agentChatSTTController.cancel(); return; } if(sttController.isActive()) { e.preventDefault(); sttController.cancel(); return; } closeMobileFleet(); closeFleetSettings({restoreFocus: Boolean(fleetSettingsWrap?.contains(document.activeElement))}); $$('.events[open]').forEach(d=>d.open=false); } });
 const fleetSettingsWrap=$('.fleet-settings-wrap'), fleetSettingsToggle=$('#fleet-settings-toggle'), fleetSettingsMenu=$('#fleet-settings-menu');
 function fleetSettingsItems() {
   return fleetSettingsMenu ? [...fleetSettingsMenu.querySelectorAll('[role="menuitem"]:not(:disabled)')] : [];
@@ -253,30 +260,35 @@ let spawnNameManual = false;
 function suggestSessionName() {
   const form=$('#spawn-form');
   if (spawnNameManual) return;
-  const {terminal_type, skill, cwd, name}=form.elements;
-  const prefix=terminal_type.value==='agent' ? skill.value || 'agent' : 'shell';
+  const {terminal_type, skill, cwd, name, expert}=form.elements;
+  const prefix=terminal_type.value==='expert'
+    ? (expert?.value || 'expert')
+    : (terminal_type.value==='agent' ? skill.value || 'agent' : 'shell');
   name.value=launcherSessionName(prefix, cwd.value);
 }
 function launcherSessionName(prefix, cwd) {
   const folder=pathBasename(cwd);
   return folder ? `${prefix}-${folder}` : prefix;
 }
-async function openLauncher({skill='', command=false}={}) {
+async function openLauncher({skill='', command=false, expertId=''}={}) {
   const form=$('#spawn-form');
   const type=form.elements.terminal_type;
   form.reset();
   spawnNameManual=false;
   spawnActiveTab='launch';
   runConfigState=null;
-  type.value=skill ? 'agent' : '';
+  type.value=expertId ? 'expert' : (skill ? 'agent' : '');
   type.disabled=command;
   form.elements.skill.value=skill;
-  await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders()]);
+  await Promise.all([loadLauncherData(),populateHarnesses(),loadFolders(),loadLauncherExperts()]);
+  if (expertId && form.elements.expert) {
+    form.elements.expert.value = expertId;
+  }
   form.elements.use_merge_requests.checked=state.aihead?.use_merge_requests ?? true;
   $('#spawn-title').textContent=command ? 'Run a command' : 'New terminal';
   updateLauncher();
   openDialog('#spawn-dialog');
-  (command ? form.elements.cwd : type).focus();
+  (command ? form.elements.cwd : (expertId && form.elements.expert ? form.elements.expert : type)).focus();
 }
 $('#spawn-open').onclick=action(()=>openLauncher());
 $('#spawn-command-open').onclick=action(()=>openLauncher({command:true}));
@@ -916,7 +928,7 @@ async function loadFolders() {
   const defaultFolder=data.default_folder||'';
   let cwdEdited=false;
   const prefill=()=>{
-    if(!cwdEdited) cwd.value=terminal_type.value==='agent' ? defaultFolder : data.shell_default_folder ?? defaultFolder;
+    if(!cwdEdited) cwd.value=(terminal_type.value==='agent' || terminal_type.value==='expert') ? defaultFolder : data.shell_default_folder ?? defaultFolder;
   };
   prefill();
   cwd.oninput=()=>{cwdEdited=true;};
@@ -986,13 +998,43 @@ async function loadLauncherData() {
   state.models=head.harness_models||head.available_models?.core||head.available_models?.herdr||{};
   state.aihead=head;
 }
+async function loadLauncherExperts() {
+  try {
+    const data = await api('/api/experts');
+    state.experts = Array.isArray(data.experts) ? data.experts : [];
+  } catch {
+    state.experts = [];
+  }
+  const select = $('#spawn-expert-select');
+  if (!select || typeof select.replaceChildren !== 'function') return;
+  const prev = select.value;
+  select.replaceChildren(new Option(state.experts.length ? 'Choose an expert…' : 'No experts available', ''));
+  for (const exp of state.experts) {
+    const parts = [exp.harness, exp.model].filter(Boolean);
+    const labelText = parts.length ? `${exp.name} (${parts.join(' · ')})` : exp.name;
+    select.add(new Option(labelText, exp.id));
+  }
+  if (prev && state.experts.some(e => e.id === prev)) select.value = prev;
+  const emptyHint = $('#spawn-expert-empty');
+  if (emptyHint) emptyHint.hidden = state.experts.length > 0;
+}
 function setSpawnError(message='') {
   const el=$('#spawn-error');
   el.textContent=message;
   el.hidden=!message;
 }
+function selectedLauncherExpert(form) {
+  const expertId = form?.elements?.expert?.value || '';
+  if (!expertId) return null;
+  return (state.experts || []).find(item => item.id === expertId) || null;
+}
 function effectiveLauncherHarness(form, skill) {
   if (form.elements.harness.value) return form.elements.harness.value;
+  if (form.elements.terminal_type?.value === 'expert') {
+    const exp = selectedLauncherExpert(form);
+    if (exp?.harness) return exp.harness;
+    return state.aihead?.binding?.kind || '';
+  }
   const fallback = state.skills.find(s=>s.name===skill)?.default_binding?.harness || state.aihead?.binding?.kind || '';
   if (skill === 'aihead' && runConfigState && fallback && runConfigState.harnesses?.[fallback] === false) return '';
   return fallback;
@@ -1049,31 +1091,87 @@ function updateLauncherModels({preferredModel='', preserveSelection=false}={}) {
   if (typeof syncHostBindingMirror === 'function') syncHostBindingMirror();
 }
 function updateLauncherEffort(form, skill) {
-  const supported=!!skill || !!state.harnesses?.[effectiveLauncherHarness(form, skill)]?.effort_flag;
+  const isExpert = form.elements.terminal_type?.value === 'expert' && !form.elements.terminal_type?.disabled;
+  const effectiveKind = effectiveLauncherHarness(form, skill);
+  const harnessInfo = state.harnesses?.[effectiveKind];
+  const supported = isExpert
+    ? (harnessInfo ? Boolean(harnessInfo.effort_flag || harnessInfo.prompt_effort) : true)
+    : (Boolean(skill) || Boolean(harnessInfo?.effort_flag));
   form.elements.effort.disabled=!supported;
-  $('#spawn-effort-hint').hidden=supported;
+  const hint = $('#spawn-effort-hint');
+  if (hint) {
+    hint.textContent = isExpert
+      ? 'This harness does not support reasoning effort.'
+      : 'This harness does not support effort without a skill.';
+    hint.hidden=supported;
+  }
   if(!supported) form.elements.effort.value='';
   if (typeof syncHostBindingMirror === 'function') syncHostBindingMirror();
 }
+function applySelectedExpertDefaults(form) {
+  const exp = typeof selectedLauncherExpert === 'function' ? selectedLauncherExpert(form) : null;
+  const preview = $('#spawn-expert-preview');
+  const defaultsChip = $('#spawn-defaults');
+  const submit = $('#spawn-submit');
+  if (preview) {
+    if (exp) {
+      const desc = exp.description ? exp.description : 'No description provided.';
+      const tags = Array.isArray(exp.tags) && exp.tags.length ? ` · Tags: ${exp.tags.join(', ')}` : '';
+      preview.textContent = `${desc}${tags}`;
+      preview.hidden = false;
+    } else {
+      preview.textContent = '';
+      preview.hidden = true;
+    }
+  }
+  if (defaultsChip) {
+    if (exp) {
+      defaultsChip.textContent = `Proposed defaults for ${exp.name}: ${exp.harness || 'auto'} · ${exp.model || 'auto'} · ${exp.effort || 'auto'} (editable below)`;
+      defaultsChip.hidden = false;
+    } else {
+      defaultsChip.hidden = true;
+    }
+  }
+  form.elements.harness.value = exp?.harness || '';
+  form.elements.effort.value = exp?.effort || '';
+  updateLauncherEffort(form, '');
+  updateLauncherModels({preferredModel: exp?.model || ''});
+  if (submit) submit.disabled = !exp;
+  suggestSessionName();
+}
 function updateLauncher() {
   const form=$('#spawn-form'), type=form.elements.terminal_type;
-  const command=type.disabled, agent=type.value==='agent' && !command;
+  const command=type.disabled, agent=type.value==='agent' && !command, expert=type.value==='expert' && !command;
   const skill=agent ? form.elements.skill.value : '';
   const binding=state.skills.find(s=>s.name===skill)?.default_binding||{};
   setSpawnError('');
   $('#spawn-type-field').hidden=command;
   $('#spawn-folder').hidden=!command&&!type.value;
-  $('#spawn-name').hidden=!agent&&!command;
+  $('#spawn-name').hidden=!agent&&!expert&&!command;
   $('#spawn-command').hidden=!command;
-  $('#spawn-agent').hidden=$('#spawn-agent').disabled=!agent;
-  $('#spawn-submit').disabled=!command&&!type.value;
+  if ($('#spawn-expert-section')) $('#spawn-expert-section').hidden=!expert;
+  if ($('#spawn-expert-empty')) $('#spawn-expert-empty').hidden=!expert || (Array.isArray(state.experts) && state.experts.length > 0);
+  if ($('#spawn-skill-select-wrap')) $('#spawn-skill-select-wrap').hidden=expert;
+  if ($('#spawn-expert-task-wrap')) $('#spawn-expert-task-wrap').hidden=!expert;
+  const agentLegend = $('#spawn-agent legend');
+  if (agentLegend) agentLegend.textContent=expert ? 'Expert launch options (editable)' : 'Harness options';
+  $('#spawn-agent').hidden=$('#spawn-agent').disabled=!(agent || expert);
+  $('#spawn-submit').disabled=!command && (!type.value || (expert && !form.elements.expert?.value));
   $('#spawn-skill').hidden=!skill;
-  $('#spawn-defaults').hidden=!skill;
+  $('#spawn-defaults').hidden=!skill && !expert;
   $('#spawn-automode').hidden=$('#spawn-merge-requests').hidden=skill!=='aihead';
   $('#spawn-standalone').hidden=!skill||skill==='aihead';
   const needsTask=!!skill&&skill!=='aihead';
   form.elements.intent.required=needsTask;
   $('#spawn-intent-label').textContent=`Task / Objective / Intent (${needsTask ? 'required' : 'optional'})`;
+  if (expert) {
+    spawnActiveTab='launch';
+    syncLauncherHarnessOptions(form, false);
+    if (typeof applySelectedExpertDefaults === 'function') applySelectedExpertDefaults(form);
+    syncSpawnTabs(false);
+    return;
+  }
+  if ($('#spawn-expert-preview')) $('#spawn-expert-preview').hidden=true;
   if (skill === 'aihead') {
     ensureRunConfigState();
     syncLauncherHarnessOptions(form, true);
@@ -1407,9 +1505,18 @@ function renderRunConfig() {
 $('#spawn-form').elements.harness.onchange=e=>{
   const form=e.target.form;
   setSpawnError('');
-  updateLauncherEffort(form, form.elements.skill.value);
+  const activeSkill = form.elements.terminal_type?.value === 'expert' ? '' : form.elements.skill.value;
+  updateLauncherEffort(form, activeSkill);
   updateLauncherModels();
 };
+$('#spawn-expert-select')?.addEventListener('change', e => {
+  setSpawnError('');
+  applySelectedExpertDefaults(e.target.form);
+});
+$('#spawn-expert-manage')?.addEventListener('click', () => {
+  $('#spawn-dialog').close();
+  switchView('experts');
+});
 $('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();syncHostBindingMirror();};
 $('#spawn-form').elements.model_custom.addEventListener('input', syncHostBindingMirror);
 $('#spawn-form').elements.effort.addEventListener('change', syncHostBindingMirror);
@@ -1452,7 +1559,7 @@ $('#spawn-form').elements.name.addEventListener('input', e=>{spawnNameManual=e.c
 $('#spawn-form').onsubmit=async e=>{
   e.preventDefault();
   const form=e.currentTarget, type=form.elements.terminal_type, submit=$('#spawn-submit');
-  const command=type.disabled, agent=type.value==='agent'&&!command;
+  const command=type.disabled, agent=type.value==='agent'&&!command, expert=type.value==='expert'&&!command;
   if((!command&&!type.value) || submit.disabled) return;
   const skill=agent ? form.elements.skill.value : '';
   setSpawnError('');
@@ -1461,7 +1568,29 @@ $('#spawn-form').onsubmit=async e=>{
   submit.textContent='Launching...';
   try {
     let result;
-    if(!agent) {
+    if(expert) {
+      const expertId = String(form.elements.expert?.value || '').trim();
+      if (!expertId) throw new Error('Choose an expert to launch.');
+      const exp = (state.experts || []).find(item => item.id === expertId) || null;
+      const data = {};
+      const cwd = form.elements.cwd.value.trim();
+      if (cwd) data.cwd = cwd;
+      const name = form.elements.name.value.trim();
+      if (name) data.name = name;
+      const harness = form.elements.harness.value.trim();
+      if (harness) data.harness = harness;
+      const selectedModel = form.elements.model_select.value === '__custom__'
+        ? form.elements.model_custom.value.trim()
+        : form.elements.model_select.value;
+      if (selectedModel) data.model = selectedModel;
+      else if (exp?.model) data.model = '';
+      const effortVal = !form.elements.effort.disabled ? form.elements.effort.value : '';
+      if (effortVal) data.effort = effortVal;
+      else if (exp?.effort) data.effort = '';
+      const task = String(form.elements.expert_task?.value || '').trim();
+      if (task) data.task = task;
+      result = await api(`/api/experts/${encodeURIComponent(expertId)}/launch`, 'POST', data);
+    } else if(!agent) {
       const raw=command ? form.elements.argv.value.trim() : '';
       const lines=raw?raw.split('\n').map(s=>s.trim()).filter(Boolean):[];
       const data={keep:command && form.elements.keep.checked};
@@ -2430,6 +2559,7 @@ const settingsController = createSettingsController({
     renderSystemCatalog();
   },
   onOpenSystem: subtab => switchView('system', {subtab}),
+  onOpenExperts: () => switchView('experts'),
 });
 
 function resolveInitialRoute(pathname = location.pathname, hash = location.hash) {
@@ -2440,6 +2570,9 @@ function resolveInitialRoute(pathname = location.pathname, hash = location.hash)
   const candidate = (parts[0] === 'settings' && (parts[1] || queryTab))
     ? (parts[1] || queryTab)
     : (parts[0] === 'system' ? (parts[1] || 'harnesses') : parts[0]);
+  if (parts[0] === 'experts' || candidate === 'experts' || pathname === '/experts') {
+    return {view: 'experts'};
+  }
   if (parts[0] === 'system' || LEGACY_SYSTEM_ROUTES.has(candidate)) {
     const mapped = candidate === 'voice-tools' || candidate === 'voice' && parts[0] === 'system'
       ? 'voice'
@@ -2913,7 +3046,7 @@ function applyRoute(route) {
 }
 window.addEventListener('hashchange', () => {
   const route = resolveInitialRoute();
-  if (route.view === 'system' || route.view === 'settings') applyRoute(route);
+  if (route.view === 'system' || route.view === 'settings' || route.view === 'experts') applyRoute(route);
 });
 const CONN_STORAGE_KEY = 'cockpit.connectionId';
 const MACHINE_STORAGE_KEY = 'cockpit.machineTarget';
@@ -3592,6 +3725,640 @@ async function bootstrapCockpit() {
   }, 15000);
 }
 bootstrapCockpit();
+
+// --- Experts Library (Settings -> Experts) ---
+const expertsState = {
+  items: [],
+  search: '',
+  activeTag: '',
+  editingId: null,
+  slugManual: false,
+  importPreview: null,
+  importFilename: '',
+};
+
+function slugifyExpertNameJs(name) {
+  let slug = String(name || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
+  if (!slug) return '';
+  if (!/^[a-z0-9]/.test(slug)) slug = `e-${slug}`;
+  return slug.slice(0, 64).replace(/[-_]+$/g, '');
+}
+
+function setExpertsStatus(message = '') {
+  const el = $('#experts-status');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function setExpertsError(message = '') {
+  const el = $('#experts-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function setExpertsEditorError(message = '') {
+  const el = $('#experts-editor-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function setExpertsImportError(message = '') {
+  const el = $('#experts-import-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function updateExpertEditorEffort() {
+  const harnessEl = $('#expert-field-harness');
+  const effortEl = $('#expert-field-effort');
+  const hintEl = $('#expert-field-effort-hint');
+  if (!harnessEl || !effortEl) return;
+  const kind = harnessEl.value;
+  const info = kind ? state.harnesses?.[kind] : null;
+  const supported = !kind || !info || Boolean(info.effort_flag || info.prompt_effort);
+  effortEl.disabled = !supported;
+  if (hintEl) hintEl.hidden = supported;
+  if (!supported) effortEl.value = '';
+}
+
+function syncExpertEditorCustomModel() {
+  const select = $('#expert-field-model-select');
+  const wrap = $('#expert-field-model-custom-wrap');
+  const input = $('#expert-field-model-custom');
+  if (!select || !wrap || !input) return;
+  const isCustom = select.value === '__custom__';
+  wrap.hidden = !isCustom;
+  input.disabled = !isCustom;
+  if (!isCustom) input.value = '';
+}
+
+function updateExpertEditorModels({preferredModel = '', preserveSelection = false} = {}) {
+  const harnessEl = $('#expert-field-harness');
+  const select = $('#expert-field-model-select');
+  const customInput = $('#expert-field-model-custom');
+  if (!harnessEl || !select) return;
+  const harness = harnessEl.value;
+  const raw = harness ? (state.models?.[harness] || []) : [];
+  const models = (Array.isArray(raw) ? raw : Object.keys(raw))
+    .map(item => (typeof item === 'string' ? item : (item?.model || item?.id)))
+    .filter(Boolean);
+  const prevValue = preserveSelection ? select.value : '';
+  const prevCustom = preserveSelection ? (customInput?.value || '') : '';
+  select.replaceChildren(new Option('Default / Auto', ''));
+  const seen = new Set();
+  for (const model of models) {
+    if (seen.has(model)) continue;
+    seen.add(model);
+    select.add(new Option(model, model));
+  }
+  if (preferredModel && !seen.has(preferredModel)) {
+    select.add(new Option(preferredModel, preferredModel));
+    seen.add(preferredModel);
+  }
+  select.add(new Option('Custom model...', '__custom__'));
+  if (preserveSelection && prevValue && (prevValue === '__custom__' || seen.has(prevValue))) {
+    select.value = prevValue;
+  } else if (preferredModel && seen.has(preferredModel)) {
+    select.value = preferredModel;
+  } else {
+    select.value = '';
+  }
+  if (customInput) customInput.value = select.value === '__custom__' ? prevCustom : '';
+  syncExpertEditorCustomModel();
+}
+
+function renderExpertsTagFilters() {
+  const container = $('#experts-tag-filters');
+  if (!container) return;
+  const tags = new Set();
+  for (const item of expertsState.items) {
+    for (const tag of (item.tags || [])) tags.add(tag);
+  }
+  const sorted = [...tags].sort();
+  if (expertsState.activeTag && !tags.has(expertsState.activeTag)) {
+    expertsState.activeTag = '';
+  }
+  container.replaceChildren();
+  if (!sorted.length) return;
+  const allBtn = text('button', 'All tags');
+  allBtn.type = 'button';
+  allBtn.setAttribute('aria-pressed', String(!expertsState.activeTag));
+  allBtn.onclick = () => { expertsState.activeTag = ''; renderExpertsTagFilters(); renderExpertsList(); };
+  container.append(allBtn);
+  for (const tag of sorted) {
+    const btn = text('button', `#${tag}`);
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', String(expertsState.activeTag === tag));
+    btn.onclick = () => {
+      expertsState.activeTag = expertsState.activeTag === tag ? '' : tag;
+      renderExpertsTagFilters();
+      renderExpertsList();
+    };
+    container.append(btn);
+  }
+}
+
+function filteredExperts() {
+  const q = expertsState.search.trim().toLowerCase();
+  const tag = expertsState.activeTag;
+  return expertsState.items.filter(item => {
+    if (tag && !(item.tags || []).includes(tag)) return false;
+    if (!q) return true;
+    return (
+      String(item.name || '').toLowerCase().includes(q)
+      || String(item.id || '').toLowerCase().includes(q)
+      || String(item.description || '').toLowerCase().includes(q)
+      || String(item.harness || '').toLowerCase().includes(q)
+      || String(item.model || '').toLowerCase().includes(q)
+      || (item.tags || []).some(t => String(t).toLowerCase().includes(q))
+    );
+  });
+}
+
+function formatExpertUpdated(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (!Number.isNaN(d.getTime())) return d.toLocaleString();
+  } catch { /* ignore */ }
+  return String(iso);
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportExpertsDownload({id = null} = {}) {
+  setExpertsError('');
+  const url = id
+    ? `/api/experts/export?ids=${encodeURIComponent(id)}&format=md`
+    : '/api/experts/export?format=json';
+  const fallbackName = id ? `${id}.md` : 'aihead-experts.json';
+  const resp = await fetch(url, {signal: AbortSignal.timeout(apiTimeoutMs)});
+  if (!resp.ok) {
+    let msg = `${resp.status} ${resp.statusText}`;
+    try {
+      const errData = await resp.json();
+      msg = typeof errData.error === 'string' ? errData.error : (errData.error?.message || msg);
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const cd = resp.headers.get('content-disposition') || '';
+  const match = /filename="([^"]+)"/.exec(cd);
+  const filename = match ? match[1] : fallbackName;
+  const blob = await resp.blob();
+  triggerBlobDownload(blob, filename);
+  setExpertsStatus(id ? `Exported ${filename}.` : `Exported all experts to ${filename}.`);
+}
+
+function closeExpertEditor() {
+  const card = $('#experts-editor-card');
+  const layout = $('#view-experts .experts-layout');
+  expertsState.editingId = null;
+  if (card) card.hidden = true;
+  layout?.classList.remove('has-editor');
+  setExpertsEditorError('');
+  renderExpertsList();
+}
+
+async function openExpertEditor({mode = 'create', expert = null} = {}) {
+  const card = $('#experts-editor-card');
+  const layout = $('#view-experts .experts-layout');
+  const form = $('#experts-form');
+  if (!card || !form) return;
+  setExpertsEditorError('');
+  setExpertsError('');
+
+  let fullExpert = expert;
+  if (expert && (mode === 'edit' || mode === 'duplicate') && typeof expert.instructions !== 'string') {
+    fullExpert = await api(`/api/experts/${encodeURIComponent(expert.id)}`);
+  }
+
+  if (!Object.keys(state.harnesses || {}).length) {
+    await populateHarnesses().catch(() => {});
+  }
+  if (!Object.keys(state.models || {}).length) {
+    await loadLauncherData().catch(() => {});
+  }
+
+  form.reset();
+  const idInput = $('#expert-field-id');
+  const titleEl = $('#experts-editor-title');
+  const saveBtn = $('#experts-editor-save');
+
+  if (mode === 'edit' && fullExpert) {
+    expertsState.editingId = fullExpert.id;
+    expertsState.slugManual = true;
+    titleEl.textContent = `Edit Expert: ${fullExpert.name}`;
+    saveBtn.textContent = 'Save Changes';
+    $('#expert-field-name').value = fullExpert.name || '';
+    idInput.value = fullExpert.id || '';
+    idInput.readOnly = true;
+    idInput.disabled = true;
+    $('#expert-field-description').value = fullExpert.description || '';
+    $('#expert-field-harness').value = fullExpert.harness || '';
+    $('#expert-field-effort').value = fullExpert.effort || '';
+    $('#expert-field-tags').value = (fullExpert.tags || []).join(', ');
+    $('#expert-field-instructions').value = fullExpert.instructions || '';
+    updateExpertEditorEffort();
+    updateExpertEditorModels({preferredModel: fullExpert.model || ''});
+  } else if (mode === 'duplicate' && fullExpert) {
+    expertsState.editingId = null;
+    expertsState.slugManual = true;
+    const occupied = new Set(expertsState.items.map(item => item.id));
+    let copySlug = `${fullExpert.id}-copy`.slice(0, 64).replace(/[-_]+$/g, '');
+    let n = 2;
+    while (occupied.has(copySlug)) {
+      const suffix = `-copy-${n++}`;
+      copySlug = `${fullExpert.id.slice(0, 64 - suffix.length).replace(/[-_]+$/g, '')}${suffix}`;
+    }
+    titleEl.textContent = `Duplicate Expert: ${fullExpert.name}`;
+    saveBtn.textContent = 'Create Copy';
+    $('#expert-field-name').value = `${fullExpert.name} (Copy)`;
+    idInput.value = copySlug;
+    idInput.readOnly = false;
+    idInput.disabled = false;
+    $('#expert-field-description').value = fullExpert.description || '';
+    $('#expert-field-harness').value = fullExpert.harness || '';
+    $('#expert-field-effort').value = fullExpert.effort || '';
+    $('#expert-field-tags').value = (fullExpert.tags || []).join(', ');
+    $('#expert-field-instructions').value = fullExpert.instructions || '';
+    updateExpertEditorEffort();
+    updateExpertEditorModels({preferredModel: fullExpert.model || ''});
+  } else {
+    expertsState.editingId = null;
+    expertsState.slugManual = false;
+    titleEl.textContent = 'New Expert';
+    saveBtn.textContent = 'Create Expert';
+    idInput.value = '';
+    idInput.readOnly = false;
+    idInput.disabled = false;
+    updateExpertEditorEffort();
+    updateExpertEditorModels();
+  }
+
+  card.hidden = false;
+  layout?.classList.add('has-editor');
+  renderExpertsList();
+  $('#expert-field-name').focus();
+}
+
+function renderExpertsList() {
+  const list = $('#experts-list');
+  if (!list) return;
+  const items = filteredExperts();
+  list.replaceChildren();
+  if (!expertsState.items.length) {
+    const empty = document.createElement('article');
+    empty.className = 'card experts-empty-card';
+    empty.append(
+      text('h3', 'No experts yet'),
+      text('p', 'Create your first reusable Expert specialist with Markdown instructions and optional default harness, model, and effort.', 'settings-hint'),
+    );
+    const cta = text('button', '+ Create your first Expert', 'primary');
+    cta.type = 'button';
+    cta.onclick = action(() => openExpertEditor({mode: 'create'}));
+    empty.append(cta);
+    list.append(empty);
+    return;
+  }
+  if (!items.length) {
+    const empty = document.createElement('article');
+    empty.className = 'card experts-empty-card';
+    empty.append(
+      text('h3', 'No matching experts'),
+      text('p', 'Try clearing the search box or tag filter.', 'settings-hint'),
+    );
+    const clearBtn = text('button', 'Clear filters');
+    clearBtn.type = 'button';
+    clearBtn.onclick = () => {
+      expertsState.search = '';
+      expertsState.activeTag = '';
+      const searchEl = $('#experts-search');
+      if (searchEl) searchEl.value = '';
+      renderExpertsTagFilters();
+      renderExpertsList();
+    };
+    empty.append(clearBtn);
+    list.append(empty);
+    return;
+  }
+
+  for (const exp of items) {
+    const card = document.createElement('article');
+    card.className = `expert-card${expertsState.editingId === exp.id ? ' is-editing' : ''}`;
+    card.dataset.expertId = exp.id;
+
+    const head = document.createElement('div');
+    head.className = 'expert-card-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'expert-card-title';
+    titleWrap.append(text('strong', exp.name), text('code', exp.id, 'expert-card-slug'));
+    head.append(titleWrap);
+    if (exp.updated_at) {
+      head.append(text('span', `Updated ${formatExpertUpdated(exp.updated_at)}`, 'expert-card-updated'));
+    }
+    card.append(head);
+
+    if (exp.description) {
+      card.append(text('p', exp.description, 'expert-card-desc'));
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'expert-card-meta';
+    if (exp.harness) meta.append(text('span', `harness: ${exp.harness}`, 'expert-badge'));
+    if (exp.model) meta.append(text('span', `model: ${exp.model}`, 'expert-badge'));
+    if (exp.effort) meta.append(text('span', `effort: ${exp.effort}`, 'expert-badge'));
+    if (!exp.harness && !exp.model && !exp.effort) {
+      meta.append(text('span', 'defaults: auto', 'expert-badge'));
+    }
+    for (const tag of (exp.tags || [])) {
+      meta.append(text('span', `#${tag}`, 'expert-badge is-tag'));
+    }
+    card.append(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'expert-card-actions';
+
+    const launchBtn = text('button', 'Launch', 'primary');
+    launchBtn.type = 'button';
+    launchBtn.setAttribute('aria-label', `Launch expert ${exp.name}`);
+    launchBtn.onclick = action(() => openLauncher({expertId: exp.id}));
+
+    const editBtn = text('button', 'Edit');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', `Edit expert ${exp.name}`);
+    editBtn.onclick = action(() => openExpertEditor({mode: 'edit', expert: exp}));
+
+    const dupBtn = text('button', 'Duplicate');
+    dupBtn.type = 'button';
+    dupBtn.setAttribute('aria-label', `Duplicate expert ${exp.name}`);
+    dupBtn.onclick = action(() => openExpertEditor({mode: 'duplicate', expert: exp}));
+
+    const expBtn = text('button', 'Export .md');
+    expBtn.type = 'button';
+    expBtn.setAttribute('aria-label', `Export expert ${exp.name} as Markdown`);
+    expBtn.onclick = action(() => exportExpertsDownload({id: exp.id}));
+
+    const delBtn = text('button', 'Delete', 'danger');
+    delBtn.type = 'button';
+    delBtn.setAttribute('aria-label', `Delete expert ${exp.name}`);
+    delBtn.onclick = action(async () => {
+      const ok = await confirmDeletion(`Delete expert "${exp.name}" (${exp.id})? This permanently removes ${exp.id}.md.`);
+      if (!ok) return;
+      await api(`/api/experts/${encodeURIComponent(exp.id)}`, 'DELETE');
+      if (expertsState.editingId === exp.id) closeExpertEditor();
+      setExpertsStatus(`Deleted expert "${exp.name}" (${exp.id}).`);
+      await loadExpertsView({preserveStatus: true});
+    });
+
+    actions.append(launchBtn, editBtn, dupBtn, expBtn, delBtn);
+    card.append(actions);
+    list.append(card);
+  }
+}
+
+async function loadExpertsView({preserveStatus = false} = {}) {
+  setExpertsError('');
+  if (!preserveStatus) setExpertsStatus('');
+  const [data] = await Promise.all([
+    api('/api/experts'),
+    Object.keys(state.harnesses || {}).length ? Promise.resolve() : populateHarnesses().catch(() => {}),
+    Object.keys(state.models || {}).length ? Promise.resolve() : loadLauncherData().catch(() => {}),
+  ]);
+  expertsState.items = Array.isArray(data.experts) ? data.experts : [];
+  state.experts = expertsState.items;
+  renderExpertsTagFilters();
+  renderExpertsList();
+}
+
+function buildExpertsImportPayload({dryRun}) {
+  const raw = String($('#experts-import-text')?.value || '').trim();
+  if (!raw) throw new Error('Select a .md / .json file or paste content to import.');
+  const conflict = $('#experts-import-conflict')?.value || 'skip';
+  const filename = expertsState.importFilename.toLowerCase();
+  const looksJson = filename.endsWith('.json') || raw.startsWith('{') || raw.startsWith('[');
+  if (looksJson && !raw.startsWith('---')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid JSON content: ${err.message}`);
+    }
+    if (Array.isArray(parsed)) {
+      return {format: 'json', experts: parsed, conflict, dry_run: dryRun};
+    }
+    if (parsed && typeof parsed === 'object') {
+      return {...parsed, conflict, dry_run: dryRun};
+    }
+    throw new Error('JSON import must be an object or array of experts.');
+  }
+  return {format: 'md', content: raw, conflict, dry_run: dryRun};
+}
+
+function clearExpertsImportPreview() {
+  expertsState.importPreview = null;
+  const preview = $('#experts-import-preview');
+  const commitBtn = $('#experts-import-commit-btn');
+  if (preview) preview.hidden = true;
+  if (commitBtn) commitBtn.disabled = true;
+}
+
+function renderExpertsImportPreview(result) {
+  expertsState.importPreview = result;
+  const preview = $('#experts-import-preview');
+  const summaryEl = $('#experts-import-summary');
+  const tbody = $('#experts-import-preview-body');
+  const commitBtn = $('#experts-import-commit-btn');
+  if (!preview || !summaryEl || !tbody || !commitBtn) return;
+
+  const s = result.summary || {};
+  summaryEl.replaceChildren();
+  for (const key of ['create', 'overwrite', 'rename', 'skip', 'error']) {
+    const count = Number(s[key] || 0);
+    if (count > 0 || key === 'create') {
+      summaryEl.append(text('span', `${key}: ${count}`, `experts-action-pill action-${key}`));
+    }
+  }
+
+  tbody.replaceChildren();
+  const items = Array.isArray(result.items) ? result.items : [];
+  for (const item of items) {
+    const tr = document.createElement('tr');
+    const actionCell = document.createElement('td');
+    actionCell.append(text('span', item.action || 'unknown', `experts-action-pill action-${item.action || 'skip'}`));
+    tr.append(
+      text('td', item.id || '—'),
+      text('td', item.resolved_id || '—'),
+      text('td', item.name || '—'),
+      actionCell,
+      text('td', item.error || (item.action === 'rename' ? `Renamed to ${item.resolved_id}` : '')),
+    );
+    tbody.append(tr);
+  }
+
+  const actionable = Number(s.create || 0) + Number(s.overwrite || 0) + Number(s.rename || 0);
+  const errors = Number(s.error || 0);
+  commitBtn.disabled = items.length === 0 || (actionable === 0 && errors > 0);
+  preview.hidden = false;
+}
+
+function openExpertsImportDialog() {
+  setExpertsImportError('');
+  expertsState.importFilename = '';
+  const fileEl = $('#experts-import-file');
+  const textEl = $('#experts-import-text');
+  const conflictEl = $('#experts-import-conflict');
+  if (fileEl) fileEl.value = '';
+  if (textEl) textEl.value = '';
+  if (conflictEl) conflictEl.value = 'skip';
+  clearExpertsImportPreview();
+  openDialog('#experts-import-dialog');
+}
+
+function bindExpertsView() {
+  $('#experts-new')?.addEventListener('click', action(() => openExpertEditor({mode: 'create'})));
+  $('#experts-refresh')?.addEventListener('click', action(async () => {
+    await loadExpertsView();
+    setExpertsStatus('Experts library refreshed.');
+  }));
+  $('#experts-export-all')?.addEventListener('click', action(() => exportExpertsDownload()));
+  $('#experts-import-open')?.addEventListener('click', () => openExpertsImportDialog());
+  $('#experts-search')?.addEventListener('input', e => {
+    expertsState.search = e.currentTarget.value;
+    renderExpertsList();
+  });
+  $('#experts-editor-close')?.addEventListener('click', closeExpertEditor);
+  $('#experts-editor-cancel')?.addEventListener('click', closeExpertEditor);
+  $('#expert-field-name')?.addEventListener('input', e => {
+    if (!expertsState.editingId && !expertsState.slugManual) {
+      const idEl = $('#expert-field-id');
+      if (idEl) idEl.value = slugifyExpertNameJs(e.currentTarget.value);
+    }
+  });
+  $('#expert-field-id')?.addEventListener('input', e => {
+    expertsState.slugManual = e.currentTarget.value.trim().length > 0;
+  });
+  $('#expert-field-harness')?.addEventListener('change', () => {
+    updateExpertEditorEffort();
+    updateExpertEditorModels();
+  });
+  $('#expert-field-model-select')?.addEventListener('change', syncExpertEditorCustomModel);
+
+  $('#experts-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    setExpertsEditorError('');
+    const saveBtn = $('#experts-editor-save');
+    const name = String($('#expert-field-name')?.value || '').trim();
+    const id = String($('#expert-field-id')?.value || '').trim();
+    const description = String($('#expert-field-description')?.value || '').trim();
+    const harness = String($('#expert-field-harness')?.value || '').trim() || null;
+    const modelSel = $('#expert-field-model-select')?.value || '';
+    const model = (modelSel === '__custom__'
+      ? String($('#expert-field-model-custom')?.value || '').trim()
+      : modelSel.trim()) || null;
+    const effortEl = $('#expert-field-effort');
+    const effort = (!effortEl?.disabled && effortEl?.value) ? effortEl.value : null;
+    const rawTags = String($('#expert-field-tags')?.value || '');
+    const tags = rawTags.split(',').map(t => t.trim()).filter(Boolean);
+    const instructions = String($('#expert-field-instructions')?.value || '');
+
+    if (!name) { setExpertsEditorError('Name is required.'); return; }
+    if (!instructions.trim()) { setExpertsEditorError('Markdown instructions are required.'); return; }
+
+    const payload = {name, description, harness, model, effort, tags, instructions};
+    if (!expertsState.editingId && id) payload.id = id;
+
+    const prevText = saveBtn.textContent;
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+    try {
+      let saved;
+      if (expertsState.editingId) {
+        saved = await api(`/api/experts/${encodeURIComponent(expertsState.editingId)}`, 'PUT', payload);
+        setExpertsStatus(`Saved expert "${saved.name}" (${saved.id}).`);
+      } else {
+        saved = await api('/api/experts', 'POST', payload);
+        setExpertsStatus(`Created expert "${saved.name}" (${saved.id}).`);
+      }
+      closeExpertEditor();
+      await loadExpertsView({preserveStatus: true});
+    } catch (err) {
+      setExpertsEditorError(err.message);
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = prevText;
+    }
+  });
+
+  $('#experts-import-file')?.addEventListener('change', async e => {
+    setExpertsImportError('');
+    clearExpertsImportPreview();
+    const file = e.currentTarget.files?.[0];
+    if (!file) return;
+    expertsState.importFilename = file.name || '';
+    try {
+      const content = await file.text();
+      const textEl = $('#experts-import-text');
+      if (textEl) textEl.value = content;
+    } catch (err) {
+      setExpertsImportError(`Failed to read file: ${err.message}`);
+    }
+  });
+  $('#experts-import-text')?.addEventListener('input', () => {
+    setExpertsImportError('');
+    clearExpertsImportPreview();
+  });
+  $('#experts-import-conflict')?.addEventListener('change', () => {
+    setExpertsImportError('');
+    clearExpertsImportPreview();
+  });
+  $('#experts-import-preview-btn')?.addEventListener('click', async () => {
+    setExpertsImportError('');
+    const btn = $('#experts-import-preview-btn');
+    btn.disabled = true;
+    try {
+      const payload = buildExpertsImportPayload({dryRun: true});
+      const result = await api('/api/experts/import', 'POST', payload);
+      renderExpertsImportPreview(result);
+    } catch (err) {
+      clearExpertsImportPreview();
+      setExpertsImportError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('#experts-import-commit-btn')?.addEventListener('click', async () => {
+    setExpertsImportError('');
+    const btn = $('#experts-import-commit-btn');
+    btn.disabled = true;
+    try {
+      const payload = buildExpertsImportPayload({dryRun: false});
+      const result = await api('/api/experts/import', 'POST', payload);
+      const s = result.summary || {};
+      $('#experts-import-dialog')?.close();
+      setExpertsStatus(
+        `Import complete: ${s.create || 0} created, ${s.overwrite || 0} overwritten, ${s.rename || 0} renamed, ${s.skip || 0} skipped${s.error ? `, ${s.error} errors` : ''}.`
+      );
+      await loadExpertsView({preserveStatus: true});
+    } catch (err) {
+      setExpertsImportError(err.message);
+      btn.disabled = false;
+    }
+  });
+}
+bindExpertsView();
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;

@@ -9,6 +9,7 @@ import hmac
 import html
 import json
 import mimetypes
+import os
 import secrets
 import struct
 from dataclasses import dataclass, field, replace
@@ -205,6 +206,48 @@ class CockpitServer:
             raise HTTPError(400, "on must be a string")
         cleaned = raw.strip()
         return cleaned or None
+
+    def _cockpit_env_for_target(
+        self, bridge, *, on: str | None = None
+    ) -> dict[str, str] | None:
+        """Return safe AIHEAD_COCKPIT_URL/TOKEN env vars for a spawned terminal, or None."""
+        token = self.config.token.strip()
+        if not token:
+            return None
+        loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+        wildcard_hosts = {"0.0.0.0", "::"}
+        is_remote_target = (
+            on is not None
+            or getattr(bridge, "is_remote", False) is True
+            or Path("/.dockerenv").is_file()
+        )
+        advertised = (
+            self.config.public_origin
+            or os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "")
+            or ""
+        ).strip()
+        url: str | None = None
+        if advertised:
+            parsed = urlsplit(advertised)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme in {"http", "https"} and host:
+                if not is_remote_target or host not in (loopback_hosts | wildcard_hosts):
+                    url = advertised.rstrip("/")
+        if url is None:
+            bind_host = self.config.host.strip().lower()
+            if not is_remote_target:
+                effective_host = (
+                    "127.0.0.1" if bind_host in (loopback_hosts | wildcard_hosts) else bind_host
+                )
+                url = f"http://{effective_host}:{self.port}"
+            elif self.config.allow_remote and bind_host not in (loopback_hosts | wildcard_hosts):
+                url = f"http://{bind_host}:{self.port}"
+        if not url:
+            return None
+        return {
+            "AIHEAD_COCKPIT_URL": url,
+            "AIHEAD_COCKPIT_TOKEN": token,
+        }
 
     def _valid_token(self, value):
         return isinstance(value, str) and hmac.compare_digest(
@@ -987,6 +1030,40 @@ class CockpitServer:
                     elif "on" in launch_kwargs and launch_kwargs["on"] is None:
                         launch_kwargs.pop("on")
                     return await s.launch_agent(**launch_kwargs), 201
+                if (
+                    len(raw_segments) == 5
+                    and raw_segments[0] == ""
+                    and raw_segments[1:3] == ["api", "experts"]
+                    and raw_segments[3]
+                    and raw_segments[4] == "launch"
+                ):
+                    expert_id = raw_segments[3]
+                    allowed_launch_fields = {
+                        "harness",
+                        "model",
+                        "effort",
+                        "cwd",
+                        "name",
+                        "task",
+                        "on",
+                    }
+                    unknown = sorted(set(data.keys()) - allowed_launch_fields)
+                    if unknown:
+                        raise HTTPError(
+                            400, f"Unsupported launch field(s): {', '.join(unknown)}"
+                        )
+                    expert = self.experts.get_expert(expert_id)
+                    on_target = self._parse_on(query, data)
+                    expert_kwargs: dict[str, object] = {}
+                    for key in ("harness", "model", "effort", "cwd", "name", "task"):
+                        if key in data:
+                            expert_kwargs[key] = data[key]
+                    if on_target is not None:
+                        expert_kwargs["on"] = on_target
+                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    if cockpit_env:
+                        expert_kwargs["env"] = cockpit_env
+                    return await s.launch_expert(expert, **expert_kwargs), 201
                 if path == "/api/aihead/ensure":
                     if "use_merge_requests" in data:
                         required("use_merge_requests", bool)

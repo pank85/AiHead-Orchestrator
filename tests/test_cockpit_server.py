@@ -390,10 +390,11 @@ async def test_terminal_launcher_markup_is_served(server):
     dialog = dialog.split(b"</dialog>")[0]
     kinds = dialog.split(b'<select name="terminal_type" required autofocus')[1]
     kinds = kinds.split(b"</select>")[0]
-    assert kinds.count(b"<option ") == 3
+    assert kinds.count(b"<option ") == 4
     assert b'<option value="" disabled selected>' in kinds
     assert b'<option value="shell">Shell</option>' in kinds
     assert b'<option value="agent">Harness</option>' in kinds
+    assert b'<option value="expert">Expert</option>' in kinds
     assert b'<fieldset id="spawn-agent" hidden disabled>' in dialog
     assert b'<legend>Harness options</legend>' in dialog
     assert b'id="spawn-merge-requests" class="check" hidden' in dialog
@@ -1286,8 +1287,8 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=25",
-        b"app.js?v=25",
+        b"styles.css?v=26",
+        b"app.js?v=26",
     ):
         assert marker in page
 
