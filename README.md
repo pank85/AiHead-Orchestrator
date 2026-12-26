@@ -69,7 +69,7 @@ aihead --automode --task "Find why the CSV importer drops the last row, fix it, 
 | **Supported Harnesses & Herdr Core Matrix** (8 harnesses, skill destinations, Core capability matrix) | [docs/harnesses-and-core.md](docs/harnesses-and-core.md) |
 | **Council & AiHead Guide** | [docs/council-aihead.md](docs/council-aihead.md) |
 | **Tests and lint** | [Verification commands](docs/cli-and-config.md#testing--verification) |
-| **Skill guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) · [Herdr Master](skills/herdr-master/README.md) |
+| **Skill guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) |
 
 The Core backend supports Antigravity, Pi, Claude Code, OpenCode, Hermes, Codex, Gemini and Kilo in simulations. Live interactive verification remains pending (`route_verified=false`).
 

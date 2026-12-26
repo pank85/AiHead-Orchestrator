@@ -927,9 +927,9 @@ DEFAULT_AI_HEAD_SOUL: str = (
     "accessibility, clear interaction design, architectural alignment with the existing codebase, "
     "code reusability without speculative abstraction, plain-language plan communication, "
     "hierarchical parent notification protocol (child agents notify parent via "
-    "herdr agent prompt upon completion), "
-    "and intelligent workflow selection across Herdr-Master capabilities "
-    "(/orchestration, /ergo, /council, /herdr-master) with dynamic model and harness "
+    "hc send upon completion), "
+    "and intelligent workflow selection across AiHead capabilities "
+    "(/orchestration, /ergo, /council) with dynamic model and harness "
     "discovery from project configuration (models.default_squad, orchestration, catalog)"
 )
 
@@ -1402,7 +1402,6 @@ class HerdrMasterConfig(BaseModel):
     council: CouncilConfig = Field(default_factory=CouncilConfig)
     ai_head: AiHeadConfig = Field(default_factory=AiHeadConfig)
     stt: STTConfig = Field(default_factory=STTConfig)
-    master_coordinator: Optional[HarnessBinding] = None
     ergo: Optional[ErgoConfig] = None
     delegation: HarnessBinding = Field(
         default_factory=lambda: HarnessBinding(kind=HarnessKind.PI, model="")

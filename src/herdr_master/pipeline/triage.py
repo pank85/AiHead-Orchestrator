@@ -103,7 +103,7 @@ class RoutingPlan(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    workflow: Literal["direct", "orchestration", "ergo", "council", "herdr-master"]
+    workflow: Literal["direct", "orchestration", "ergo", "council"]
     confidence: Literal["high", "medium", "low"] = "medium"
     needs_user: bool = False
     question: Optional[str] = None
@@ -519,8 +519,6 @@ def _plan_effort_rows(
         rows.append(("scout", plan.scout, "scout", policy_mode, False))
         for idx, slug in enumerate(plan.council_members):
             rows.append((f"council_member_{idx + 1}", slug, "council", policy_mode, False))
-    elif plan.workflow == "herdr-master" and plan.coordinator:
-        rows.append(("coordinator", plan.coordinator, "coordinator", policy_mode, False))
     if route_mode == "core" and plan.workflow != "orchestration":
         rows = [
             (field, raw, role, "herdr", routing_only) for field, raw, role, _, routing_only in rows
@@ -858,19 +856,6 @@ def validate_route(
                     "prefer >=2 distinct families when available."
                 )
 
-    elif plan.workflow == "herdr-master":
-        if plan.coordinator:
-            _check_allowlist_and_route(
-                plan.coordinator,
-                role="coordinator",
-                mode=route_mode,
-                target_harness=None,
-                agy_mode=agy_mode,
-                available=available,
-                errors=errors,
-                disabled_harnesses=disabled_set,
-            )
-
     # Hard rule: the Architect is never a Tier 1 (Cheap/Fast) model in any mode.
     if arch_binding is not None:
         arch_rating = lookup_rating(ratings, arch_binding.kind.value, arch_binding.model)
@@ -956,7 +941,7 @@ def build_router_prompt(
         repair_block = f"\nPREVIOUS ROUTE VALIDATION FAILED — FIX EVERY ERROR BELOW:\n{joined}\n"
     backend_constraints = (
         f"- backend: {backend} (Herdr Core: direct, orchestration [native-capable host only], "
-        "ergo, council, and herdr-master are supported; use target_mode='core' for Core "
+        "ergo, and council are supported; use target_mode='core' for Core "
         "workflows and target_mode='native' for orchestration)\n"
         f"- Core-supported harnesses: {', '.join(supported_harnesses(mode='core'))}\n"
         if backend_key == "core"
@@ -991,10 +976,6 @@ def build_router_prompt(
             "- council: ambiguity=high, major RFC/architecture trade-offs before coding "
             "(>=2 members from distinct model families).",
         ),
-        (
-            "herdr-master",
-            "- herdr-master: multi_job_detected=true (multiple independent parallel workstreams).",
-        ),
     ]
     if allowed_list is not None:
         allowed_set = set(allowed_list)
@@ -1003,7 +984,7 @@ def build_router_prompt(
     workflow_schema = (
         " | ".join(f'"{wf}"' for wf in allowed_list)
         if allowed_list
-        else '"direct" | "orchestration" | "ergo" | "council" | "herdr-master"'
+        else '"direct" | "orchestration" | "ergo" | "council"'
     )
 
     return (

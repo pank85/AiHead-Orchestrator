@@ -38,7 +38,7 @@ def find_repo_root() -> Path:
     current = Path(__file__).resolve().parent
     for p in [current, *current.parents]:
         if (
-            (p / "skills" / "herdr-master" / "SKILL.md").exists()
+            (p / "skills" / "aihead" / "SKILL.md").exists()
             and (p / "skills" / "ergo" / "SKILL.md").exists()
             and (p / "skills" / "council" / "SKILL.md").exists()
         ):
@@ -338,7 +338,7 @@ def install_skills(
         "[bold]claude[/bold], [bold]opencode[/bold], [bold]hermes[/bold], "
         "[bold]kilo[/bold], [bold]codex[/bold]:"
     )
-    console.print("  • [cyan]/herdr-master [task][/cyan] — Root orchestrator for multiple jobs")
+    console.print("  • [cyan]/aihead [intent][/cyan] — Autonomous technical lead orchestrator")
     console.print("  • [cyan]/ergo [--native] [--models ...] [intent][/cyan] — Phased pipeline")
     console.print(
         "  • [cyan]/orchestration [--models ...] [intent][/cyan] — Phased pipeline, "
@@ -354,7 +354,7 @@ def list_skills() -> None:
     """List installation status of standalone skills and commands across harnesses."""
     targets_map = get_skill_targets()
 
-    table = Table(title="👑 Herdr-Master, Ergo & Council Standalone Harness Skills")
+    table = Table(title="👑 AiHead, Ergo, Orchestration & Council Standalone Harness Skills")
     table.add_column("Harness", style="cyan", no_wrap=True)
     table.add_column("Command / Role", style="magenta")
     table.add_column("Type", style="yellow")

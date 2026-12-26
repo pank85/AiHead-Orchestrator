@@ -7,7 +7,7 @@ Autonomous, multi-harness orchestration for Herdr workspaces, with a native Herd
 ## What's included
 
 - AiHead's routing and orchestration CLI.
-- Five skills: `/aihead`, `/ergo`, `/council`, `/orchestration`, and `/herdr-master`.
+- Four skills: `/aihead`, `/ergo`, `/council`, and `/orchestration`.
 - The `persona-human-architect` reviewer.
 - A native Herdr App mod (`herdr-app/mods/aihead-cockpit/`) docking a live right-side panel (`AiHead Cockpit`, 320px) for active space tabs, reported agents, labeled AiHead terminals, and live child terminals.
 - An optional, zero-extra-dependency Herdr Core Web Cockpit for terminals, inbox, plans, skills, settings, and persona.

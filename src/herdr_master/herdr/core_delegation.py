@@ -600,7 +600,7 @@ async def delegate_core_task(
     )
 
 
-_CORE_WORKFLOW_SKILLS = ("ergo", "council", "herdr-master", "orchestration")
+_CORE_WORKFLOW_SKILLS = ("ergo", "council", "orchestration")
 
 
 def _build_core_workflow_prompt(
@@ -644,12 +644,6 @@ def _build_core_workflow_prompt(
         lines.append(
             "WORKFLOW PROTOCOL: Follow the Core Council protocol using `aihead council-state` "
             "and Core child terminals (`hc run --bg`, `hc send`, `hc wait`, `hc read`)."
-        )
-    elif skill == "herdr-master":
-        lines.append(
-            "WORKFLOW PROTOCOL: Follow the Core Herdr-Master protocol using isolated git "
-            "worktrees, Core child terminals with direct-parent `$HC_TERMINAL_ID`, `hc send`, "
-            "`hc wait`, Master Final Review Gate, and owned-only `hc kill`."
         )
     elif skill == "orchestration":
         lines.append(
@@ -748,7 +742,7 @@ async def launch_core_workflow(
             f"Unsupported Core workflow {skill!r}. Expected one of: "
             + ", ".join(_CORE_WORKFLOW_SKILLS)
         )
-    if skill_key != "herdr-master" and (not isinstance(intent, str) or not intent.strip()):
+    if not isinstance(intent, str) or not intent.strip():
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
     project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)

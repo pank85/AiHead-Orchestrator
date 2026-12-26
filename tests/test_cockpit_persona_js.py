@@ -455,7 +455,7 @@ const ids = [
   'settings-dest-voice',
   'settings-workflow-selector',
   'settings-panel-aihead', 'settings-panel-ergo', 'settings-panel-orchestration',
-  'settings-panel-council', 'settings-panel-herdr-master', 'settings-panel-delegation',
+  'settings-panel-council', 'settings-panel-delegation',
   'settings-panel-available', 'settings-panel-stt', 'settings-harnesses-config-list',
 ];
 const nodes = Object.fromEntries(ids.map(id => [id, new FakeNode('div', id)]));

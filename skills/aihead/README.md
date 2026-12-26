@@ -6,11 +6,7 @@ The `/aihead` skill positions **AiHead** as the authoritative interactive AI tec
 
 ## 1. Role & Operating Philosophy
 
-### AiHead vs. Herdr-Master
-While both systems coordinate multi-agent engineering workflows, their relationship to the human operator differs fundamentally:
-
-- **Herdr-Master (`herdr-master`)**: An orchestration coordinator that acts as an assistant to the human. A verified parentless root may escalate trade-offs, ambiguities, model choices, or plan approvals to the human via interactive question tabs. When delegated, Herdr-Master routes those questions only to the concrete direct-parent pane named in its own first prompt and never opens user question tabs directly.
-- **AiHead (`aihead`)**: Acts as the **authoritative human technical lead** within the orchestration ecosystem. AiHead evaluates user objectives, selects execution paths, makes technical trade-offs, verifies architectural alignment, and approves implementation plans autonomously within its delegated scope—shielding the human operator from routine procedural overhead.
+**AiHead (`aihead`)** acts as the **authoritative human technical lead** within the orchestration ecosystem. AiHead evaluates user objectives, selects execution paths, makes technical trade-offs, verifies architectural alignment, and approves implementation plans autonomously within its delegated scope—shielding the human operator from routine procedural overhead.
 
 ```
 +---------------------------------------------------------------------------------+
@@ -44,7 +40,7 @@ AiHead operates under a strict separation of concerns:
 
 ## 2. Request Triage Framework
 
-Upon receiving an objective, problem statement, or feature request, AiHead immediately triages the scope across **5 distinct execution paths**:
+Upon receiving an objective, problem statement, or feature request, AiHead immediately triages the scope across **4 distinct execution paths**:
 
 | Execution Path | Scope & Complexity | Execution Model | Sandboxing & Roles |
 | :--- | :--- | :--- | :--- |
@@ -52,7 +48,6 @@ Upon receiving an objective, problem statement, or feature request, AiHead immed
 | **2. `/orchestration`** | Fast, cohesive, self-contained tasks within a single agent ecosystem (`agy`, `pi`, `claude`, `opencode`, `hermes`, `codex`, `kilo`). Ecosystem membership does not imply native adapter availability; `/orchestration` requires a host-native subagent tool and fails closed when absent. | Native host subagents (100% Herdr-free). | Scout → Architect → Parallel Coders → Blind Reviewer. Worktree branch `orchestration/<run-id>`. |
 | **3. `/ergo`** | Substantial feature work requiring best-of-breed models across different harnesses, strict isolation, and adversarial review. | Phased cross-harness Herdr pipeline (or explicit `--native`). | Scout → Architect → Parallel Specialist Coders → Reviewer loop. Worktree branch `ergo/<run-id>`. |
 | **4. `/council`** | Complex, ambiguous, or high-stakes architectural planning requiring multi-agent consensus before code is written. | Multi-member deliberation coordinated by `aihead council-state`. | Impartial Coordinator + Scout + $\ge$2 Council Members. Max 5 cycles. Produces `RUN_DIR/final_plan.md` only (no code/commits). |
-| **5. `/herdr-master`** | Multi-job coordination managing concurrent workstreams across parallel isolated worktrees. | Root multi-job orchestrator with async watchers. | Workspace-per-job delegation, native async watchers (`herdr agent wait`), serial squash-merge into `develop` only for a standalone invocation; AiHead-directed runs are branch-only (§6). |
 
 Standalone workflows keep their own documented landing behavior when invoked directly. AiHead-directed implementation is branch-only. AiHead delivers under the policy in `SKILL.md` §6: MR/PR by default, or an authorized direct merge after review if `use_merge_requests` is disabled.
 
@@ -259,7 +254,6 @@ aihead [MODE_FLAG] [OPTIONS]
 - `--ergo <intent>`: Dispatch an Ergo pipeline in a new Herdr workspace.
 - `--council <intent>`: Dispatch an AI Council deliberation in a new Herdr workspace.
 - `--orchestration <intent>`: Dispatch a single-harness Orchestration run in a new Herdr workspace.
-- `--herdr-master`: Dispatch a Herdr Master orchestrator in a new Herdr workspace.
 
 ### Configuration & Launch Overrides
 - `--automode / --no-automode`: Launch-time override of `ai_head.automode` config in `.herdr-master.toml`.

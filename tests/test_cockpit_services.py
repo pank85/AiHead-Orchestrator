@@ -793,7 +793,6 @@ def test_skills_catalog_and_validation(tmp_path):
         "ergo",
         "council",
         "orchestration",
-        "herdr-master",
     ]
     assert service.get_skill_detail("ergo")["body"]
     assert service.get_catalog()["core_capabilities"]
@@ -809,14 +808,13 @@ def test_skill_default_bindings(tmp_path, monkeypatch):
         models=SimpleNamespace(default_squad={"scout": "pi:scout:high"}),
         council=SimpleNamespace(coordinator=binding),
         orchestration=SimpleNamespace(default_harness="agy", harness="pi"),
-        master_coordinator=binding,
     )
     monkeypatch.setattr(
         "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
     )
     service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace(socket_path="socket"))
     skills = {item["name"]: item["default_binding"] for item in service.list_skills()["skills"]}
-    assert len(skills) == 5
+    assert len(skills) == 4
     assert skills["aihead"] == {
         "harness": "pi",
         "model": "test/model",
@@ -826,13 +824,11 @@ def test_skill_default_bindings(tmp_path, monkeypatch):
     assert skills["ergo"]["model"] == "scout"
     assert skills["ergo"]["effort"] == "high"
     assert skills["orchestration"]["harness"] == "agy"
-    assert skills["council"] == skills["herdr-master"] == skills["aihead"]
+    assert skills["council"] == skills["aihead"]
     cfg.models.default_squad = None
-    cfg.master_coordinator = None
     skills = {item["name"]: item["default_binding"] for item in service.list_skills()["skills"]}
     assert skills["ergo"]["source"] == "catalog"
     assert skills["ergo"]["harness"]
-    assert skills["herdr-master"]["source"] == "unset"
 
 
 def test_rpc_and_events(tmp_path, monkeypatch):

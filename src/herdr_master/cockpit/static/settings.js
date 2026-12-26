@@ -14,7 +14,6 @@ const WORKFLOW_SUBTABS = [
   {id: 'ergo', label: 'Ergo'},
   {id: 'orchestration', label: 'Orchestration'},
   {id: 'council', label: 'Council'},
-  {id: 'herdr-master', label: 'Herdr-Master'},
   {id: 'delegation', label: 'Direct delegation'},
 ];
 
@@ -32,7 +31,6 @@ const LEGACY_TAB_MAP = {
   ergo: {dest: 'workflows', workflow: 'ergo'},
   orchestration: {dest: 'workflows', workflow: 'orchestration'},
   council: {dest: 'workflows', workflow: 'council'},
-  'herdr-master': {dest: 'workflows', workflow: 'herdr-master'},
   delegation: {dest: 'workflows', workflow: 'delegation'},
   models: {dest: 'models'},
   available: {dest: 'models'},
@@ -47,7 +45,6 @@ function sectionForFieldKey(fieldKey) {
     key.startsWith('ergo')
     || key.startsWith('orchestration')
     || key.startsWith('council')
-    || key.startsWith('herdr_master')
     || key.startsWith('delegation')
   ) {
     return 'Workflows';
@@ -70,7 +67,6 @@ function targetForFieldKey(fieldKey) {
   if (key.startsWith('ergo')) return {dest: 'workflows', workflow: 'ergo'};
   if (key.startsWith('orchestration')) return {dest: 'workflows', workflow: 'orchestration'};
   if (key.startsWith('council')) return {dest: 'workflows', workflow: 'council'};
-  if (key.startsWith('herdr_master')) return {dest: 'workflows', workflow: 'herdr-master'};
   if (key.startsWith('delegation')) return {dest: 'workflows', workflow: 'delegation'};
   if (
     key.startsWith('available')
@@ -306,7 +302,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
       ergo: v.ergo,
       orchestration: v.orchestration,
       council: v.council,
-      herdr_master: v.herdr_master,
       available: v.available.local !== null ? deepClone(v.available.local) : null,
       availableSource: v.available.source,
       availableEffective: deepClone(v.available.effective),
@@ -1014,48 +1009,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         onChange: () => renderCouncilTab(panel),
       }),
     );
-  }
-
-  function renderHerdrMasterTab(panel) {
-    if (!panel) return;
-    const hm = ctx.draft.herdr_master;
-    panel.replaceChildren();
-
-    const modeSelect = el('select', {'aria-label': 'Master coordinator override mode', ...fieldErrorAttrs('herdr_master.coordinator')});
-    modeSelect.append(
-      el('option', {value: 'default', textContent: 'Default (inherit Scout)', selected: !hm.custom_coordinator}),
-      el('option', {value: 'custom', textContent: 'Custom (persist explicit [master_coordinator])', selected: hm.custom_coordinator}),
-    );
-    modeSelect.value = hm.custom_coordinator ? 'custom' : 'default';
-    modeSelect.addEventListener('change', () => {
-      hm.custom_coordinator = modeSelect.value === 'custom';
-      if (!hm.custom_coordinator) {
-        hm.coordinator = deepClone(ctx.draft.ergo.scout);
-      }
-      markDirty('herdr_master.coordinator');
-      renderHerdrMasterTab(panel);
-    });
-
-    panel.append(
-      el('fieldset', {className: 'settings-group'}, [
-        el('legend', {textContent: 'Master Coordinator'}),
-        el('label', {}, ['Override Mode', modeSelect]),
-        !hm.custom_coordinator
-          ? el('p', {className: 'settings-hint', textContent: `Inherited from Scout (read-only): ${bindingSummaryText(ctx.draft.ergo.scout)}. Choose Custom to edit.`})
-          : el('p', {className: 'settings-hint', textContent: 'Persists an explicit [master_coordinator] override.'}),
-      ]),
-    );
-
-    if (hm.custom_coordinator) {
-      panel.append(
-        renderBindingTriplet({
-          title: 'Custom Master Coordinator Binding',
-          fieldKey: 'herdr_master.coordinator',
-          binding: hm.coordinator,
-          onChange: () => renderHerdrMasterTab(panel),
-        }),
-      );
-    }
   }
 
   async function previewCoderScope({mode, harness}) {
@@ -1818,7 +1771,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     const pErgo = $('#settings-panel-ergo');
     const pOrch = $('#settings-panel-orchestration');
     const pCouncil = $('#settings-panel-council');
-    const pMaster = $('#settings-panel-herdr-master');
     const pDeleg = $('#settings-panel-delegation');
     const pAvail = $('#settings-panel-available');
     const pStt = $('#settings-panel-stt');
@@ -1826,7 +1778,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
     if (pErgo) renderErgoTab(pErgo);
     if (pOrch) renderOrchestrationTab(pOrch);
     if (pCouncil) renderCouncilTab(pCouncil);
-    if (pMaster) renderHerdrMasterTab(pMaster);
     if (pDeleg) renderDelegationTab(pDeleg);
     if (pAvail) renderAvailableTab(pAvail);
     if (pStt) renderSttTab(pStt);
@@ -1899,7 +1850,6 @@ export function createSettingsController({api, notice, onSaved, onHarnessesChang
         worker_mode: ctx.draft.orchestration.worker_mode,
       },
       council: deepClone(ctx.draft.council),
-      herdr_master: deepClone(ctx.draft.herdr_master),
       evaluation: {billing: deepClone(ctx.draft.billing)},
     };
     if (ctx.harnessesDirty) {

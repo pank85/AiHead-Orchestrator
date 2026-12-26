@@ -188,14 +188,6 @@ routing_profile = "balanced"
                     },
                 ],
             },
-            "herdr_master": {
-                "custom_coordinator": True,
-                "coordinator": {
-                    "kind": "pi",
-                    "model": "openai-codex/gpt-6.1-sol",
-                    "effort": "high",
-                },
-            },
             "available": {
                 "herdr": {"claude": ["claude-opus-4-6", "claude-sonnet-4-6"]},
                 "coders": {"herdr": {"claude": ["claude-sonnet-4-6"]}},
@@ -247,8 +239,6 @@ routing_profile = "balanced"
     assert loaded.orchestration.worker_models == []
     assert len(loaded.council.members) == 3
     assert loaded.council.members[2].enabled is False
-    assert loaded.master_coordinator is not None
-    assert loaded.master_coordinator.model == "openai-codex/gpt-6.1-sol"
     assert loaded.models.worker_pool is None
     assert loaded.models.available is not None
     assert loaded.models.available.herdr == {"claude": ["claude-opus-4-6", "claude-sonnet-4-6"]}
@@ -689,10 +679,6 @@ const sampleSnap = {{
           effort: 'medium', enabled: true, order: 1,
         }},
       ],
-    }},
-    herdr_master: {{
-      custom_coordinator: false,
-      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
     }},
     available: {{
       local: null,
@@ -1383,7 +1369,6 @@ def test_settings_toml_only_and_system_view_separation():
         'id="settings-panel-ergo"',
         'id="settings-panel-orchestration"',
         'id="settings-panel-council"',
-        'id="settings-panel-herdr-master"',
         'id="settings-panel-delegation"',
         'id="settings-panel-available"',
         'id="settings-panel-stt"',
@@ -1552,7 +1537,6 @@ const panelAihead = new FakeNode('div', 'settings-panel-aihead');
 const panelErgo = new FakeNode('div', 'settings-panel-ergo');
 const panelOrch = new FakeNode('div', 'settings-panel-orchestration');
 const panelCouncil = new FakeNode('div', 'settings-panel-council');
-const panelMaster = new FakeNode('div', 'settings-panel-herdr-master');
 const panelDeleg = new FakeNode('div', 'settings-panel-delegation');
 const panelAvail = new FakeNode('div', 'settings-panel-available');
 const panelStt = new FakeNode('div', 'settings-panel-stt');
@@ -1563,7 +1547,6 @@ viewSettings.append(
   panelErgo,
   panelOrch,
   panelCouncil,
-  panelMaster,
   panelDeleg,
   panelAvail,
   panelStt,
@@ -1621,10 +1604,6 @@ const sampleSnap = {{
           effort: null, enabled: true, order: 1,
         }},
       ],
-    }},
-    herdr_master: {{
-      custom_coordinator: false,
-      coordinator: {{kind: 'pi', model: 'openai/gpt-6.1-sol', effort: 'medium'}},
     }},
     available: {{
       local: null,

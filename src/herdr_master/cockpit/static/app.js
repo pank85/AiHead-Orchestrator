@@ -955,7 +955,7 @@ function updateLauncher() {
   $('#spawn-defaults').hidden=!skill;
   $('#spawn-automode').hidden=$('#spawn-merge-requests').hidden=skill!=='aihead';
   $('#spawn-standalone').hidden=!skill||skill==='aihead';
-  const needsTask=!!skill&&skill!=='aihead'&&skill!=='herdr-master';
+  const needsTask=!!skill&&skill!=='aihead';
   form.elements.intent.required=needsTask;
   $('#spawn-intent-label').textContent=`Task / Objective / Intent (${needsTask ? 'required' : 'optional'})`;
   if (skill === 'aihead') {
@@ -978,7 +978,7 @@ function updateLauncher() {
 }
 let spawnActiveTab = 'launch';
 let runConfigState = null;
-const DEFAULT_RUN_SKILLS = ['ergo', 'orchestration', 'council', 'herdr-master', 'direct'];
+const DEFAULT_RUN_SKILLS = ['ergo', 'orchestration', 'council', 'direct'];
 function normalizeModelList(raw) {
   const list = Array.isArray(raw) ? raw : Object.keys(raw || {});
   return list.map(item => typeof item === 'string' ? item : (item?.model || item?.id || '')).map(s => s.trim()).filter(Boolean);
@@ -1894,7 +1894,7 @@ async function cancelHostHarnessJob(jobId) {
 
 const SYSTEM_TABS = ['harnesses', 'catalog', 'voice', 'devices', 'diagnostics'];
 const LEGACY_SYSTEM_ROUTES = new Set(['system', 'harnesses', 'catalog', 'voice-tools', 'devices', 'diagnostics']);
-const SETTINGS_SUBROUTES = new Set(['aihead', 'workflows', 'ergo', 'orchestration', 'council', 'herdr-master', 'delegation', 'models', 'available', 'voice', 'stt']);
+const SETTINGS_SUBROUTES = new Set(['aihead', 'workflows', 'ergo', 'orchestration', 'council', 'delegation', 'models', 'available', 'voice', 'stt']);
 const systemState = {
   activeTab: 'harnesses',
   coderPreviewReq: 0,

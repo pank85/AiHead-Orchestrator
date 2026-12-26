@@ -187,7 +187,7 @@ def build_proposal(
             mode_key = mode
             native_harness = plan.target_harness if mode == "native" else None
     else:
-        # council / direct / herdr-master are not squads: report the plan's own bindings.
+        # council / direct are not squads: report the plan's own bindings.
         roles = _plan_roles(plan, mode)
         workers = _empty_workers(plan, inherited_profile)
         mode_key = mode
@@ -344,8 +344,6 @@ def _plan_roles(plan: RoutingPlan, mode: str) -> List[Dict[str, Any]]:
             ("direct_binding", plan.direct_binding),
             ("direct_reviewer", plan.direct_reviewer),
         ]
-    elif plan.workflow == "herdr-master":
-        names = [("coordinator", plan.coordinator)]
     else:  # unresolved pipeline (route invalid): show what the plan asked for
         names = [(role, getattr(plan, role)) for role in _PLAN_ROLES]
 

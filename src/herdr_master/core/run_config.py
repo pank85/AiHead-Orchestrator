@@ -21,7 +21,6 @@ RUN_CONFIG_WORKFLOW_SKILLS: tuple[str, ...] = (
     "ergo",
     "orchestration",
     "council",
-    "herdr-master",
     "direct",
 )
 

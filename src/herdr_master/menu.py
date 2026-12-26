@@ -25,7 +25,6 @@ CONFIG_NAME = ".herdr-master.toml"
 
 OPTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("AiHead", ("herdm", "head")),
-    ("New Master", ("aihead", "--herdr-master")),
     ("New Ergo", ("aihead", "--ergo")),
     ("Orchestrate", ("aihead", "--orchestration")),
     ("AI Council", ("aihead", "--council")),
@@ -33,10 +32,10 @@ OPTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _SLUGS = {
-    "ergo": 2,
-    "orchestration": 3,
-    "council": 4,
-    "settings": 5,
+    "ergo": 1,
+    "orchestration": 2,
+    "council": 3,
+    "settings": 4,
 }
 _OBJECTIVE_FLAGS = {"--ergo", "--orchestration", "--council"}
 

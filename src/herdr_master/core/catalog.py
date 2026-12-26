@@ -14,7 +14,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
-CANONICAL_SKILLS = ("council", "ergo", "herdr-master", "orchestration", "aihead")
+CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead")
 LaunchMode = Literal["herdr", "native", "core"]
 PromptDelivery = Literal["positional_sep", "flag", "query_file"]
 
@@ -212,7 +212,6 @@ def _build_specs() -> dict[str, HarnessSpec]:
             ("architect", "ergo-architect"),
             ("coder", "ergo-worker"),
             ("reviewer", "ergo-reviewer"),
-            ("master", "herdr-master"),
             ("watcher", "herdr-watcher"),
         ),
     )

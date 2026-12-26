@@ -105,7 +105,7 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
             "--body-file",
             str(body_file),
             "--role",
-            "herdr-master",
+            "worker",
             "--dropbox-dir",
             str(dropbox),
         ],
@@ -176,7 +176,7 @@ def test_inbox_post_cli_writes_mode_0600_dropin(tmp_path):
     by_title = {item["title"]: item for item in inbox["items"]}
     assert by_title["Need input: deploy?"]["source_terminal"] == "t78"
     assert by_title["Need input: deploy?"]["body"].strip() == "Should we proceed?"
-    assert by_title["Done"]["source_role"] == "herdr-master"
+    assert by_title["Done"]["source_role"] == "worker"
     assert by_title["Done"]["body"].strip() == "Build succeeded."
 
 

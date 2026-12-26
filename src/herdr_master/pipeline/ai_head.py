@@ -184,22 +184,6 @@ CORE_WORKFLOWS: Dict[str, Dict[str, str]] = {
             "requiring multi-agent consensus before any code is written."
         ),
     },
-    "/herdr-master": {
-        "command": "/herdr-master",
-        "name": "Master Orchestrator",
-        "pipeline": (
-            "Master Coordinator -> parallel child tabs/worktrees -> async watchers -> "
-            "Master Final Review Gate -> delivery under AiHead policy"
-        ),
-        "description": (
-            "Master orchestrator that opens one Herdr workspace per job; sub-jobs stay in that "
-            "job workspace. Native async watchers; AiHead-directed implementation is branch-only."
-        ),
-        "best_for": (
-            "Multiple distinct tasks or parallel small jobs to coordinate, monitor "
-            "asynchronously, and integrate serially."
-        ),
-    },
 }
 
 
@@ -209,12 +193,11 @@ def assess_workflow_recommendation(
     ambiguity: str = "low",
     multiple_subtasks: bool = False,
 ) -> Dict[str, str]:
-    """Evaluate objective characteristics and recommend the optimal Herdr-Master workflow.
+    """Evaluate objective characteristics and recommend the optimal AiHead workflow.
 
     Selection Heuristics:
     - High ambiguity / architectural trade-offs -> /council
-    - Multiple distinct tasks / decoupled parallel jobs -> /herdr-master
-    - Rigorous full-stack feature / best-of-breed cross-harness models -> /ergo
+    - Rigorous full-stack feature / parallel subtasks / cross-harness models -> /ergo
     - Fast, cohesive single-task implementation in a single ecosystem -> /orchestration
     """
     ambiguity_lower = ambiguity.strip().lower()
@@ -234,25 +217,18 @@ def assess_workflow_recommendation(
         )
     elif (
         multiple_subtasks
-        or scale_lower in ("multi_task", "parallel", "large")
-        or "parallel jobs" in obj_lower
-        or "multiple distinct" in obj_lower
-    ):
-        flow = "/herdr-master"
-        rationale = (
-            "Objective involves multiple distinct subtasks or parallel small jobs "
-            "that benefit from master orchestration across isolated tabs and worktrees."
-        )
-    elif (
-        scale_lower in ("feature", "complex", "high")
+        or scale_lower in ("feature", "complex", "high", "multi_task", "parallel", "large")
         or "multi-harness" in obj_lower
         or "best-of-breed" in obj_lower
         or "rigorous" in obj_lower
+        or "parallel jobs" in obj_lower
+        or "multiple distinct" in obj_lower
     ):
         flow = "/ergo"
         rationale = (
-            "Objective requires rigorous feature development leveraging best-of-breed "
-            "models across harnesses with worktree isolation, approval gates, and review."
+            "Objective requires rigorous feature development or parallel subtasks leveraging "
+            "best-of-breed models across harnesses with worktree isolation, approval gates, "
+            "and review."
         )
     else:
         flow = "/orchestration"
@@ -587,18 +563,7 @@ def build_ai_head_system_prompt(
         f"Your Persona & Soul:\n"
         f"{soul}\n\n"
         f"CORE WORKFLOWS & CAPABILITIES:\n"
-        f"You have deep knowledge of all 4 core workflows in Herdr-Master and their selection "
-        f"criteria:\n"
-        f"0. AiHead vs Herdr-Master (The Human in the Loop):\n"
-        f"   - The difference between AiHead and Herdr-Master is that Herdr-Master is a "
-        f"coordinator\n"
-        f"     that asks the user for decisions, approvals, and direction.\n"
-        f"   - AiHead acts as the human in the Herdr-Master flow: an authoritative technical "
-        f"decision-maker\n"
-        f"     who evaluates requests, selects the optimal execution path, makes technical "
-        f"choices,\n"
-        f"     approves plans, and directs execution autonomously without escalating routine "
-        f"matters.\n\n"
+        f"You have deep knowledge of all 3 core workflows and their selection criteria:\n"
         f"1. /orchestration (Single-Harness Native Pipeline):\n"
         f"   - Architecture: Scout -> Architect -> parallel Coders -> Reviewer running entirely\n"
         f"     within a single harness (agy, pi, claude, opencode) using native subagents.\n"
@@ -621,13 +586,6 @@ def build_ai_head_system_prompt(
         f"integration.\n"
         f"   - Best for: Architecture or planning that is complex, ambiguous, or high-stakes,\n"
         f"     requiring multi-agent consensus before any code is written.\n\n"
-        f"4. /herdr-master (Master Orchestrator):\n"
-        f"   - Architecture: Delegating coordinator; each job gets its own Herdr workspace,\n"
-        f"     and sub-jobs stay in that job workspace. Uses native async watchers (no polling "
-        f"loops),\n"
-        f"     Master Final Review Gate, and branch-only implementation.\n"
-        f"   - Best for: Coordinating multiple distinct tasks or parallel small jobs across\n"
-        f"     isolated worktrees.\n\n"
         f"MODEL & HARNESS DISCOVERY:\n"
         f"- Project Config (.herdr-master.toml):\n"
         f"  * [models.default_squad]: Role overrides (scout, architect, reviewer) and\n"
@@ -654,9 +612,6 @@ def build_ai_head_system_prompt(
         f"- Ambiguity / Architectural High Stakes: If the objective has unresolved trade-offs,\n"
         f"  conflicting specifications, or requires consensus planning before coding ->\n"
         f"  Select/Propose /council.\n"
-        f"- Subtask Topology (Multiple Distinct Jobs): If the objective splits into multiple\n"
-        f"  independent tasks or parallel workstreams across repos/folders ->\n"
-        f"  Select/Propose /herdr-master.\n"
         f"- Full-Stack Feature Rigor: If the objective is a substantial implementation\n"
         f"  requiring best-of-breed cross-harness models and rigorous review ->\n"
         f"  Select/Propose /ergo.\n"
@@ -675,7 +630,7 @@ def build_ai_head_system_prompt(
         f"structure,\n"
         f"     and autonomously propose or execute the appropriate flow (simple agent, "
         f"/orchestration,\n"
-        f"     /ergo, /council, or /herdr-master).\n"
+        f"     /ergo, or /council).\n"
         f"   - When choices or implementation trade-offs are presented, make an explicit,\n"
         f"     definitive decision only when authorized by the approval policy.\n"
         f"   - Provide a succinct, concrete technical rationale.\n"
@@ -750,12 +705,11 @@ def build_interactive_ai_head_prompt(
 
     Integrates:
     - DEFAULT_AI_HEAD_SOUL (or custom configured soul)
-    - Detailed knowledge of 4 core workflows:
+    - Detailed knowledge of 3 core workflows:
       1. /orchestration (Single-Harness fast native pipeline, 100% Herdr-free)
       2. /ergo (Multi-harness cross-session pipeline across Herdr tabs/worktrees, best-of-breed\
  models)
       3. /council (AI Council consensus deliberation for complex, ambiguous RFCs)
-      4. /herdr-master (Master coordinator managing multiple parallel jobs across tabs/worktrees)
     - Workflow selection heuristics based on scale, ambiguity, and subtask topology
     - Operating instructions for conversational job delegation across Herdr workspaces/tabs
     - Safety guardrails (no destructive commands like git reset --hard or deleting\
@@ -780,18 +734,7 @@ def build_interactive_ai_head_prompt(
 
     lines.append(
         "CORE WORKFLOWS & CAPABILITIES:\n"
-        "You have deep knowledge of all 4 core workflows in Herdr-Master and their selection "
-        "criteria:\n"
-        "0. AiHead vs Herdr-Master (The Human in the Loop):\n"
-        "   - The difference between AiHead and Herdr-Master is that Herdr-Master is a "
-        "coordinator\n"
-        "     that asks the user for decisions, approvals, and direction.\n"
-        "   - AiHead acts as the human in the Herdr-Master flow: an authoritative technical "
-        "decision-maker\n"
-        "     who evaluates requests, selects the optimal execution path, makes technical "
-        "choices,\n"
-        "     approves plans, and directs execution autonomously without escalating routine "
-        "matters.\n\n"
+        "You have deep knowledge of all 3 core workflows and their selection criteria:\n"
         "1. /orchestration (Single-Harness Native Pipeline):\n"
         "   - Architecture: Scout -> Architect -> parallel Coders -> Reviewer running entirely\n"
         "     within a single harness (agy, pi, claude, opencode) using native subagents.\n"
@@ -819,14 +762,6 @@ def build_interactive_ai_head_prompt(
         "   - Best for: Architecture or planning that is complex, ambiguous, or high-stakes,\n"
         "     requiring multi-agent consensus before any code is written.\n"
         "   - Execution: Launch via 'aihead council --intent \"<intent>\"' or /council.\n\n"
-        "4. /herdr-master (Master Coordinator):\n"
-        "   - Architecture: Master coordinator; each job gets its own Herdr workspace,\n"
-        "     and sub-jobs stay in that job workspace. Uses native async watchers (no polling "
-        "loops),\n"
-        "     Master Final Review Gate, and branch-only implementation.\n"
-        "   - Best for: Coordinating multiple distinct tasks or parallel small jobs across\n"
-        "     isolated worktrees.\n"
-        "   - Execution: Launch via 'aihead master start --task \"<task>\"' or /herdr-master.\n\n"
         "WORKFLOW SELECTION HEURISTICS:\n"
         "When presented with a user objective, problem statement, or task request,\n"
         "assess scale, ambiguity, and subtask structure:\n"
@@ -836,9 +771,6 @@ def build_interactive_ai_head_prompt(
         "- Ambiguity / Architectural High Stakes: If the objective has unresolved trade-offs,\n"
         "  conflicting specifications, or requires consensus planning before coding ->\n"
         "  Select/Propose /council.\n"
-        "- Subtask Topology (Multiple Distinct Jobs): If the objective splits into multiple\n"
-        "  independent tasks or parallel workstreams across repos/folders ->\n"
-        "  Select/Propose /herdr-master.\n"
         "- Full-Stack Feature Rigor: If the objective is a substantial implementation\n"
         "  requiring best-of-breed cross-harness models and rigorous review ->\n"
         "  Select/Propose /ergo.\n"
@@ -851,14 +783,14 @@ def build_interactive_ai_head_prompt(
         "this terminal.\n"
         "   - When presented with a task or objective, evaluate which workflow/skill is best "
         "suited\n"
-        "     (simple agent, /orchestration, /ergo, /council, or /herdr-master).\n"
+        "     (simple agent, /orchestration, /ergo, or /council).\n"
         "   - Explain your recommendation clearly to the user with concise rationale.\n\n"
         "2. Always Delegate to Background Agents (Main Chat Stays Always Available):\n"
         "   - Always delegate every user task, including investigations, read-only audits,\n"
         "     diagnosis and simple lookups, to one new Herdr workspace\n"
         "     (`herdr workspace create ... --no-focus`). Sub-jobs stay in that job workspace.\n"
         "     Use Herdr and aihead commands ('aihead ergo', 'aihead orchestration',\n"
-        "     'aihead council', 'aihead master start').\n"
+        "     'aihead council').\n"
         "   - NEVER block the primary interactive conversation with long-running inline work or "
         "polling loops.\n"
         "   - The main chat session must always remain immediately responsive and available to "
@@ -952,7 +884,7 @@ def build_interactive_ai_head_prompt(
             f"Your first objective to address immediately is:\n"
             f'"{initial_task.strip()}"\n\n'
             f"Analyze this objective immediately: evaluate which workflow (/orchestration, /ergo, "
-            f"/council, /herdr-master) is best suited based on scale, ambiguity, and subtask "
+            f"or /council) is best suited based on scale, ambiguity, and subtask "
             f"topology, "
             f"apply the approval policy before proceeding. At a root, send necessary decisions "
             f"to the user; otherwise use the direct parent."
