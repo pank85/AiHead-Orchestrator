@@ -6,7 +6,7 @@ import os
 import shutil
 import uuid
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from herdr_master.herdr import core_client
@@ -38,7 +38,7 @@ class CoreOneChildReport:
 async def delegate_core_child(
     argv: list[str],
     *,
-    cwd: str | Path,
+    cwd: str | PurePath,
     name: str | None = None,
     labels: dict[str, str] | None = None,
     env: dict[str, str] | None = None,
@@ -411,7 +411,7 @@ def _reference_dict(frozen_run: dict[str, Any] | None) -> dict[str, Any] | None:
 async def delegate_core_task(
     objective: str,
     *,
-    cwd: str | Path,
+    cwd: str | PurePath,
     harness: str = "pi",
     model: str | None = None,
     effort: str | None = None,
@@ -609,7 +609,7 @@ def _build_core_workflow_prompt(
     *,
     skill: str,
     intent: str,
-    project: Path,
+    project: PurePath,
     harness: str,
     parent: str | None,
     frozen_run: dict[str, Any] | None = None,
@@ -674,14 +674,16 @@ def _build_core_workflow_prompt(
     return "\n\n".join(lines)
 
 
-def _resolve_core_workflow_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+def _resolve_core_workflow_project_dir(
+    cwd: str | PurePath | None, *, verify_cwd: bool
+) -> PurePath:
     """Resolve or validate the Core workflow project directory."""
     if verify_cwd:
         project = Path(cwd).expanduser().resolve()
         if not project.is_dir():
             raise CoreDelegationError(f"project directory does not exist: {project}")
         return project
-    if not isinstance(cwd, (str, Path)):
+    if not isinstance(cwd, (str, PurePath)):
         raise CoreDelegationError("project directory must be a non-empty absolute path")
     raw = str(cwd).strip()
     if not raw or "\x00" in raw:
@@ -692,14 +694,14 @@ def _resolve_core_workflow_project_dir(cwd: str | Path | None, *, verify_cwd: bo
     is_win_abs = win.is_absolute() and bool(win.drive)
     if (not is_posix_abs and not is_win_abs) or ".." in posix.parts or ".." in win.parts:
         raise CoreDelegationError(f"project directory must be an absolute path without '..': {raw}")
-    return Path(raw)
+    return win if is_win_abs else posix
 
 
 async def launch_core_workflow(
     skill: str,
     intent: str,
     *,
-    cwd: str | Path,
+    cwd: str | PurePath,
     config_path: Path | None = None,
     harness: str | None = None,
     model: str | None = None,

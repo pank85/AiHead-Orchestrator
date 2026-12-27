@@ -10,7 +10,7 @@ import os
 import uuid
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from shutil import which
 from typing import Any
 
@@ -152,14 +152,14 @@ async def write_remote_core_query_file(
     return target_path
 
 
-def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Path:
+def _resolve_core_project_dir(cwd: str | PurePath | None, *, verify_cwd: bool) -> PurePath:
     """Resolve or validate the Core AiHead project directory."""
     if verify_cwd:
         project = Path(cwd or Path.cwd()).expanduser().resolve()
         if not project.is_dir():
             raise CoreAiHeadError(f"project directory does not exist: {project}")
         return project
-    if not isinstance(cwd, (str, Path)):
+    if not isinstance(cwd, (str, PurePath)):
         raise CoreAiHeadError("project directory must be a non-empty absolute path")
     raw = str(cwd).strip()
     if not raw or "\x00" in raw:
@@ -170,7 +170,7 @@ def _resolve_core_project_dir(cwd: str | Path | None, *, verify_cwd: bool) -> Pa
     is_win_abs = win.is_absolute() and bool(win.drive)
     if (not is_posix_abs and not is_win_abs) or ".." in posix.parts or ".." in win.parts:
         raise CoreAiHeadError(f"project directory must be an absolute path without '..': {raw}")
-    return Path(raw)
+    return win if is_win_abs else posix
 
 
 async def ensure_core_aihead(
