@@ -33,7 +33,10 @@ from herdr_master.core.run_config import (
     parse_run_config,
 )
 from herdr_master.herdr import core_client
-from herdr_master.herdr.core_delegation import core_allowlist_for_harness
+from herdr_master.herdr.core_delegation import (
+    _bridge_confirms_same_host_os,
+    core_allowlist_for_harness,
+)
 from herdr_master.pipeline.core_prompt import build_core_aihead_prompt
 
 
@@ -305,8 +308,12 @@ async def ensure_core_aihead(
     )
     if harness_executable:
         resolved_exe = str(harness_executable).strip()
-    elif use_remote_target:
-        resolved_exe = spec.kind
+    elif bridge is not None:
+        if await _bridge_confirms_same_host_os(bridge, on=on, verify_cwd=verify_cwd):
+            exe = which(spec.kind)
+            resolved_exe = str(Path(exe).resolve()) if exe else spec.kind
+        else:
+            resolved_exe = spec.kind
     else:
         exe = which(spec.kind)
         if not exe:

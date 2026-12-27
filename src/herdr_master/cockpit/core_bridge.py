@@ -209,23 +209,11 @@ async def probe_host_profile_via_exec(
     on: str | None = None,
     timeout: float = 5.0,
 ) -> dict[str, str]:
-    """Probe target machine OS, arch, home, and shell via ``machine.exec``."""
-    try:
-        posix_reply = await machine_exec(
-            argv=list(_POSIX_OS_PROBE_ARGV),
-            on=on,
-            timeout=timeout,
-        )
-    except CockpitError as exc:
-        if exc.code == "core_unavailable" or exc.status_code == 503:
-            raise
-        posix_reply = None
-    decoded_posix = _decode_exec_stdout(posix_reply)
-    if decoded_posix is not None and decoded_posix[0] == 0:
-        parsed = _parse_posix_os_probe(decoded_posix[1])
-        if parsed is not None:
-            return parsed
+    """Probe target machine OS, arch, home, and shell via ``machine.exec``.
 
+    Probes Windows (``cmd.exe``) before POSIX ``sh`` so Windows hosts with WSL
+    or Git Bash ``sh`` on PATH are not misidentified as Linux.
+    """
     try:
         win_reply = await machine_exec(
             argv=list(_WINDOWS_OS_PROBE_ARGV),
@@ -239,6 +227,22 @@ async def probe_host_profile_via_exec(
     decoded_win = _decode_exec_stdout(win_reply)
     if decoded_win is not None and decoded_win[0] == 0:
         parsed = _parse_windows_os_probe(decoded_win[1])
+        if parsed is not None:
+            return parsed
+
+    try:
+        posix_reply = await machine_exec(
+            argv=list(_POSIX_OS_PROBE_ARGV),
+            on=on,
+            timeout=timeout,
+        )
+    except CockpitError as exc:
+        if exc.code == "core_unavailable" or exc.status_code == 503:
+            raise
+        posix_reply = None
+    decoded_posix = _decode_exec_stdout(posix_reply)
+    if decoded_posix is not None and decoded_posix[0] == 0:
+        parsed = _parse_posix_os_probe(decoded_posix[1])
         if parsed is not None:
             return parsed
 
@@ -420,8 +424,15 @@ class CoreBridge:
     async def read_terminal(self, address, *, lines=200):
         return await self._rpc("terminal.read", {"terminal": address, "lines": lines})
 
-    async def send_terminal(self, address, text, *, force=False):
-        return await self._rpc("terminal.send", {"terminal": address, "text": text, "force": force})
+    async def send_terminal(
+        self, address, text, *, force=False, timeout: float | None = None
+    ):
+        effective_timeout = max(self.rpc_timeout, 75.0) if timeout is None else timeout
+        return await self._rpc(
+            "terminal.send",
+            {"terminal": address, "text": text, "force": force},
+            timeout=effective_timeout,
+        )
 
     async def terminal_put(self, address: str, name: str, data: bytes) -> dict[str, Any]:
         return await self._call_client(
