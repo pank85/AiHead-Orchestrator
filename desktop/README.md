@@ -2,6 +2,16 @@
 
 A thin Tauri v2 (WebView2) Windows desktop shell that bundles the Python AiHead Cockpit server as a local loopback sidecar (`aihead-cockpit.exe`). No Docker or browser tab management is required.
 
+## Install or Update (Windows)
+
+Run the one-liner in PowerShell (downloads the latest x64 NSIS installer, verifies its SHA-256 checksum against `SHA256SUMS.txt`, installs silently, and launches the app):
+
+```powershell
+irm https://raw.githubusercontent.com/pank85/AiHead-Orchestrator/main/desktop/install.ps1 | iex
+```
+
+Or download **`AiHead.Cockpit_*_x64-setup.exe`** (or `.msi`) manually from [GitHub Releases](https://github.com/pank85/AiHead-Orchestrator/releases/latest).
+
 ## Architecture: Sidecar + Loopback Token Handshake
 
 1. On startup, the Tauri Rust host (`desktop/src-tauri/src/lib.rs`) generates a fresh 256-bit CSPRNG token (`getrandom`) per launch.
