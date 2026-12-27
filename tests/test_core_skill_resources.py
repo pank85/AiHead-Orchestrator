@@ -6,9 +6,11 @@ import pytest
 
 from herdr_master.core.skill_resources import (
     SkillResourceError,
+    get_harness_overlay,
     load_core_backend_overlay,
     load_ergo_core_overlay,
     load_skill_body,
+    render_skill_for_harness,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -104,3 +106,41 @@ def test_expertcreator_skill_install_and_remove(isolated_home: Path) -> None:
     res_remove = runner.invoke(aihead_app, ["skills", "remove"])
     assert res_remove.exit_code == 0, res_remove.output
     assert not installed.exists()
+
+
+_AIHEAD_HARNESS_HEADINGS = {
+    "agy": "## Antigravity (`agy`) Harness Notes",
+    "pi": "## Pi (`pi`) Harness Notes",
+    "claude": "## Claude Code (`claude`) Harness Notes",
+    "opencode": "## OpenCode (`opencode`) Harness Notes",
+    "codex": "## Codex (`codex`) Harness Notes",
+    "gemini": "## Gemini (`gemini`) Harness Notes",
+    "hermes": "## Hermes (`hermes`) Harness Notes",
+    "kilo": "## Kilo (`kilo`) Harness Notes",
+}
+
+
+def test_aihead_harness_overlays_render_and_are_bundled() -> None:
+    base_raw = (REPO_ROOT / "skills" / "aihead" / "SKILL.md").read_text(encoding="utf-8")
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    spec_text = (REPO_ROOT / "desktop" / "sidecar" / "aihead-cockpit.spec").read_text(
+        encoding="utf-8"
+    )
+
+    for harness, heading in _AIHEAD_HARNESS_HEADINGS.items():
+        overlay_path = get_harness_overlay("aihead", harness)
+        assert overlay_path is not None and overlay_path.is_file(), harness
+        overlay_text = overlay_path.read_text(encoding="utf-8")
+        assert not overlay_text.startswith("---"), f"{harness} overlay must not have frontmatter"
+        assert overlay_text.startswith(heading), harness
+
+        rendered = render_skill_for_harness("aihead", harness)
+        assert rendered.startswith(base_raw.rstrip())
+        assert rendered.endswith(overlay_text.strip() + "\n")
+
+        rel = f"skills/aihead/harnesses/{harness}.md"
+        assert f'"{rel}" = "herdr_master/_skills/aihead/harnesses/{harness}.md"' in pyproject
+        assert f'("{rel}", "herdr_master/_skills/aihead/harnesses")' in spec_text
+
+    assert get_harness_overlay("aihead", "no-such-harness") is None
+    assert render_skill_for_harness("aihead", "no-such-harness") == base_raw
