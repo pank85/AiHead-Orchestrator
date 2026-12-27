@@ -61,3 +61,96 @@ test('installation rejects an authentication or error response', async () => {
   install({ waitUntil: (p) => { promise = p; } });
   await assert.rejects(promise, /Offline page unavailable/);
 });
+
+const pwaSource = fs.readFileSync(path.join(__dirname, '../src/herdr_master/cockpit/static/pwa.js'), 'utf8');
+
+test('pwa.js syncs --app-height on cold launch, lifecycle events, and visualViewport changes', () => {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const vvListeners = new Map();
+  const setProps = [];
+  let roCallback = null;
+  let observedNode = null;
+  let registeredSw = null;
+
+  const root = {
+    clientHeight: 915,
+    style: {
+      setProperty(name, value) {
+        setProps.push([name, value]);
+      },
+    },
+  };
+  const visualViewport = {
+    height: 842.7,
+    scale: 1,
+    addEventListener(name, fn) {
+      (vvListeners.get(name) || vvListeners.set(name, []).get(name)).push(fn);
+    },
+  };
+  const windowObj = {
+    isSecureContext: true,
+    innerHeight: 915,
+    visualViewport,
+    addEventListener(name, fn) {
+      (winListeners.get(name) || winListeners.set(name, []).get(name)).push(fn);
+    },
+  };
+  const documentObj = {
+    documentElement: root,
+    visibilityState: 'visible',
+    addEventListener(name, fn) {
+      (docListeners.get(name) || docListeners.set(name, []).get(name)).push(fn);
+    },
+  };
+  const context = {
+    window: windowObj,
+    document: documentObj,
+    navigator: {
+      serviceWorker: {
+        register: async (url, opts) => {
+          registeredSw = [url, opts];
+        },
+      },
+    },
+    requestAnimationFrame: () => 1,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    ResizeObserver: class {
+      constructor(cb) { roCallback = cb; }
+      observe(node) { observedNode = node; }
+    },
+  };
+
+  vm.runInNewContext(pwaSource, context);
+
+  assert.equal(registeredSw[0], '/sw.js');
+  assert.equal(registeredSw[1].scope, '/');
+  assert.equal(observedNode, root);
+  assert.deepEqual(setProps.at(-1), ['--app-height', '842px']);
+  for (const ev of ['DOMContentLoaded', 'visibilitychange']) {
+    assert.ok(docListeners.has(ev), `expected document ${ev} listener`);
+  }
+  for (const ev of ['load', 'pageshow', 'orientationchange', 'resize']) {
+    assert.ok(winListeners.has(ev), `expected window ${ev} listener`);
+  }
+  for (const ev of ['resize', 'scroll']) {
+    assert.ok(vvListeners.has(ev), `expected visualViewport ${ev} listener`);
+  }
+
+  // Virtual keyboard opens: visualViewport shrinks while innerHeight stays larger.
+  visualViewport.height = 460;
+  for (const fn of vvListeners.get('resize')) fn();
+  assert.deepEqual(setProps.at(-1), ['--app-height', '460px']);
+
+  // Virtual keyboard closes and phone returns from background.
+  visualViewport.height = 842;
+  documentObj.visibilityState = 'visible';
+  for (const fn of docListeners.get('visibilitychange')) fn();
+  assert.deepEqual(setProps.at(-1), ['--app-height', '842px']);
+
+  // ResizeObserver detects inset adjustment without orientationchange.
+  windowObj.innerHeight = 820;
+  roCallback();
+  assert.deepEqual(setProps.at(-1), ['--app-height', '820px']);
+});
