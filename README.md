@@ -14,9 +14,22 @@ Give AiHead an engineering goal. In **Automode**, it inspects the project in two
 
 Use the **Web Cockpit** to follow parent and worker sessions in Fleet, compare live terminals in Split View, answer questions in Inbox, and review plans in Plans. You can also use the [standalone CLI](docs/cli-and-config.md).
 
-[Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+[Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+
+## Windows Desktop App (Easy Install — Single PC)
+
+The easiest way to run AiHead Cockpit on a single Windows PC — no Docker required.
+
+1. Download **`AiHead.Cockpit_*_x64-setup.exe`** (or `.msi`) from [GitHub Releases](https://github.com/pank85/AiHead-Orchestrator/releases/latest) and run the installer.
+   - *SmartScreen note:* While the installer is unsigned, click **More info → Run anyway** if Windows Defender SmartScreen prompts you.
+2. Launch **AiHead Cockpit**. Future releases arrive via signed in-app auto-updates (system tray → **Check for Updates**).
+3. Use **Manage Connections** to connect to local Windows `hc`, **WSL2**, or remote Linux/macOS/Windows `hc` instances over **SSH**.
+
+For architecture details or building from source, see [`desktop/README.md`](desktop/README.md).
 
 ## Install with Docker
+
+Use Docker when you want to run a shared Web UI / Cockpit server accessible from many PCs and devices (for example, laptops, phones/PWA, or other machines on your local network or Tailscale) — it is not required for a single PC.
 
 Docker runs one container, [pank85/aihead-cockpit](https://hub.docker.com/r/pank85/aihead-cockpit). Herdr Core and your signed-in coding agents run on the Linux host. The cockpit can control host sessions through the Core socket. Keep the default loopback binding for local use.
 
