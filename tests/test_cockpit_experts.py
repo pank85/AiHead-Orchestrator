@@ -1453,8 +1453,9 @@ async def test_cockpit_ui_experts_markup_and_js_behavior(tmp_path):
         st, _, html_bytes = await _raw_http(server, "/")
         assert st == 200
         for marker in (
-            b"styles.css?v=26",
-            b"app.js?v=26",
+            b"pwa.js?v=27",
+            b"styles.css?v=27",
+            b"app.js?v=27",
             b'<option value="expert">Expert</option>',
             b'id="spawn-expert-section"',
             b'id="spawn-expert-select"',

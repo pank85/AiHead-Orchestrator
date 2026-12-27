@@ -407,3 +407,103 @@ assert.equal(dom['#terminal-skills-message'].textContent, '');
     )
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_quick_keys_ctrl_sticky_modifier():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise quick-keys sticky Ctrl JavaScript")
+
+    term = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/terminal.js"
+    term_source = term.read_text()
+    ctrl_helper = term_source[
+        term_source.index("export function applyCtrlModifier(") : term_source.index(
+            "export class TerminalPane {"
+        )
+    ].replace("export function ", "function ", 1)
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    app_source = app.read_text()
+    quick_keys_js = app_source[
+        app_source.index("$('#quick-keys').onclick=") : app_source.index("$('#interrupt').onclick=")
+    ]
+
+    script = (
+        """
+const assert = require('node:assert/strict');
+const sentActions = [];
+let termFocused = 0;
+const ctrlBtn = {
+  attrs: {'aria-pressed': 'false'},
+  setAttribute(k, v) { this.attrs[k] = String(v); },
+  getAttribute(k) { return this.attrs[k]; },
+  closest(sel) { return sel.includes('data-modifier="ctrl"') ? this : null; },
+};
+const quickKeys = {
+  onclick: null,
+  listeners: {},
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+};
+const $ = sel => (sel === '#quick-keys' ? quickKeys : sel === '#quick-key-ctrl' ? ctrlBtn : null);
+const action = fn => fn;
+const state = {
+  selected: 't1',
+  views: new Map([['t1', {term: {focus() { termFocused += 1; }}}]]),
+};
+async function terminalAction(endpoint, body) {
+  sentActions.push([endpoint, body]);
+}
+"""
+        + ctrl_helper
+        + "\n"
+        + quick_keys_js
+        + """
+(async () => {
+  // 1. Toggle sticky Ctrl ON via pointer click -> focuses terminal, sets aria-pressed=true.
+  await quickKeys.onclick({target: ctrlBtn, detail: 1});
+  assert.equal(ctrlBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(termFocused, 1);
+
+  // 2. Typing 'c' in terminal converts to Ctrl+C (0x03) and clears sticky Ctrl.
+  assert.equal(consumeStickyCtrlInput('c'), '\\x03');
+  assert.equal(ctrlBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(consumeStickyCtrlInput('c'), 'c');
+
+  // 3. Toggle sticky Ctrl ON via keyboard (detail=0) -> does not steal focus;
+  //    then clicking Arrow Left sends ['ctrl+left'] and clears sticky Ctrl.
+  await quickKeys.onclick({target: ctrlBtn, detail: 0});
+  assert.equal(ctrlBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(termFocused, 1);
+
+  const leftBtn = {
+    dataset: {keys: 'left'},
+    closest(sel) { return sel.includes('data-keys') ? this : null; },
+  };
+  await quickKeys.onclick({target: leftBtn, detail: 1});
+  assert.deepEqual(sentActions.at(-1), ['keys', {keys: ['ctrl+left']}]);
+  assert.equal(ctrlBtn.getAttribute('aria-pressed'), 'false');
+
+  // 4. Toggle sticky Ctrl ON then click Ctrl+C -> does not double-prefix ctrl+.
+  await quickKeys.onclick({target: ctrlBtn, detail: 0});
+  const ctrlCBtn = {
+    dataset: {keys: 'ctrl+c'},
+    closest(sel) { return sel.includes('data-keys') ? this : null; },
+  };
+  await quickKeys.onclick({target: ctrlCBtn, detail: 1});
+  assert.deepEqual(sentActions.at(-1), ['keys', {keys: ['ctrl+c']}]);
+  assert.equal(ctrlBtn.getAttribute('aria-pressed'), 'false');
+
+  // 5. mousedown on modifier/key buttons prevents focus steal from terminal.
+  let prevented = false;
+  for (const fn of quickKeys.listeners.mousedown || []) {
+    fn({target: leftBtn, preventDefault() { prevented = true; }});
+  }
+  assert.equal(prevented, true);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
