@@ -1,0 +1,6 @@
+## Pi (`pi`) Harness Notes
+
+- **Synchronous bash — never block on `hc wait`**: Pi's bash tool blocks the entire turn/session. Never call `hc wait` after delegating; end your turn immediately and rely on reactive `<hc from="...">` wakeups (inspect on demand with `hc get` / `hc read`).
+- **Immediate same-turn cleanup**: As soon as you receive and retain an owned child's `REPORT`, immediately run `hc kill <child-address>` in the same turn. Never leave finished owned children open.
+- **Explicit model delegation & literal parent ID**: Always delegate via `aihead core work "<objective>" --harness <harness> --model <model> --cwd <dir>` (never bare `hc run --bg ... <harness>` relying on unpredictable defaults), and always expand `$HC_TERMINAL_ID` to the concrete literal parent address in child prompts (never pass literal `'$HC_TERMINAL_ID'`).
+- **Native `subagent` & CLI effort**: For read-only native triage/scans use the `scout` template (`thinking: low`) — never `worker`, which hardcodes `thinking: high`. Native `subagent` encodes effort as `provider/model[:effort]`; Core CLI launches split `--provider` / `--model` with `--thinking <low|medium|high|max>` and `--` positional prompt delivery (`argv`).

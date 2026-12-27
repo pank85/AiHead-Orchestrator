@@ -319,6 +319,7 @@ async def ensure_core_aihead(
     prompt = build_core_aihead_prompt(
         head_config=head, initial_task=task, origin_cwd=str(project),
         automode=head.automode if automode is None else automode,
+        harness=spec.kind,
         use_merge_requests=use_merge_requests,
         available=models_state.available,
         run_config=effective_run_config,
