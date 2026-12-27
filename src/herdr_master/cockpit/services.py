@@ -6,11 +6,13 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -153,6 +155,7 @@ from .stt import (
     resolve_provider_kind,
 )
 
+logger = logging.getLogger(__name__)
 MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
 UNSET: Any = object()
@@ -3067,21 +3070,48 @@ class CockpitServices:
     ) -> str | None:
         if not harness:
             return None
-        if not self._uses_core_host_fs(on=on) and shutil.which(harness):
+        local_os = (
+            "windows"
+            if sys.platform == "win32"
+            else ("darwin" if sys.platform == "darwin" else "linux")
+        )
+        target_os: str | None = None
+        if hasattr(self.bridge, "probe_host_profile") or hasattr(self.bridge, "machine_exec"):
+            try:
+                profile = await self._probe_host_profile(on=on)
+                raw_os = str(profile.get("os") or "").strip().lower()
+                target_os = raw_os or None
+            except Exception:
+                target_os = None
+        if (
+            not self._uses_core_host_fs(on=on)
+            and target_os == local_os
+            and shutil.which(harness)
+        ):
             return None
         if not hasattr(self.bridge, "exec_probe") and not hasattr(self.bridge, "machine_exec"):
             return None
         try:
             caps = await self.discover_host_capabilities(refresh=False, on=on)
         except Exception:
-            return None
+            return harness if target_os == "windows" else None
+        caps_os = str(caps.get("os") or "").strip().lower() or target_os
         exe = caps.get("harnesses", {}).get(harness)
-        if not exe:
+        if not exe or (
+            caps_os == "windows" and isinstance(exe, str) and exe.strip().startswith("/")
+        ):
             try:
                 caps = await self.discover_host_capabilities(refresh=True, on=on)
+                caps_os = str(caps.get("os") or "").strip().lower() or target_os
                 exe = caps.get("harnesses", {}).get(harness)
             except Exception:
-                return None
+                return harness if (caps_os == "windows" or target_os == "windows") else None
+        if isinstance(exe, str):
+            exe = exe.strip()
+        if caps_os == "windows" and isinstance(exe, str) and exe.startswith("/"):
+            return harness
+        if not exe and caps_os == "windows":
+            return harness
         return exe or None
 
     async def install_skills_to_host(
@@ -4472,6 +4502,8 @@ class CockpitServices:
                     "created_ms": self._parse_created_ms(meta, mtime_ms),
                     "reply": state.get("reply"),
                     "replied_ms": state.get("replied_ms"),
+                    "delivery_status": state.get("delivery_status"),
+                    "delivery_error": state.get("delivery_error"),
                 }
             )
         return items
@@ -4783,28 +4815,75 @@ class CockpitServices:
         item.pop("_turn", None)
         return item
 
-    async def _deliver(self, terminal, text, force=False):
+    async def _deliver(self, terminal, text, force=False, *, on: str | None = None):
         if not terminal:
             return {"sent": False, "error": "No source terminal"}
+        target = str(terminal).strip()
+        if not target:
+            return {"sent": False, "error": "No source terminal"}
+        if isinstance(on, str) and on.strip() and "/" not in target:
+            target = f"{on.strip()}/{target}"
         try:
-            result = await self.bridge.send_terminal(terminal, text, force=force)
-            if isinstance(result, dict) and (result.get("sent") is False or result.get("error")):
-                return {"sent": False, "error": str(result.get("error", "Delivery failed"))}
+            result = await self.bridge.send_terminal(target, text, force=force)
+            if isinstance(result, dict):
+                if result.get("error"):
+                    error = str(result["error"])
+                    logger.warning("Delivery to terminal %s failed: %s", target, error)
+                    return {"sent": False, "error": error}
+                if result.get("started") is False:
+                    reason = str(
+                        result.get("reason")
+                        or result.get("message")
+                        or result.get("status")
+                        or "Terminal did not start turn"
+                    )
+                    logger.warning("Delivery to terminal %s not started: %s", target, reason)
+                    return {"sent": False, "error": reason}
+                if result.get("sent") is False:
+                    error = str(result.get("error") or "Delivery failed")
+                    logger.warning("Delivery to terminal %s failed: %s", target, error)
+                    return {"sent": False, "error": error}
             return {"sent": True}
         except Exception as exc:
+            logger.warning("Delivery to terminal %s raised error: %s", target, exc)
             return {"sent": False, "error": str(exc)}
 
     async def reply_inbox(self, item_id, text, force=False, *, on: str | None = None):
         if not isinstance(text, str) or not text.strip() or not isinstance(force, bool):
             raise ValueError("text must be non-empty and force must be a boolean")
         item = await self._find_inbox(item_id, on=on)
+        source_terminal = item.get("source_terminal")
         delivery = await self._deliver(
-            item.get("source_terminal"), f"Inbox reply ({item['title']}): {text}", force
+            source_terminal, f"Inbox reply ({item['title']}): {text}", force, on=on
         )
         if item_id.startswith("live:") and not delivery["sent"]:
             raise CockpitError(delivery["error"], status_code=502, code="delivery_failed")
+        if source_terminal and not delivery["sent"]:
+            err_msg = delivery.get("error") or "Delivery failed"
+            logger.warning(
+                "Inbox reply delivery failed for %s (terminal=%s, on=%s): %s",
+                item_id,
+                source_terminal,
+                on,
+                err_msg,
+            )
+            item = await self._update_inbox(
+                item,
+                on=on,
+                reply=text,
+                replied_ms=self._now(),
+                delivery_status="failed",
+                delivery_error=err_msg,
+            )
+            return {"item": item, "delivered": False, "delivery": delivery}
         item = await self._update_inbox(
-            item, on=on, status="answered", reply=text, replied_ms=self._now()
+            item,
+            on=on,
+            status="answered",
+            reply=text,
+            replied_ms=self._now(),
+            delivery_status="delivered" if delivery["sent"] else None,
+            delivery_error=None,
         )
         return {"item": item, "delivered": delivery["sent"], "delivery": delivery}
 
@@ -5058,5 +5137,7 @@ class CockpitServices:
         delivery = {"sent": False}
         if decision != "archive" and plan.get("source_terminal"):
             prefix = "APPROVED" if decision == "approve" else "REVISE"
-            delivery = await self._deliver(plan["source_terminal"], f"{prefix}: {note}")
-        return {"plan": plan, "delivered": delivery["sent"]}
+            delivery = await self._deliver(
+                plan["source_terminal"], f"{prefix}: {note}", on=on
+            )
+        return {"plan": plan, "delivered": delivery["sent"], "delivery": delivery}

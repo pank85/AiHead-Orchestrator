@@ -126,6 +126,7 @@ async def test_docker_ensure_aihead_and_launch_workflow_host_paths(monkeypatch):
 
     machine_exec = AsyncMock(
         side_effect=[
+            _exec_text("", code=1),
             _exec_text("Linux x86_64\n/home/operator\n"),
             _exec_records("/host/repo"),
             _exec_records("/home/operator/projects/app"),
@@ -170,6 +171,7 @@ async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
         socket_path=Path("/core.sock"),
         machine_exec=AsyncMock(
             side_effect=[
+                _exec_text("", code=1),
                 _exec_text("Linux x86_64\n/home/operator\n"),
                 _exec_records("/home/operator/work"),
             ]
@@ -187,6 +189,7 @@ async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
         socket_path=Path("/core.sock"),
         machine_exec=AsyncMock(
             side_effect=[
+                _exec_text("", code=1),
                 _exec_text("Linux x86_64\n/home/operator\n"),
                 _exec_records("MISSING"),
             ]
@@ -204,6 +207,7 @@ async def test_docker_omitted_cwd_fallback_order_avoids_data_home(monkeypatch):
         socket_path=Path("/core.sock"),
         machine_exec=AsyncMock(
             side_effect=[
+                _exec_text("", code=1),
                 _exec_text("Linux x86_64\n/home/operator\n"),
                 _exec_records("/host/mounted/proj"),
             ]
@@ -220,6 +224,7 @@ async def test_docker_missing_folder_400_and_unavailable_hc_503(monkeypatch):
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: True)
     machine_exec = AsyncMock(
         side_effect=[
+            _exec_text("", code=1),
             _exec_text("Linux x86_64\n/home/operator\n"),
             _exec_records("MISSING"),
             CockpitError("core offline", status_code=503, code="core_unavailable"),
@@ -266,6 +271,7 @@ async def test_docker_launch_workflow_resolves_default_harness_from_config(monke
         socket_path=Path("/core.sock"),
         machine_exec=AsyncMock(
             side_effect=[
+                _exec_text("", code=1),
                 _exec_text("Linux x86_64\n/home/operator\n"),
                 _exec_records("/host/repo"),
                 _exec_records("/host/repo"),

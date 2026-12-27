@@ -1184,6 +1184,7 @@ assert.throws(
     assert result.returncode == 0, result.stderr
 
 
+
 def test_frontend_connection_switch_resets_state_and_restarts_event_stream():
     import shutil
     import subprocess
@@ -1438,5 +1439,94 @@ assert.equal(wsHistory[1].closed, true);
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+async def test_bridge_prefers_bare_harness_name_unless_same_host_os_confirmed(
+    tmp_path, monkeypatch
+):
+    cfg_path = tmp_path / ".herdr-master.toml"
+    cfg_path.write_text(
+        "[ai_head]\n"
+        'harness = "agy"\n'
+        'model = "gemini-3-flash"\n'
+        "\n[models.available]\n"
+        'agy = ["gemini-3-flash"]\n'
+        "\n[squad.workers.coder]\n"
+        'harness = "agy"\n'
+        'model = "gemini-3-flash"\n',
+        encoding="utf-8",
+    )
+    fake_local_agy = tmp_path / "agy"
+    fake_local_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_local_agy.chmod(0o755)
+    monkeypatch.setattr("herdr_master.herdr.core_aihead.which", lambda _k: str(fake_local_agy))
+    monkeypatch.setattr("herdr_master.herdr.core_delegation.shutil.which", lambda _k: str(fake_local_agy))
+
+    # 1. Local-looking bridge (is_remote=False, on=None, verify_cwd=True) pointing at Windows Core
+    win_local_bridge = FakeBridge(
+        "win-local",
+        is_remote=False,
+        host_profile={"os": "windows", "arch": "x86_64", "home": r"C:\Users\pank", "shell": "powershell"},
+    )
+    await ensure_core_aihead(
+        backend="core",
+        config_path=cfg_path,
+        cwd=tmp_path,
+        verify_cwd=True,
+        kind="agy",
+        model="gemini-3-flash",
+        bridge=win_local_bridge,
+    )
+    assert win_local_bridge.rpc_calls[-1][0] == "terminal.run"
+    assert win_local_bridge.rpc_calls[-1][1]["argv"][0] == "agy"
+
+    await delegate_core_task(
+        "Do work",
+        cwd=tmp_path,
+        harness="agy",
+        model="gemini-3-flash",
+        config_path=cfg_path,
+        parent="t1",
+        bridge=win_local_bridge,
+        verify_cwd=True,
+    )
+    assert win_local_bridge.rpc_calls[-1][0] == "terminal.run"
+    assert win_local_bridge.rpc_calls[-1][1]["argv"][0] == "agy"
+
+    await launch_core_workflow(
+        "ergo",
+        "Ship it",
+        cwd=tmp_path,
+        config_path=cfg_path,
+        harness="agy",
+        model="gemini-3-flash",
+        allow_standalone=True,
+        verify_cwd=True,
+        bridge=win_local_bridge,
+    )
+    assert win_local_bridge.rpc_calls[-1][0] == "terminal.run"
+    assert win_local_bridge.rpc_calls[-1][1]["argv"][0] == "agy"
+
+    # 2. Same-host same-OS bridge (linux on linux) confirms match -> resolves local executable
+    import sys
+
+    local_os = "windows" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "linux")
+    same_os_bridge = FakeBridge(
+        "same-os",
+        is_remote=False,
+        host_profile={"os": local_os, "arch": "x86_64", "home": str(tmp_path), "shell": "sh"},
+    )
+    await ensure_core_aihead(
+        backend="core",
+        config_path=cfg_path,
+        cwd=tmp_path,
+        verify_cwd=True,
+        kind="agy",
+        model="gemini-3-flash",
+        bridge=same_os_bridge,
+    )
+    assert same_os_bridge.rpc_calls[-1][1]["argv"][0] == str(fake_local_agy.resolve())
+
 
 
