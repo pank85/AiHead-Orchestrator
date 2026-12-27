@@ -1,4 +1,4 @@
-import {TerminalPane, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=20';
+import {TerminalPane, applyCtrlModifier, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=27';
 import {createSettingsController} from './settings.js';
 import {createSTTController} from './stt.js?v=20';
 
@@ -668,7 +668,7 @@ function ensureTerminalView(address, hostContainer) {
     head.append(name, mode);
     pane.append(head);
     hostContainer.append(pane);
-    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize, state.conn);
+    view = new TerminalPane(pane, address, m => { mode.textContent = m === 'pty' ? 'PTY LIVE' : m === 'reconnecting' ? 'RECONNECTING' : 'SNAPSHOT FALLBACK'; }, fontSize, state.conn, {transformInput: data => (typeof consumeStickyCtrlInput === 'function' ? consumeStickyCtrlInput(data) : data)});
     view.pane = pane;
     view.nameEl = name;
     state.views.set(address, view);
@@ -913,7 +913,38 @@ $('#send-form').onsubmit=action(async e=>{
     if(submit) submit.disabled=false;
   }
 });
-$('#quick-keys').onclick=action(async e=>{const b=e.target.closest('[data-keys]');if(b) await terminalAction('keys',{keys:b.dataset.keys.split(',')});});
+$('#quick-keys').onclick=action(async e=>{
+  const ctrlBtn = e.target.closest('[data-modifier="ctrl"]');
+  if (ctrlBtn) {
+    const next = !ctrlModifierActive;
+    setCtrlModifier(next);
+    if (next && e.detail > 0) state.views.get(state.selected)?.term?.focus?.();
+    return;
+  }
+  const b=e.target.closest('[data-keys]');
+  if(b) {
+    let keys = b.dataset.keys.split(',');
+    if (ctrlModifierActive) {
+      setCtrlModifier(false);
+      keys = keys.map((key, index) => (index === 0 && !key.includes('+') ? `ctrl+${key}` : key));
+    }
+    await terminalAction('keys',{keys});
+  }
+});
+let ctrlModifierActive = false;
+function setCtrlModifier(active) {
+  ctrlModifierActive = Boolean(active);
+  const btn = $('#quick-key-ctrl');
+  if (btn) btn.setAttribute('aria-pressed', String(ctrlModifierActive));
+}
+function consumeStickyCtrlInput(data) {
+  if (!ctrlModifierActive) return data;
+  setCtrlModifier(false);
+  return applyCtrlModifier(data);
+}
+$('#quick-keys').addEventListener('mousedown', e => {
+  if (e.target.closest('[data-modifier="ctrl"], [data-keys]')) e.preventDefault();
+});
 $('#interrupt').onclick=action(()=>terminalAction('interrupt'));
 $('#keep').onclick=action(()=>{const t=state.terminals.find(x=>addr(x)===state.selected); return terminalAction('keep',{keep:!t?.keep});});
 function addLabelRow(key='', value='') { const row=document.createElement('div'); row.className='label-row'; const k=document.createElement('input'), v=document.createElement('input'), remove=text('button','×'); k.placeholder='Key'; k.setAttribute('aria-label','Label key'); k.value=key; v.placeholder='Value'; v.setAttribute('aria-label','Label value'); v.value=value; remove.type='button'; remove.setAttribute('aria-label','Remove label'); remove.onclick=()=>row.remove(); row.append(k,v,remove); $('#label-rows').append(row); }

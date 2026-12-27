@@ -1287,8 +1287,9 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"styles.css?v=26",
-        b"app.js?v=26",
+        b"pwa.js?v=27",
+        b"styles.css?v=27",
+        b"app.js?v=27",
     ):
         assert marker in page
 
@@ -1457,3 +1458,122 @@ async def test_remote_inbox_and_plans_server_dispatch(tmp_path):
     assert status == 200 and cleared == {"deleted_count": 1, "pending_count": 0}
     deleted, status = await server._dispatch("DELETE", f"/api/inbox/{item['id']}", {}, {})
     assert status == 200 and deleted == {"deleted": item["id"]}
+
+
+@pytest.mark.asyncio
+async def test_quick_keys_order_svg_arrows_and_android_pwa_viewport(server):
+    from html.parser import HTMLParser
+
+    headers = {"X-Cockpit-Token": "secret"}
+    page = await request(server, "/", headers=headers)
+    assert b"200 OK" in page
+    html = page.split(b"\r\n\r\n", 1)[1].decode("utf-8")
+
+    assert "viewport-fit=cover" in html
+    assert "interactive-widget=resizes-content" in html
+    assert "/static/pwa.js?v=27" in html
+    assert "/static/styles.css?v=27" in html
+    assert "/static/app.js?v=27" in html
+
+    class QuickKeysParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.in_quick_keys = False
+            self.depth = 0
+            self.current_btn = None
+            self.buttons = []
+
+        def handle_starttag(self, tag, attrs):
+            attr_map = dict(attrs)
+            if not self.in_quick_keys and tag == "div" and attr_map.get("id") == "quick-keys":
+                self.in_quick_keys = True
+                self.depth = 1
+                return
+            if not self.in_quick_keys:
+                return
+            if tag == "div":
+                self.depth += 1
+            elif tag == "button":
+                self.current_btn = {
+                    "attrs": attr_map,
+                    "text": [],
+                    "svgs": [],
+                }
+            elif tag == "svg" and self.current_btn is not None:
+                self.current_btn["svgs"].append(attr_map)
+
+        def handle_endtag(self, tag):
+            if not self.in_quick_keys:
+                return
+            if tag == "button" and self.current_btn is not None:
+                self.current_btn["text"] = "".join(self.current_btn["text"]).strip()
+                self.buttons.append(self.current_btn)
+                self.current_btn = None
+            elif tag == "div":
+                self.depth -= 1
+                if self.depth == 0:
+                    self.in_quick_keys = False
+
+        def handle_data(self, data):
+            if self.current_btn is not None:
+                self.current_btn["text"].append(data)
+
+    parser = QuickKeysParser()
+    parser.feed(html)
+    buttons = parser.buttons
+
+    ordered_keys = [
+        b["attrs"].get("data-keys")
+        or b["attrs"].get("data-modifier")
+        or b["attrs"].get("id")
+        for b in buttons
+    ]
+    assert ordered_keys == [
+        "esc",
+        "ctrl+c",
+        "ctrl",
+        "up",
+        "down",
+        "left",
+        "right",
+        "attach-file",
+        "enter",
+        "tab",
+        "y,enter",
+        "interrupt",
+        "keep",
+        "labels",
+        "kill",
+        "remove",
+    ]
+
+    ctrl_btn = buttons[2]
+    assert ctrl_btn["text"] == "Ctrl"
+    assert ctrl_btn["attrs"].get("aria-pressed") == "false"
+
+    expected_arrows = [
+        (3, "up", "Arrow Up", "Up"),
+        (4, "down", "Arrow Down", "Down"),
+        (5, "left", "Arrow Left", "Left"),
+        (6, "right", "Arrow Right", "Right"),
+    ]
+    for idx, data_key, aria_label, title in expected_arrows:
+        btn = buttons[idx]
+        assert btn["attrs"].get("data-keys") == data_key
+        assert btn["attrs"].get("aria-label") == aria_label
+        assert btn["attrs"].get("title") == title
+        assert btn["text"] == ""
+        assert len(btn["svgs"]) == 1
+        assert btn["svgs"][0].get("aria-hidden") == "true"
+        assert btn["svgs"][0].get("stroke") == "currentColor"
+
+    styles_resp = await request(server, "/static/styles.css", headers=headers)
+    assert b"200 OK" in styles_resp
+    styles = styles_resp.split(b"\r\n\r\n", 1)[1].decode("utf-8")
+    for css_marker in (
+        "var(--app-height, 100dvh)",
+        "env(safe-area-inset-bottom, 0px)",
+        "overflow-x: auto",
+        "display-mode: standalone",
+    ):
+        assert css_marker in styles, f"Missing CSS marker: {css_marker}"

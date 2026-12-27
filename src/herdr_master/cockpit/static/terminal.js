@@ -40,10 +40,27 @@ export function saveTerminalFontSize(size) {
   try { localStorage.setItem(fontSizeKey, String(size)); } catch { /* Keep the live setting. */ }
 }
 
+export function applyCtrlModifier(data) {
+  if (typeof data !== 'string' || data.length !== 1) return data;
+  const code = data.charCodeAt(0);
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+    return String.fromCharCode(code & 0x1f);
+  }
+  if (data === '@' || data === ' ') return '\x00';
+  if (data === '[') return '\x1b';
+  if (data === '\\') return '\x1c';
+  if (data === ']') return '\x1d';
+  if (data === '^') return '\x1e';
+  if (data === '_') return '\x1f';
+  if (data === '?') return '\x7f';
+  return data;
+}
+
 export class TerminalPane {
-  constructor(container, address, onMode = () => {}, fontSize = terminalFontSize.default, connId = '') {
+  constructor(container, address, onMode = () => {}, fontSize = terminalFontSize.default, connId = '', {transformInput} = {}) {
     this.container = container; this.address = address; this.onMode = onMode; this.closed = false;
     this.connId = String(connId || '').trim();
+    this.transformInput = typeof transformInput === 'function' ? transformInput : null;
     this.lastCols = null; this.lastRows = null; this.connected = false;
     this.reconnectDelays = [1000, 2000, 5000]; this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.suppressSelectionCopy = false; this.isSelecting = false; this.pendingSelectionCopy = false;
@@ -71,7 +88,7 @@ export class TerminalPane {
     this.host = document.createElement('div'); this.host.className = 'terminal-host'; this.screen.append(this.host);
     this.term.open(this.host);
     this.syncScrollableState();
-    this.term.onData(data => this.send({type:'input', data}));
+    this.term.onData(data => this.send({type:'input', data: this.transformInput ? this.transformInput(data) : data}));
     this.selectionDisposable = this.term.onSelectionChange(() => this.handleSelectionChange());
     this.scrollDisposables = [
       this.term.onScroll?.(() => this.syncScrollableState()),
