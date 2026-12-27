@@ -25,7 +25,7 @@ Provide a first-class, user-owned **Experts** library in AiHead Cockpit: reusabl
 ### Non-Goals
 
 - **Separate from `persona-human-architect`**: Experts are completely independent from the singleton read-only review gate in `src/herdr_master/core/persona.py` (`~/.herdr-master/persona/`, `/api/persona*`, `aihead persona`). Experts do not share storage, schemas, APIs, or UI views with `persona-human-architect`.
-- **Not a project config section**: Experts are stored in Cockpit's own user configuration directory, not in `.herdr-master.toml`. They are connection-independent and never mutate project TOML files.
+- **Not a project config section**: Experts are stored on the connected Herdr Core (`hc`) host under `<host_home>/.herdr-master/cockpit/experts/`, not in `.herdr-master.toml`. They never mutate project TOML files.
 - **Not a secret store**: Expert files must never store API keys, tokens, passwords, or private credentials.
 - **Not a permission bypass**: Expert launches always keep `skip_permissions=False` in `build_core_argv` and never emit bypass flags (`CORE_BYPASS_FLAGS`).
 - **Advisory defaults, not hard locks**: Saved `harness`, `model`, and `effort` values are proposed defaults that remain editable at launch time; launch-time validation still checks catalog/harness validity.
@@ -36,11 +36,13 @@ Provide a first-class, user-owned **Experts** library in AiHead Cockpit: reusabl
 
 ### Location
 
-Experts are owned by the Cockpit host and stored under the same platform config root as `connections.json` (resolved via `default_connections_dir()` in `src/herdr_master/cockpit/connections.py`):
+Experts are stored in the shared Cockpit host directory alongside Inbox and Plans so that Docker Web UI, Windows Desktop (SSH/WSL/local), Android PWA, and host CLI (`aihead cockpit expert-post`) all read and write the exact same library:
 
-- **Unix (Linux / macOS)**: `~/.config/aihead-cockpit/experts/<slug>.md`
-- **Windows**: `%APPDATA%\aihead-cockpit\experts\<slug>.md` (fallback: `~/AppData/Roaming/aihead-cockpit/experts/<slug>.md`)
-- **Override**: `CockpitConfig.experts_dir` / `AIHEAD_COCKPIT_EXPERTS_DIR` (or `<connections_dir>/experts` when `CockpitConfig.connections_dir` or `auth_dir` is explicitly configured in tests/deployments).
+- **Shared host path (Unix & Windows)**: `<host_home>/.herdr-master/cockpit/experts/<slug>.md`
+  - **Local native Cockpit & host CLI**: `~/.herdr-master/cockpit/experts/<slug>.md` (`%USERPROFILE%\.herdr-master\cockpit\experts\<slug>.md` on Windows).
+  - **Docker & remote SSH/WSL Cockpit connections**: accessed over `hc` (`CoreBridge.probe_host_profile`, `machine_exec`, `file_read`, `file_write`) using `PurePosixPath` on POSIX hosts and `PureWindowsPath` on Windows hosts, resolving `<host_home>` on the target `hc` host.
+- **Legacy migration (non-destructive)**: When the local default `~/.herdr-master/cockpit/experts/` directory is empty or not yet created and valid `.md` files exist in the previous per-client path (`~/.config/aihead-cockpit/experts/` on Unix, `%APPDATA%\aihead-cockpit\experts\` on Windows), `ExpertStore` copies them non-destructively on first access without modifying or deleting the originals.
+- **Override**: `CockpitConfig.experts_dir` / `AIHEAD_COCKPIT_EXPERTS_DIR` (or `<connections_dir>/experts` / `<auth_dir>/experts` when explicitly configured for local/test isolation).
 
 ### Slug / ID Contract
 
@@ -101,9 +103,9 @@ You are a PostgreSQL performance specialist...
 
 All `/api/experts*` endpoints require standard Cockpit authentication (`X-Cockpit-Token` header or `aihead_cockpit_session` cookie) and existing Host/Origin checks in `CockpitServer`.
 
-### Connection-Independent Endpoints
+### Connection-Scoped CRUD, Export & Import Endpoints
 
-Dispatched in `CockpitServer._dispatch()` **before** `_resolve_target(query)` (alongside `/api/connections`), so managing Experts works even when no Herdr Core connection is active:
+All `/api/experts*` endpoints accept an optional `?conn=<conn_id>` query parameter and default to the active connection when `?conn=` is omitted (so existing callers without `?conn=` keep working cleanly). When the target connection uses a remote or Docker `hc` host (`_uses_remote_experts_fs()`), operations read and write `<host_home>/.herdr-master/cockpit/experts/<slug>.md` over `hc`; otherwise they use the local `ExpertStore`:
 
 | Method & Path | Purpose | Status Codes |
 | --- | --- | --- |
@@ -242,7 +244,7 @@ Add three subcommands under `aihead cockpit` in `src/herdr_master/cli/cockpit.py
    - Validates `AIHEAD_COCKPIT_URL` uses `http://` or `https://` scheme; enforces explicit timeout (e.g. 10s).
    - Never passes the token in URL query parameters or subprocess `argv`.
    - Never logs or echoes the token in stdout/stderr on errors.
-2. **Local fallback mode**: If `AIHEAD_COCKPIT_URL` is unset (or `--experts-dir` is explicitly provided), the CLI reads/writes the local Cockpit experts directory (`default_connections_dir() / "experts"`, or `AIHEAD_COCKPIT_EXPERTS_DIR` / `--experts-dir`) directly through `herdr_master.cockpit.experts` with `file_lock`.
+2. **Local fallback mode**: If `AIHEAD_COCKPIT_URL` is unset (or `--experts-dir` is explicitly provided), the CLI reads/writes the shared local Cockpit experts directory (`~/.herdr-master/cockpit/experts/`, or `AIHEAD_COCKPIT_EXPERTS_DIR` / `--experts-dir`) directly through `herdr_master.cockpit.experts` with `file_lock`. Because this is the exact same folder Docker and Windows Cockpit read over `hc`, host CLI writes are immediately visible in every Cockpit client connected to that host.
 
 ### Safe Auto-Propagation of `AIHEAD_COCKPIT_URL` / `AIHEAD_COCKPIT_TOKEN`
 
@@ -323,8 +325,8 @@ Capabilities:
 ## 8. Acceptance Criteria
 
 ### Phase A
-- [ ] Experts persist as UTF-8 YAML-frontmatter + Markdown files under `~/.config/aihead-cockpit/experts/<slug>.md` (Unix) and `%APPDATA%\aihead-cockpit\experts\<slug>.md` (Windows) with `0700`/`0600` permissions, `file_lock`, atomic `os.replace`, and symlink rejection.
-- [ ] `GET/POST /api/experts`, `GET/PUT/DELETE /api/experts/<id>`, `GET /api/experts/export`, and `POST /api/experts/import` work with zero active Herdr Core connections and enforce Cockpit token/cookie auth.
+- [ ] Experts persist as UTF-8 YAML-frontmatter + Markdown files under `<host_home>/.herdr-master/cockpit/experts/<slug>.md` (shared over `hc` for Docker and remote SSH/WSL connections, and locally via `ExpertStore` with `0700`/`0600` permissions, `file_lock`, atomic `os.replace`, symlink rejection, and non-destructive legacy migration from `~/.config/aihead-cockpit/experts/` or `%APPDATA%\aihead-cockpit\experts\`).
+- [ ] `GET/POST /api/experts`, `GET/PUT/DELETE /api/experts/<id>`, `GET /api/experts/export`, and `POST /api/experts/import` resolve `?conn=<id>` (defaulting to the active connection), route to the connected `hc` host when remote/Docker, fall back to the local `ExpertStore` otherwise, and enforce Cockpit token/cookie auth.
 - [ ] Export supports single `.md` and all/filtered `.json`; Import supports `.md` and `.json` with `dry_run=true` preview and `skip` / `rename` / `overwrite` conflict modes.
 - [ ] `aihead cockpit expert-list`, `expert-show`, and `expert-post` use `AIHEAD_COCKPIT_URL` + `X-Cockpit-Token` header when configured and fall back to the local Cockpit experts dir otherwise; tokens never appear in `argv` or error logs.
 - [ ] `core/persona.py` (`persona-human-architect`) behavior and storage remain completely untouched.

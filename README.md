@@ -1,6 +1,6 @@
 # AiHead Orchestrator
 
-**AiHead coordinates coding agents autonomously. The Web Cockpit gives you a browser UI for [Herdr Core](https://herdr.dev).**
+**A Web & Desktop Cockpit for [Herdr Core (`hc`)](https://herdr.dev), paired with built-in skills for autonomous, multi-agent software engineering.**
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-pank85%2FAiHead--Orchestrator-181717?style=flat&logo=github)](https://github.com/pank85/AiHead-Orchestrator)
 [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-pank85%2Faihead--cockpit-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/pank85/aihead-cockpit)
@@ -10,11 +10,26 @@
 [![Herdr: v0.9.5+](https://img.shields.io/badge/herdr-v0.9.5+-8A2BE2.svg)](https://herdr.dev)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 
-Give AiHead an engineering goal. In **Automode**, it inspects the project in two read-only stages, selects a workflow and rated models, validates the choices, and delegates the work in the background. Your main chat stays available for decisions and new requests.
+AiHead Orchestrator has two halves that work together:
 
-Use the **Web Cockpit** to follow parent and worker sessions in Fleet, compare live terminals in Split View, answer questions in Inbox, and review plans in Plans. You can also use the [standalone CLI](docs/cli-and-config.md).
+1. **The Cockpit UI for Herdr Core (`hc`)** — supervise all your live coding-agent sessions (local, WSL2, or remote over SSH) from a Windows desktop app, Docker web server, or mobile PWA. Watch parent and worker terminals in **Fleet** and **Split View**, answer agent questions in **Inbox**, review and approve proposals in **Plans**, and manage reusable specialist **Experts** across all connected devices. (A [standalone CLI](docs/cli-and-config.md) is also included.)
+2. **Built-in autonomous AI skills** — instead of staying locked to one AI CLI or one model, install five structured workflows onto your coding harnesses:
+   - **`/aihead`** — your autonomous AI tech lead. Give it a task and it handles the rest: picks the best skill for the job (`/ergo`, `/council`, `/orchestration`, or direct delegation), consults your **Persona** for architectural decisions, brings in saved **Experts**, delegates execution to background workers, reviews the result, and merges and pushes when approved—keeping your main chat free.
+   - **`/council`** — ask a multi-model council to debate and design a solution for hard or ambiguous problems before anyone writes code.
+   - **`/ergo`** — multi-harness orchestration for completing complex tasks: pick the strongest harness and model for each role (Scout, Architect, parallel Coders, blind Reviewer) rather than staying inside one tool.
+   - **`/orchestration`** — the same structured Scout → Architect → Coders → Reviewer pipeline as `/ergo`, running inside a single harness with smart per-role model picks via its own subagents.
+   - **`/expertcreator`** — save any successful workflow or specialist role as a reusable [Cockpit Expert](docs/experts.md).
 
-[Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+[How It Works](#how-it-works--real-example) · [Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+
+## How It Works — Real Example
+
+You tell **AiHead**: *"Do this super difficult task."* AiHead delegates through **Ergo**:
+
+1. **Scout *(fast & cheap)*** — e.g. **DeepSeek** on the **Pi** harness scans the codebase and gathers what's needed.
+2. **Architect** — e.g. **Claude Code** with **Opus** reads that context, writes the plan, and picks the best harness & model for each task (simple DTO changes → **Haiku** / **Luna**, fast easy tasks → **Grok**, complex tasks → **Agy** with **Neon**).
+3. **Review Gate** — The plan returns to **AiHead**, which reviews it with the help of the **Architect Persona**, requests corrections or approves, and kicks off parallel work.
+4. **Reviewer** — e.g. **Codex** with **Sol** reviews the finished changes and sends targeted fixes back to the coders until everything passes.
 
 ## Windows Desktop App (Easy Install — Single PC)
 
@@ -75,6 +90,7 @@ aihead --automode --task "Find why the CSV importer drops the last row, fix it, 
 | Topic | Document |
 | :--- | :--- |
 | **Web Cockpit & Docker Setup** (Docker Compose, `hc` host discovery, skill sync, TOTP/pairing, Nginx/NPM HTTPS) | [docs/web-cockpit.md](docs/web-cockpit.md) |
+| **Cockpit Experts** (reusable Markdown specialists shared via `hc`, `New → Expert`, Export/Import, CLI, auto-discovery) | [docs/experts.md](docs/experts.md) |
 | **AI Install Prompts** (ready-to-paste prompts for Docker or native systemd install) | [docs/web-cockpit-install-prompt.md](docs/web-cockpit-install-prompt.md) |
 | **Autonomous AiHead & Workflows** (automode architecture, 2-stage triage, dynamic workers, modes, invariants) | [docs/autonomous-aihead.md](docs/autonomous-aihead.md) |
 | **Model Evaluation & Controlled Dispatch** (6-dimension ratings, zero-auth benchmarks, manifest/approval dispatch) | [docs/model-evaluation.md](docs/model-evaluation.md) |
@@ -82,7 +98,7 @@ aihead --automode --task "Find why the CSV importer drops the last row, fix it, 
 | **Supported Harnesses & Herdr Core Matrix** (8 harnesses, skill destinations, Core capability matrix) | [docs/harnesses-and-core.md](docs/harnesses-and-core.md) |
 | **Council & AiHead Guide** | [docs/council-aihead.md](docs/council-aihead.md) |
 | **Tests and lint** | [Verification commands](docs/cli-and-config.md#testing--verification) |
-| **Skill guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) |
+| **Skill guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) · [ExpertCreator](docs/skills/expertcreator.md) |
 
 The Core backend supports Antigravity, Pi, Claude Code, OpenCode, Hermes, Codex, Gemini and Kilo in simulations. Live interactive verification remains pending (`route_verified=false`).
 

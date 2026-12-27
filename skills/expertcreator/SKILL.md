@@ -97,7 +97,7 @@ rm -f "$TMP_MD"
 
 ## Remote Cockpit & Token Safety
 
-- `aihead cockpit expert-list`, `expert-show`, and `expert-post` automatically target the Cockpit host's single library over HTTP whenever `AIHEAD_COCKPIT_URL` and `AIHEAD_COCKPIT_TOKEN` are present in the environment (including remote SSH/WSL/peer terminals), and fall back to the local Cockpit experts directory (`~/.config/aihead-cockpit/experts/` on Unix, `%APPDATA%\aihead-cockpit\experts\` on Windows) otherwise.
+- `aihead cockpit expert-list`, `expert-show`, and `expert-post` automatically target the Cockpit host's single library over HTTP whenever `AIHEAD_COCKPIT_URL` and `AIHEAD_COCKPIT_TOKEN` are present in the environment (including remote SSH/WSL/peer terminals), and fall back to the shared local Cockpit experts directory (`~/.herdr-master/cockpit/experts/` on both Unix and Windows) otherwise.
 - **Never** print, echo, log, pass on the command line, or embed `AIHEAD_COCKPIT_TOKEN` (or any other credential) in responses, shell arguments, or Expert instructions.
 
 ---
