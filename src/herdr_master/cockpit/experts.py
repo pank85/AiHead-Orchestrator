@@ -79,15 +79,24 @@ _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
+def legacy_experts_dir(
+    *, os_name: str | None = None, environ: Mapping[str, str] | None = None
+) -> Path:
+    """Return the legacy per-client Experts directory (~/.config/aihead-cockpit/experts)."""
+    env = os.environ if environ is None else environ
+    return default_connections_dir(os_name=os_name, environ=env) / "experts"
+
+
 def default_experts_dir(
     *, os_name: str | None = None, environ: Mapping[str, str] | None = None
 ) -> Path:
-    """Return the platform-appropriate Cockpit-owned Experts directory."""
+    """Return the shared Cockpit Experts directory (~/.herdr-master/cockpit/experts)."""
+    del os_name  # Unified host path across Unix and Windows (matching Inbox & Plans).
     env = os.environ if environ is None else environ
     override = env.get("AIHEAD_COCKPIT_EXPERTS_DIR")
     if isinstance(override, str) and override.strip():
         return Path(override.strip()).expanduser()
-    return default_connections_dir(os_name=os_name, environ=env) / "experts"
+    return Path.home() / ".herdr-master" / "cockpit" / "experts"
 
 
 def utc_now_iso() -> str:
@@ -604,14 +613,271 @@ def _allocate_rename_slug(base_id: str, occupied: set[str]) -> str:
         suffix += 1
 
 
-class ExpertStore:
-    """Process-safe YAML+Markdown store rooted in Cockpit's config directory."""
-
-    def __init__(self, experts_dir: Path | None = None) -> None:
-        self.experts_dir = (
-            Path(experts_dir).expanduser() if experts_dir is not None else default_experts_dir()
+def filter_experts(
+    experts: Sequence[Expert], *, q: str | None = None, tag: str | None = None
+) -> list[Expert]:
+    """Sort and filter Experts by optional tag and substring query."""
+    query_text = q.strip().lower() if isinstance(q, str) and q.strip() else None
+    tag_filter = tag.strip().lower() if isinstance(tag, str) and tag.strip() else None
+    if tag_filter is not None and not _TAG_RE.match(tag_filter):
+        raise CockpitError(
+            f"Invalid tag filter '{tag}'",
+            status_code=400,
+            code="invalid_expert",
         )
+    items = sorted(experts, key=lambda item: (item.name.lower(), item.id))
+    if tag_filter is not None:
+        items = [item for item in items if tag_filter in item.tags]
+    if query_text is not None:
+        items = [
+            item
+            for item in items
+            if query_text in item.id.lower()
+            or query_text in item.name.lower()
+            or query_text in item.description.lower()
+            or any(query_text in t for t in item.tags)
+        ]
+    return items
+
+
+def validate_export_request(
+    *, ids: Sequence[str] | None = None, fmt: str = "json"
+) -> tuple[list[str] | None, str]:
+    """Validate export format and optional id list."""
+    normalized_fmt = fmt.strip().lower() if isinstance(fmt, str) else ""
+    if normalized_fmt not in VALID_EXPORT_FORMATS:
+        raise CockpitError(
+            "format must be 'json' or 'md'",
+            status_code=400,
+            code="invalid_expert",
+        )
+    requested_ids: list[str] | None = None
+    if ids is not None:
+        requested_ids = []
+        seen: set[str] = set()
+        for raw_id in ids:
+            slug = validate_slug(raw_id)
+            if slug not in seen:
+                seen.add(slug)
+                requested_ids.append(slug)
+    return requested_ids, normalized_fmt
+
+
+def build_export_payload(
+    selected: Sequence[Expert], *, fmt: str = "json"
+) -> tuple[str, str, bytes]:
+    """Format selected experts as a single .md file or a JSON bundle."""
+    _, normalized_fmt = validate_export_request(fmt=fmt)
+    if normalized_fmt == "md":
+        if not selected:
+            raise CockpitError(
+                "No matching expert found for Markdown export",
+                status_code=404,
+                code="not_found",
+            )
+        if len(selected) != 1:
+            raise CockpitError(
+                "Markdown export requires exactly one expert; pass ids=<slug>",
+                status_code=400,
+                code="invalid_expert",
+            )
+        expert = selected[0]
+        return (
+            f"{expert.id}.md",
+            "text/markdown; charset=utf-8",
+            render_expert_markdown(expert).encode("utf-8"),
+        )
+
+    bundle = {
+        "schema_version": EXPERT_BUNDLE_SCHEMA_VERSION,
+        "exported_at": utc_now_iso(),
+        "experts": [expert.to_dict(include_instructions=True) for expert in selected],
+    }
+    return (
+        "aihead-experts.json",
+        "application/json",
+        (json.dumps(bundle, indent=2) + "\n").encode("utf-8"),
+    )
+
+
+def plan_expert_imports(
+    payload: Mapping[str, Any] | str,
+    existing_map: Mapping[str, Expert | None],
+    *,
+    conflict: str = "skip",
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], list[Expert]]:
+    """Validate and plan Expert imports against an existing slug map."""
+    if not isinstance(conflict, str) or conflict.strip().lower() not in VALID_CONFLICT_MODES:
+        allowed = ", ".join(sorted(VALID_CONFLICT_MODES))
+        raise CockpitError(
+            f"Invalid conflict mode '{conflict}'. Expected one of: {allowed}",
+            status_code=400,
+            code="invalid_expert",
+        )
+    mode = conflict.strip().lower()
+    if not isinstance(dry_run, bool):
+        raise CockpitError(
+            "dry_run must be a boolean",
+            status_code=400,
+            code="invalid_expert",
+        )
+    candidates = ExpertStore._extract_import_candidates(payload)
+    occupied = dict(existing_map)
+    summary = {"create": 0, "overwrite": 0, "rename": 0, "skip": 0, "error": 0}
+    items: list[dict[str, Any]] = []
+    to_write: list[Expert] = []
+    now = utc_now_iso()
+
+    for raw_item in candidates:
+        raw_id = raw_item.get("id") if isinstance(raw_item, Mapping) else None
+        raw_name = raw_item.get("name") if isinstance(raw_item, Mapping) else None
+        try:
+            candidate = Expert.from_dict(
+                raw_item,
+                require_full_metadata=False,
+                default_now=now,
+            )
+        except CockpitError as exc:
+            summary["error"] += 1
+            items.append(
+                {
+                    "id": raw_id if isinstance(raw_id, str) else None,
+                    "resolved_id": None,
+                    "name": raw_name if isinstance(raw_name, str) else None,
+                    "action": "error",
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        orig_id = candidate.id
+        final_expert: Expert | None = None
+        if orig_id not in occupied:
+            action = "create"
+            resolved_id = orig_id
+            final_expert = replace(candidate, id=resolved_id, updated_at=now)
+            occupied[resolved_id] = final_expert
+        elif mode == "skip":
+            action = "skip"
+            resolved_id = orig_id
+        elif mode == "rename":
+            action = "rename"
+            resolved_id = _allocate_rename_slug(orig_id, set(occupied.keys()))
+            final_expert = replace(
+                candidate,
+                id=resolved_id,
+                created_at=now,
+                updated_at=now,
+            )
+            occupied[resolved_id] = final_expert
+        else:
+            action = "overwrite"
+            resolved_id = orig_id
+            prior = occupied[orig_id]
+            preserved_created = prior.created_at if prior is not None else now
+            final_expert = replace(
+                candidate,
+                id=resolved_id,
+                created_at=preserved_created,
+                updated_at=now,
+            )
+            occupied[resolved_id] = final_expert
+
+        if not dry_run and final_expert is not None:
+            to_write.append(final_expert)
+
+        summary[action] += 1
+        items.append(
+            {
+                "id": orig_id,
+                "resolved_id": resolved_id,
+                "name": candidate.name,
+                "action": action,
+                "error": None,
+            }
+        )
+
+    return (
+        {
+            "dry_run": dry_run,
+            "conflict": mode,
+            "summary": summary,
+            "items": items,
+        },
+        to_write,
+    )
+
+
+class ExpertStore:
+    """Process-safe YAML+Markdown store rooted in Cockpit's shared host directory."""
+
+    def __init__(
+        self, experts_dir: Path | None = None, *, legacy_dir: Path | None = None
+    ) -> None:
+        if experts_dir is not None:
+            self.experts_dir = Path(experts_dir).expanduser()
+            self._legacy_dir = Path(legacy_dir).expanduser() if legacy_dir is not None else None
+        else:
+            self.experts_dir = default_experts_dir()
+            env_override = os.environ.get("AIHEAD_COCKPIT_EXPERTS_DIR", "").strip()
+            self._legacy_dir = (
+                Path(legacy_dir).expanduser()
+                if legacy_dir is not None
+                else (None if env_override else legacy_experts_dir())
+            )
         self.lock_path = self.experts_dir / ".lock"
+        self._legacy_checked = False
+
+    def _read_legacy_experts(self) -> list[Expert]:
+        legacy = self._legacy_dir
+        if legacy is None:
+            return []
+        if legacy.parent.is_symlink() or legacy.is_symlink() or not legacy.is_dir():
+            return []
+        try:
+            if self.experts_dir.exists() and legacy.resolve() == self.experts_dir.resolve():
+                return []
+        except OSError:
+            return []
+        found: list[Expert] = []
+        for path in sorted(legacy.glob("*.md")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            stem = path.stem
+            if not _SLUG_RE.match(stem):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+                expert = parse_expert_markdown(text, expected_id=stem, require_full_metadata=True)
+            except (OSError, UnicodeDecodeError, CockpitError):
+                continue
+            found.append(expert)
+        return found
+
+    def _maybe_migrate_legacy(self) -> None:
+        """Non-destructively copy legacy experts on first access when the new dir is empty."""
+        if self._legacy_checked or self._legacy_dir is None:
+            return
+        self._legacy_checked = True
+        self._check_dir_safe()
+        if self.experts_dir.exists():
+            if not self.experts_dir.is_dir():
+                return
+            try:
+                if any(self.experts_dir.iterdir()):
+                    return
+            except OSError:
+                return
+        legacy_experts = self._read_legacy_experts()
+        if not legacy_experts:
+            return
+        self._ensure_dir()
+        with file_lock(self.lock_path):
+            for expert in legacy_experts:
+                target = self._expert_path(expert.id)
+                if not target.exists():
+                    self._write_expert_unlocked(expert)
 
     def _check_dir_safe(self) -> None:
         if self.experts_dir.parent.is_symlink() or self.experts_dir.is_symlink():
@@ -739,35 +1005,18 @@ class ExpertStore:
     ) -> list[Expert]:
         """List saved experts sorted by name (case-insensitive) then id."""
         self._check_dir_safe()
-        query_text = q.strip().lower() if isinstance(q, str) and q.strip() else None
-        tag_filter = tag.strip().lower() if isinstance(tag, str) and tag.strip() else None
-        if tag_filter is not None and not _TAG_RE.match(tag_filter):
-            raise CockpitError(
-                f"Invalid tag filter '{tag}'",
-                status_code=400,
-                code="invalid_expert",
-            )
+        self._maybe_migrate_legacy()
         if not self.experts_dir.exists():
-            return []
+            return filter_experts([], q=q, tag=tag)
         with file_lock(self.lock_path, shared=True):
             experts = self._list_experts_unlocked()
-        if tag_filter is not None:
-            experts = [item for item in experts if tag_filter in item.tags]
-        if query_text is not None:
-            experts = [
-                item
-                for item in experts
-                if query_text in item.id.lower()
-                or query_text in item.name.lower()
-                or query_text in item.description.lower()
-                or any(query_text in t for t in item.tags)
-            ]
-        return experts
+        return filter_experts(experts, q=q, tag=tag)
 
     def get_expert(self, expert_id: str) -> Expert:
         """Read a single expert by slug."""
         slug = validate_slug(expert_id)
         self._check_dir_safe()
+        self._maybe_migrate_legacy()
         if not self.experts_dir.exists():
             raise CockpitError(
                 f"Expert '{slug}' not found",
@@ -794,6 +1043,7 @@ class ExpertStore:
             )
         now = utc_now_iso()
         expert = Expert.from_dict(data, require_full_metadata=False, default_now=now)
+        self._maybe_migrate_legacy()
         self._ensure_dir()
         with file_lock(self.lock_path):
             target = self._expert_path(expert.id)
@@ -823,6 +1073,7 @@ class ExpertStore:
                 code="invalid_expert",
             )
         self._check_dir_safe()
+        self._maybe_migrate_legacy()
         if not self.experts_dir.exists():
             raise CockpitError(
                 f"Expert '{slug}' not found",
@@ -853,6 +1104,7 @@ class ExpertStore:
         """Delete an existing expert file by slug."""
         slug = validate_slug(expert_id)
         self._check_dir_safe()
+        self._maybe_migrate_legacy()
         if not self.experts_dir.exists():
             raise CockpitError(
                 f"Expert '{slug}' not found",
@@ -874,24 +1126,9 @@ class ExpertStore:
         self, *, ids: Sequence[str] | None = None, fmt: str = "json"
     ) -> tuple[str, str, bytes]:
         """Export one expert as Markdown or selected/all experts as a JSON bundle."""
-        normalized_fmt = fmt.strip().lower() if isinstance(fmt, str) else ""
-        if normalized_fmt not in VALID_EXPORT_FORMATS:
-            raise CockpitError(
-                "format must be 'json' or 'md'",
-                status_code=400,
-                code="invalid_expert",
-            )
-        requested_ids: list[str] | None = None
-        if ids is not None:
-            requested_ids = []
-            seen: set[str] = set()
-            for raw_id in ids:
-                slug = validate_slug(raw_id)
-                if slug not in seen:
-                    seen.add(slug)
-                    requested_ids.append(slug)
-
+        requested_ids, normalized_fmt = validate_export_request(ids=ids, fmt=fmt)
         self._check_dir_safe()
+        self._maybe_migrate_legacy()
         if not self.experts_dir.exists():
             if requested_ids:
                 raise CockpitError(
@@ -906,37 +1143,7 @@ class ExpertStore:
                     selected = [self._read_expert_unlocked(slug) for slug in requested_ids]
                 else:
                     selected = self._list_experts_unlocked()
-
-        if normalized_fmt == "md":
-            if not selected:
-                raise CockpitError(
-                    "No matching expert found for Markdown export",
-                    status_code=404,
-                    code="not_found",
-                )
-            if len(selected) != 1:
-                raise CockpitError(
-                    "Markdown export requires exactly one expert; pass ids=<slug>",
-                    status_code=400,
-                    code="invalid_expert",
-                )
-            expert = selected[0]
-            return (
-                f"{expert.id}.md",
-                "text/markdown; charset=utf-8",
-                render_expert_markdown(expert).encode("utf-8"),
-            )
-
-        bundle = {
-            "schema_version": EXPERT_BUNDLE_SCHEMA_VERSION,
-            "exported_at": utc_now_iso(),
-            "experts": [expert.to_dict(include_instructions=True) for expert in selected],
-        }
-        return (
-            "aihead-experts.json",
-            "application/json",
-            (json.dumps(bundle, indent=2) + "\n").encode("utf-8"),
-        )
+        return build_export_payload(selected, fmt=normalized_fmt)
 
     @staticmethod
     def _extract_import_candidates(payload: Mapping[str, Any] | str) -> list[dict[str, Any]]:
@@ -1054,113 +1261,30 @@ class ExpertStore:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Import one Markdown expert or a JSON bundle with conflict handling and dry-run."""
-        if not isinstance(conflict, str) or conflict.strip().lower() not in VALID_CONFLICT_MODES:
-            allowed = ", ".join(sorted(VALID_CONFLICT_MODES))
-            raise CockpitError(
-                f"Invalid conflict mode '{conflict}'. Expected one of: {allowed}",
-                status_code=400,
-                code="invalid_expert",
-            )
-        mode = conflict.strip().lower()
-        if not isinstance(dry_run, bool):
-            raise CockpitError(
-                "dry_run must be a boolean",
-                status_code=400,
-                code="invalid_expert",
-            )
-        candidates = self._extract_import_candidates(payload)
-
-        def _apply(existing_map: dict[str, Expert | None], *, write: bool) -> dict[str, Any]:
-            occupied = dict(existing_map)
-            summary = {"create": 0, "overwrite": 0, "rename": 0, "skip": 0, "error": 0}
-            items: list[dict[str, Any]] = []
-            now = utc_now_iso()
-
-            for raw_item in candidates:
-                raw_id = raw_item.get("id") if isinstance(raw_item, Mapping) else None
-                raw_name = raw_item.get("name") if isinstance(raw_item, Mapping) else None
-                try:
-                    candidate = Expert.from_dict(
-                        raw_item,
-                        require_full_metadata=False,
-                        default_now=now,
-                    )
-                except CockpitError as exc:
-                    summary["error"] += 1
-                    items.append(
-                        {
-                            "id": raw_id if isinstance(raw_id, str) else None,
-                            "resolved_id": None,
-                            "name": raw_name if isinstance(raw_name, str) else None,
-                            "action": "error",
-                            "error": str(exc),
-                        }
-                    )
-                    continue
-
-                orig_id = candidate.id
-                final_expert: Expert | None = None
-                if orig_id not in occupied:
-                    action = "create"
-                    resolved_id = orig_id
-                    final_expert = replace(candidate, id=resolved_id, updated_at=now)
-                    occupied[resolved_id] = final_expert
-                elif mode == "skip":
-                    action = "skip"
-                    resolved_id = orig_id
-                elif mode == "rename":
-                    action = "rename"
-                    resolved_id = _allocate_rename_slug(orig_id, set(occupied.keys()))
-                    final_expert = replace(
-                        candidate,
-                        id=resolved_id,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    occupied[resolved_id] = final_expert
-                else:
-                    action = "overwrite"
-                    resolved_id = orig_id
-                    prior = occupied[orig_id]
-                    preserved_created = prior.created_at if prior is not None else now
-                    final_expert = replace(
-                        candidate,
-                        id=resolved_id,
-                        created_at=preserved_created,
-                        updated_at=now,
-                    )
-                    occupied[resolved_id] = final_expert
-
-                if write and final_expert is not None:
-                    self._write_expert_unlocked(final_expert)
-
-                summary[action] += 1
-                items.append(
-                    {
-                        "id": orig_id,
-                        "resolved_id": resolved_id,
-                        "name": candidate.name,
-                        "action": action,
-                        "error": None,
-                    }
-                )
-
-            return {
-                "dry_run": dry_run,
-                "conflict": mode,
-                "summary": summary,
-                "items": items,
-            }
-
         self._check_dir_safe()
         if dry_run:
             if not self.experts_dir.exists():
-                return _apply({}, write=False)
+                existing: dict[str, Expert | None] = {
+                    exp.id: exp for exp in self._read_legacy_experts()
+                }
+                result, _ = plan_expert_imports(
+                    payload, existing, conflict=conflict, dry_run=True
+                )
+                return result
             with file_lock(self.lock_path, shared=True):
                 existing = self._existing_slugs_unlocked()
-            return _apply(existing, write=False)
+            result, _ = plan_expert_imports(
+                payload, existing, conflict=conflict, dry_run=True
+            )
+            return result
 
+        self._maybe_migrate_legacy()
         self._ensure_dir()
         with file_lock(self.lock_path):
             existing = self._existing_slugs_unlocked()
-            return _apply(existing, write=True)
+            result, to_write = plan_expert_imports(
+                payload, existing, conflict=conflict, dry_run=False
+            )
+            for final_expert in to_write:
+                self._write_expert_unlocked(final_expert)
+            return result

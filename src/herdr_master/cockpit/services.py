@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
@@ -121,7 +121,22 @@ from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 from .agent_chat import AgentChat
 from .core_bridge import CockpitError, CoreBridge, probe_host_profile_via_exec
-from .experts import Expert, build_expert_prompt
+from .experts import (
+    _SLUG_RE,
+    ALLOWED_CREATE_FIELDS,
+    ALLOWED_UPDATE_FIELDS,
+    Expert,
+    ExpertStore,
+    build_expert_prompt,
+    build_export_payload,
+    filter_experts,
+    parse_expert_markdown,
+    plan_expert_imports,
+    render_expert_markdown,
+    utc_now_iso,
+    validate_export_request,
+    validate_slug,
+)
 from .harness_ops import (
     HOST_PATH_PREFIX,
     WINDOWS_PATH_PREFIX,
@@ -283,7 +298,10 @@ done
 _UNIX_DROPBOX_STAT_SCRIPT = r"""
 dir=$1
 name=$2
-[ -d "$dir" ] && [ ! -L "$dir" ] || exit 4
+if [ -L "$dir" ]; then
+  exit 3
+fi
+[ -d "$dir" ] || exit 4
 target="$dir/$name"
 if [ -L "$target" ]; then
   exit 3
@@ -295,7 +313,10 @@ stat -c '%Y %s' -- "$target" 2>/dev/null || stat -f '%m %z' -- "$target" 2>/dev/
 _UNIX_DROPBOX_DELETE_SCRIPT = r"""
 dir=$1
 name=$2
-[ -d "$dir" ] && [ ! -L "$dir" ] || exit 4
+if [ -L "$dir" ]; then
+  exit 3
+fi
+[ -d "$dir" ] || exit 4
 target="$dir/$name"
 if [ -L "$target" ]; then
   exit 3
@@ -327,7 +348,7 @@ _WINDOWS_DROPBOX_STAT_SCRIPT = (
     "$name = $env:AIHEAD_DROPBOX_NAME; "
     "if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 4 }; "
     "$d = Get-Item -LiteralPath $dir -Force; "
-    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 4 }; "
+    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
     "$target = Join-Path -Path $d.FullName -ChildPath $name; "
     "if (-not (Test-Path -LiteralPath $target)) { exit 4 }; "
     "$item = Get-Item -LiteralPath $target -Force; "
@@ -343,7 +364,7 @@ _WINDOWS_DROPBOX_DELETE_SCRIPT = (
     "$name = $env:AIHEAD_DROPBOX_NAME; "
     "if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 4 }; "
     "$d = Get-Item -LiteralPath $dir -Force; "
-    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 4 }; "
+    "if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
     "$target = Join-Path -Path $d.FullName -ChildPath $name; "
     "if (-not (Test-Path -LiteralPath $target)) { exit 4 }; "
     "$item = Get-Item -LiteralPath $target -Force; "
@@ -383,6 +404,8 @@ class CockpitServices:
         persona_dir: Path | None = None,
         dropbox_dir: Path | None = None,
         auth_dir: Path | None = None,
+        experts_dir: Path | None = None,
+        experts_store: ExpertStore | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
@@ -399,6 +422,16 @@ class CockpitServices:
             if dropbox_dir is not None
             else (Path.home() / ".herdr-master" / "cockpit")
         )
+        self._experts_store = (
+            experts_store
+            if experts_store is not None
+            else ExpertStore(
+                experts_dir
+                if experts_dir is not None
+                else (self.dropbox_dir / "experts" if dropbox_dir is not None else None)
+            )
+        )
+        self._experts_lock = asyncio.Lock()
         self.stt_secrets = STTSecretsStore(auth_dir)
         self.agent_chat = AgentChat(self.bridge, self.stt_secrets.auth_dir)
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
@@ -426,6 +459,15 @@ class CockpitServices:
     def _uses_core_host_fs(self, *, on: str | None = None) -> bool:
         """True when host probing/browsing/path resolution must go through hc."""
         return on is not None or _in_docker() or getattr(self.bridge, "is_remote", False) is True
+
+    def _uses_remote_experts_fs(self) -> bool:
+        """True when Experts CRUD/export/import should target the connected hc host FS."""
+        return (
+            self._uses_core_host_fs()
+            and hasattr(self.bridge, "file_read")
+            and hasattr(self.bridge, "file_write")
+            and hasattr(self.bridge, "machine_exec")
+        )
 
     async def _probe_host_profile(
         self, *, on: str | None = None, refresh: bool = False
@@ -3519,6 +3561,205 @@ class CockpitServices:
             "cwd": resolved_cwd_str,
             "name": effective_name,
         }
+
+    # ------------------------------------------------------------------
+    # Host-shared Experts storage (<host_home>/.herdr-master/cockpit/experts)
+    # ------------------------------------------------------------------
+
+    async def _remote_experts_dir(self) -> tuple[str, str]:
+        target_os, root = await self._remote_cockpit_root()
+        return target_os, self._join_remote_path(target_os, root, "experts")
+
+    async def _remote_read_expert_raw(self, slug: str) -> str | None:
+        validated = validate_slug(slug)
+        try:
+            loaded = await self._remote_read_drop_file("experts", validated)
+        except CockpitError as exc:
+            if exc.code == "path_forbidden":
+                raise CockpitError(
+                    f"Refusing to access symlinked expert file '{validated}.md'",
+                    status_code=400,
+                    code="unsafe_path",
+                ) from exc
+            raise
+        if loaded is None:
+            return None
+        return loaded[2]
+
+    async def _remote_existing_experts(self) -> dict[str, Expert | None]:
+        _, entries = await self._remote_iter_drop_files("experts")
+        existing: dict[str, Expert | None] = {}
+        for stem, _path, content, _mtime in entries:
+            if not _SLUG_RE.match(stem):
+                continue
+            try:
+                existing[stem] = parse_expert_markdown(
+                    content, expected_id=stem, require_full_metadata=True
+                )
+            except CockpitError:
+                existing[stem] = None
+        return existing
+
+    async def _remote_write_expert(self, expert: Expert, *, check_safe: bool = True) -> None:
+        if check_safe:
+            await self._remote_read_expert_raw(expert.id)
+        target_os, experts_dir = await self._remote_experts_dir()
+        file_path = self._join_remote_path(target_os, experts_dir, f"{expert.id}.md")
+        await self.bridge.file_write(file_path, render_expert_markdown(expert))
+
+    async def _remote_get_expert(self, slug: str) -> Expert:
+        raw = await self._remote_read_expert_raw(slug)
+        if raw is None:
+            raise CockpitError(
+                f"Expert '{slug}' not found",
+                status_code=404,
+                code="not_found",
+            )
+        return parse_expert_markdown(raw, expected_id=slug, require_full_metadata=True)
+
+    async def list_experts(
+        self, *, q: str | None = None, tag: str | None = None
+    ) -> list[Expert]:
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.list_experts(q=q, tag=tag)
+        # Validate filter arguments up-front (even when remote dir is empty).
+        filter_experts([], q=q, tag=tag)
+        existing = await self._remote_existing_experts()
+        experts = [item for item in existing.values() if item is not None]
+        return filter_experts(experts, q=q, tag=tag)
+
+    async def get_expert(self, expert_id: str) -> Expert:
+        slug = validate_slug(expert_id)
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.get_expert(slug)
+        return await self._remote_get_expert(slug)
+
+    async def create_expert(self, data: Mapping[str, Any]) -> Expert:
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.create_expert(data)
+        if not isinstance(data, Mapping):
+            raise CockpitError(
+                "Expert payload must be a JSON object",
+                status_code=400,
+                code="invalid_expert",
+            )
+        unknown = sorted(set(data.keys()) - ALLOWED_CREATE_FIELDS)
+        if unknown:
+            raise CockpitError(
+                f"Unsupported expert field(s): {', '.join(unknown)}",
+                status_code=400,
+                code="invalid_expert",
+            )
+        now = utc_now_iso()
+        expert = Expert.from_dict(data, require_full_metadata=False, default_now=now)
+        async with self._experts_lock:
+            existing = await self._remote_read_expert_raw(expert.id)
+            if existing is not None:
+                raise CockpitError(
+                    f"Expert '{expert.id}' already exists",
+                    status_code=409,
+                    code="conflict",
+                )
+            await self._remote_write_expert(expert, check_safe=False)
+        return expert
+
+    async def update_expert(self, expert_id: str, data: Mapping[str, Any]) -> Expert:
+        slug = validate_slug(expert_id)
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.update_expert(slug, data)
+        if not isinstance(data, Mapping):
+            raise CockpitError(
+                "Expert update payload must be a JSON object",
+                status_code=400,
+                code="invalid_expert",
+            )
+        unknown = sorted(set(data.keys()) - ALLOWED_UPDATE_FIELDS)
+        if unknown:
+            raise CockpitError(
+                f"Unsupported expert update field(s): {', '.join(unknown)}",
+                status_code=400,
+                code="invalid_expert",
+            )
+        async with self._experts_lock:
+            existing = await self._remote_get_expert(slug)
+            updated = Expert(
+                schema_version=existing.schema_version,
+                id=existing.id,
+                name=data["name"] if "name" in data else existing.name,
+                description=data["description"] if "description" in data else existing.description,
+                harness=data["harness"] if "harness" in data else existing.harness,
+                model=data["model"] if "model" in data else existing.model,
+                effort=data["effort"] if "effort" in data else existing.effort,
+                tags=data["tags"] if "tags" in data else existing.tags,
+                created_at=existing.created_at,
+                updated_at=utc_now_iso(),
+                instructions=(
+                    data["instructions"] if "instructions" in data else existing.instructions
+                ),
+            )
+            await self._remote_write_expert(updated, check_safe=False)
+        return updated
+
+    async def delete_expert(self, expert_id: str) -> str:
+        slug = validate_slug(expert_id)
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.delete_expert(slug)
+        async with self._experts_lock:
+            try:
+                deleted = await self._unlink_drop_file_async("experts", slug)
+            except CockpitError as exc:
+                if exc.code == "path_forbidden":
+                    raise CockpitError(
+                        f"Refusing to access symlinked expert file '{slug}.md'",
+                        status_code=400,
+                        code="unsafe_path",
+                    ) from exc
+                raise
+            if not deleted:
+                raise CockpitError(
+                    f"Expert '{slug}' not found",
+                    status_code=404,
+                    code="not_found",
+                )
+        return slug
+
+    async def export_experts(
+        self, *, ids: Sequence[str] | None = None, fmt: str = "json"
+    ) -> tuple[str, str, bytes]:
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.export_experts(ids=ids, fmt=fmt)
+        requested_ids, normalized_fmt = validate_export_request(ids=ids, fmt=fmt)
+        if requested_ids is not None:
+            selected = [await self._remote_get_expert(slug) for slug in requested_ids]
+        else:
+            selected = await self.list_experts()
+        return build_export_payload(selected, fmt=normalized_fmt)
+
+    async def import_experts(
+        self,
+        payload: Mapping[str, Any] | str,
+        *,
+        conflict: str = "skip",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if not self._uses_remote_experts_fs():
+            return self._experts_store.import_experts(
+                payload, conflict=conflict, dry_run=dry_run
+            )
+        if dry_run:
+            existing = await self._remote_existing_experts()
+            result, _ = plan_expert_imports(
+                payload, existing, conflict=conflict, dry_run=True
+            )
+            return result
+        async with self._experts_lock:
+            existing = await self._remote_existing_experts()
+            result, to_write = plan_expert_imports(
+                payload, existing, conflict=conflict, dry_run=False
+            )
+            for final_expert in to_write:
+                await self._remote_write_expert(final_expert, check_safe=True)
+            return result
 
     async def launch_worker(
         self,

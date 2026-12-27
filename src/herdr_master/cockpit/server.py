@@ -638,6 +638,19 @@ class CockpitServer:
             return False
         raise HTTPError(400, f"{key} must be true or false")
 
+    async def _resolve_experts_service(self, query):
+        """Resolve the connection target for /api/experts* routes.
+
+        Defaults to the active connection when ``?conn=`` is omitted. Returns the
+        target CockpitServices when it backs Experts over the connected hc host
+        filesystem, or None to use the local ExpertStore.
+        """
+        _, s = await self._resolve_target(query)
+        if s is not None and callable(getattr(type(s), "_uses_remote_experts_fs", None)):
+            if s._uses_remote_experts_fs():
+                return s
+        return None
+
     async def _handle_experts_export(self, writer, query):
         raw_ids_values = query.get("ids", [])
         ids: list[str] | None = None
@@ -650,7 +663,11 @@ class CockpitServer:
         if parsed_ids:
             ids = parsed_ids
         fmt = query.get("format", ["json"])[0]
-        filename, content_type, payload = self.experts.export_experts(ids=ids, fmt=fmt)
+        s = await self._resolve_experts_service(query)
+        if s is not None:
+            filename, content_type, payload = await s.export_experts(ids=ids, fmt=fmt)
+        else:
+            filename, content_type, payload = self.experts.export_experts(ids=ids, fmt=fmt)
         await self._reply(
             writer,
             200,
@@ -660,6 +677,7 @@ class CockpitServer:
         )
 
     async def _handle_experts_import(self, writer, query, headers, body):
+        s = await self._resolve_experts_service(query)
         content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type in {"text/markdown", "text/plain"}:
             try:
@@ -668,7 +686,10 @@ class CockpitServer:
                 raise HTTPError(400, "Expected UTF-8 Markdown body") from exc
             conflict = query.get("conflict", ["skip"])[0]
             dry_run = self._parse_bool_query(query, "dry_run", default=False)
-            result = self.experts.import_experts(md_text, conflict=conflict, dry_run=dry_run)
+            if s is not None:
+                result = await s.import_experts(md_text, conflict=conflict, dry_run=dry_run)
+            else:
+                result = self.experts.import_experts(md_text, conflict=conflict, dry_run=dry_run)
         else:
             data = self._body(body)
             conflict = (
@@ -681,7 +702,10 @@ class CockpitServer:
                 if "dry_run" in data
                 else self._parse_bool_query(query, "dry_run", default=False)
             )
-            result = self.experts.import_experts(data, conflict=conflict, dry_run=dry_run)
+            if s is not None:
+                result = await s.import_experts(data, conflict=conflict, dry_run=dry_run)
+            else:
+                result = self.experts.import_experts(data, conflict=conflict, dry_run=dry_run)
         await self._json(writer, 200, result)
 
     @staticmethod
@@ -763,11 +787,15 @@ class CockpitServer:
             return await self.connections.list_machines(q("conn")), 200
 
         if path == "/api/experts":
+            experts_svc = await self._resolve_experts_service(query)
             if method == "GET":
                 include_instructions = self._parse_bool_query(
                     query, "include_instructions", default=False
                 )
-                experts = self.experts.list_experts(q=q("q"), tag=q("tag"))
+                if experts_svc is not None:
+                    experts = await experts_svc.list_experts(q=q("q"), tag=q("tag"))
+                else:
+                    experts = self.experts.list_experts(q=q("q"), tag=q("tag"))
                 return {
                     "experts": [
                         item.to_dict(include_instructions=include_instructions)
@@ -775,7 +803,10 @@ class CockpitServer:
                     ]
                 }, 200
             if method == "POST":
-                created = self.experts.create_expert(data)
+                if experts_svc is not None:
+                    created = await experts_svc.create_expert(data)
+                else:
+                    created = self.experts.create_expert(data)
                 return created.to_dict(include_instructions=True), 201
             raise HTTPError(404, "Not found", "not_found")
         if (
@@ -786,14 +817,28 @@ class CockpitServer:
             expert_id = raw_segments[3]
             if not expert_id or expert_id in {"export", "import"}:
                 raise HTTPError(404, "Not found", "not_found")
+            experts_svc = await self._resolve_experts_service(query)
             if method == "GET":
-                return self.experts.get_expert(expert_id).to_dict(include_instructions=True), 200
+                expert = (
+                    await experts_svc.get_expert(expert_id)
+                    if experts_svc is not None
+                    else self.experts.get_expert(expert_id)
+                )
+                return expert.to_dict(include_instructions=True), 200
             if method == "PUT":
-                return self.experts.update_expert(expert_id, data).to_dict(
-                    include_instructions=True
-                ), 200
+                updated = (
+                    await experts_svc.update_expert(expert_id, data)
+                    if experts_svc is not None
+                    else self.experts.update_expert(expert_id, data)
+                )
+                return updated.to_dict(include_instructions=True), 200
             if method == "DELETE":
-                return {"deleted": self.experts.delete_expert(expert_id)}, 200
+                deleted_id = (
+                    await experts_svc.delete_expert(expert_id)
+                    if experts_svc is not None
+                    else self.experts.delete_expert(expert_id)
+                )
+                return {"deleted": deleted_id}, 200
             raise HTTPError(404, "Not found", "not_found")
 
         b, s = await self._resolve_target(query)
@@ -1052,7 +1097,14 @@ class CockpitServer:
                         raise HTTPError(
                             400, f"Unsupported launch field(s): {', '.join(unknown)}"
                         )
-                    expert = self.experts.get_expert(expert_id)
+                    if (
+                        s is not None
+                        and callable(getattr(type(s), "_uses_remote_experts_fs", None))
+                        and s._uses_remote_experts_fs()
+                    ):
+                        expert = await s.get_expert(expert_id)
+                    else:
+                        expert = self.experts.get_expert(expert_id)
                     on_target = self._parse_on(query, data)
                     expert_kwargs: dict[str, object] = {}
                     for key in ("harness", "model", "effort", "cwd", "name", "task"):

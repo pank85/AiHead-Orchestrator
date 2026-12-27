@@ -1287,9 +1287,9 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"pwa.js?v=27",
-        b"styles.css?v=27",
-        b"app.js?v=27",
+        b"pwa.js?v=28",
+        b"styles.css?v=28",
+        b"app.js?v=28",
     ):
         assert marker in page
 
@@ -1471,9 +1471,9 @@ async def test_quick_keys_order_svg_arrows_and_android_pwa_viewport(server):
 
     assert "viewport-fit=cover" in html
     assert "interactive-widget=resizes-content" in html
-    assert "/static/pwa.js?v=27" in html
-    assert "/static/styles.css?v=27" in html
-    assert "/static/app.js?v=27" in html
+    assert "/static/pwa.js?v=28" in html
+    assert "/static/styles.css?v=28" in html
+    assert "/static/app.js?v=28" in html
 
     class QuickKeysParser(HTMLParser):
         def __init__(self):
@@ -1577,3 +1577,231 @@ async def test_quick_keys_order_svg_arrows_and_android_pwa_viewport(server):
         "display-mode: standalone",
     ):
         assert css_marker in styles, f"Missing CSS marker: {css_marker}"
+
+
+@pytest.mark.asyncio
+async def test_api_experts_connection_scoped_routing_and_active_default(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from herdr_master.cockpit.connections import (
+        ConnectionManager,
+        ConnectionProfile,
+        ConnectionStore,
+    )
+    from herdr_master.cockpit.core_bridge import CockpitError
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    remote_home = tmp_path / "remote_home"
+    remote_home.mkdir()
+    local_experts = tmp_path / "local_experts"
+    launched_terms: list[dict] = []
+
+    class LocalStubBridge:
+        is_remote = False
+        socket_path = tmp_path / "local.sock"
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    class RemoteStubBridge:
+        is_remote = True
+        socket_path = tmp_path / "remote.sock"
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {"os": "linux", "arch": "x86_64", "home": str(remote_home), "shell": "sh"}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            p = Path(path)
+            if not p.is_file():
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": p.read_text(encoding="utf-8")}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            p.write_bytes(raw)
+            return {"path": path, "bytes": len(raw)}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                *(argv or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout or 10.0)
+            return {
+                "code": proc.returncode,
+                "stdout": base64.b64encode(stdout).decode("ascii"),
+                "stderr": base64.b64encode(stderr).decode("ascii"),
+                "timed_out": False,
+                "truncated": False,
+            }
+
+        async def run_terminal(self, **kwargs):
+            launched_terms.append(kwargs)
+            return {"address": "t99r", "state": "live"}
+
+    conn_store = ConnectionStore(tmp_path / "conns")
+    conn_store.save(
+        [
+            ConnectionProfile.default_local(),
+            ConnectionProfile(id="ssh-dev", name="SSH Dev", kind="ssh", host="dev.example"),
+        ],
+        active_id="local",
+    )
+
+    local_bridge = LocalStubBridge()
+    remote_bridge = RemoteStubBridge()
+    local_services = CockpitServices(
+        project_root=tmp_path, bridge=local_bridge, experts_dir=local_experts
+    )
+    remote_services = CockpitServices(project_root=tmp_path, bridge=remote_bridge)
+    monkeypatch.setattr(
+        remote_services,
+        "_resolve_host_harness_executable",
+        lambda *_a, **_kw: asyncio.sleep(0, result=None),
+    )
+
+    mgr = ConnectionManager(
+        store=conn_store,
+        project_root=tmp_path,
+        bridge_factory=lambda p: local_bridge if p.id == "local" else remote_bridge,
+        services_factory=lambda p, _b: local_services if p.id == "local" else remote_services,
+    )
+    srv = CockpitServer(
+        CockpitConfig(
+            port=0,
+            token="secret",
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth",
+            experts_dir=local_experts,
+        ),
+        connections=mgr,
+    )
+    await srv.start()
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    try:
+        # 1. Default active connection (local): creates in local_experts
+        resp = await request(
+            srv,
+            "/api/experts",
+            method="POST",
+            headers=headers,
+            body=json.dumps(
+                {"id": "local-only", "name": "Local Only", "instructions": "# Local\nHi."}
+            ).encode(),
+        )
+        assert b"201 Created" in resp
+        assert (local_experts / "local-only.md").is_file()
+
+        # 2. Explicit ?conn=ssh-dev creates in remote_home/.herdr-master/cockpit/experts/
+        resp = await request(
+            srv,
+            "/api/experts?conn=ssh-dev",
+            method="POST",
+            headers=headers,
+            body=json.dumps(
+                {
+                    "id": "remote-only",
+                    "name": "Remote Only",
+                    "harness": "claude",
+                    "instructions": "# Remote\nHello.",
+                }
+            ).encode(),
+        )
+        assert b"201 Created" in resp
+        remote_file = remote_home / ".herdr-master" / "cockpit" / "experts" / "remote-only.md"
+        assert remote_file.is_file()
+        assert not (local_experts / "remote-only.md").exists()
+
+        # 3. Listing with ?conn=ssh-dev vs default (local) stays isolated per host
+        list_local = json.loads(
+            (await request(srv, "/api/experts", headers={"X-Cockpit-Token": "secret"}))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert [e["id"] for e in list_local["experts"]] == ["local-only"]
+
+        list_remote = json.loads(
+            (
+                await request(
+                    srv, "/api/experts?conn=ssh-dev", headers={"X-Cockpit-Token": "secret"}
+                )
+            )
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert [e["id"] for e in list_remote["experts"]] == ["remote-only"]
+
+        # 4. Export & import with ?conn=ssh-dev target the remote host
+        exp_resp = await request(
+            srv,
+            "/api/experts/export?conn=ssh-dev&ids=remote-only&format=md",
+            headers={"X-Cockpit-Token": "secret"},
+        )
+        assert b"200 OK" in exp_resp
+        md_payload = exp_resp.split(b"\r\n\r\n", 1)[1]
+        assert b"id: remote-only" in md_payload
+
+        imp_resp = await request(
+            srv,
+            "/api/experts/import?conn=ssh-dev&conflict=rename",
+            method="POST",
+            headers={"X-Cockpit-Token": "secret", "Content-Type": "text/markdown"},
+            body=md_payload,
+        )
+        assert b"200 OK" in imp_resp
+        renamed_remote = (
+            remote_home / ".herdr-master" / "cockpit" / "experts" / "remote-only-2.md"
+        )
+        assert renamed_remote.is_file()
+
+        # 5. Launch with ?conn=ssh-dev loads Expert from remote host
+        launch_resp = await request(
+            srv,
+            "/api/experts/remote-only/launch?conn=ssh-dev",
+            method="POST",
+            headers=headers,
+            body=json.dumps({"cwd": str(remote_home)}).encode(),
+        )
+        assert b"201 Created" in launch_resp
+        assert launched_terms and launched_terms[-1]["labels"]["aihead.expert"] == "remote-only"
+
+        # 6. Activating ssh-dev makes calls WITHOUT ?conn= default to ssh-dev
+        act_resp = await request(
+            srv,
+            "/api/connections/ssh-dev/activate",
+            method="POST",
+            headers=headers,
+            body=b"{}",
+        )
+        assert b"200 OK" in act_resp
+        list_active = json.loads(
+            (await request(srv, "/api/experts", headers={"X-Cockpit-Token": "secret"}))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert {e["id"] for e in list_active["experts"]} == {"remote-only", "remote-only-2"}
+
+        # 7. Unknown ?conn= returns 404
+        bad_conn = await request(
+            srv, "/api/experts?conn=does-not-exist", headers={"X-Cockpit-Token": "secret"}
+        )
+        assert b"404 Not Found" in bad_conn
+    finally:
+        await srv.stop()

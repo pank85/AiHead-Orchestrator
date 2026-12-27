@@ -25,6 +25,7 @@ from herdr_master.cockpit.experts import (
     Expert,
     ExpertStore,
     default_experts_dir,
+    legacy_experts_dir,
     parse_expert_markdown,
     render_expert_markdown,
     slugify_expert_name,
@@ -123,21 +124,72 @@ class _ExplodingServices:
 
 
 def test_default_experts_dir_unix_windows_and_override(tmp_path):
-    unix_dir = default_experts_dir(os_name="posix", environ={})
-    assert unix_dir == Path.home() / ".config" / "aihead-cockpit" / "experts"
-
-    win_dir = default_experts_dir(
-        os_name="nt", environ={"APPDATA": r"C:\Users\dev\AppData\Roaming"}
+    expected_shared = Path.home() / ".herdr-master" / "cockpit" / "experts"
+    assert default_experts_dir(os_name="posix", environ={}) == expected_shared
+    assert (
+        default_experts_dir(os_name="nt", environ={"APPDATA": r"C:\Users\dev\AppData\Roaming"})
+        == expected_shared
     )
-    assert win_dir == Path(r"C:\Users\dev\AppData\Roaming") / "aihead-cockpit" / "experts"
 
-    win_fallback = default_experts_dir(os_name="nt", environ={})
-    assert win_fallback == Path.home() / "AppData" / "Roaming" / "aihead-cockpit" / "experts"
+    # Legacy per-client paths retained for non-destructive migration
+    assert legacy_experts_dir(os_name="posix", environ={}) == (
+        Path.home() / ".config" / "aihead-cockpit" / "experts"
+    )
+    assert legacy_experts_dir(
+        os_name="nt", environ={"APPDATA": r"C:\Users\dev\AppData\Roaming"}
+    ) == (Path(r"C:\Users\dev\AppData\Roaming") / "aihead-cockpit" / "experts")
+    assert legacy_experts_dir(os_name="nt", environ={}) == (
+        Path.home() / "AppData" / "Roaming" / "aihead-cockpit" / "experts"
+    )
 
     override = tmp_path / "custom-experts"
     assert default_experts_dir(
         os_name="posix", environ={"AIHEAD_COCKPIT_EXPERTS_DIR": str(override)}
     ) == override
+
+
+def test_expert_store_legacy_migration_non_destructive(tmp_path):
+    legacy_dir = tmp_path / "legacy-experts"
+    legacy_store = ExpertStore(legacy_dir)
+    created = legacy_store.create_expert(
+        {
+            "id": "legacy-sql",
+            "name": "Legacy SQL",
+            "description": "From old config dir",
+            "harness": "claude",
+            "instructions": "# Role\nCheck queries.",
+        }
+    )
+    if os.name != "nt":
+        outside = tmp_path / "outside.md"
+        outside.write_text("secret", encoding="utf-8")
+        (legacy_dir / "bad-link.md").symlink_to(outside)
+
+    new_dir = tmp_path / "shared-experts"
+    store = ExpertStore(new_dir, legacy_dir=legacy_dir)
+
+    # dry_run import inspects legacy experts read-only without creating new_dir
+    preview = store.import_experts(
+        {"experts": [{"id": "legacy-sql", "name": "Dup", "instructions": "Body"}]},
+        conflict="skip",
+        dry_run=True,
+    )
+    assert preview["summary"]["skip"] == 1
+    assert not new_dir.exists()
+
+    # First normal read migrates non-destructively (skips symlinks, leaves legacy untouched)
+    listed = store.list_experts()
+    assert [e.id for e in listed] == ["legacy-sql"]
+    assert listed[0] == created
+    assert (new_dir / "legacy-sql.md").is_file()
+    assert not (new_dir / "bad-link.md").exists()
+    assert (legacy_dir / "legacy-sql.md").is_file()
+
+    # Deleting migrated expert does not resurrect it from legacy on a new store instance
+    assert store.delete_expert("legacy-sql") == "legacy-sql"
+    store2 = ExpertStore(new_dir, legacy_dir=legacy_dir)
+    assert store2.list_experts() == []
+    assert (legacy_dir / "legacy-sql.md").is_file()
 
 
 def test_slug_validation_and_slugify():
@@ -1453,9 +1505,9 @@ async def test_cockpit_ui_experts_markup_and_js_behavior(tmp_path):
         st, _, html_bytes = await _raw_http(server, "/")
         assert st == 200
         for marker in (
-            b"pwa.js?v=27",
-            b"styles.css?v=27",
-            b"app.js?v=27",
+            b"pwa.js?v=28",
+            b"styles.css?v=28",
+            b"app.js?v=28",
             b'<option value="expert">Expert</option>',
             b'id="spawn-expert-section"',
             b'id="spawn-expert-select"',
@@ -1554,11 +1606,11 @@ const state = {{
 }};
 {decorate_js}
 
-// CRUD/export/import routes omit conn; launch route attaches BOTH conn and on
-assert.equal(decorateApiRequest('/api/experts', 'GET').url, '/api/experts');
+// All /api/experts* routes attach conn; launch route attaches BOTH conn and on
+assert.equal(decorateApiRequest('/api/experts', 'GET').url, '/api/experts?conn=ssh-dev');
 assert.equal(
   decorateApiRequest('/api/experts/export?format=json', 'GET').url,
-  '/api/experts/export?format=json',
+  '/api/experts/export?format=json&conn=ssh-dev',
 );
 const launchReq = decorateApiRequest('/api/experts/pg-perf/launch', 'POST', {{task: 'Audit'}});
 assert.equal(launchReq.url, '/api/experts/pg-perf/launch?conn=ssh-dev&on=gpu1');
@@ -1671,4 +1723,254 @@ assert.deepEqual(apiCalls[0].data, {{
         check=False,
     )
     assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Host-shared remote Experts via hc (POSIX & Windows CoreBridge)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_remote_experts_crud_export_import_posix_and_symlink_safety(tmp_path, monkeypatch):
+    import base64
+
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    remote_home = tmp_path / "remote_home"
+    remote_home.mkdir()
+    secret = tmp_path / "outside-secret.md"
+    secret.write_text("TOP SECRET", encoding="utf-8")
+
+    class RemotePosixBridge:
+        is_remote = True
+
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+            self.writes: list[str] = []
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {"os": "linux", "arch": "x86_64", "home": str(remote_home), "shell": "sh"}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            self.reads.append(path)
+            p = Path(path)
+            if not p.is_file():
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": p.read_text(encoding="utf-8")}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            self.writes.append(path)
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            p.write_bytes(raw)
+            return {"path": path, "bytes": len(raw)}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                *(argv or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout or 10.0)
+            return {
+                "code": proc.returncode,
+                "stdout": base64.b64encode(stdout).decode("ascii"),
+                "stderr": base64.b64encode(stderr).decode("ascii"),
+                "timed_out": False,
+                "truncated": False,
+            }
+
+    bridge = RemotePosixBridge()
+    local_root = tmp_path / "local_client"
+    local_root.mkdir()
+    service = CockpitServices(project_root=local_root, bridge=bridge)
+    remote_experts_dir = remote_home / ".herdr-master" / "cockpit" / "experts"
+
+    # Empty remote dir returns []
+    assert await service.list_experts() == []
+    assert not remote_experts_dir.exists()
+
+    # Create writes <remote_home>/.herdr-master/cockpit/experts/<slug>.md
+    created = await service.create_expert(
+        {
+            "name": "Postgres Perf",
+            "description": "Audits indexes",
+            "harness": "claude",
+            "model": "claude-sonnet-4-6",
+            "effort": "high",
+            "tags": ["database", "perf"],
+            "instructions": "# Role\nInspect EXPLAIN plans.",
+        }
+    )
+    assert created.id == "postgres-perf"
+    expected_file = remote_experts_dir / "postgres-perf.md"
+    assert expected_file.is_file()
+    assert str(expected_file) in bridge.writes
+
+    # Duplicate create -> 409
+    with pytest.raises(CockpitError) as dup_exc:
+        await service.create_expert({"id": "postgres-perf", "name": "Dup", "instructions": "Body"})
+    assert dup_exc.value.status_code == 409
+
+    # Get & list with search/tag filters
+    fetched = await service.get_expert("postgres-perf")
+    assert fetched == created
+    assert [e.id for e in await service.list_experts(q="indexes", tag="database")] == [
+        "postgres-perf"
+    ]
+
+    # Symlink safety on Unix: list ignores symlink, direct get/update/delete reject with 400
+    if os.name != "nt":
+        (remote_experts_dir / "evil.md").symlink_to(secret)
+        assert [e.id for e in await service.list_experts()] == ["postgres-perf"]
+        for coro in (
+            service.get_expert("evil"),
+            service.update_expert("evil", {"description": "Hacked"}),
+            service.delete_expert("evil"),
+        ):
+            with pytest.raises(CockpitError) as sym_exc:
+                await coro
+            assert sym_exc.value.status_code == 400
+            assert sym_exc.value.code == "unsafe_path"
+        assert secret.is_file()
+
+    # Update preserves created_at and writes updated content remotely
+    updated = await service.update_expert(
+        "postgres-perf", {"description": "Deep SQL audits", "effort": "max"}
+    )
+    assert updated.created_at == created.created_at
+    assert updated.description == "Deep SQL audits"
+    assert updated.effort == "max"
+    assert (await service.get_expert("postgres-perf")).description == "Deep SQL audits"
+
+    # Export (.md & .json)
+    md_name, md_ct, md_bytes = await service.export_experts(ids=["postgres-perf"], fmt="md")
+    assert md_name == "postgres-perf.md"
+    assert md_ct == "text/markdown; charset=utf-8"
+    assert b"Deep SQL audits" in md_bytes
+
+    json_name, json_ct, json_bytes = await service.export_experts(fmt="json")
+    assert json_name == "aihead-experts.json"
+    assert json_ct == "application/json"
+    bundle = json.loads(json_bytes.decode("utf-8"))
+    assert [e["id"] for e in bundle["experts"]] == ["postgres-perf"]
+
+    # Import dry_run makes zero writes; rename creates -2 remotely; overwrite preserves created_at
+    writes_before = len(bridge.writes)
+    dry = await service.import_experts(bundle, conflict="rename", dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["items"][0]["resolved_id"] == "postgres-perf-2"
+    assert len(bridge.writes) == writes_before
+
+    renamed = await service.import_experts(bundle, conflict="rename", dry_run=False)
+    assert renamed["summary"]["rename"] == 1
+    assert (remote_experts_dir / "postgres-perf-2.md").is_file()
+
+    mod_bundle = {
+        "schema_version": 1,
+        "experts": [
+            {**bundle["experts"][0], "description": "Overwritten remotely"},
+        ],
+    }
+    overwritten = await service.import_experts(mod_bundle, conflict="overwrite", dry_run=False)
+    assert overwritten["summary"]["overwrite"] == 1
+    after_ow = await service.get_expert("postgres-perf")
+    assert after_ow.description == "Overwritten remotely"
+    assert after_ow.created_at == created.created_at
+
+    # Delete removes remote file; second delete -> 404
+    assert await service.delete_expert("postgres-perf-2") == "postgres-perf-2"
+    assert not (remote_experts_dir / "postgres-perf-2.md").exists()
+    with pytest.raises(CockpitError) as del_missing:
+        await service.delete_expert("postgres-perf-2")
+    assert del_missing.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_remote_experts_windows_paths_and_powershell(tmp_path, monkeypatch):
+    import base64
+
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    win_home = r"C:\Users\alice"
+    win_experts_dir = r"C:\Users\alice\.herdr-master\cockpit\experts"
+    files: dict[str, str] = {}
+    exec_calls: list[tuple[list[str], dict | None]] = []
+
+    class RemoteWindowsBridge:
+        is_remote = True
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            return {"os": "windows", "arch": "x86_64", "home": win_home, "shell": "powershell"}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            if path not in files:
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": files[path]}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            text = data if isinstance(data, str) else data.decode("utf-8")
+            files[path] = text
+            return {"path": path, "bytes": len(text.encode("utf-8"))}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            exec_calls.append((list(argv or []), env))
+            script = (argv or [""])[-1]
+            if "Remove-Item" in script:
+                target = f"{env['AIHEAD_DROPBOX_DIR']}\\{env['AIHEAD_DROPBOX_NAME']}"
+                if target in files:
+                    del files[target]
+                    return {"code": 0, "stdout": "", "stderr": "", "timed_out": False}
+                return {"code": 4, "stdout": "", "stderr": "", "timed_out": False}
+            if "ConvertTo-Json" in script:
+                prefix = f"{env['AIHEAD_DROPBOX_DIR']}\\"
+                items = [
+                    {"name": k[len(prefix) :], "mtime_ms": 9000, "size": len(v)}
+                    for k, v in sorted(files.items())
+                    if k.startswith(prefix)
+                ]
+                raw = json.dumps(items).encode("utf-8")
+                return {
+                    "code": 0,
+                    "stdout": base64.b64encode(raw).decode("ascii"),
+                    "stderr": "",
+                    "timed_out": False,
+                }
+            target = f"{env['AIHEAD_DROPBOX_DIR']}\\{env['AIHEAD_DROPBOX_NAME']}"
+            if target in files:
+                raw = f"9000 {len(files[target])}".encode("utf-8")
+                return {
+                    "code": 0,
+                    "stdout": base64.b64encode(raw).decode("ascii"),
+                    "stderr": "",
+                    "timed_out": False,
+                }
+            return {"code": 4, "stdout": "", "stderr": "", "timed_out": False}
+
+    service = CockpitServices(project_root=tmp_path, bridge=RemoteWindowsBridge())
+
+    created = await service.create_expert(
+        {
+            "id": "win-auditor",
+            "name": "Win Auditor",
+            "harness": "pi",
+            "instructions": "# Role\nAudit Windows services.",
+        }
+    )
+    expected_win_path = rf"{win_experts_dir}\win-auditor.md"
+    assert expected_win_path in files
+    assert (await service.get_expert("win-auditor")) == created
+    assert [e.id for e in await service.list_experts()] == ["win-auditor"]
+    assert any(argv and argv[0] == "powershell.exe" for argv, _ in exec_calls)
+    assert await service.delete_expert("win-auditor") == "win-auditor"
+    assert expected_win_path not in files
 

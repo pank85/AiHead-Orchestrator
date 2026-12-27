@@ -1,4 +1,4 @@
-import {TerminalPane, applyCtrlModifier, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=27';
+import {TerminalPane, applyCtrlModifier, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=28';
 import {createSettingsController} from './settings.js';
 import {createSTTController} from './stt.js?v=20';
 
@@ -117,8 +117,7 @@ function decorateApiRequest(url, method, body) {
   const upperMethod = String(method || 'GET').toUpperCase();
   const conn = typeof state !== 'undefined' ? String(state.conn || '').trim() : '';
   const machine = typeof state !== 'undefined' ? String(state.machine || '').trim() : '';
-  const isExpertMeta = (pathname === '/api/experts' || pathname.startsWith('/api/experts/')) && !isExpertLaunchPath(pathname);
-  const skipConn = pathname === '/api/connections' || pathname.startsWith('/api/connections/') || pathname.startsWith('/api/auth/') || isExpertMeta;
+  const skipConn = pathname === '/api/connections' || pathname.startsWith('/api/connections/') || pathname.startsWith('/api/auth/');
   let nextUrl = raw;
   const paramsToAdd = [];
   if (conn && !skipConn) paramsToAdd.push(['conn', conn]);
@@ -3556,6 +3555,14 @@ function resetConnectionScopedState() {
     hostHarnessesState.pollTimer = null;
   }
   hideHarnessSyncBanner();
+  state.experts = [];
+  if (typeof expertsState !== 'undefined') {
+    expertsState.items = [];
+    expertsState.activeTag = '';
+    expertsState.editingId = null;
+  }
+  if ($('#experts-editor-card')) $('#experts-editor-card').hidden = true;
+  $('#view-experts .experts-layout')?.classList.remove('has-editor');
   terminalSkillCheck = null;
   if ($('#terminal-skills-warning')) $('#terminal-skills-warning').hidden = true;
   if ($('#event-list')) $('#event-list').replaceChildren();
@@ -3568,6 +3575,8 @@ function resetConnectionScopedState() {
   renderInbox();
   renderPlanList();
   renderAgentChat();
+  if (typeof renderExpertsTagFilters === 'function') renderExpertsTagFilters();
+  if (typeof renderExpertsList === 'function') renderExpertsList();
   renderConnectionSwitcher();
 }
 async function switchConnection(connId, {activateOnServer = true} = {}) {
@@ -3604,6 +3613,9 @@ async function switchConnection(connId, {activateOnServer = true} = {}) {
     loadSkills();
     loadHostCapabilities(true).catch(() => {});
     loadRuns();
+  }
+  if (!$('#view-experts')?.hidden && typeof loadExpertsView === 'function') {
+    loadExpertsView().catch(e => notice(e.message));
   }
   if (!$('#view-system')?.hidden) ensureSystemTabLoaded(systemState.activeTab).catch(() => {});
   if ($('#connections-dialog')?.open) renderConnectionsModal();
@@ -3932,9 +3944,10 @@ function triggerBlobDownload(blob, filename) {
 
 async function exportExpertsDownload({id = null} = {}) {
   setExpertsError('');
-  const url = id
+  const rawUrl = id
     ? `/api/experts/export?ids=${encodeURIComponent(id)}&format=md`
     : '/api/experts/export?format=json';
+  const url = decorateApiRequest(rawUrl, 'GET').url;
   const fallbackName = id ? `${id}.md` : 'aihead-experts.json';
   const resp = await fetch(url, {signal: AbortSignal.timeout(apiTimeoutMs)});
   if (!resp.ok) {
