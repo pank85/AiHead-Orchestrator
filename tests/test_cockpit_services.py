@@ -7,7 +7,7 @@ import random
 import shutil
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -749,6 +749,108 @@ def test_unix_portable_sh_browse_and_symlink_scripts_real_sh(tmp_path):
         text=True,
     )
     assert check.stdout.splitlines() == [".pi/agent/skills/aihead/SKILL.md"]
+
+
+def test_unix_browse_folders_last_entry_is_directory_under_max(tmp_path):
+    """Regression: _UNIX_BROWSE_LIST_SCRIPT must exit 0 when last entry is a dir and count < max."""
+    if os.name == "nt":
+        pytest.skip("POSIX /bin/sh verification runs on Unix hosts")
+    root = tmp_path / "home"
+    root.mkdir()
+    (root / "alpha").mkdir()
+    (root / "beta").mkdir()
+    (root / "zulu").mkdir()
+    # Intentionally no trailing regular file after 'zulu'; count (3) < max (10).
+    listed = subprocess.run(
+        ["sh", "-c", _UNIX_BROWSE_LIST_SCRIPT, "test", str(root.resolve()), "10"],
+        check=True,
+        capture_output=True,
+    )
+    assert listed.returncode == 0
+    names = [r.decode() for r in listed.stdout[:-1].split(b"\0")]
+    assert sorted(names) == ["alpha", "beta", "zulu"]
+
+    async def machine_exec(argv=None, *, cwd=None, env=None, on=None, timeout=None):
+        proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True)
+        return {
+            "code": proc.returncode,
+            "stdout": base64.b64encode(proc.stdout).decode("ascii"),
+            "stderr": proc.stderr.decode("utf-8", errors="replace"),
+            "timed_out": False,
+        }
+
+    bridge = SimpleNamespace(
+        is_remote=True,
+        probe_host_profile=AsyncMock(
+            return_value={"os": "linux", "arch": "x86_64", "home": str(root.resolve())}
+        ),
+        machine_exec=machine_exec,
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    result = asyncio.run(service.browse_folders(str(root.resolve())))
+    assert [entry["name"] for entry in result["directories"]] == ["alpha", "beta", "zulu"]
+
+
+def test_remote_posix_cwd_preserved_on_windows_client(tmp_path, monkeypatch):
+    """Regression: remote Linux paths stay PurePosixPath with '/' even when os.name == 'nt'."""
+    from herdr_master.herdr.core_aihead import _resolve_core_project_dir
+    from herdr_master.herdr.core_delegation import _resolve_core_workflow_project_dir
+
+    def _exec_records(*records: str) -> dict:
+        raw = b"".join(r.encode("utf-8") + b"\0" for r in records)
+        return {
+            "code": 0,
+            "stdout": base64.b64encode(raw).decode("ascii"),
+            "stderr": "",
+            "timed_out": False,
+        }
+
+    machine_exec = AsyncMock(
+        side_effect=[
+            _exec_records("/home/pank/projects"),
+            _exec_records("/home/pank/projects"),
+        ]
+    )
+    bridge = SimpleNamespace(
+        is_remote=True,
+        probe_host_profile=AsyncMock(
+            return_value={"os": "linux", "arch": "x86_64", "home": "/home/pank"}
+        ),
+        machine_exec=machine_exec,
+    )
+    cfg = SimpleNamespace(projects=SimpleNamespace(default_folder=None))
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.load_effective_project_config", lambda _: cfg
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    service.project_root = PureWindowsPath(r"C:\Users\pank\local-workspace")
+
+    # Simulate a Windows client where Path('/home/pank/projects') becomes '\home\pank\projects'.
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    monkeypatch.setattr("herdr_master.cockpit.services.os.name", "nt")
+    monkeypatch.setattr("herdr_master.cockpit.services.Path", PureWindowsPath)
+    monkeypatch.setattr("herdr_master.herdr.core_aihead.Path", PureWindowsPath)
+    monkeypatch.setattr("herdr_master.herdr.core_delegation.Path", PureWindowsPath)
+
+    resolved_dir = asyncio.run(service._resolve_host_dir("/home/pank/projects", target_os="linux"))
+    assert isinstance(resolved_dir, PurePosixPath)
+    assert str(resolved_dir) == "/home/pank/projects"
+
+    resolved_cwd = asyncio.run(service._resolve_launch_cwd("~/projects"))
+    assert isinstance(resolved_cwd, PurePosixPath)
+    assert str(resolved_cwd) == "/home/pank/projects"
+
+    fallback_home = asyncio.run(service._resolve_launch_cwd(None))
+    assert isinstance(fallback_home, PurePosixPath)
+    assert str(fallback_home) == "/home/pank"
+
+    aihead_dir = _resolve_core_project_dir(resolved_cwd, verify_cwd=False)
+    assert isinstance(aihead_dir, PurePosixPath)
+    assert str(aihead_dir) == "/home/pank/projects"
+
+    workflow_dir = _resolve_core_workflow_project_dir(resolved_cwd, verify_cwd=False)
+    assert isinstance(workflow_dir, PurePosixPath)
+    assert str(workflow_dir) == "/home/pank/projects"
 
 
 def test_launch_cwd_validation(tmp_path, monkeypatch):
