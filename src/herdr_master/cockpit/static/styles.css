@@ -1178,6 +1178,7 @@ dialog .button-row {
 .center-source, .center-meta time { color: #a9bac7; }
 .center-body, .center-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
 .center-reply { border-left: 2px solid #e8a451; padding: .5rem .75rem; margin: .75rem 0; }
+.center-delivery-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; border-left: 2px solid #e05d5d; background: rgba(224, 93, 93, 0.1); padding: .5rem .75rem; margin: .5rem 0; color: #f5b4b4; }
 .inbox-card .composer { margin: .75rem 0; align-items: stretch; }
 .inbox-card .composer textarea { flex: 1 1 auto; min-height: 2.8rem; resize: vertical; }
 .inbox-card .composer button { align-self: flex-end; white-space: nowrap; }

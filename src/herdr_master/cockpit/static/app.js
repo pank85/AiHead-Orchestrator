@@ -2834,8 +2834,10 @@ function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl
     try {
       const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});
       input.value='';
-      if(result.delivered===false) notice('Reply recorded, but not delivered to the source session.');
-      else notice(followUp?'Follow-up reply sent.':'Reply sent.');
+      if(result.delivered===false) {
+        const err=result.delivery?.error;
+        notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');
+      } else notice(followUp?'Follow-up reply sent.':'Reply sent.');
       await refreshInbox();
     } finally {
       send.disabled=false;
@@ -2873,9 +2875,24 @@ function renderInbox() {
     if(item.created_ms) {const date=new Date(item.created_ms);if(!Number.isNaN(date.valueOf())) {const time=text('time',date.toLocaleString());time.dateTime=date.toISOString();meta.append(time);}}
     summary.append(text('strong',item.title||'Untitled'),meta);if(item.status==='pending'&&item.options?.length)summary.append(text('small','Choices available','center-hint'));card.append(summary,renderCenterMarkdown(item.body));
     if(item.reply) card.append(text('div',`Reply: ${item.reply}`,'center-reply'));
+    if(item.delivery_status==='failed'||item.delivery_error) {
+      const errBox=document.createElement('div'); errBox.className='center-delivery-error';
+      errBox.append(text('span',`Delivery failed: ${item.delivery_error||'Not delivered to source session.'}`));
+      if(item.reply) {
+        errBox.append(centerButton('Retry',async()=>{
+          const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:item.reply});
+          if(result.delivered===false) {
+            const err=result.delivery?.error;
+            notice(err?`Delivery failed: ${err}`:'Delivery retry failed.');
+          } else notice('Reply delivered.');
+          await refreshInbox();
+        },'primary'));
+      }
+      card.append(errBox);
+    }
     const controls=document.createElement('div'); controls.className='button-row';
     if(item.status==='pending') {
-      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async()=>{const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false)notice('Reply recorded, but not delivered to the source session.');await refreshInbox();},recommended?'primary':''));}card.append(choices);}
+      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async()=>{const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}await refreshInbox();},recommended?'primary':''));}card.append(choices);}
       card.append(buildInboxReplyForm(item));
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
     } else if(item.source_terminal) {

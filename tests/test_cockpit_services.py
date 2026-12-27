@@ -138,13 +138,13 @@ def test_list_folders(tmp_path, monkeypatch, docker):
         "recent": ["/one", "/two"],
     }
     bridge.list_terminals.assert_awaited_once_with(all_terminals=False)
-    assert machine_exec.await_count == int(docker)
+    assert machine_exec.await_count == (2 if docker else 0)
     cfg.projects.default_folder = None
     cfg.projects.favorites = []
     result = asyncio.run(service.list_folders())
     assert result["default_folder"] == ("" if docker else str(project.resolve()))
     assert result["shell_default_folder"] == result["default_folder"]
-    assert machine_exec.await_count == int(docker)
+    assert machine_exec.await_count == (2 if docker else 0)
 
 
 def test_list_folders_remote_windows_without_docker(tmp_path, monkeypatch):
@@ -483,6 +483,7 @@ def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
     service, run = docker_browser
     monkeypatch.setattr(os, "scandir", Mock(side_effect=AssertionError("Container scan")))
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/alias\n"),
         _exec_reply_records("/home/pank"),
         _exec_reply_records("/home/pank/work/child"),
@@ -496,7 +497,8 @@ def test_docker_browse_lists_host_folders(docker_browser, monkeypatch):
         ],
         "truncated": False,
     }
-    probe, resolve_base, resolve_child, listing = run.await_args_list
+    win_probe, probe, resolve_base, resolve_child, listing = run.await_args_list
+    assert win_probe.kwargs["argv"][0] == "cmd.exe"
     assert probe.kwargs["argv"][:2] == ["sh", "-c"]
     assert "uname -sm" in probe.kwargs["argv"][2]
     assert resolve_base.kwargs["argv"][:2] == ["sh", "-c"]
@@ -514,6 +516,7 @@ def test_docker_browse_home_and_entry_cap(docker_browser, monkeypatch):
     monkeypatch.setenv("HOME", "/data/home")
     service.bridge.list_terminals.side_effect = AssertionError("No terminal inventory needed")
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records("/home/pank"),
         _exec_reply_records(*(f"child-{i:03}" for i in range(MAX_BROWSE_ENTRIES + 1))),
@@ -529,6 +532,7 @@ def test_docker_browse_navigates_beyond_recent_folders(docker_browser):
     service, run = docker_browser
     service.bridge.list_terminals.return_value = {"terminals": [{"cwd": "/home/pank/work"}]}
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records("/home/pank"),
         _exec_reply_records("work", "elsewhere"),
@@ -568,13 +572,14 @@ def test_docker_browse_rejects_private_or_invalid_paths_without_host_io(docker_b
 def test_docker_browse_rejects_paths_outside_base(docker_browser, path):
     service, run = docker_browser
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records("/home/pank"),
     ]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(path))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.await_count == 2  # Probe + resolve base, not the rejected path.
+    assert run.await_count == 3  # Windows probe + POSIX probe + resolve base, not rejected path.
 
 
 @pytest.mark.parametrize("canonical", [
@@ -583,6 +588,7 @@ def test_docker_browse_rejects_paths_outside_base(docker_browser, path):
 def test_docker_browse_rejects_host_realpath_escape(docker_browser, canonical):
     service, run = docker_browser
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records("/home/pank"),
         _exec_reply_records(canonical),
@@ -590,20 +596,21 @@ def test_docker_browse_rejects_host_realpath_escape(docker_browser, canonical):
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders("/home/pank/link"))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.await_count == 3  # Do not list the rejected path.
+    assert run.await_count == 4  # Do not list the rejected path.
 
 
 @pytest.mark.parametrize("canonical", ["/", "/data/home", "/app", "/etc"])
 def test_docker_browse_rejects_unsafe_base(docker_browser, canonical):
     service, run = docker_browser
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records(canonical),
     ]
     with pytest.raises(CockpitError) as exc:
         asyncio.run(service.browse_folders(None))
     assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")
-    assert run.await_count == 2
+    assert run.await_count == 3
 
 
 @pytest.mark.parametrize(("name", "failure"), [
@@ -625,6 +632,7 @@ def test_docker_browse_unavailable(docker_browser, name, failure):
     service, run = docker_browser
     requested = f"/home/pank/{name}"
     run.side_effect = [
+        _exec_reply_text("", code=1),
         _exec_reply_text("Linux x86_64\n/home/pank\n"),
         _exec_reply_records("/home/pank"),
         _exec_reply_records(requested),
@@ -1798,6 +1806,8 @@ def test_discover_host_capabilities_and_install_large_skills_to_host(tmp_path, m
             timeout=None,
         ):
             exec_calls.append((list(argv or []), cwd, on, timeout))
+            if argv and argv[0] == "cmd.exe":
+                return _exec_reply_text("", code=1)
             if argv and len(argv) >= 3 and "uname -sm" in argv[2]:
                 return _exec_reply_text("Linux x86_64\n/home/hostuser\n")
             if argv and len(argv) >= 4 and argv[3] == "cockpit-symlink-check":
@@ -2554,3 +2564,196 @@ async def test_remote_iter_drop_files_bounded_concurrency_preserves_order_and_fo
     assert [stem for stem, *_ in results] == [f"item-{i:02d}" for i in range(count)]
     assert 1 < max_in_flight <= 8
     assert seen_on and all(on_val == "hp" for _, on_val in seen_on)
+
+
+@pytest.mark.asyncio
+async def test_resolve_host_harness_executable_windows_cross_os_and_rejects_posix_path(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    monkeypatch.setattr("herdr_master.cockpit.services.shutil.which", lambda _name: "/home/pank/.local/bin/agy")
+
+    # 1. Local Linux cockpit talking to Windows Core (is_remote=False, on=None):
+    #    must NOT short-circuit on local shutil.which; resolves Windows path.
+    win_bridge = SimpleNamespace(
+        is_remote=False,
+        probe_host_profile=AsyncMock(
+            return_value={"os": "windows", "arch": "x86_64", "home": r"C:\Users\pank", "shell": "powershell"}
+        ),
+        machine_exec=AsyncMock(),
+    )
+    service = CockpitServices(project_root=tmp_path, bridge=win_bridge)
+    monkeypatch.setattr(
+        service,
+        "discover_host_capabilities",
+        AsyncMock(
+            return_value={
+                "os": "windows",
+                "harnesses": {"agy": r"C:\Users\pank\AppData\Roaming\npm\agy.cmd"},
+            }
+        ),
+    )
+    assert await service._resolve_host_harness_executable("agy") == r"C:\Users\pank\AppData\Roaming\npm\agy.cmd"
+
+    # 2. Target os==windows but caps returns a POSIX-rooted exe path -> reject and fall back to bare harness name.
+    monkeypatch.setattr(
+        service,
+        "discover_host_capabilities",
+        AsyncMock(
+            return_value={
+                "os": "windows",
+                "harnesses": {"agy": "/home/pank/.local/bin/agy"},
+            }
+        ),
+    )
+    assert await service._resolve_host_harness_executable("agy") == "agy"
+
+    # 3. Local Linux cockpit talking to confirmed Linux Core -> short-circuits and returns None.
+    linux_bridge = SimpleNamespace(
+        is_remote=False,
+        probe_host_profile=AsyncMock(
+            return_value={"os": "linux", "arch": "x86_64", "home": "/home/pank", "shell": "sh"}
+        ),
+        machine_exec=AsyncMock(),
+    )
+    linux_service = CockpitServices(project_root=tmp_path, bridge=linux_bridge)
+    discover_mock = AsyncMock(side_effect=AssertionError("should short-circuit on same OS"))
+    monkeypatch.setattr(linux_service, "discover_host_capabilities", discover_mock)
+    assert await linux_service._resolve_host_harness_executable("agy") is None
+
+
+@pytest.mark.asyncio
+async def test_inbox_reply_and_decide_plan_qualify_bare_terminal_with_on(tmp_path):
+    sent: list[tuple[str, str, bool]] = []
+
+    class Bridge:
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            sent.append((address, text, force))
+            return {"turn": 3, "started": True, "status": "running"}
+
+    service = CockpitServices(project_root=tmp_path, bridge=Bridge(), dropbox_dir=tmp_path / "drop")
+    item_bare = await service.create_inbox(
+        {"kind": "question", "title": "Q1", "body": "Body", "source_terminal": "t42"}
+    )
+    item_qual = await service.create_inbox(
+        {"kind": "question", "title": "Q2", "body": "Body", "source_terminal": "other/t99"}
+    )
+    plan_bare = await service.create_plan(
+        {"title": "P1", "plan": "# Plan", "source_terminal": "t55"}
+    )
+
+    # Qualifies bare terminal with on="winbox"
+    res1 = await service.reply_inbox(item_bare["id"], "go", on=None)
+    assert res1["delivered"] is True
+    assert sent[-1][0] == "t42"
+
+    # Direct _deliver with on="winbox" qualifies bare terminal but keeps qualified terminal intact
+    d1 = await service._deliver("t42", "hi", on="winbox")
+    assert d1 == {"sent": True}
+    assert sent[-1][0] == "winbox/t42"
+
+    d2 = await service._deliver("other/t99", "hi", on="winbox")
+    assert d2 == {"sent": True}
+    assert sent[-1][0] == "other/t99"
+
+    # reply_inbox and decide_plan forward on= to _deliver
+    monkeypatch_load = service._load_store
+    monkeypatch_save = service._save_store_async
+    store_data = await monkeypatch_load()
+
+    async def fake_load(*, on=None):
+        return store_data
+
+    async def fake_save(store, *, on=None):
+        nonlocal store_data
+        store_data = store
+
+    service._load_store = fake_load  # type: ignore[method-assign]
+    service._save_store_async = fake_save  # type: ignore[method-assign]
+
+    res2 = await service.reply_inbox(item_bare["id"], "yes", on="winbox")
+    assert res2["delivered"] is True
+    assert sent[-1][0] == "winbox/t42"
+
+    res_qual = await service.reply_inbox(item_qual["id"], "yes", on="winbox")
+    assert res_qual["delivered"] is True
+    assert sent[-1][0] == "other/t99"
+
+    plan_res = await service.decide_plan(plan_bare["id"], "approve", "LGTM", on="winbox")
+    assert plan_res["delivered"] is True
+    assert sent[-1][0] == "winbox/t55"
+
+
+@pytest.mark.asyncio
+async def test_inbox_reply_checks_real_receipt_persists_error_and_retry_succeeds(
+    tmp_path, caplog
+):
+    dropbox = tmp_path / "dropbox"
+    inbox_dir = dropbox / "inbox"
+    inbox_dir.mkdir(parents=True)
+    (inbox_dir / "q1.md").write_text(
+        "---\ntitle: Deploy?\nkind: question\nsource_terminal: t78\n---\nReady?"
+    )
+
+    responses: list[dict | Exception] = [
+        {"turn": 1, "started": False, "status": "busy"},
+        {"error": "terminal not found"},
+        RuntimeError("rpc timeout"),
+        {"turn": 2, "started": True, "status": "running"},
+    ]
+
+    class Bridge:
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            resp = responses.pop(0)
+            if isinstance(resp, Exception):
+                raise resp
+            return resp
+
+    service = CockpitServices(project_root=tmp_path, bridge=Bridge(), dropbox_dir=dropbox)
+
+    with caplog.at_level("WARNING"):
+        # 1. started=False -> failed delivery, NOT marked answered, persisted in drop_states
+        r1 = await service.reply_inbox("drop:q1", "Ship it")
+        assert r1["delivered"] is False
+        assert r1["delivery"]["error"] == "busy"
+        assert r1["item"]["status"] == "pending"
+        assert r1["item"]["delivery_status"] == "failed"
+        assert r1["item"]["delivery_error"] == "busy"
+
+        listed = await service.list_inbox()
+        assert listed["unread_count"] == 1
+        assert listed["items"][0]["status"] == "pending"
+        assert listed["items"][0]["reply"] == "Ship it"
+        assert listed["items"][0]["delivery_status"] == "failed"
+        assert listed["items"][0]["delivery_error"] == "busy"
+
+        # 2. error receipt -> still pending, updated delivery_error
+        r2 = await service.reply_inbox("drop:q1", "Ship it")
+        assert r2["delivered"] is False
+        assert r2["item"]["status"] == "pending"
+        assert r2["item"]["delivery_error"] == "terminal not found"
+
+        # 3. exception -> still pending, error persisted and logged
+        r3 = await service.reply_inbox("drop:q1", "Ship it")
+        assert r3["delivered"] is False
+        assert r3["item"]["status"] == "pending"
+        assert r3["item"]["delivery_error"] == "rpc timeout"
+
+    assert any("Delivery to terminal" in rec.message for rec in caplog.records)
+
+    # 4. Retry succeeds with started=True -> marked answered, delivery_error cleared
+    r4 = await service.reply_inbox("drop:q1", "Ship it")
+    assert r4["delivered"] is True
+    assert r4["item"]["status"] == "answered"
+    assert r4["item"]["delivery_status"] == "delivered"
+    assert r4["item"]["delivery_error"] is None
+    listed_after = await service.list_inbox()
+    assert listed_after["unread_count"] == 0
+    assert listed_after["items"][0]["status"] == "answered"
+    assert listed_after["items"][0]["delivery_error"] is None

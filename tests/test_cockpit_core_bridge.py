@@ -594,19 +594,21 @@ async def test_probe_host_profile_unix_windows_fallback_and_cache(
 
     monkeypatch.setattr(bridge, "machine_exec", fake_machine_exec)
 
-    # Local Linux probe + cache hit
+    # Local Linux probe (cmd.exe probed first, then sh fallback) + cache hit
     linux = await bridge.probe_host_profile()
     assert linux == {"os": "linux", "arch": "x86_64", "home": "/home/dev", "shell": "sh"}
     assert await bridge.probe_host_profile() == linux
-    assert len(calls) == 1
-    assert calls[0][0][:2] == ["sh", "-c"]
-    assert "$HOME" in calls[0][0][2]
+    assert len(calls) == 2
+    assert calls[0][0][0] == "cmd.exe"
+    assert calls[1][0][:2] == ["sh", "-c"]
+    assert "$HOME" in calls[1][0][2]
 
     # macOS peer target
     mac = await bridge.probe_host_profile(on="mac")
     assert mac == {"os": "darwin", "arch": "arm64", "home": "/Users/alice", "shell": "sh"}
 
-    # Windows fallback when sh fails to spawn
+    # Windows succeeds immediately on cmd.exe without invoking sh
+    before_win = len(calls)
     win = await bridge.probe_host_profile(on="win")
     assert win == {
         "os": "windows",
@@ -614,9 +616,11 @@ async def test_probe_host_profile_unix_windows_fallback_and_cache(
         "home": "C:\\Users\\alice",
         "shell": "powershell",
     }
+    assert len(calls) == before_win + 1
+    assert calls[-1][0][0] == "cmd.exe"
     assert await bridge.probe_host_profile(on="win") == win  # Cached per machine
 
-    # Windows fallback when Git Bash sh returns MINGW64_NT
+    # Windows host with Git Bash sh on PATH still resolves via cmd.exe first
     gitbash = await bridge.probe_host_profile(on="gitbash")
     assert gitbash == {
         "os": "windows",
@@ -628,7 +632,7 @@ async def test_probe_host_profile_unix_windows_fallback_and_cache(
     # refresh=True re-probes
     before = len(calls)
     await bridge.probe_host_profile(refresh=True)
-    assert len(calls) == before + 1
+    assert len(calls) == before + 2
 
 
 @pytest.mark.asyncio
@@ -719,3 +723,65 @@ async def test_exec_with_stdin_forwards_on_and_separates_stderr():
             "timeout": 9.0,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_probe_host_profile_prefers_windows_over_wsl_sh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock")
+    seen_argv: list[list[str]] = []
+
+    def _b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    async def fake_machine_exec(*, argv=None, on=None, timeout=None, **_kwargs):
+        seen_argv.append(list(argv or []))
+        if argv and argv[0] == "cmd.exe":
+            return {
+                "code": 0,
+                "stdout": _b64("Windows_NT\r\nC:\\Users\\pank\r\nAMD64\r\n"),
+                "stderr": "",
+            }
+        # Simulate WSL sh on Windows PATH returning Linux
+        return {"code": 0, "stdout": _b64("Linux x86_64\n/home/wsl\n"), "stderr": ""}
+
+    monkeypatch.setattr(bridge, "machine_exec", fake_machine_exec)
+    profile = await bridge.probe_host_profile()
+    assert profile == {
+        "os": "windows",
+        "arch": "x86_64",
+        "home": "C:\\Users\\pank",
+        "shell": "powershell",
+    }
+    assert len(seen_argv) == 1
+    assert seen_argv[0][0] == "cmd.exe"
+
+
+@pytest.mark.asyncio
+async def test_send_terminal_uses_timeout_above_60s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(
+        "herdr_master.cockpit.core_bridge.resolve_cockpit_socket",
+        lambda *args, **kwargs: SimpleNamespace(socket_path=tmp_path / "core.sock"),
+    )
+    bridge = CoreBridge(socket_path=tmp_path / "core.sock", rpc_timeout=10.0)
+    captured: list[tuple[str, dict | None, float | None]] = []
+
+    async def fake_rpc(method, params=None, *, timeout=None):
+        captured.append((method, params, timeout))
+        return {"turn": 1, "started": True, "status": "running"}
+
+    monkeypatch.setattr(bridge, "_rpc", fake_rpc)
+    receipt = await bridge.send_terminal("win/t1", "hello", force=True)
+    assert receipt == {"turn": 1, "started": True, "status": "running"}
+    assert len(captured) == 1
+    method, params, timeout = captured[0]
+    assert method == "terminal.send"
+    assert params == {"terminal": "win/t1", "text": "hello", "force": True}
+    assert timeout is not None and timeout > 60.0

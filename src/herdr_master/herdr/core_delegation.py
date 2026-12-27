@@ -4,12 +4,48 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from herdr_master.herdr import core_client
+
+
+def _local_os_name() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return sys.platform.lower()
+
+
+async def _bridge_confirms_same_host_os(
+    bridge: Any,
+    *,
+    on: str | None = None,
+    verify_cwd: bool = True,
+) -> bool:
+    """Return True only when ``bridge`` is confirmed local and running the same OS."""
+    if bridge is None:
+        return True
+    if getattr(bridge, "is_remote", False) or on is not None or not verify_cwd:
+        return False
+    probe = getattr(bridge, "probe_host_profile", None)
+    if not callable(probe):
+        return False
+    try:
+        profile = await probe(on=None)
+    except Exception:
+        return False
+    if not isinstance(profile, Mapping):
+        return False
+    target_os = str(profile.get("os") or "").strip().lower()
+    return bool(target_os) and target_os == _local_os_name()
 
 
 class CoreDelegationError(Exception):
@@ -551,13 +587,14 @@ async def delegate_core_task(
             f"for Core harness {spec.kind!r}. Refusing to re-resolve."
         )
 
-    use_remote_target = bridge is not None and (
-        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
-    )
     if harness_executable:
         resolved_worker_exe = str(harness_executable).strip()
-    elif use_remote_target:
-        resolved_worker_exe = spec.kind
+    elif bridge is not None:
+        if await _bridge_confirms_same_host_os(bridge, on=on, verify_cwd=verify_cwd):
+            worker_exe = shutil.which(spec.kind)
+            resolved_worker_exe = str(Path(worker_exe).resolve()) if worker_exe else spec.kind
+        else:
+            resolved_worker_exe = spec.kind
     else:
         worker_exe = shutil.which(spec.kind)
         if not worker_exe:
@@ -876,13 +913,14 @@ async def launch_core_workflow(
             "or allow_standalone=True"
         )
 
-    use_remote_target = bridge is not None and (
-        getattr(bridge, "is_remote", False) or on is not None or not verify_cwd
-    )
     if harness_executable:
         resolved_harness_exe = str(harness_executable).strip()
-    elif use_remote_target:
-        resolved_harness_exe = spec.kind
+    elif bridge is not None:
+        if await _bridge_confirms_same_host_os(bridge, on=on, verify_cwd=verify_cwd):
+            harness_exe = shutil.which(spec.kind)
+            resolved_harness_exe = str(Path(harness_exe).resolve()) if harness_exe else spec.kind
+        else:
+            resolved_harness_exe = spec.kind
     else:
         harness_exe = shutil.which(spec.kind)
         if not harness_exe:
