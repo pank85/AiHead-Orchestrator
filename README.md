@@ -35,6 +35,14 @@ You tell **AiHead**: *"Do this super difficult task."* AiHead delegates through 
 
 The easiest way to run AiHead Cockpit on a single Windows PC — no Docker required.
 
+**Quick install or update (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/pank85/AiHead-Orchestrator/main/desktop/install.ps1 | iex
+```
+
+Or install manually:
+
 1. Download **`AiHead.Cockpit_*_x64-setup.exe`** (or `.msi`) from [GitHub Releases](https://github.com/pank85/AiHead-Orchestrator/releases/latest) and run the installer.
    - *SmartScreen note:* While the installer is unsigned, click **More info → Run anyway** if Windows Defender SmartScreen prompts you.
 2. Launch **AiHead Cockpit**. Future releases arrive via signed in-app auto-updates (system tray → **Check for Updates**).
