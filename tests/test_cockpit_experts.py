@@ -1505,9 +1505,9 @@ async def test_cockpit_ui_experts_markup_and_js_behavior(tmp_path):
         st, _, html_bytes = await _raw_http(server, "/")
         assert st == 200
         for marker in (
-            b"pwa.js?v=28",
-            b"styles.css?v=28",
-            b"app.js?v=28",
+            b"pwa.js?v=29",
+            b"styles.css?v=29",
+            b"app.js?v=29",
             b'<option value="expert">Expert</option>',
             b'id="spawn-expert-section"',
             b'id="spawn-expert-select"',
@@ -1606,15 +1606,57 @@ const state = {{
 }};
 {decorate_js}
 
-// All /api/experts* routes attach conn; launch route attaches BOTH conn and on
-assert.equal(decorateApiRequest('/api/experts', 'GET').url, '/api/experts?conn=ssh-dev');
+// All /api/experts*, /api/inbox*, /api/plans*, /api/agent-chat routes attach conn and on
+assert.equal(decorateApiRequest('/api/experts', 'GET').url, '/api/experts?conn=ssh-dev&on=gpu1');
+assert.equal(
+  decorateApiRequest('/api/experts/pg-perf', 'GET').url,
+  '/api/experts/pg-perf?conn=ssh-dev&on=gpu1',
+);
 assert.equal(
   decorateApiRequest('/api/experts/export?format=json', 'GET').url,
-  '/api/experts/export?format=json&conn=ssh-dev',
+  '/api/experts/export?format=json&conn=ssh-dev&on=gpu1',
 );
+assert.equal(
+  decorateApiRequest('/api/experts/pg-perf', 'PUT', {{name: 'Updated'}}).url,
+  '/api/experts/pg-perf?conn=ssh-dev&on=gpu1',
+);
+assert.equal(
+  decorateApiRequest('/api/experts/pg-perf', 'DELETE').url,
+  '/api/experts/pg-perf?conn=ssh-dev&on=gpu1',
+);
+const createExpReq = decorateApiRequest('/api/experts', 'POST', {{name: 'New'}});
+assert.equal(createExpReq.body.on, 'gpu1');
+const importExpReq = decorateApiRequest('/api/experts/import', 'POST', {{experts: []}});
+assert.equal(importExpReq.body.on, 'gpu1');
 const launchReq = decorateApiRequest('/api/experts/pg-perf/launch', 'POST', {{task: 'Audit'}});
 assert.equal(launchReq.url, '/api/experts/pg-perf/launch?conn=ssh-dev&on=gpu1');
 assert.equal(launchReq.body.on, 'gpu1');
+assert.equal(decorateApiRequest('/api/inbox', 'GET').url, '/api/inbox?conn=ssh-dev&on=gpu1');
+assert.equal(
+  decorateApiRequest('/api/inbox/i1/reply', 'POST', {{text: 'ok'}}).body.on,
+  'gpu1',
+);
+assert.equal(
+  decorateApiRequest('/api/inbox/i1', 'DELETE').url,
+  '/api/inbox/i1?conn=ssh-dev&on=gpu1',
+);
+assert.equal(decorateApiRequest('/api/plans', 'GET').url, '/api/plans?conn=ssh-dev&on=gpu1');
+assert.equal(
+  decorateApiRequest('/api/plans/drop:p1', 'GET').url,
+  '/api/plans/drop:p1?conn=ssh-dev&on=gpu1',
+);
+assert.equal(
+  decorateApiRequest('/api/plans/drop:p1/decide', 'POST', {{decision: 'approve'}}).body.on,
+  'gpu1',
+);
+assert.equal(
+  decorateApiRequest('/api/plans/drop:p1', 'DELETE').url,
+  '/api/plans/drop:p1?conn=ssh-dev&on=gpu1',
+);
+assert.equal(
+  decorateApiRequest('/api/agent-chat?refresh=true', 'GET').url,
+  '/api/agent-chat?refresh=true&conn=ssh-dev&on=gpu1',
+);
 
 const SYSTEM_TABS = ['harnesses', 'catalog', 'voice', 'devices', 'diagnostics'];
 const LEGACY_SYSTEM_ROUTES = new Set(['system']);
@@ -1973,4 +2015,90 @@ async def test_remote_experts_windows_paths_and_powershell(tmp_path, monkeypatch
     assert any(argv and argv[0] == "powershell.exe" for argv, _ in exec_calls)
     assert await service.delete_expert("win-auditor") == "win-auditor"
     assert expected_win_path not in files
+
+
+@pytest.mark.asyncio
+async def test_remote_experts_peer_on_routing_on_local_connection(tmp_path, monkeypatch):
+    import asyncio
+    import base64
+
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    hp_home = tmp_path / "hp_home"
+    hp_home.mkdir()
+    local_experts = tmp_path / "local_experts"
+    peer_calls: list[tuple[str, str | None]] = []
+
+    class LocalBridgeWithPeer:
+        is_remote = False
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            peer_calls.append(("probe", on))
+            return {"os": "linux", "arch": "x86_64", "home": str(hp_home), "shell": "sh"}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            peer_calls.append(("read", on))
+            p = Path(path)
+            if not p.is_file():
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": p.read_text(encoding="utf-8")}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            peer_calls.append(("write", on))
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            p.write_bytes(raw)
+            return {"path": path, "bytes": len(raw)}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            peer_calls.append(("exec", on))
+            proc = await asyncio.create_subprocess_exec(
+                *(argv or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout or 10.0)
+            return {
+                "code": proc.returncode,
+                "stdout": base64.b64encode(stdout).decode("ascii"),
+                "stderr": base64.b64encode(stderr).decode("ascii"),
+                "timed_out": False,
+                "truncated": False,
+            }
+
+    service = CockpitServices(
+        project_root=tmp_path,
+        bridge=LocalBridgeWithPeer(),
+        experts_dir=local_experts,
+    )
+
+    # Local mode (on=None) still writes to local ExpertStore without calling bridge
+    await service.create_expert(
+        {"id": "local-exp", "name": "Local Exp", "instructions": "# Local\nHi."}
+    )
+    assert peer_calls == []
+    assert (local_experts / "local-exp.md").is_file()
+
+    # Peer mode (on="hp") routes CRUD/export/import through bridge with on="hp"
+    await service.create_expert(
+        {"id": "hp-exp", "name": "HP Exp", "instructions": "# HP\nPeer."},
+        on="hp",
+    )
+    assert [e.id for e in await service.list_experts(on="hp")] == ["hp-exp"]
+    assert [e.id for e in await service.list_experts()] == ["local-exp"]
+    await service.update_expert("hp-exp", {"description": "Peer updated"}, on="hp")
+    assert (await service.get_expert("hp-exp", on="hp")).description == "Peer updated"
+    _, _, exported = await service.export_experts(ids=["hp-exp"], fmt="md", on="hp")
+    imported = await service.import_experts(
+        exported.decode("utf-8"), conflict="rename", dry_run=False, on="hp"
+    )
+    assert imported["summary"]["rename"] == 1
+    assert await service.delete_expert("hp-exp-2", on="hp") == "hp-exp-2"
+    assert peer_calls and all(on_val == "hp" for _, on_val in peer_calls)
 

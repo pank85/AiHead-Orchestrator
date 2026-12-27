@@ -1287,9 +1287,9 @@ async def test_stt_transcribe_auth_csrf_limit_and_happy_path(server):
         b'id="settings-panel-stt"',
         b'id="close-idle-tabs"',
         b'aria-label="Close idle tabs (none idle)"',
-        b"pwa.js?v=28",
-        b"styles.css?v=28",
-        b"app.js?v=28",
+        b"pwa.js?v=29",
+        b"styles.css?v=29",
+        b"app.js?v=29",
     ):
         assert marker in page
 
@@ -1471,9 +1471,9 @@ async def test_quick_keys_order_svg_arrows_and_android_pwa_viewport(server):
 
     assert "viewport-fit=cover" in html
     assert "interactive-widget=resizes-content" in html
-    assert "/static/pwa.js?v=28" in html
-    assert "/static/styles.css?v=28" in html
-    assert "/static/app.js?v=28" in html
+    assert "/static/pwa.js?v=29" in html
+    assert "/static/styles.css?v=29" in html
+    assert "/static/app.js?v=29" in html
 
     class QuickKeysParser(HTMLParser):
         def __init__(self):
@@ -1803,5 +1803,269 @@ async def test_api_experts_connection_scoped_routing_and_active_default(tmp_path
             srv, "/api/experts?conn=does-not-exist", headers={"X-Cockpit-Token": "secret"}
         )
         assert b"404 Not Found" in bad_conn
+    finally:
+        await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_api_inbox_plans_experts_forward_peer_on_query_and_body(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from herdr_master.cockpit.connections import (
+        ConnectionManager,
+        ConnectionProfile,
+        ConnectionStore,
+    )
+    from herdr_master.cockpit.core_bridge import CockpitError
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    hp_home = tmp_path / "hp_home"
+    hp_home.mkdir()
+    local_experts = tmp_path / "local_experts"
+    local_dropbox = tmp_path / "local_dropbox"
+    recorded_on: list[tuple[str, str | None]] = []
+    launched_terms: list[dict] = []
+
+    class PeerAwareLocalBridge:
+        is_remote = False
+        socket_path = tmp_path / "local.sock"
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            return {"sent": True}
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            recorded_on.append(("probe_host_profile", on))
+            assert on == "hp"
+            return {"os": "linux", "arch": "x86_64", "home": str(hp_home), "shell": "sh"}
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            recorded_on.append(("file_read", on))
+            p = Path(path)
+            if not p.is_file():
+                raise CockpitError(f"no file {path}", status_code=404, code="core_rpc_error")
+            return {"text": p.read_text(encoding="utf-8")}
+
+        async def file_write(self, path, data, *, cwd=None, on=None):
+            recorded_on.append(("file_write", on))
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            p.write_bytes(raw)
+            return {"path": path, "bytes": len(raw)}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            recorded_on.append(("machine_exec", on))
+            proc = await asyncio.create_subprocess_exec(
+                *(argv or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout or 10.0)
+            return {
+                "code": proc.returncode,
+                "stdout": base64.b64encode(stdout).decode("ascii"),
+                "stderr": base64.b64encode(stderr).decode("ascii"),
+                "timed_out": False,
+                "truncated": False,
+            }
+
+        async def run_terminal(self, **kwargs):
+            recorded_on.append(("run_terminal", kwargs.get("on")))
+            launched_terms.append(kwargs)
+            return {"address": "hp/t77", "state": "live"}
+
+    conn_store = ConnectionStore(tmp_path / "conns")
+    conn_store.save([ConnectionProfile.default_local()], active_id="local")
+    bridge = PeerAwareLocalBridge()
+    services = CockpitServices(
+        project_root=tmp_path,
+        bridge=bridge,
+        dropbox_dir=local_dropbox,
+        experts_dir=local_experts,
+    )
+    monkeypatch.setattr(
+        services,
+        "_resolve_host_harness_executable",
+        lambda *_a, **_kw: asyncio.sleep(0, result=None),
+    )
+
+    mgr = ConnectionManager(
+        store=conn_store,
+        project_root=tmp_path,
+        bridge_factory=lambda _p: bridge,
+        services_factory=lambda _p, _b: services,
+    )
+    srv = CockpitServer(
+        CockpitConfig(
+            port=0,
+            token="secret",
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth",
+            experts_dir=local_experts,
+        ),
+        connections=mgr,
+    )
+    await srv.start()
+    auth = {"X-Cockpit-Token": "secret"}
+    json_headers = {**auth, "Content-Type": "application/json"}
+    try:
+        # --- Inbox with ?conn=local&on=hp and body.on='hp' ---
+        resp = await request(
+            srv,
+            "/api/inbox?conn=local",
+            method="POST",
+            headers=json_headers,
+            body=json.dumps(
+                {"kind": "question", "title": "Peer Q", "body": "On hp", "on": "hp"}
+            ).encode(),
+        )
+        assert b"201 Created" in resp
+        created_inbox = json.loads(resp.split(b"\r\n\r\n", 1)[1].decode())
+
+        list_inbox = json.loads(
+            (await request(srv, "/api/inbox?conn=local&on=hp", headers=auth))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert [i["id"] for i in list_inbox["items"]] == [created_inbox["id"]]
+
+        # Local inbox stays empty
+        local_inbox = json.loads(
+            (await request(srv, "/api/inbox?conn=local", headers=auth))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert local_inbox["items"] == []
+
+        del_inbox = await request(
+            srv,
+            f"/api/inbox/{created_inbox['id']}?conn=local&on=hp",
+            method="DELETE",
+            headers=auth,
+        )
+        assert b"200 OK" in del_inbox
+
+        # --- Plans with ?conn=local&on=hp and body.on='hp' ---
+        resp = await request(
+            srv,
+            "/api/plans?conn=local",
+            method="POST",
+            headers=json_headers,
+            body=json.dumps({"title": "HP Plan", "plan": "# Plan on hp", "on": "hp"}).encode(),
+        )
+        assert b"201 Created" in resp
+        created_plan = json.loads(resp.split(b"\r\n\r\n", 1)[1].decode())
+
+        list_plans = json.loads(
+            (await request(srv, "/api/plans?conn=local&on=hp", headers=auth))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert [p["id"] for p in list_plans["plans"]] == [created_plan["id"]]
+
+        detail_plan = json.loads(
+            (await request(srv, f"/api/plans/{created_plan['id']}?conn=local&on=hp", headers=auth))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert detail_plan["title"] == "HP Plan"
+
+        decide_resp = await request(
+            srv,
+            f"/api/plans/{created_plan['id']}/decide?conn=local",
+            method="POST",
+            headers=json_headers,
+            body=json.dumps({"decision": "approve", "note": "LGTM", "on": "hp"}).encode(),
+        )
+        assert b"200 OK" in decide_resp
+
+        del_plan = await request(
+            srv,
+            f"/api/plans/{created_plan['id']}?conn=local&on=hp",
+            method="DELETE",
+            headers=auth,
+        )
+        assert b"200 OK" in del_plan
+
+        # --- Experts with ?conn=local&on=hp and body.on='hp' ---
+        create_exp = await request(
+            srv,
+            "/api/experts?conn=local",
+            method="POST",
+            headers=json_headers,
+            body=json.dumps(
+                {
+                    "id": "hp-specialist",
+                    "name": "HP Specialist",
+                    "harness": "claude",
+                    "instructions": "# HP\nPeer expert.",
+                    "on": "hp",
+                }
+            ).encode(),
+        )
+        assert b"201 Created" in create_exp
+        assert (hp_home / ".herdr-master" / "cockpit" / "experts" / "hp-specialist.md").is_file()
+        assert not (local_experts / "hp-specialist.md").exists()
+
+        list_exp = json.loads(
+            (await request(srv, "/api/experts?conn=local&on=hp", headers=auth))
+            .split(b"\r\n\r\n", 1)[1]
+            .decode()
+        )
+        assert [e["id"] for e in list_exp["experts"]] == ["hp-specialist"]
+
+        put_exp = await request(
+            srv,
+            "/api/experts/hp-specialist?conn=local&on=hp",
+            method="PUT",
+            headers=json_headers,
+            body=json.dumps({"description": "Updated on hp"}).encode(),
+        )
+        assert b"200 OK" in put_exp
+
+        exp_dl = await request(
+            srv,
+            "/api/experts/export?conn=local&on=hp&ids=hp-specialist&format=md",
+            headers=auth,
+        )
+        assert b"200 OK" in exp_dl
+        assert b"id: hp-specialist" in exp_dl
+
+        launch_exp = await request(
+            srv,
+            "/api/experts/hp-specialist/launch?conn=local&on=hp",
+            method="POST",
+            headers=json_headers,
+            body=json.dumps({"cwd": str(hp_home), "on": "hp"}).encode(),
+        )
+        assert b"201 Created" in launch_exp
+        assert launched_terms and launched_terms[-1]["on"] == "hp"
+
+        del_exp = await request(
+            srv,
+            "/api/experts/hp-specialist?conn=local&on=hp",
+            method="DELETE",
+            headers=auth,
+        )
+        assert b"200 OK" in del_exp
+        assert not (hp_home / ".herdr-master" / "cockpit" / "experts" / "hp-specialist.md").exists()
+
+        # Every single bridge call recorded during peer-scoped operations forwarded on='hp'
+        assert recorded_on
+        assert all(on_val == "hp" for _, on_val in recorded_on), recorded_on
     finally:
         await srv.stop()

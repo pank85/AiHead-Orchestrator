@@ -727,3 +727,167 @@ def test_live_session_does_not_mislink_when_no_candidate_fits_or_ambiguous(tmp_p
         candidate("pi", "b", "/work", "", START + 45_000, START + 45_000, path),
     ]
     assert correlate(term, ambiguous_startup, None) is None
+
+
+async def test_agent_chat_local_missing_python_keeps_healthy_peer_sessions_and_messages(tmp_path):
+    import base64
+
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    local_win_term = {
+        "address": "t1",
+        "state": "live",
+        "created_ms": START,
+        "foreground": {"name": "codex.exe", "pid": 111, "cwd": r"C:\Work"},
+        "name": "LocalWin",
+        "labels": {},
+        "status": {"state": "idle", "app": "codex"},
+    }
+    # Peer terminal omits explicit 'machine' field — inferred from 'hp/t2' prefix
+    hp_peer_term = {
+        "address": "hp/t2",
+        "state": "live",
+        "created_ms": START + 5,
+        "foreground": {"name": "claude", "pid": 222, "cwd": "/srv/app"},
+        "name": "HpAgent",
+        "labels": {"aihead.role": "head"},
+        "status": {"state": "working", "app": "claude"},
+    }
+    seen_timeouts: list[int] = []
+
+    class MixedBridge:
+        socket_path = Path("/tmp/local.sock")
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": [local_win_term, hp_peer_term]}
+
+        async def machine_exec(self, *, argv, timeout=None, on=None, **_kwargs):
+            if on == "hp" and argv[0] == "python3":
+                return {"code": 0, "stdout": b64("3\n"), "stderr": b64("")}
+            return {"code": 9009, "stdout": b64(""), "stderr": b64("not found")}
+
+        async def exec_with_stdin(self, argv, payload, *, timeout, on=None):
+            assert on == "hp"
+            seen_timeouts.append(timeout)
+            envelope = json.loads(payload.decode("utf-8"))
+            session = envelope["payload"]["terminals"][0]
+            return {
+                "exit_code": 0,
+                "text": json.dumps(
+                    {
+                        "links": {session["id"]: "tr-hp"},
+                        "messages": [
+                            {
+                                "id": "msg-hp-1",
+                                "text": "Healthy reply from hp",
+                                "user_text": "Status?",
+                                "timestamp": START + 50,
+                                "session_id": session["id"],
+                                "session_name": "HpAgent",
+                                "harness": "claude",
+                            }
+                        ],
+                    }
+                ),
+                "stderr": "",
+            }
+
+    chat = AgentChat(MixedBridge(), tmp_path)
+    listing = await chat.list()
+
+    assert [m["id"] for m in listing["messages"]] == ["msg-hp-1"]
+    sessions_by_addr = {s["address"]: s for s in listing["sessions"]}
+    assert sessions_by_addr["hp/t2"]["linked"] is True
+    assert sessions_by_addr["t1"]["linked"] is False
+    assert "[local]" in listing["error"]
+    assert "Python 3" in listing["error"]
+    assert seen_timeouts == [20]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_fragment"),
+    [
+        ("reply_timed_out", "Timed out probing Python 3 on hp"),
+        ("rpc_504", "peer rpc timed out"),
+        ("rpc_404_machine", "machine 'hp' not found"),
+        ("rpc_502_unreachable", "peer hp unreachable"),
+    ],
+)
+async def test_agent_chat_detect_python_does_not_swallow_or_cache_transient_errors(
+    tmp_path, mode, expected_fragment
+):
+    import base64
+
+    def b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    hp_term = {
+        "address": "hp/t9",
+        "machine": "hp",
+        "state": "live",
+        "created_ms": START,
+        "foreground": {"name": "pi", "pid": 303, "cwd": "/work"},
+        "name": "HpPi",
+        "labels": {},
+        "status": {"state": "idle", "app": "pi"},
+    }
+    state = {"healthy": False, "probe_calls": 0}
+
+    class FlakyPeerBridge:
+        socket_path = Path("/tmp/local.sock")
+
+        async def list_terminals(self, *, all_terminals=False):
+            return {"terminals": [hp_term]}
+
+        async def machine_exec(self, *, argv, timeout=None, on=None, **_kwargs):
+            state["probe_calls"] += 1
+            if state["healthy"]:
+                return {"code": 0, "stdout": b64("3\n"), "stderr": b64("")}
+            if mode == "reply_timed_out":
+                return {"code": None, "stdout": "", "stderr": "", "timed_out": True}
+            if mode == "rpc_504":
+                raise CockpitError("peer rpc timed out", status_code=504, code="probe_timeout")
+            if mode == "rpc_404_machine":
+                raise CockpitError("machine 'hp' not found", status_code=404, code="core_rpc_error")
+            raise CockpitError("peer hp unreachable", status_code=502, code="core_rpc_error")
+
+        async def exec_with_stdin(self, argv, payload, *, timeout, on=None):
+            envelope = json.loads(payload.decode("utf-8"))
+            session = envelope["payload"]["terminals"][0]
+            return {
+                "exit_code": 0,
+                "text": json.dumps(
+                    {
+                        "links": {session["id"]: "tr-recovered"},
+                        "messages": [
+                            {
+                                "id": "msg-recovered",
+                                "text": "Recovered!",
+                                "user_text": "Hello",
+                                "timestamp": START + 100,
+                                "session_id": session["id"],
+                                "session_name": "HpPi",
+                                "harness": "pi",
+                            }
+                        ],
+                    }
+                ),
+                "stderr": "",
+            }
+
+    chat = AgentChat(FlakyPeerBridge(), tmp_path)
+    first = await chat.list()
+    assert expected_fragment in first["error"]
+    assert "Python 3 was not found" not in first["error"]
+    # Must fail fast on first candidate (not burn 3 timeouts) and NOT permanently cache 'hp'
+    assert state["probe_calls"] == 1
+    assert "hp" not in chat._python_unavailable_machines
+
+    # Once the peer recovers, the next poll succeeds without needing manual refresh=True
+    state["healthy"] = True
+    chat.last_poll = 0.0
+    recovered = await chat.list()
+    assert recovered["error"] == ""
+    assert [m["id"] for m in recovered["messages"]] == ["msg-recovered"]
+    assert recovered["sessions"][0]["linked"] is True

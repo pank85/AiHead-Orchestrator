@@ -1,4 +1,4 @@
-import {TerminalPane, applyCtrlModifier, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=28';
+import {TerminalPane, applyCtrlModifier, clampTerminalFontSize, loadTerminalFontSize, saveTerminalFontSize, terminalFontSize, pathBasename, withQueryParams} from './terminal.js?v=29';
 import {createSettingsController} from './settings.js';
 import {createSTTController} from './stt.js?v=20';
 
@@ -100,12 +100,55 @@ function notice(message) {
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
 const apiTimeoutMs = 30000;
-const MACHINE_GET_PATHS = new Set(['/api/host/capabilities', '/api/host/harnesses', '/api/folders', '/api/folders/browse']);
-const MACHINE_POST_PATHS = new Set(['/api/host/skills/install', '/api/terminals', '/api/agents/launch', '/api/aihead/ensure', '/api/workflows/launch', '/api/workers/launch']);
+const MACHINE_GET_PATHS = new Set([
+  '/api/host/capabilities',
+  '/api/host/harnesses',
+  '/api/folders',
+  '/api/folders/browse',
+  '/api/inbox',
+  '/api/plans',
+  '/api/agent-chat',
+  '/api/experts',
+  '/api/experts/export',
+]);
+const MACHINE_POST_PATHS = new Set([
+  '/api/host/skills/install',
+  '/api/terminals',
+  '/api/agents/launch',
+  '/api/aihead/ensure',
+  '/api/workflows/launch',
+  '/api/workers/launch',
+  '/api/inbox',
+  '/api/inbox/clear-non-pending',
+  '/api/plans',
+  '/api/plans/clear-non-pending',
+  '/api/experts',
+  '/api/experts/import',
+]);
+const MACHINE_PUT_PATHS = new Set([]);
+const MACHINE_DELETE_PATHS = new Set([]);
+function isMachineGetPath(pathname) {
+  if (MACHINE_GET_PATHS.has(pathname)) return true;
+  if (/^\/api\/plans\/[^/]+$/.test(pathname)) return true;
+  if (/^\/api\/experts\/[^/]+$/.test(pathname)) return true;
+  return false;
+}
 function isMachinePostPath(pathname) {
   if (MACHINE_POST_PATHS.has(pathname)) return true;
+  if (/^\/api\/inbox\/[^/]+\/(?:reply|dismiss)$/.test(pathname)) return true;
+  if (/^\/api\/plans\/[^/]+\/decide$/.test(pathname)) return true;
   if (/^\/api\/experts\/[^/]+\/launch$/.test(pathname)) return true;
   return /^\/api\/host\/harnesses\/[^/]+\/(?:install|update)$/.test(pathname);
+}
+function isMachinePutPath(pathname) {
+  if (MACHINE_PUT_PATHS.has(pathname)) return true;
+  return /^\/api\/experts\/[^/]+$/.test(pathname);
+}
+function isMachineDeletePath(pathname) {
+  if (MACHINE_DELETE_PATHS.has(pathname)) return true;
+  if (/^\/api\/inbox\/[^/]+$/.test(pathname)) return true;
+  if (/^\/api\/plans\/[^/]+$/.test(pathname)) return true;
+  return /^\/api\/experts\/[^/]+$/.test(pathname);
 }
 function isExpertLaunchPath(pathname) {
   return /^\/api\/experts\/[^/]+\/launch$/.test(pathname);
@@ -121,7 +164,12 @@ function decorateApiRequest(url, method, body) {
   let nextUrl = raw;
   const paramsToAdd = [];
   if (conn && !skipConn) paramsToAdd.push(['conn', conn]);
-  if (machine && ((upperMethod === 'GET' && MACHINE_GET_PATHS.has(pathname)) || (upperMethod === 'POST' && isExpertLaunchPath(pathname)))) {
+  if (machine && (
+    (upperMethod === 'GET' && isMachineGetPath(pathname))
+    || (upperMethod === 'PUT' && isMachinePutPath(pathname))
+    || (upperMethod === 'DELETE' && isMachineDeletePath(pathname))
+    || (upperMethod === 'POST' && isExpertLaunchPath(pathname))
+  )) {
     paramsToAdd.push(['on', machine]);
   }
   if (paramsToAdd.length) {
@@ -3620,13 +3668,57 @@ async function switchConnection(connId, {activateOnServer = true} = {}) {
   if (!$('#view-system')?.hidden) ensureSystemTabLoaded(systemState.activeTab).catch(() => {});
   if ($('#connections-dialog')?.open) renderConnectionsModal();
 }
+function resetMachineScopedState() {
+  centers.items = [];
+  centers.plans = [];
+  centers.selected = null;
+  centers.detail = null;
+  centers.inboxKey = '';
+  centers.plansKey = '';
+  inboxOpenState.clear();
+  agentChat.messages = [];
+  agentChat.sessions = [];
+  agentChat.selected = '';
+  agentChat.defaultSession = null;
+  agentChat.error = '';
+  agentChat.key = '';
+  agentChat.flight = null;
+  agentChat.flightForced = false;
+  agentChat.pendingForce = false;
+  state.experts = [];
+  if (typeof expertsState !== 'undefined') {
+    expertsState.items = [];
+    expertsState.activeTag = '';
+    expertsState.editingId = null;
+  }
+  if ($('#experts-editor-card')) $('#experts-editor-card').hidden = true;
+  $('#view-experts .experts-layout')?.classList.remove('has-editor');
+  if ($('#plan-detail')) $('#plan-detail').replaceChildren(text('p', 'Select a plan to review.'));
+  countBadge('#inbox-badge', 0);
+  countBadge('#plans-badge', 0);
+  countBadge('#agent-chat-badge', 0);
+  renderInbox();
+  renderPlanList();
+  renderAgentChat();
+  if (typeof renderExpertsTagFilters === 'function') renderExpertsTagFilters();
+  if (typeof renderExpertsList === 'function') renderExpertsList();
+}
 async function switchMachine(machineName) {
+  connectionGeneration += 1;
+  const gen = connectionGeneration;
   state.machine = String(machineName || '').trim();
+  resetMachineScopedState();
   persistConnectionTarget();
   renderConnectionSwitcher();
   const active = state.connections.find(c => c.id === state.conn);
   notice(state.machine ? `Target host peer: ${state.machine}` : `Target host: ${active?.name || state.conn || 'Local'}`);
   terminalSkillCheck = null;
+  await Promise.allSettled([
+    refreshCenters(),
+    refreshAgentChat(true),
+    typeof loadExpertsView === 'function' ? loadExpertsView() : Promise.resolve(),
+  ]);
+  if (gen !== connectionGeneration) return;
   if (!$('#view-terminals')?.hidden) refreshTerminalSkillWarning();
   if (!$('#view-skills')?.hidden) loadHostCapabilities(true).catch(e => notice(e.message));
   if (!$('#view-system')?.hidden && systemState.activeTab === 'harnesses') {
@@ -4174,6 +4266,7 @@ function renderExpertsList() {
 }
 
 async function loadExpertsView({preserveStatus = false} = {}) {
+  const gen = connectionGeneration;
   setExpertsError('');
   if (!preserveStatus) setExpertsStatus('');
   const [data] = await Promise.all([
@@ -4181,6 +4274,7 @@ async function loadExpertsView({preserveStatus = false} = {}) {
     Object.keys(state.harnesses || {}).length ? Promise.resolve() : populateHarnesses().catch(() => {}),
     Object.keys(state.models || {}).length ? Promise.resolve() : loadLauncherData().catch(() => {}),
   ]);
+  if (gen !== connectionGeneration) return;
   expertsState.items = Array.isArray(data.experts) ? data.experts : [];
   state.experts = expertsState.items;
   renderExpertsTagFilters();
