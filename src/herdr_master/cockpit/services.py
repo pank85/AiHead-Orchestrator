@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from pydantic import ValidationError
@@ -223,8 +223,9 @@ for entry in *; do
   [ -d "$entry" ] || continue
   printf '%s\0' "$entry"
   count=$((count + 1))
-  [ "$count" -ge "$max" ] && break
+  if [ "$count" -ge "$max" ]; then break; fi
 done
+exit 0
 """
 
 _UNIX_RESOLVE_DIR_SCRIPT = r"""
@@ -1252,7 +1253,7 @@ class CockpitServices:
 
     async def _resolve_host_dir(
         self, target: str, *, target_os: str = "linux", on: str | None = None
-    ) -> Path:
+    ) -> PurePath:
         try:
             if target_os == "windows":
                 code, raw = await self._host_exec_bytes(
@@ -1268,7 +1269,7 @@ class CockpitServices:
                     raise CockpitError(
                         "Working directory does not exist", status_code=400, code="bad_request"
                     )
-                return Path(text)
+                return PureWindowsPath(text)
             records = await self._host_browse_records(
                 ["sh", "-c", _UNIX_RESOLVE_DIR_SCRIPT, "cockpit-cwd", target],
                 cwd="/",
@@ -1297,9 +1298,9 @@ class CockpitServices:
             raise CockpitError(
                 "Working directory does not exist", status_code=400, code="bad_request"
             )
-        return Path(str(resolved))
+        return resolved
 
-    async def _resolve_launch_cwd(self, cwd: str | None, *, on: str | None = None) -> Path:
+    async def _resolve_launch_cwd(self, cwd: str | None, *, on: str | None = None) -> PurePath:
         if cwd is not None and not isinstance(cwd, str):
             raise CockpitError(
                 "Working directory does not exist", status_code=400, code="bad_request"
@@ -1364,13 +1365,17 @@ class CockpitServices:
                     if exc.status_code != 400:
                         raise
 
-        if target_os != "windows" and not any(
-            PurePosixPath(self.project_root).is_relative_to(tree)
-            for tree in _CONTAINER_BROWSE_TREES
+        project_root_posix = PurePosixPath(str(self.project_root))
+        if (
+            target_os != "windows"
+            and project_root_posix.is_absolute()
+            and not any(
+                project_root_posix.is_relative_to(tree) for tree in _CONTAINER_BROWSE_TREES
+            )
         ):
             try:
                 return await self._resolve_host_dir(
-                    str(self.project_root), target_os=target_os, on=on
+                    str(project_root_posix), target_os=target_os, on=on
                 )
             except CockpitError as exc:
                 if exc.status_code != 400:
@@ -1382,10 +1387,19 @@ class CockpitServices:
                 status_code=503,
                 code="core_unavailable",
             )
-        return Path(host_home)
+        if target_os == "windows":
+            return PureWindowsPath(host_home)
+        return PurePosixPath(host_home)
 
-    def _effective_config_path_for_launch(self, resolved_cwd: Path) -> Path:
-        if self._uses_core_host_fs() or self._explicit_config_path or self.config_path.is_file():
+    def _effective_config_path_for_launch(
+        self, resolved_cwd: PurePath, *, on: str | None = None
+    ) -> Path:
+        if (
+            self._uses_core_host_fs(on=on)
+            or not isinstance(resolved_cwd, Path)
+            or self._explicit_config_path
+            or self.config_path.is_file()
+        ):
             return self.config_path
         return find_project_config_path(resolved_cwd) or self.config_path
 
@@ -3196,7 +3210,7 @@ class CockpitServices:
             raise ValueError("name must be a string")
         parsed_run_config = parse_run_config(run_config)
         resolved_cwd = await self._resolve_launch_cwd(cwd, on=on)
-        effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
+        effective_config_path = self._effective_config_path_for_launch(resolved_cwd, on=on)
         cfg = load_project_config(effective_config_path)
         raw_kind = (
             kind
@@ -3378,7 +3392,7 @@ class CockpitServices:
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
         resolved_cwd = await self._resolve_launch_cwd(cwd, on=on)
-        effective_config_path = self._effective_config_path_for_launch(resolved_cwd)
+        effective_config_path = self._effective_config_path_for_launch(resolved_cwd, on=on)
         if harness is None and skill != "orchestration":
             cfg = load_project_config(effective_config_path)
             binding_kind = getattr(getattr(cfg.ai_head, "binding", None), "kind", None)
