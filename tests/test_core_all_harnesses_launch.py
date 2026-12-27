@@ -121,7 +121,11 @@ def test_ensure_core_aihead_launches_all_8_harnesses_safely(
         return {"terminals": []}
 
     async def fake_request(
-        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0, executable: str = "hc"
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 5.0,
+        executable: str = "hc",
     ) -> dict[str, Any]:
         calls.append((method, dict(params or {})))
         return {"address": f"core:{kind}-1", "state": "live"}
@@ -161,10 +165,14 @@ def test_ensure_core_aihead_launches_all_8_harnesses_safely(
         assert qpath.exists()
         assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
-        assert "You are AiHead" in qpath.read_text(encoding="utf-8")
-        assert "use_merge_requests = false" in qpath.read_text(encoding="utf-8")
+        qtext = qpath.read_text(encoding="utf-8")
+        assert "You are AiHead" in qtext
+        assert "use_merge_requests = false" in qtext
+        assert "## Hermes (`hermes`) Harness Notes" in qtext
     else:
-        assert "use_merge_requests = false" in "\n".join(argv)
+        joined = "\n".join(argv)
+        assert "use_merge_requests = false" in joined
+        assert f"(`{kind}`) Harness Notes" in joined
 
 
 def test_ensure_core_aihead_reuses_and_never_retries_ambiguous_spawn(
@@ -183,7 +191,11 @@ def test_ensure_core_aihead_reuses_and_never_retries_ambiguous_spawn(
         return {"terminals": []}
 
     async def failing_request(
-        method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0, executable: str = "hc"
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 5.0,
+        executable: str = "hc",
     ) -> dict[str, Any]:
         nonlocal spawn_attempts
         spawn_attempts += 1
@@ -645,7 +657,9 @@ def test_delegate_core_task_implicit_binding_effort_cannot_reach_a_disabled_vari
     )
     with pytest.raises(core_delegation.CoreDelegationError):
         asyncio.run(
-            core_delegation.delegate_core_task("Task", cwd=project, harness="agy", config_path=cfg_path)
+            core_delegation.delegate_core_task(
+                "Task", cwd=project, harness="agy", config_path=cfg_path
+            )
         )
     assert spawned == []
 
@@ -1052,8 +1066,41 @@ def test_build_core_aihead_prompt_documents_workflows_and_safety() -> None:
         "query-file",
         "inspect",
         "own",
+        "hc kill <child-address>",
+        "never pass literal '$HC_TERMINAL_ID'",
+        "--harness <harness> --model <model>",
+        "never bare `hc run --bg",
     ):
         assert required.lower() in prompt.lower()
+
+
+def test_build_core_aihead_prompt_injects_harness_overlay_and_handles_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_master.pipeline import core_prompt
+
+    plain = build_core_aihead_prompt(origin_cwd="/tmp/repo")
+    assert "Harness Notes" not in plain
+
+    pi_prompt = build_core_aihead_prompt(origin_cwd="/tmp/repo", harness="pi")
+    assert "## Pi (`pi`) Harness Notes" in pi_prompt
+    assert "never block on `hc wait`" in pi_prompt.lower()
+    assert "hc kill <child-address>" in pi_prompt
+    assert "`scout`" in pi_prompt
+
+    for kind, *_ in ALL_HARNESSES:
+        with_overlay = build_core_aihead_prompt(origin_cwd="/tmp/repo", harness=kind)
+        assert f"(`{kind}`) Harness Notes" in with_overlay
+
+    # Unknown or traversal harness names gracefully omit the overlay.
+    for missing in ("nonexistent-harness", "../escape", ""):
+        omitted = build_core_aihead_prompt(origin_cwd="/tmp/repo", harness=missing)
+        assert "Harness Notes" not in omitted
+
+    # A harness whose overlay file is absent also gracefully omits the overlay.
+    monkeypatch.setattr(core_prompt, "get_harness_overlay", lambda _skill, _h: None)
+    no_overlay = build_core_aihead_prompt(origin_cwd="/tmp/repo", harness="pi")
+    assert "Harness Notes" not in no_overlay
 
 
 def test_build_core_aihead_prompt_documents_cockpit_inbox_and_plans() -> None:
