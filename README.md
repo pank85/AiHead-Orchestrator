@@ -20,7 +20,16 @@ AiHead Orchestrator has two halves that work together:
    - **`/orchestration`** — the same structured Scout → Architect → Coders → Reviewer pipeline as `/ergo`, running inside a single harness with smart per-role model picks via its own subagents.
    - **`/expertcreator`** — save any successful workflow or specialist role as a reusable [Cockpit Expert](docs/experts.md).
 
-[Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+[How It Works](#how-it-works--real-example) · [Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+
+## How It Works — Real Example
+
+You tell **AiHead**: *"Do this super difficult task."* AiHead delegates through **Ergo**:
+
+1. **Scout *(fast & cheap)*** — e.g. **DeepSeek** on the **Pi** harness scans the codebase and gathers what's needed.
+2. **Architect** — e.g. **Claude Code** with **Opus** reads that context, writes the plan, and picks the best harness & model for each task (simple DTO changes → **Haiku** / **Luna**, fast easy tasks → **Grok**, complex tasks → **Agy** with **Neon**).
+3. **Review Gate** — The plan returns to **AiHead**, which reviews it with the help of the **Architect Persona**, requests corrections or approves, and kicks off parallel work.
+4. **Reviewer** — e.g. **Codex** with **Sol** reviews the finished changes and sends targeted fixes back to the coders until everything passes.
 
 ## Windows Desktop App (Easy Install — Single PC)
 
