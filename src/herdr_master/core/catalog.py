@@ -302,7 +302,12 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="pi",
             label="Pi",
-            summary="Pi CLI. Provider and model are split on the first slash; LiteLLM is refused.",
+            summary=(
+                "Pi CLI. Provider and model are split on the first slash; LiteLLM proxy "
+                "aliases are accepted via CLI --thinking. certifies_bound denotes the "
+                "chosen Pi CLI --thinking routing policy, NOT proof of proxy-side effort "
+                "behavior; proxy-side behavior is unverified."
+            ),
             supports_native=True,
             supports_core=True,
             default_model=None,
@@ -876,6 +881,8 @@ class EffortEvidence:
     recognized_efforts: tuple[str, ...]
     emitted_model: str | None
     reason: str
+    cli_flag_accepted: bool = False
+    proxy_behavior_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -896,6 +903,8 @@ def _evidence(
     certifies_bound: bool = False,
     recognized_efforts: tuple[str, ...] = (),
     emitted_model: str | None = None,
+    cli_flag_accepted: bool = False,
+    proxy_behavior_verified: bool = False,
 ) -> EffortEvidence:
     return EffortEvidence(
         kind=kind,
@@ -911,6 +920,8 @@ def _evidence(
         recognized_efforts=recognized_efforts,
         emitted_model=emitted_model,
         reason=reason,
+        cli_flag_accepted=cli_flag_accepted,
+        proxy_behavior_verified=proxy_behavior_verified,
     )
 
 
@@ -982,8 +993,10 @@ def adapter_effort_evidence(
     """Classify effort by what the adapter launches, not by slug spelling.
 
     Hyphen suffixes are not encoded effort. Native Pi ``:effort`` and the agy
-    Flash family map are the only catalog-recognized encodings. Proxy aliases
-    and prompt-only phrases never certify an automatic bound.
+    Flash family map are the only catalog-recognized encodings. Pi Core/CLI
+    proxy aliases accept ``--thinking`` as the chosen CLI routing policy only,
+    not proof of proxy-side effort behavior; other proxy aliases and prompt-only
+    phrases never certify an automatic bound.
     """
     requested = str(model).strip()
     try:
@@ -1003,6 +1016,63 @@ def adapter_effort_evidence(
 
     if is_proxy_alias(requested):
         legal, err, emitted = _probe_launch(kind_key, requested, effort_key, mode_key)
+        if (
+            kind_key == "pi"
+            and mode_key in ("herdr", "core")
+            and get_harness("pi").core is not None
+            and get_harness("pi").core.effort_flag == "--thinking"
+        ):
+            if effort_key is not None:
+                reason = (
+                    "Pi CLI accepts --thinking for LiteLLM proxy aliases; "
+                    "certifies_bound denotes the chosen Pi CLI --thinking routing policy, "
+                    "not proof of proxy-side effort behavior; routing uses the CLI flag. "
+                    "Proxy-side effort behavior is not verified."
+                )
+                if err:
+                    reason = f"{reason} {err}"
+                return _evidence(
+                    kind=kind_key,
+                    mode=mode_key,
+                    model=requested,
+                    requested_effort=effort_key,
+                    classification="configurable",
+                    control="flag",
+                    effective_effort=effort_key if legal else None,
+                    applied_effort=effort_key if legal else None,
+                    launch_legal=legal,
+                    certifies_bound=legal,
+                    recognized_efforts=_VALID_EFFORTS,
+                    emitted_model=emitted,
+                    reason=reason,
+                    cli_flag_accepted=True,
+                    proxy_behavior_verified=False,
+                )
+            reason = (
+                "Pi CLI accepts --thinking for LiteLLM proxy aliases, but omitted effort "
+                "cannot certify a bound; certifies_bound denotes the chosen Pi CLI "
+                "--thinking routing policy, not proof of proxy-side effort behavior. "
+                "Proxy-side effort behavior is not verified."
+            )
+            if err:
+                reason = f"{reason} {err}"
+            return _evidence(
+                kind=kind_key,
+                mode=mode_key,
+                model=requested,
+                requested_effort=None,
+                classification="configurable",
+                control="flag",
+                effective_effort=None,
+                applied_effort=None,
+                launch_legal=legal,
+                certifies_bound=False,
+                recognized_efforts=_VALID_EFFORTS,
+                emitted_model=emitted,
+                reason=reason,
+                cli_flag_accepted=True,
+                proxy_behavior_verified=False,
+            )
         reason = "Proxy alias effort control is not catalog-proven."
         if err:
             reason = f"{reason} {err}"

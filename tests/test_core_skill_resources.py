@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -144,3 +146,37 @@ def test_aihead_harness_overlays_render_and_are_bundled() -> None:
 
     assert get_harness_overlay("aihead", "no-such-harness") is None
     assert render_skill_for_harness("aihead", "no-such-harness") == base_raw
+
+
+def test_pi_aihead_overlay_requires_delegation_and_cli_policy_honesty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_spawn(*args: object, **kwargs: object) -> None:
+        raise AssertionError("static skill overlay rendering must not spawn a process")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_spawn)
+    monkeypatch.setattr(os, "system", fail_spawn)
+
+    overlay_path = get_harness_overlay("aihead", "pi")
+    assert overlay_path is not None and overlay_path.is_file()
+    overlay_text = overlay_path.read_text(encoding="utf-8")
+    rendered = render_skill_for_harness("aihead", "pi")
+
+    distinctive_overlay_phrases = (
+        "When Pi is acting as AiHead",
+        "always delegate task execution to subagents/background agents",
+        "never implement task work directly in the main session",
+        "same-session subagents may only evaluate which skill to use",
+        "native subagents execute only inside a separately delegated workflow",
+        "preserve Core direct-parent reporting, safety invariants, and approval gates",
+        "native subagents do not bypass existing Core delegation rules",
+        "For LiteLLM proxy aliases on Pi Core/CLI",
+        "`certifies_bound` denotes the chosen Pi CLI `--thinking` routing policy only, NOT proof of proxy-side effort behavior",
+        "proxy-side effort behavior is NOT verified",
+        "`route_verified` remains `false`",
+        "`proxy_behavior_verified` remains `false`",
+    )
+    for phrase in distinctive_overlay_phrases:
+        assert phrase in overlay_text, phrase
+        assert phrase in rendered, phrase
+    assert overlay_text.strip() in rendered

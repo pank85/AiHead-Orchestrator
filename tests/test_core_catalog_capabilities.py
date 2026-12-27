@@ -13,6 +13,7 @@ from herdr_master.core.catalog import (
     CatalogError,
     CorePolicy,
     HarnessKind,
+    adapter_effort_evidence,
     build_agent_args,
     build_core_argv,
     catalog_document,
@@ -23,6 +24,7 @@ from herdr_master.core.catalog import (
     supported_harnesses,
     worker_route_note,
 )
+from herdr_master.core.selection_policy import resolve_effort
 from herdr_master.pipeline.ergo_core_transport import (
     CoreTransportError,
     _core_argv,
@@ -342,3 +344,173 @@ def test_core_argv_rejects_shell_wrapper_and_bypass_flags() -> None:
             query_path=None,
         )
     assert bypass_err.value.code == "permission_bypass"
+
+
+@pytest.mark.parametrize("mode", ["core", "herdr"])
+def test_pi_litellm_proxy_alias_explicit_effort_is_cli_accepted_only(mode: str) -> None:
+    ev = adapter_effort_evidence("pi", "litellm/hermes-flash", "high", mode=mode)
+    assert ev.launch_legal is True
+    assert ev.classification == "configurable"
+    assert ev.control == "flag"
+    assert ev.effective_effort == "high"
+    assert ev.applied_effort == "high"
+    assert ev.certifies_bound is True
+    assert ev.emitted_model == "litellm/hermes-flash"
+    assert ev.cli_flag_accepted is True
+    assert ev.proxy_behavior_verified is False
+    assert "Pi CLI accepts --thinking for LiteLLM proxy aliases" in ev.reason
+    assert (
+        "certifies_bound denotes the chosen Pi CLI --thinking routing policy, not proof of "
+        "proxy-side effort behavior"
+    ) in ev.reason
+    assert "Proxy-side effort behavior is not verified." in ev.reason
+
+
+@pytest.mark.parametrize("mode", ["core", "herdr"])
+def test_pi_litellm_proxy_alias_omitted_effort_does_not_certify_bound(mode: str) -> None:
+    ev = adapter_effort_evidence("pi", "litellm/hermes-flash", None, mode=mode)
+    assert ev.classification == "configurable"
+    assert ev.control == "flag"
+    assert ev.effective_effort is None
+    assert ev.applied_effort is None
+    assert ev.certifies_bound is False
+    assert ev.cli_flag_accepted is True
+    assert ev.proxy_behavior_verified is False
+    assert "omitted effort cannot certify a bound" in ev.reason
+    assert (
+        "certifies_bound denotes the chosen Pi CLI --thinking routing policy, not proof of "
+        "proxy-side effort behavior"
+    ) in ev.reason
+    assert "Proxy-side effort behavior is not verified." in ev.reason
+
+
+def test_resolve_effort_pi_litellm_proxy_alias_paths() -> None:
+    approved = resolve_effort(
+        "pi",
+        "litellm/hermes-flash",
+        role="coder",
+        profile="quality",
+        mode="core",
+        approved_effort="high",
+    )
+    assert approved.legal is True
+    assert approved.applied_effort == "high"
+    assert approved.cli_flag_accepted is True
+    assert approved.proxy_behavior_verified is False
+    assert approved.to_dict()["cli_flag_accepted"] is True
+    assert approved.to_dict()["proxy_behavior_verified"] is False
+
+    pinned = resolve_effort(
+        "pi",
+        "litellm/hermes-flash",
+        role="coder",
+        profile="balanced",
+        mode="core",
+        pin_source="cli",
+        pinned_effort="high",
+    )
+    assert pinned.legal is True
+    assert pinned.preserved_pin is True
+    assert pinned.applied_effort == "high"
+    assert pinned.proxy_behavior_verified is False
+    assert (
+        "certifies_bound denotes the chosen Pi CLI --thinking routing policy, not proof of "
+        "proxy-side effort behavior; proxy-side effort behavior is not verified."
+    ) in pinned.reason
+
+    automatic = resolve_effort(
+        "pi",
+        "litellm/hermes-flash",
+        role="coder",
+        profile="balanced",
+        mode="core",
+    )
+    assert automatic.legal is True
+    assert automatic.applied_effort in ("low", "medium")
+    assert automatic.emitted_model == "litellm/hermes-flash"
+    assert automatic.above_ceiling is False
+
+
+def test_describe_core_agent_pi_litellm_proxy_alias_argv_without_trailing_separator() -> None:
+    desc = describe_core_agent("pi", "litellm/chatgpt-6.2-sol", "high", "architect")
+    assert desc["argv"] == [
+        "pi",
+        "--provider",
+        "litellm",
+        "--model",
+        "chatgpt-6.2-sol",
+        "--thinking",
+        "high",
+    ]
+    assert desc["route_verified"] is False
+
+    with_prompt = build_core_argv(
+        "pi",
+        "litellm/chatgpt-6.2-sol",
+        "high",
+        executable="pi",
+        prompt_text="hi",
+        skip_permissions=False,
+    )
+    assert with_prompt == [
+        "pi",
+        "--provider",
+        "litellm",
+        "--model",
+        "chatgpt-6.2-sol",
+        "--thinking",
+        "high",
+        "--",
+        "hi",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["core", "herdr"])
+def test_non_pi_proxy_alias_remains_opaque_and_unverified(mode: str) -> None:
+    ev = adapter_effort_evidence("hermes", "litellm/hermes-flash", "high", mode=mode)
+    assert ev.classification == "opaque"
+    assert ev.control == "unverifiable"
+    assert ev.cli_flag_accepted is False
+    assert ev.certifies_bound is False
+
+    decision = resolve_effort(
+        "hermes",
+        "litellm/hermes-flash",
+        role="coder",
+        profile="quality",
+        mode=mode,
+        approved_effort="high",
+    )
+    assert decision.legal is False
+    assert decision.diagnostics[0].code in {"opaque_unverified", "launch_illegal"}
+
+
+def test_pi_native_proxy_alias_remains_opaque_and_unverified() -> None:
+    ev = adapter_effort_evidence("pi", "litellm/hermes-flash", "high", mode="native")
+    assert ev.classification == "opaque"
+    assert ev.control == "unverifiable"
+    assert ev.certifies_bound is False
+    assert ev.cli_flag_accepted is False
+    assert ev.proxy_behavior_verified is False
+
+
+def test_pi_litellm_policy_wording_and_descriptor_honesty() -> None:
+    summary = get_harness("pi").summary
+    assert "LiteLLM is refused" not in summary
+    assert "--thinking" in summary
+    assert "certifies_bound" in summary
+    assert "NOT proof of proxy-side effort behavior" in summary
+    assert "unverified" in summary
+
+    desc = describe_core_agent("pi", "litellm/chatgpt-6.2-sol", "high", "coder")
+    assert desc["route_verified"] is False
+    decision = resolve_effort(
+        "pi",
+        "litellm/chatgpt-6.2-sol",
+        role="coder",
+        profile="balanced",
+        mode="core",
+        approved_effort="medium",
+    )
+    assert decision.to_dict()["cli_flag_accepted"] is True
+    assert decision.to_dict()["proxy_behavior_verified"] is False

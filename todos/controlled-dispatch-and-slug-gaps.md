@@ -27,12 +27,17 @@ product bugs, not operator mistakes.
   effort match the intended candidate exactly; such candidates are skipped like any other
   unusable route, with no id rewriting, and the existing per-mode failures are unchanged.
 
-## 3. `aihead catalog agent` refuses `pi:litellm/*` (design question, not confirmed a bug)
+## 3. `pi:litellm/*` effort handling — CLI acceptance implemented; proxy-behavior verification open
 
-- Any LiteLLM-backed Pi route (`pi:litellm/coding-pro`) is rejected with "Refusing LiteLLM
-  route … Use the native provider". If that refusal is deliberate it needs to be documented
-  in the catalog docs and surfaced as a routing advisory before a run starts, so a user who
-  does route OpenAI models through LiteLLM is not surprised at launch time.
+- Historical: LiteLLM-backed Pi routes (`pi:litellm/coding-pro`) were refused as opaque.
+- Current: Pi Core/CLI LiteLLM proxy aliases are accepted with the standard `--thinking
+  <low|medium|high|max>` flag as the chosen CLI routing policy (`--provider litellm --model
+  <alias> --thinking <effort>`). `certifies_bound` denotes the chosen CLI routing policy, NOT
+  proof of proxy-side effort behavior; `proxy_behavior_verified` and `route_verified` remain
+  `false`.
+- Still open: proxy-side effort behavior is not verified. Native Pi proxy aliases and non-Pi
+  harnesses remain opaque/unverifiable for effort control. Live proxy-behavior verification
+  is a separate follow-up.
 
 ## 4. Known limitations accepted after the 2026-11-26 security review
 

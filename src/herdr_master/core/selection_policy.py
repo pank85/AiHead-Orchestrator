@@ -189,6 +189,8 @@ class EffortDecision:
     reason: str
     alternatives: tuple[str, ...]
     diagnostics: tuple[PolicyDiagnostic, ...]
+    cli_flag_accepted: bool = False
+    proxy_behavior_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -208,6 +210,8 @@ class EffortDecision:
             "floor": self.floor,
             "desired": self.desired,
             "certifies_bound": self.certifies_bound,
+            "cli_flag_accepted": self.cli_flag_accepted,
+            "proxy_behavior_verified": self.proxy_behavior_verified,
             "preserved_pin": self.preserved_pin,
             "above_ceiling": self.above_ceiling,
             "reason": self.reason,
@@ -920,6 +924,8 @@ def _probe(
             recognized_efforts=(),
             emitted_model=None,
             reason=str(err),
+            cli_flag_accepted=False,
+            proxy_behavior_verified=False,
         )
     cache[key] = evidence
     return evidence
@@ -973,6 +979,8 @@ def _decision(
         reason=reason,
         alternatives=alternatives,
         diagnostics=() if legal else (diagnostic,),
+        cli_flag_accepted=evidence.cli_flag_accepted,
+        proxy_behavior_verified=evidence.proxy_behavior_verified,
     )
 
 
@@ -1066,6 +1074,13 @@ def _preserve_effort_pin(
         )
     effective = evidence.effective_effort or requested
     above = effective in _EFFORT_RANK and _EFFORT_RANK[effective] > _EFFORT_RANK[ceiling]
+    reason = "Trusted effort pin preserved without substitution."
+    if evidence.cli_flag_accepted:
+        reason += (
+            " certifies_bound denotes the chosen Pi CLI --thinking routing policy, "
+            "not proof of proxy-side effort behavior; proxy-side effort behavior "
+            "is not verified."
+        )
     return _decision(
         legal=True,
         role=role,
@@ -1079,7 +1094,7 @@ def _preserve_effort_pin(
         certifies=evidence.certifies_bound or evidence.launch_legal,
         preserved_pin=True,
         above_ceiling=above,
-        reason="Trusted effort pin preserved without substitution.",
+        reason=reason,
         code="preserved_pin",
     )
 
