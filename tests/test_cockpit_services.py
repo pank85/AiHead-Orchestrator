@@ -186,22 +186,35 @@ def test_launcher_merge_request_checkbox_visibility_and_payload():
         pytest.skip("Node.js is required to exercise the Cockpit launcher JavaScript")
     app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
     source = app.read_text()
-    update = source[source.index("function updateLauncher() {"):source.index("$('#spawn-form').elements.harness.onchange=")]
-    submit = source[source.index("$('#spawn-form').onsubmit=async e=>{"):].split("\n};", 1)[0] + "\n};\n"
+    update = source[
+        source.index("function updateLauncher() {") : source.index(
+            "$('#spawn-form').elements.harness.onchange="
+        )
+    ]
+    submit = (
+        source[source.index("$('#spawn-form').onsubmit=async e=>{") :].split("\n};", 1)[0]
+        + "\n};\n"
+    )
     script = """
 const assert = require('node:assert/strict');
 const dom = {};
 const $ = key => dom[key] ??= {};
 const form = $('#spawn-form');
 form.elements = Object.fromEntries(
-  'terminal_type skill cwd name harness effort model_select intent automode use_merge_requests allow_standalone'.split(' ')
+  (
+    'terminal_type skill cwd name harness effort model_select intent ' +
+    'automode use_merge_requests allow_standalone'
+  ).split(' ')
     .map(key => [key, {value: ''}])
 );
 $('#spawn-dialog').close = () => {};
 const state = {skills: []}, setSpawnError = message => {if (message) throw Error(message);};
-const updateLauncherEffort = () => {}, updateLauncherModels = () => {}, suggestSessionName = () => {};
+const updateLauncherEffort = () => {};
+const updateLauncherModels = () => {};
+const suggestSessionName = () => {};
 const notice = () => {}, refreshFleet = async () => {};
-const calls = [], api = async (path, method, data) => {calls.push({path, method, data}); return {};};
+const calls = [];
+const api = async (path, method, data) => {calls.push({path, method, data}); return {};};
 """ + update + submit + """
 (async () => {
   form.elements.terminal_type.value = 'agent';
@@ -282,9 +295,14 @@ test().catch(error => { console.error(error); process.exitCode = 1; });
 """
     timeout = 60
     try:
-        result = subprocess.run([node, "-e", script], text=True, capture_output=True, timeout=timeout)
+        result = subprocess.run(
+            [node, "-e", script], text=True, capture_output=True, timeout=timeout
+        )
     except subprocess.TimeoutExpired:
-        pytest.fail(f"Node.js did not finish the Cockpit launcher working-folder checks within {timeout}s", pytrace=False)
+        pytest.fail(
+            f"Node.js did not finish the Cockpit launcher working-folder checks within {timeout}s",
+            pytrace=False,
+        )
     assert result.returncode == 0, result.stderr
 
 
@@ -2376,3 +2394,61 @@ async def test_remote_inbox_and_plans_windows_paths_and_powershell(tmp_path):
     assert await service.delete_plan("drop:p1") == {"deleted": "drop:p1"}
     assert win_plan not in files
     assert any(argv[0] == "powershell.exe" for argv, _ in exec_calls)
+
+
+@pytest.mark.asyncio
+async def test_remote_iter_drop_files_bounded_concurrency_preserves_order_and_forwards_on(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import base64
+
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    count = 20
+    names = [f"item-{i:02d}.md" for i in range(count)]
+    in_flight = 0
+    max_in_flight = 0
+    seen_on: list[tuple[str, str | None]] = []
+
+    class ConcurrentPeerBridge:
+        is_remote = False
+
+        async def probe_host_profile(self, *, on=None, refresh=False):
+            seen_on.append(("probe", on))
+            return {"os": "linux", "arch": "x86_64", "home": "/home/hp", "shell": "sh"}
+
+        async def machine_exec(
+            self, argv=None, *, line=None, cwd=None, env=None, input=None, on=None, timeout=None
+        ):
+            seen_on.append(("exec", on))
+            # Emit unsorted records to verify deterministic sorting + order preservation.
+            records = "".join(
+                f"{name}\t1700000{i:03d} 32\0" for i, name in enumerate(reversed(names))
+            )
+            return {
+                "code": 0,
+                "stdout": base64.b64encode(records.encode("utf-8")).decode("ascii"),
+                "stderr": "",
+                "timed_out": False,
+            }
+
+        async def file_read(self, path, *, cwd=None, offset=None, limit=None, on=None):
+            nonlocal in_flight, max_in_flight
+            seen_on.append(("read", on))
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                # Reverse delay so later items finish earlier than earlier items.
+                idx = int(path.rsplit("-", 1)[1].split(".")[0])
+                await asyncio.sleep((count - idx) * 0.002)
+                return {"text": f"---\ntitle: Item {idx:02d}\n---\nBody {idx:02d}"}
+            finally:
+                in_flight -= 1
+
+    service = CockpitServices(project_root=tmp_path, bridge=ConcurrentPeerBridge())
+    target_os, results = await service._remote_iter_drop_files("inbox", on="hp")
+
+    assert target_os == "linux"
+    assert [stem for stem, *_ in results] == [f"item-{i:02d}" for i in range(count)]
+    assert 1 < max_in_flight <= 8
+    assert seen_on and all(on_val == "hp" for _, on_val in seen_on)

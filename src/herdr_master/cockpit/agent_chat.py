@@ -27,6 +27,25 @@ _PYTHON_CANDIDATES: tuple[tuple[str, ...], ...] = (
     ("py", "-3"),
 )
 _PYTHON_PROBE_CODE = "import sys; print(sys.version_info[0])"
+_EXEC_MISSING_MARKERS = (
+    "executable file not found",
+    "program not found",
+    "no such file or directory",
+    "cannot find the file",
+    "is not recognized as an internal or external command",
+    "enoent",
+)
+_NON_EXEC_MISSING_MARKERS = (
+    "timed out",
+    "timeout",
+    "machine",
+    "peer",
+    "unreachable",
+    "unavailable",
+    "connection",
+    "disconnect",
+    "rpc",
+)
 _HOST_BOOTSTRAP = (
     "import io,json,sys;"
     "p=json.loads(sys.stdin.buffer.read().decode('utf-8','replace'));"
@@ -71,6 +90,16 @@ def _load_host_reader_source() -> str:
 
 
 HOST_READER: Path | None = _resolve_host_reader_path()
+
+
+def _is_executable_missing_error(exc: CockpitError) -> bool:
+    """Return True only when a CockpitError indicates the target executable is absent."""
+    if exc.code in {"core_unavailable", "probe_timeout"} or exc.status_code in {503, 504}:
+        return False
+    message = str(exc).lower()
+    if any(marker in message for marker in _NON_EXEC_MISSING_MARKERS):
+        return False
+    return any(marker in message for marker in _EXEC_MISSING_MARKERS)
 
 
 def _executable_basename(value: object) -> str:
@@ -122,6 +151,10 @@ def terminal_session(term):
     state = raw_status.get("state") if isinstance(raw_status, dict) else raw_status
     raw_machine = term.get("machine")
     machine = raw_machine.strip() if isinstance(raw_machine, str) and raw_machine.strip() else None
+    if machine is None and "/" in address:
+        prefix = address.split("/", 1)[0].strip()
+        if prefix:
+            machine = prefix
     return {
         "id": f"{address}:{created}:{pid or 0}",
         "address": address,
@@ -229,8 +262,8 @@ class AgentChat:
             return ["python3"]
         if on in self._python_argv_by_machine:
             return list(self._python_argv_by_machine[on])
+        host_label = f" on {on}" if on else ""
         if not refresh and on in self._python_unavailable_machines:
-            host_label = f" on {on}" if on else ""
             raise CockpitError(
                 f"AgentChat transcript scanning is unavailable{host_label}: Python 3 was not "
                 "found on the target host (tried python3, python, py -3).",
@@ -238,7 +271,7 @@ class AgentChat:
                 code="python_unavailable",
             )
         for candidate in _PYTHON_CANDIDATES:
-            probe_kwargs: dict[str, object] = {"timeout": 5.0}
+            probe_kwargs: dict[str, object] = {"timeout": 8.0}
             if on is not None:
                 probe_kwargs["on"] = on
             try:
@@ -247,12 +280,36 @@ class AgentChat:
                     **probe_kwargs,
                 )
             except CockpitError as exc:
-                if exc.code == "core_unavailable" or exc.status_code == 503:
-                    raise
+                if _is_executable_missing_error(exc):
+                    continue
+                raise
+            except FileNotFoundError:
                 continue
-            except OSError:
-                continue
-            if not isinstance(reply, dict) or reply.get("timed_out") or reply.get("code") != 0:
+            except TimeoutError as exc:
+                raise CockpitError(
+                    f"Timed out probing Python 3{host_label}: {exc}",
+                    status_code=504,
+                    code="probe_timeout",
+                ) from exc
+            except OSError as exc:
+                raise CockpitError(
+                    f"Failed probing Python 3{host_label}: {exc}",
+                    status_code=502,
+                    code="core_rpc_error",
+                ) from exc
+            if not isinstance(reply, dict):
+                raise CockpitError(
+                    f"Invalid response probing Python 3{host_label}",
+                    status_code=502,
+                    code="core_rpc_error",
+                )
+            if reply.get("timed_out"):
+                raise CockpitError(
+                    f"Timed out probing Python 3{host_label}",
+                    status_code=504,
+                    code="probe_timeout",
+                )
+            if reply.get("code") != 0:
                 continue
             raw_stdout = reply.get("stdout")
             if not isinstance(raw_stdout, str):
@@ -268,7 +325,6 @@ class AgentChat:
                 self._python_unavailable_machines.discard(on)
                 return list(candidate)
         self._python_unavailable_machines.add(on)
-        host_label = f" on {on}" if on else ""
         raise CockpitError(
             f"AgentChat transcript scanning is unavailable{host_label}: Python 3 was not "
             "found on the target host (tried python3, python, py -3).",
@@ -295,6 +351,13 @@ class AgentChat:
         succeeded_machines: set[str | None] = set()
         errors: list[tuple[str | None, Exception]] = []
 
+        def _format_error(machine: str | None, exc: Exception) -> str:
+            if machine:
+                return f"[{machine}] {exc}"
+            if len(grouped) > 1:
+                return f"[local] {exc}"
+            return str(exc)
+
         for machine, machine_sessions in grouped.items():
             machine_ids = {session["id"] for session in machine_sessions}
             machine_previous = {k: v for k, v in previous.items() if k in machine_ids}
@@ -306,7 +369,7 @@ class AgentChat:
                         "payload": {"terminals": machine_sessions, "links": machine_previous},
                     }
                 ).encode("utf-8")
-                exec_kwargs: dict[str, object] = {"timeout": 12}
+                exec_kwargs: dict[str, object] = {"timeout": 20}
                 if machine is not None:
                     exec_kwargs["on"] = machine
                 result = await self.bridge.exec_with_stdin(
@@ -335,9 +398,7 @@ class AgentChat:
         if errors and not succeeded_machines:
             if len(errors) == 1:
                 raise errors[0][1]
-            summary = "; ".join(
-                f"[{machine}] {exc}" if machine else str(exc) for machine, exc in errors
-            )
+            summary = "; ".join(_format_error(machine, exc) for machine, exc in errors)
             raise CockpitError(summary, status_code=502)
 
         old_messages, old_links = self.messages, self.links
@@ -369,9 +430,7 @@ class AgentChat:
         if old_messages != self.messages or old_links != self.links:
             await asyncio.to_thread(self._save)
         if errors:
-            summary = "; ".join(
-                f"[{machine}] {exc}" if machine else str(exc) for machine, exc in errors
-            )
+            summary = "; ".join(_format_error(machine, exc) for machine, exc in errors)
             raise CockpitError(summary, status_code=502)
 
     def _payload(self):
