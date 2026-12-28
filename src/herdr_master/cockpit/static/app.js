@@ -2990,7 +2990,7 @@ async function refreshReminders() {
     host.append(card);
   }
 }
-const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set()};
+const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set(), openMenu: '', focusAfterRender: ''};
 try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
   if (Array.isArray(stored)) agentChat.seen = new Set(stored);
@@ -3015,20 +3015,228 @@ function agentChatStatus(session) {
   const value = status(session);
   return text('span', value, `status ${value.replace(/[^a-z]/g,'')}`);
 }
+let agentChatMenuSeq = 0;
+let agentChatChildren = new Map();
+function agentChatTree(sessions) {
+  const byAddress = new Map();
+  for (const session of sessions) {
+    const address = String(session.address || '');
+    if (!byAddress.has(address)) byAddress.set(address, []);
+    byAddress.get(address).push(session);
+  }
+  const roots = [];
+  const children = new Map();
+  for (const session of sessions) {
+    const parentAddress = String(session.parent || '');
+    if (!parentAddress) {roots.push(session); continue;}
+    const matches = byAddress.get(parentAddress) || [];
+    if (matches.length !== 1) {roots.push(session); continue;}
+    const parent = matches[0];
+    if (parent.id === session.id) {roots.push(session); continue;}
+    if (!children.has(parent.id)) children.set(parent.id, []);
+    children.get(parent.id).push(session);
+  }
+  return {roots, children};
+}
+function agentChatRoots(sessions, tree) {
+  const {roots, children} = tree;
+  const reachable = new Set();
+  const visit = session => {
+    if (!session || reachable.has(session.id)) return;
+    reachable.add(session.id);
+    for (const child of children.get(session.id) || []) visit(child);
+  };
+  for (const root of roots) visit(root);
+  const all = [...roots];
+  const byId = new Map(sessions.map(session => [session.id, session]));
+  const parentOf = new Map();
+  for (const [parentId, list] of children) {
+    for (const child of list) parentOf.set(child.id, parentId);
+  }
+  // Sessions trapped in a parent cycle are promoted by cycle member so none are hidden.
+  for (const session of sessions) {
+    if (reachable.has(session.id)) continue;
+    let cycleEntry = session;
+    const chain = new Set();
+    while (cycleEntry && !chain.has(cycleEntry.id)) {
+      chain.add(cycleEntry.id);
+      cycleEntry = byId.get(parentOf.get(cycleEntry.id)) || null;
+    }
+    const root = cycleEntry || session;
+    all.push(root);
+    visit(root);
+  }
+  return all.sort((a,b) => a.name.localeCompare(b.name));
+}
+function agentChatDescendantSelected(session, children) {
+  const selected = agentChat.selected;
+  if (!selected) return false;
+  const seen = new Set([session.id]);
+  const stack = [...(children.get(session.id) || [])];
+  while (stack.length) {
+    const child = stack.pop();
+    if (!child || seen.has(child.id)) continue;
+    seen.add(child.id);
+    if (child.id === selected) return true;
+    stack.push(...(children.get(child.id) || []));
+  }
+  return false;
+}
+function agentChatMenuItems(menu) {
+  return menu ? [...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')] : [];
+}
+function agentChatTabFor(sessionId) {
+  const filters = $('#agent-chat-filters');
+  if (!filters) return null;
+  const button = [...filters.querySelectorAll('.agent-chat-tab > button[data-session-id]')]
+    .find(candidate => candidate.dataset.sessionId === sessionId);
+  return button?.parentElement || null;
+}
+function positionAgentChatMenu(sessionId) {
+  if (typeof window === 'undefined') return;
+  const tab = agentChatTabFor(sessionId);
+  const caret = tab?.querySelector('.agent-chat-caret');
+  const menu = tab?.querySelector('.agent-chat-menu');
+  if (!caret || !menu) return;
+  const rect = caret.getBoundingClientRect();
+  menu.style.top = (rect.bottom + 6) + 'px';
+  menu.style.left = rect.left + 'px';
+  if (rect.left + menu.offsetWidth > window.innerWidth - 8) {
+    menu.style.left = Math.max(8, window.innerWidth - menu.offsetWidth - 8) + 'px';
+  }
+  if (rect.bottom + 6 + menu.offsetHeight > window.innerHeight - 8) {
+    menu.style.top = Math.max(8, rect.top - menu.offsetHeight - 6) + 'px';
+  }
+}
+function openAgentChatMenu(sessionId, focusTarget = null) {
+  agentChat.openMenu = sessionId;
+  renderAgentChat();
+  const tab = agentChatTabFor(sessionId);
+  const items = agentChatMenuItems(tab?.querySelector('.agent-chat-menu'));
+  if (focusTarget === 'first') items[0]?.focus();
+  else if (focusTarget === 'last') items.at(-1)?.focus();
+}
+function closeAgentChatMenu({sessionId = '', restoreFocus = false} = {}) {
+  if (!agentChat.openMenu) return;
+  const targetId = sessionId || agentChat.openMenu;
+  agentChat.openMenu = '';
+  renderAgentChat();
+  if (restoreFocus) agentChatTabFor(targetId)?.querySelector('.agent-chat-caret')?.focus();
+}
+function appendAgentChatMenuItems(menu, session, depth, ancestors, children) {
+  for (const child of children.get(session.id) || []) {
+    if (ancestors.has(child.id)) continue;
+    const item = text('button', child.name);
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.dataset.sessionId = child.id;
+    item.style.paddingLeft = `calc(${depth + 1} * 0.9rem)`;
+    item.append(agentChatStatus(child));
+    if (child.id === agentChat.selected) {
+      item.classList.add('active');
+      item.setAttribute('aria-current', 'true');
+    } else if (agentChatDescendantSelected(child, children)) {
+      item.classList.add('has-active');
+    }
+    item.onclick = () => {
+      agentChat.selected = child.id;
+      agentChat.openMenu = '';
+      agentChat.focusAfterRender = child.id;
+      renderAgentChat();
+    };
+    menu.append(item);
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(child.id);
+    appendAgentChatMenuItems(menu, child, depth + 1, nextAncestors, children);
+  }
+}
+function renderAgentChatSession(session, depth, ancestors) {
+  const button = text('button', session.name);
+  button.type = 'button';
+  button.dataset.sessionId = session.id;
+  button.append(agentChatStatus(session));
+  button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
+  button.onclick = () => {agentChat.selected = session.id; agentChat.openMenu = ''; renderAgentChat();};
+  const children = agentChatChildren;
+  if (!(children.get(session.id) || []).length) return button;
+  const wrapper = document.createElement('div');
+  wrapper.className = 'agent-chat-tab';
+  wrapper.append(button);
+  const menuId = `agent-chat-menu-${agentChatMenuSeq++}`;
+  const open = agentChat.openMenu === session.id;
+  const caret = text('button', '▾', 'agent-chat-caret');
+  caret.type = 'button';
+  caret.setAttribute('aria-haspopup', 'menu');
+  caret.setAttribute('aria-expanded', String(open));
+  caret.setAttribute('aria-controls', menuId);
+  caret.setAttribute('aria-label', `Child sessions of ${session.name}`);
+  if (agentChatDescendantSelected(session, children)) caret.classList.add('has-active');
+  wrapper.append(caret);
+  const menu = document.createElement('div');
+  menu.id = menuId;
+  menu.className = `agent-chat-menu${open ? ' open' : ''}`;
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', `Child sessions of ${session.name}`);
+  const nextAncestors = new Set(ancestors);
+  nextAncestors.add(session.id);
+  appendAgentChatMenuItems(menu, session, depth, nextAncestors, children);
+  wrapper.append(menu);
+  caret.onclick = event => {
+    event.stopPropagation();
+    if (agentChat.openMenu === session.id) closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    else openAgentChatMenu(session.id, 'first');
+  };
+  caret.onkeydown = event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    event.stopPropagation();
+    openAgentChatMenu(session.id, event.key === 'ArrowUp' ? 'last' : 'first');
+  };
+  menu.onkeydown = event => {
+    const items = agentChatMenuItems(menu);
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+    const current = idx < 0 ? (event.key === 'ArrowUp' ? items.length : -1) : idx;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(current + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(current - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items.at(-1)?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    } else if (event.key === 'Tab') {
+      closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    }
+  };
+  return wrapper;
+}
 function renderAgentChat() {
   const filters = $('#agent-chat-filters');
   const sessions = agentChat.sessions.filter(session => session.live).sort((a,b) => a.name.localeCompare(b.name));
   if (agentChat.selected && !sessions.some(session => session.id === agentChat.selected)) agentChat.selected = '';
-  const choices = [{id:'', name:'All'}, ...sessions];
-  filters.replaceChildren(...choices.map(session => {
-    const button = text('button', session.name);
-    button.type = 'button';
-    button.dataset.sessionId = session.id;
-    if (session.id) button.append(agentChatStatus(session));
-    button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
-    button.onclick = () => {agentChat.selected = session.id; renderAgentChat();};
-    return button;
-  }));
+  if (agentChat.openMenu && !sessions.some(session => session.id === agentChat.openMenu)) agentChat.openMenu = '';
+  const tree = agentChatTree(sessions);
+  agentChatChildren = tree.children;
+  if (agentChat.openMenu && !(agentChatChildren.get(agentChat.openMenu) || []).length) agentChat.openMenu = '';
+  const allButton = text('button', 'All');
+  allButton.type = 'button';
+  allButton.dataset.sessionId = '';
+  allButton.setAttribute('aria-pressed', String(agentChat.selected === ''));
+  allButton.onclick = () => {agentChat.selected = ''; agentChat.openMenu = ''; renderAgentChat();};
+  const prevFocus = document.activeElement;
+  const prevOpenMenu = agentChat.openMenu;
+  const prevFocusItemId = (prevOpenMenu && prevFocus && typeof prevFocus.closest === 'function' && prevFocus.closest('.agent-chat-menu.open')) ? String(prevFocus.dataset?.sessionId || '') : '';
+  filters.replaceChildren(allButton, ...agentChatRoots(sessions, tree).map(root => renderAgentChatSession(root, 0, new Set())));
+  if (agentChat.openMenu) positionAgentChatMenu(agentChat.openMenu);
   const list = $('#agent-chat-list');
   const previousScroll = list.scrollTop;
   const followLatest = agentChat.renderedSelection !== agentChat.selected ||
@@ -3069,6 +3277,22 @@ function renderAgentChat() {
   const status = $('#agent-chat-status');
   status.textContent = agentChat.error;
   status.hidden = !agentChat.error;
+  if (agentChat.focusAfterRender) {
+    const targetId = agentChat.focusAfterRender;
+    agentChat.focusAfterRender = '';
+    const match = [...filters.querySelectorAll('button[data-session-id]')]
+      .find(button => button.dataset.sessionId === targetId);
+    if (match) {
+      if (match.closest('.agent-chat-menu:not(.open)')) match.closest('.agent-chat-tab')?.querySelector('.agent-chat-caret')?.focus();
+      else match.focus();
+    }
+  }
+  if (prevOpenMenu && agentChat.openMenu === prevOpenMenu) {
+    const tab = agentChatTabFor(prevOpenMenu);
+    const items = agentChatMenuItems(tab?.querySelector('.agent-chat-menu'));
+    const target = items.find(item => item.dataset.sessionId === prevFocusItemId) || items[0] || tab?.querySelector('.agent-chat-caret');
+    target?.focus();
+  }
 }
 async function refreshAgentChat(force = false) {
   if (agentChat.flight) {
@@ -3132,6 +3356,11 @@ $('#agent-chat-form').onsubmit = action(async event => {
   event.preventDefault();
   const input = $('#agent-chat-text');
   if (await sendAgentChatMessage(input.value, agentChatTarget())) {input.value = ''; input.focus();}
+});
+document.addEventListener('click', event => {
+  if (!agentChat.openMenu) return;
+  if (event.target?.closest?.('.agent-chat-tab')) return;
+  closeAgentChatMenu();
 });
 function refreshCenters() {
   if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
