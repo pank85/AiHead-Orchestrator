@@ -89,8 +89,13 @@ const status = t => String(t.status?.state || t.state || 'idle').toLowerCase();
 const harnessOf = () => 'shell';
 const harnessIcon = () => makeEl('span');
 const modelEffortOf = () => '';
+// Stubs for app.js helpers referenced by renderFleet but defined outside the extracted slice.
 const opened = [];
 const openTerminal = id => opened.push(id);
+const notices = [];
+const notice = msg => notices.push(msg);
+const closeSession = async () => {};
+const action = fn => async event => { try { await fn(event); } catch (error) { notice(error.message); } };
 const state = {
   terminals: [],
   selected: 't-local-head',
@@ -147,12 +152,33 @@ assert.equal(roleOf(groups[1])?.textContent, 'peer');
 
 // Check counts, parent->child ordering, selection, and click behavior
 assert.equal(countOf(groups[0]).textContent, '2');
-const localRows = groups[0].children[1].children;
-assert.equal(localRows.length, 2);
+// Each row is a div.fleet-row-item wrapper: child 0 is the .fleet-row button, child 1 the close button.
+const items = groups[0].children[1].children;
+assert.equal(items.length, 2);
+assert.equal(items.every(i => i.className === 'fleet-row-item' && i.children.length === 2), true);
+const localRows = items.map(i => i.children[0]);
+assert.equal(localRows.every(r => r.tagName === 'BUTTON' && r.className.startsWith('fleet-row')), true);
 assert.equal(localRows[0].title, 't-local-head');
 assert.equal(localRows[0].className.includes('selected'), true);
 assert.equal(localRows[1].title, 't-local-child');
 assert.notEqual(localRows[1].style.paddingLeft, localRows[0].style.paddingLeft);
+
+// Close control: real button sibling (not nested in the row), labelled for a11y, wired via action().
+const closes = items.map(i => i.children[1]);
+for (const close of closes) {
+  assert.equal(close.tagName, 'BUTTON');
+  assert.equal(close.type, 'button');
+  assert.equal(close.className, 'fleet-row-close');
+  assert.equal(localRows.includes(close), false);
+  assert.equal(localRows.some(r => r.children.includes(close)), false);
+}
+assert.equal(closes[0].title, 'Close Local Head');
+assert.equal(closes[0].getAttribute('aria-label'), 'Close Local Head');
+assert.equal(closes[1].title, 'Close Local Child');
+assert.equal(closes[1].getAttribute('aria-label'), 'Close Local Child');
+assert.equal(typeof closes[0].onclick, 'function');
+assert.deepEqual(notices, []);
+
 localRows[1].onclick();
 assert.deepEqual(opened, ['t-local-child']);
 

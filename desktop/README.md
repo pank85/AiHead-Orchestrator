@@ -62,21 +62,32 @@ Copy-Item -Force `
   desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe
 ```
 
-### 2. Optional: bundle `hc.exe`
+### 2. Required: bundle `hc.exe`
 
-If you want to ship a local Windows `hc.exe` inside the installer, place it at:
+The Windows CI build (`.github/workflows/desktop-windows.yml`) **always bundles a local `hc.exe`** next to the sidecar and **fails if it cannot**. The binary URL comes from either:
+
+- the `hc_binary_url` workflow-dispatch input, or
+- the `HC_WINDOWS_BINARY_URL` repository variable (Settings → Secrets and variables → Actions → Variables).
+
+If neither is set, the download fails, the payload is not a real Windows executable or zip archive, or no executable is found, the build stops with an error instead of silently shipping an installer without `hc.exe`. The URL may be either a **bare Windows x86_64 `hc.exe` / `herdr-core.exe` executable** (used as-is when the URL *path* ends with `.exe`; any `?query` or `#fragment` is ignored for this check) or a **zip containing `herdr-core.exe`** (URL path ends with `.zip`), which the workflow extracts automatically. Every download is validated before it is staged: the file must be non-empty, a zip must start with the `PK` archive header, and a bare executable must start with the `MZ` PE header — so an HTML error page or a truncated download is rejected rather than bundled as `hc.exe`. The recommended value is the pinned upstream Core release zip:
+
+```text
+https://releases.herdr.dev/core/0.1.23/herdr-core-windows-x86_64.zip
+```
+
+In both cases the executable is staged at:
 
 ```text
 desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe
 ```
 
-and pass an inline config overlay when building:
+For local builds, place the same file there manually and pass an inline config overlay:
 
 ```powershell
 cargo tauri build --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
 ```
 
-At runtime, `aihead_cockpit_sidecar.py` automatically falls back to a sibling `hc.exe` next to `aihead-cockpit.exe` when `hc` is not on `PATH`. If `hc.exe` is omitted, the build still succeeds cleanly.
+At runtime, `aihead_cockpit_sidecar.py` automatically uses a sibling `hc.exe` next to `aihead-cockpit.exe` when `hc` is not on `PATH`. Upstream Herdr Core releases ship `herdr-core.exe` inside a zip (see `https://releases.herdr.dev/core/latest.json` → `targets.windows-x86_64.url`); extract `herdr-core.exe` and host or point the variable at the raw `.exe`.
 
 ### 3. Run or build the Windows installers
 

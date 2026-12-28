@@ -202,7 +202,7 @@ async function api(url, method='GET', body) {
   const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
   if(req.body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(req.body); }
   const response=await fetch(req.url,options); let result; try { result=await response.json(); } catch { result={}; }
-  if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
+  if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.status=response.status; err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
 $('#attach-file').addEventListener('click', () => $('#attachment-input').click());
@@ -427,7 +427,12 @@ function renderFleet() {
     const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
     detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
     button.append(detail); button.onclick=()=>openTerminal(addr(t));
-    return button;
+    // Close control is a real button sibling of the row button (not nested inside it): keyboard reachable, valid interactive nesting.
+    const close=document.createElement('button'); close.type='button'; close.className='fleet-row-close';
+    const closeTitle=`Close ${label(t)}`; close.title=closeTitle; close.setAttribute('aria-label',closeTitle); close.textContent='×';
+    close.onclick=action(async e=>{e.stopPropagation();await closeSession(addr(t),t);});
+    const item=document.createElement('div'); item.className='fleet-row-item'; item.append(button,close);
+    return item;
   };
   const visibleGroups=[];
   for(const group of hostGroups) {
@@ -1004,6 +1009,32 @@ $('#label-add').onclick=()=>addLabelRow();
 $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.selected);$('#label-rows').replaceChildren(); for(const [k,v] of Object.entries(t?.labels||{})) addLabelRow(k,v); openDialog('#labels-dialog');};
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
 $('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{if(state.selected) state.openedFinished.delete(state.selected);await terminalAction('kill');$('#kill-dialog').close();});
+async function closeSession(address, t=state.terminals.find(x=>addr(x)===address)) {
+  if(!address) return;
+  const head=!!t && t.labels?.['aihead.role']==='head';
+  const message=`Close ${t?label(t):address}?`+(head?' WARNING: this is an AiHead session; its managed child sessions are NOT killed and will become orphans.':'');
+  if(!await confirmDeletion(message)) return;
+  if(t && !finished(t)) {
+    try { await api(`${path(address)}/kill`,'POST',{}); } catch(error) { if(error.status!==404 && error.status!==409) throw error; }
+  }
+  try { await api(path(address),'DELETE'); }
+  catch(error) {
+    if(error.status===404 || error.status===409) { /* already gone */ }
+    else if(t && !finished(t)) {
+      // Kill may still be settling; retry the delete once.
+      try { await api(path(address),'DELETE'); }
+      catch(retry) {
+        if(retry.status===404) { /* gone on retry */ }
+        else {
+          // 409 on retry means the session is still alive (kill not settled or refused); surface it and refresh rather than pretend it is gone.
+          await refreshFleet(); renderTerminals();
+          throw retry;
+        }
+      }
+    } else throw error;
+  }
+  state.openedFinished.delete(address); closeTab(address); await refreshFleet(); renderTerminals();
+}
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
 async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
