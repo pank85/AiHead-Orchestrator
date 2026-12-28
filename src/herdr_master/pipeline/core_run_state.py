@@ -9,11 +9,47 @@ import os
 import re
 import secrets
 import stat
+from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from herdr_master.pipeline.ergo_core_transport import CoreTransportError
+
+LIFECYCLE_SCHEMA = 1
+
+
+def _cleanup_pending(row) -> bool:
+    cleanup = row.get("cleanup") if isinstance(row, Mapping) else getattr(row, "cleanup", None)
+    return (
+        isinstance(cleanup, Mapping)
+        and cleanup.get("reserved_at") is not None
+        and cleanup.get("result") in (None, "pending", "ambiguous")
+    )
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _row_schema(row) -> int:
+    value = row.get("schema_version", 0) if isinstance(row, Mapping) else getattr(row, "schema_version", 0)
+    return 0 if value is None else value
+
+
+def _row_is_known(row) -> bool:
+    schema = _row_schema(row)
+    return schema in (0, 1)
+
+
+def _attempt_from_row(row) -> CoreAttempt:
+    known = {f.name for f in dataclasses.fields(CoreAttempt) if f.name != "extra"}
+    values = {key: value for key, value in row.items() if key in known}
+    if values.get("schema_version") is None:
+        values["schema_version"] = 0
+    extra = {key: value for key, value in row.items() if key not in known}
+    return CoreAttempt(**values, extra=extra)
 
 
 @dataclass(frozen=True)
@@ -52,6 +88,13 @@ class CoreAttempt:
     state: str = "reserved"
     report_digest: str | None = None
     alert_status: str | None = None
+    schema_version: int = 0
+    correlation_nonce: str | None = None
+    receipt: dict | None = None
+    outcome: str | None = None
+    disposition: dict | None = None
+    cleanup: dict | None = None
+    extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def name(self):
@@ -161,8 +204,13 @@ class CoreRunState:
                 pass
 
     @classmethod
-    def create(cls, directory, binding):
+    def create(cls, directory, binding, lifecycle=None):
         state = cls(directory, binding)
+        if lifecycle is None:
+            lifecycle = {"schema": 0}
+        schema = lifecycle.get("schema", 0) if isinstance(lifecycle, Mapping) else lifecycle
+        if schema not in (0, 1):
+            raise ValueError("lifecycle schema must be 0 or 1")
         with state._locked() as directory:
             try:
                 os.stat("core-run.json", dir_fd=directory, follow_symlinks=False)
@@ -171,7 +219,13 @@ class CoreRunState:
             else:
                 raise ValueError("run already exists")
             state._write(
-                directory, {"version": 1, "binding": dataclasses.asdict(binding), "attempts": []}
+                directory,
+                {
+                    "version": 1,
+                    "binding": dataclasses.asdict(binding),
+                    "lifecycle": {"schema": schema},
+                    "attempts": [],
+                },
             )
         return state
 
@@ -214,7 +268,13 @@ class CoreRunState:
 
     def attempts(self):
         with self._locked() as directory:
-            return [CoreAttempt(**row) for row in self._read(directory)["attempts"]]
+            rows = self._read(directory)["attempts"]
+            return [_attempt_from_row(row) for row in rows if _row_is_known(row)]
+
+    def unknown_attempts(self):
+        with self._locked() as directory:
+            rows = self._read(directory)["attempts"]
+            return [row for row in rows if not _row_is_known(row)]
 
     def reserve(self, role, task_id, attempt, approved_digest=None):
         if (
@@ -233,15 +293,42 @@ class CoreRunState:
             ):
                 raise ValueError("attempt already reserved")
             prior = [r for r in data["attempts"] if (r["role"], r["task_id"]) == (role, task_id)]
+            unknown = [r for r in prior if not _row_is_known(r)]
+            if unknown:
+                raise ValueError(
+                    f"prior attempt uses unsupported lifecycle schema {_row_schema(unknown[0])}"
+                )
+            pending = [r for r in prior if _cleanup_pending(r)]
+            if pending:
+                result = (pending[0].get("cleanup") or {}).get("result")
+                raise ValueError(f"prior attempt has a pending cleanup reservation ({result})")
             if prior and (
                 attempt <= max(r["attempt"] for r in prior)
                 or any(r["state"] not in {"reported", "abandoned"} for r in prior)
             ):
                 raise ValueError("unresolved or non-increasing prior attempt")
-            record = CoreAttempt(role, task_id, attempt, secrets.token_hex(32), approved_digest)
-            data["attempts"].append(dataclasses.asdict(record))
+            lifecycle = data.get("lifecycle") if isinstance(data.get("lifecycle"), Mapping) else {}
+            lifecycle_schema = lifecycle.get("schema", 0)
+            if lifecycle_schema not in (0, 1):
+                raise ValueError(f"unsupported lifecycle schema {lifecycle_schema}")
+            row = {
+                "role": role,
+                "task_id": task_id,
+                "attempt": attempt,
+                "launch_token": secrets.token_hex(32),
+                "approved_digest": approved_digest,
+                "address": None,
+                "generation": None,
+                "state": "reserved",
+                "report_digest": None,
+                "alert_status": None,
+            }
+            if lifecycle_schema == 1:
+                row["schema_version"] = 1
+                row["correlation_nonce"] = secrets.token_hex(16)
+            data["attempts"].append(row)
             self._write(directory, data)
-            return record
+            return _attempt_from_row(row)
 
     @contextmanager
     def _watch_gate(self, directory, mode):
@@ -476,16 +563,338 @@ class CoreRunState:
                 cleaned.append(record.address)
         return cleaned
 
-    def cleanup_candidates(self):
-        return [
-            row
-            for row in self.attempts()
-            if row.state == "reported"
-            and row.report_digest
-            and row.address
-            and row.generation
-            and row.address != self.binding.parent
-        ]
+    def _path_a_row(self, row) -> bool:
+        receipt = row.get("receipt")
+        return bool(
+            row.get("state") == "reported"
+            and isinstance(receipt, Mapping)
+            and receipt.get("provenance") == "qualified"
+            and receipt.get("report_digest") == row.get("report_digest")
+            and row.get("report_digest")
+            and row.get("address")
+            and row.get("generation")
+            and row.get("address") != self.binding.parent
+        )
+
+    def _legacy_path_a_row(self, row) -> bool:
+        return bool(
+            _row_schema(row) == 0
+            and row.get("state") == "reported"
+            and row.get("report_digest")
+            and row.get("address")
+            and row.get("generation")
+            and row.get("address") != self.binding.parent
+        )
+
+    def _path_b_row(self, row) -> bool:
+        cleanup = row.get("cleanup")
+        return bool(
+            isinstance(cleanup, Mapping)
+            and cleanup.get("eligible") == "abandonment"
+            and row.get("state") in {"reserved", "awaiting_start", "prompt_accepted", "ambiguous", "abandoned"}
+        )
+
+    def _continuation_row(self, row) -> bool:
+        cleanup = row.get("cleanup")
+        return bool(
+            row.get("state") == "cleanup_pending"
+            and _cleanup_pending(row)
+            and isinstance(cleanup, Mapping)
+            and cleanup.get("eligible") in {"report", "abandonment"}
+        )
+
+    def _labels_for_row(self, row):
+        return {
+            "ergo.run": self.binding.run_id,
+            "ergo.role": row["role"],
+            "ergo.attempt": str(row["attempt"]),
+            "ergo.token": row.get("launch_token"),
+        }
+
+    def cleanup_candidates(self, only=None):
+        rows = []
+        for record in self.attempts():
+            row = dataclasses.asdict(record)
+            row.update(record.extra)
+            if _row_schema(row) == 0:
+                eligible = self._legacy_path_a_row(row)
+            else:
+                eligible = (
+                    self._path_a_row(row)
+                    or self._path_b_row(row)
+                    or self._continuation_row(row)
+                )
+            if eligible:
+                rows.append(record)
+        if only is not None:
+            allowed = set(only)
+            rows = [
+                r for r in rows
+                if (r.role, r.task_id, r.attempt) in allowed or r.role in allowed
+            ]
+        return rows
+
+    async def cleanup_child(self, transport, rpc, role, task_id, attempt):
+        with self._locked() as directory:
+            data = self._read(directory)
+            row = next(
+                (
+                    r for r in data["attempts"]
+                    if (r["role"], r["task_id"], r["attempt"]) == (role, task_id, attempt)
+                ),
+                None,
+            )
+            if row is None:
+                raise KeyError("unknown attempt")
+            schema = _row_schema(row)
+            if schema not in (0, 1):
+                raise ValueError(
+                    f"attempt {role}/{task_id}/{attempt} uses unsupported lifecycle schema {schema}"
+                )
+            if any(
+                r is not row
+                and r.get("role") == role
+                and r.get("task_id") == task_id
+                and isinstance(r.get("attempt"), int)
+                and r["attempt"] > attempt
+                for r in data["attempts"]
+            ):
+                raise ValueError("attempt was reassigned; cleanup reservation refused")
+
+            continuing = self._continuation_row(row)
+            if continuing:
+                cleanup = row["cleanup"]
+                eligible = cleanup["eligible"]
+                from_state = cleanup.get("from_state")
+                if from_state is None:
+                    from_state = "reported" if eligible == "report" else row.get("state")
+                if from_state == "cleanup_pending":
+                    from_state = "reported" if eligible == "report" else "ambiguous"
+            elif self._path_a_row(row):
+                eligible, from_state = "report", "reported"
+            elif self._path_b_row(row):
+                eligible, from_state = "abandonment", row["state"]
+            else:
+                raise ValueError(
+                    "attempt is not cleanup-eligible (no qualified receipt and no explicit should_close disposition)"
+                )
+
+            def result(value, state):
+                return {
+                    "role": role,
+                    "task_id": task_id,
+                    "attempt": attempt,
+                    "eligible": eligible,
+                    "result": value,
+                    "state": state,
+                }
+
+            if eligible == "abandonment" and not row.get("address"):
+                row["cleanup"] = {
+                    "eligible": "abandonment",
+                    "reserved_at": _now_iso(),
+                    "result": "already_exited",
+                    "from_state": from_state,
+                }
+                row["state"] = "abandoned"
+                self._write(directory, data)
+                return result("already_exited", "abandoned")
+
+            parent = await transport.get_terminal(rpc, self.binding.parent)
+            if (
+                parent is None
+                or parent.state != "live"
+                or str(parent.created_ms) != self.binding.parent_generation
+            ):
+                raise ValueError("Core parent is absent or replaced")
+            child = await transport.get_terminal(rpc, row.get("address"))
+            if child is None:
+                raise ValueError("owning attempt terminal is unknown; cleanup refused")
+            matches = (
+                str(child.created_ms) == str(row.get("generation"))
+                and child.parent == self.binding.parent
+                and child.labels.contains(self._labels_for_row(row))
+            )
+            if child.state in {"live", "finished"} and not matches:
+                row["cleanup"] = {
+                    "eligible": eligible,
+                    "reserved_at": None,
+                    "result": "replaced",
+                    "from_state": from_state,
+                }
+                row["state"] = from_state
+                self._write(directory, data)
+                return result("replaced", from_state)
+            if child.state == "finished" and matches:
+                if not continuing:
+                    row["cleanup"] = {
+                        "eligible": eligible,
+                        "reserved_at": _now_iso(),
+                        "result": "already_exited",
+                        "from_state": from_state,
+                    }
+                else:
+                    row["cleanup"]["result"] = "already_exited"
+                    row["cleanup"]["from_state"] = from_state
+                row["state"] = "cleaned" if eligible == "report" else "abandoned"
+                self._write(directory, data)
+                return result("already_exited", row["state"])
+            if child.state != "live":
+                raise ValueError("owning attempt terminal is not live or finished; cleanup refused")
+
+            if not continuing:
+                row["cleanup"] = {
+                    "eligible": eligible,
+                    "reserved_at": _now_iso(),
+                    "result": None,
+                    "from_state": from_state,
+                }
+                row["state"] = "cleanup_pending"
+                self._write(directory, data)
+            labels = {
+                **self._labels_for_row(row),
+                "herdr.run": self.binding.run_id,
+                "herdr.attempt": str(attempt),
+            }
+            try:
+                killed = await transport.kill_owned(
+                    rpc, child, parent=self.binding.parent, labels=labels
+                )
+            except CoreTransportError as exc:
+                definite = {"not_owned", "unavailable", "core_replaced", "invalid_terminal"}
+                cleanup = row.get("cleanup") or {
+                    "eligible": eligible,
+                    "reserved_at": _now_iso(),
+                    "from_state": from_state,
+                }
+                cleanup["eligible"] = eligible
+                cleanup["from_state"] = from_state
+                if cleanup.get("reserved_at") is None:
+                    cleanup["reserved_at"] = _now_iso()
+                row["cleanup"] = cleanup
+                if exc.code in definite:
+                    cleanup["result"] = "pending"
+                    row["state"] = from_state
+                    self._write(directory, data)
+                    raise
+                cleanup["result"] = "ambiguous"
+                row["state"] = "cleanup_pending"
+                self._write(directory, data)
+                return result("ambiguous", "cleanup_pending")
+            except Exception:
+                cleanup = row.get("cleanup") or {
+                    "eligible": eligible,
+                    "reserved_at": _now_iso(),
+                    "from_state": from_state,
+                }
+                cleanup["eligible"] = eligible
+                cleanup["from_state"] = from_state
+                if cleanup.get("reserved_at") is None:
+                    cleanup["reserved_at"] = _now_iso()
+                cleanup["result"] = None
+                row["cleanup"] = cleanup
+                row["state"] = "cleanup_pending"
+                self._write(directory, data)
+                raise
+            outcome = "killed" if killed is not None else "already_exited"
+            cleanup = row.get("cleanup") or {
+                "eligible": eligible,
+                "reserved_at": _now_iso(),
+                "from_state": from_state,
+            }
+            cleanup["eligible"] = eligible
+            cleanup["from_state"] = from_state
+            if cleanup.get("reserved_at") is None:
+                cleanup["reserved_at"] = _now_iso()
+            cleanup["result"] = outcome
+            row["cleanup"] = cleanup
+            row["state"] = "cleaned" if eligible == "report" else "abandoned"
+            self._write(directory, data)
+            return result(outcome, row["state"])
+
+    def record_disposition(
+        self,
+        role,
+        task_id,
+        attempt,
+        disposition,
+        *,
+        responder,
+        responder_generation,
+        reminder_id,
+        epoch,
+        assignment,
+        now=None,
+    ):
+        if isinstance(disposition, Mapping):
+            value = disposition.get("value")
+        else:
+            value = disposition
+        if value not in {"keep", "reusable", "should_close", "resumed", "restarted", "finished"}:
+            raise ValueError("unknown disposition value")
+        with self._locked() as directory:
+            data = self._read(directory)
+            row = next(
+                (
+                    r for r in data["attempts"]
+                    if (r["role"], r["task_id"], r["attempt"]) == (role, task_id, attempt)
+                ),
+                None,
+            )
+            if row is None:
+                raise KeyError("unknown attempt")
+            schema = _row_schema(row)
+            if schema not in (0, 1):
+                raise ValueError(
+                    f"attempt {role}/{task_id}/{attempt} uses unsupported lifecycle schema {schema}"
+                )
+            if schema != 1:
+                raise ValueError("v1 lifecycle required for dispositions")
+            state = row.get("state")
+            if state == "cleaned":
+                raise ValueError("attempt was already cleaned")
+            if state == "reported":
+                raise ValueError("attempt already completed; use cleanup")
+            if _cleanup_pending(row):
+                raise ValueError("attempt has a pending cleanup reservation")
+            if state not in {"reserved", "awaiting_start", "prompt_accepted", "ambiguous", "abandoned"}:
+                raise ValueError("attempt cannot receive a disposition in this state")
+            existing = row.get("disposition")
+            if (
+                isinstance(existing, Mapping)
+                and existing.get("value") == value
+                and existing.get("reminder_id") == reminder_id
+                and existing.get("epoch") == epoch
+            ):
+                return row
+            recorded_at = now if isinstance(now, str) else _now_iso()
+            row["disposition"] = {
+                "value": value,
+                "responder": responder,
+                "responder_generation": responder_generation,
+                "reminder_id": reminder_id,
+                "epoch": epoch,
+                "assignment": assignment,
+                "recorded_at": recorded_at,
+            }
+            if value == "should_close":
+                row["cleanup"] = {
+                    "eligible": "abandonment",
+                    "reserved_at": None,
+                    "result": None,
+                    "from_state": None,
+                }
+            else:
+                cleanup = row.get("cleanup")
+                if (
+                    isinstance(cleanup, Mapping)
+                    and cleanup.get("eligible") == "abandonment"
+                    and cleanup.get("reserved_at") is None
+                    and cleanup.get("result") is None
+                ):
+                    row["cleanup"] = None
+            self._write(directory, data)
+            return row
 
     def mark_ambiguous(self, role, task_id, attempt):
         with self._locked() as directory:
@@ -661,13 +1070,20 @@ class CoreRunState:
             row["state"] = "prompt_accepted"
             self._write(directory, data)
 
-    def acknowledge_report(self, role, task_id, attempt, digest):
+    def acknowledge_report(self, role, task_id, attempt, digest, *, evidence=None, outcome=None):
         if not digest:
             raise ValueError("missing report digest")
         with self._locked() as directory:
             data = self._read(directory)
             for row in data["attempts"]:
-                if (row["role"], row["task_id"], row["attempt"]) == (role, task_id, attempt):
+                if (row["role"], row["task_id"], row["attempt"]) != (role, task_id, attempt):
+                    continue
+                schema = _row_schema(row)
+                if schema not in (0, 1):
+                    raise ValueError(
+                        f"attempt {role}/{task_id}/{attempt} uses unsupported lifecycle schema {schema}"
+                    )
+                if schema != 1:
                     if row["report_digest"] not in (None, digest):
                         raise ValueError("report digest conflict")
                     if row["report_digest"] == digest:
@@ -676,4 +1092,67 @@ class CoreRunState:
                     row["state"] = "reported"
                     self._write(directory, data)
                     return
+                if not isinstance(evidence, Mapping):
+                    raise ValueError("v1 report evidence does not match the ledger attempt")
+                if row.get("report_digest") is not None:
+                    if row["report_digest"] != digest:
+                        raise ValueError("report digest conflict")
+                    receipt = row.get("receipt") if isinstance(row.get("receipt"), Mapping) else {}
+                    if evidence.get("nonce") != row.get("correlation_nonce") or (
+                        receipt.get("nonce") is not None and evidence.get("nonce") != receipt.get("nonce")
+                    ):
+                        raise ValueError("report digest conflict")
+                required = (
+                    "provenance", "nonce", "run_id", "role", "task_id", "attempt",
+                    "report_digest", "core_identity", "parent_address",
+                    "parent_generation", "child_address", "child_generation",
+                )
+                if any(key not in evidence for key in required):
+                    raise ValueError("v1 report evidence does not match the ledger attempt")
+                if (
+                    evidence.get("provenance") != "qualified"
+                    or evidence.get("nonce") != row.get("correlation_nonce")
+                    or evidence.get("run_id") != self.binding.run_id
+                    or evidence.get("role") != role
+                    or evidence.get("task_id") != task_id
+                    or evidence.get("attempt") != attempt
+                    or evidence.get("report_digest") != digest
+                ):
+                    raise ValueError("v1 report evidence does not match the ledger attempt")
+                if not all(
+                    str(evidence.get(key) or "")
+                    for key in (
+                        "core_identity", "parent_address", "parent_generation",
+                        "child_address", "child_generation",
+                    )
+                ):
+                    raise ValueError("v1 report evidence does not match the ledger attempt")
+                if row["report_digest"] == digest:
+                    return
+                if role == "reviewer":
+                    chosen = outcome if outcome is not None else evidence.get("outcome")
+                    if chosen not in {"approved", "changes_requested"}:
+                        raise ValueError("v1 reviewer report outcome is required")
+                else:
+                    chosen = None
+                receipt = {
+                    "receipt_id": secrets.token_hex(16),
+                    "schema_version": 1,
+                    "core_identity": evidence["core_identity"],
+                    "parent_address": evidence["parent_address"],
+                    "parent_generation": evidence["parent_generation"],
+                    "child_address": evidence["child_address"],
+                    "child_generation": evidence["child_generation"],
+                    "nonce": row["correlation_nonce"],
+                    "report_digest": digest,
+                    "outcome": chosen,
+                    "provenance": "qualified",
+                    "reconciled_at": _now_iso(),
+                }
+                row["report_digest"] = digest
+                row["state"] = "reported"
+                row["receipt"] = receipt
+                row["outcome"] = chosen
+                self._write(directory, data)
+                return row
             raise KeyError("unknown attempt")

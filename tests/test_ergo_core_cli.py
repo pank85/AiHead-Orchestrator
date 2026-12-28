@@ -752,6 +752,320 @@ def test_accept_report_requires_an_explicit_reviewer_verdict(monkeypatch, tmp_pa
     assert "APPROVED" in result.output
 
 
+def test_verify_report_is_parent_only_and_reports_unavailable_or_mismatch(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    class State:
+        binding = SimpleNamespace(run_id="a" * 32, parent="parent")
+
+        @staticmethod
+        def verify_coordinator():
+            if os.environ.get("HC_TERMINAL_ID") != "parent":
+                raise ValueError("coordinator terminal does not match run binding")
+
+    monkeypatch.setattr(CoreRunState, "load", lambda *a, **k: State())
+    monkeypatch.setattr(ergo_core, "_adapter", lambda *a, **k: object())
+    monkeypatch.setattr(ergo_core, "_rpc", lambda *a, **k: object())
+
+    async def parent(*_args):
+        return object()
+
+    monkeypatch.setattr(ergo_core, "_parent", parent)
+    monkeypatch.setattr(ergo_core, "_attempt", lambda *a: object())
+    monkeypatch.setenv("HC_TERMINAL_ID", "worker")
+    denied = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "verify-report", "--run-dir", str(tmp_path),
+         "--run-id", "a" * 32, "--parent", "parent", "--role", "scout",
+         "--task", "task", "--attempt", "1"],
+    )
+    assert denied.exit_code != 0
+    assert "coordinator terminal" in denied.output.lower()
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    async def unavailable(*_args, **_kwargs):
+        return {"provenance": "unavailable", "reason": "terminal_read_unavailable"}, None
+
+    monkeypatch.setattr(ergo_core, "_verify_report", unavailable)
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "verify-report", "--run-dir", str(tmp_path),
+         "--run-id", "a" * 32, "--parent", "parent", "--role", "scout",
+         "--task", "task", "--attempt", "1"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["provenance"] == "unavailable"
+
+    async def mismatch(*_args, **_kwargs):
+        return {"provenance": "mismatch", "reason": "owning_attempt_replaced"}, None
+
+    monkeypatch.setattr(ergo_core, "_verify_report", mismatch)
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "verify-report", "--run-dir", str(tmp_path),
+         "--run-id", "a" * 32, "--parent", "parent", "--role", "scout",
+         "--task", "task", "--attempt", "1"],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["provenance"] == "mismatch"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "provenance", "reason"),
+    [
+        ("unreadable_artifact", "unavailable", "report_artifact_unreadable"),
+        ("replaced_child", "mismatch", "owning_attempt_replaced"),
+        ("transport_error", "unavailable", "terminal_read_unavailable"),
+        ("legacy_row", "unavailable", "legacy_attempt"),
+        ("ledger_digest", "mismatch", "report_digest_mismatch"),
+        ("qualified_raw", "qualified", "pi-on-core-final-v1:exact_final_report"),
+    ],
+)
+def test_verify_report_classifies_raw_transcript_and_ledger_artifact(
+    monkeypatch, tmp_path, scenario, provenance, reason
+):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.pipeline import final_report
+    from herdr_master.pipeline.core_run_state import CoreRunState
+    from herdr_master.pipeline.ergo_core_transport import CoreTransportError
+
+    run_id = "a" * 32
+    nonce = "b" * 32
+    artifact = b"verified report body\n"
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir(mode=0o700)
+    report_path = report_dir / "scout-task-1.md"
+    if scenario != "unreadable_artifact":
+        report_path.write_bytes(artifact)
+        report_path.chmod(0o600)
+    ledger_digest = hashlib.sha256(artifact).hexdigest()
+    wire_digest = "f" * 64 if scenario == "ledger_digest" else ledger_digest
+    line = final_report.build_final_report_line(
+        run_id=run_id, role="scout", task_id="task", attempt=1,
+        nonce=nonce, report_digest=wire_digest,
+    )
+    monkeypatch.setitem(
+        final_report.QUALIFIED_TRANSPORTS, ("core-v", "pi", "pi-v"), final_report.PI_ON_CORE_ADAPTER
+    )
+    assert final_report.PI_ON_CORE_ADAPTER == "pi-on-core-final-v1"
+    reset = "\x1b[0m\x1b]8;;\x07"
+    bg, bg_end = "\x1b[48;5;24m", "\x1b[49m"
+    zone_start, zone_end = "\x1b]133;A\x07", "\x1b]133;B\x07\x1b]133;C\x07"
+    transcript = "".join(
+        row + reset + "\r\n"
+        for row in (
+            zone_start + bg + " review " + bg_end,
+            zone_end + bg + "   " + bg_end,
+            zone_start + "Report follows.",
+            zone_end + line,
+        )
+    )
+
+    class Labels:
+        def contains(self, expected):
+            return all(self.values.get(key) == value for key, value in expected.items())
+
+    state = SimpleNamespace(
+        directory=tmp_path,
+        binding=SimpleNamespace(
+            run_id=run_id, parent="parent", parent_generation="1",
+            squad={"squad": {"scout": {"kind": "pi", "harness_version": "pi-v"}}},
+        ),
+        verify_coordinator=lambda: None,
+        labels=lambda _record: {"ergo.run": run_id, "ergo.role": "scout", "ergo.attempt": "1"},
+    )
+    record = SimpleNamespace(
+        schema_version=0 if scenario == "legacy_row" else 1,
+        correlation_nonce=nonce, role="scout", task_id="task", attempt=1,
+        address="child", generation="2",
+    )
+    label_values = state.labels(record)
+    child = SimpleNamespace(
+        address="child", state="live",
+        created_ms=3 if scenario == "replaced_child" else 2,
+        parent="parent", labels=Labels(),
+    )
+    child.labels.values = label_values
+
+    class Adapter:
+        async def get_terminal(self, _rpc, _address):
+            return child
+
+        async def read_terminal(self, _rpc, _address, *, lines):
+            assert lines == 2000
+            if scenario == "transport_error":
+                raise CoreTransportError("unavailable", "transcript read failed")
+            # Production CoreErgoAdapter.read_terminal body: raw screen text only.
+            return {"address": _address, "lines": 4, "truncated": False, "text": transcript}
+
+    adapter = Adapter()
+    rpc = SimpleNamespace(version="core-v", core_id="core-id", core_name="core")
+    parent_identity = SimpleNamespace(address="parent", created_ms=1)
+
+    async def parent(*_args):
+        return parent_identity
+
+    monkeypatch.setattr(CoreRunState, "load", lambda *_a, **_k: state)
+    monkeypatch.setattr(ergo_core, "_adapter", lambda *_a, **_k: adapter)
+    monkeypatch.setattr(ergo_core, "_rpc", lambda *_a, **_k: rpc)
+    monkeypatch.setattr(ergo_core, "_parent", parent)
+    monkeypatch.setattr(ergo_core, "_attempt", lambda *_a: record)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    result = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "verify-report", "--run-dir", str(tmp_path),
+         "--run-id", run_id, "--parent", "parent", "--role", "scout",
+         "--task", "task", "--attempt", "1"],
+    )
+    assert result.exit_code == 0, result.output
+    public = json.loads(result.stdout)
+    assert public["provenance"] == provenance
+    assert public["reason"] == reason
+    if scenario == "ledger_digest":
+        assert public["digest_match"] is False
+        assert public["report_digest"] == ledger_digest
+    if scenario == "qualified_raw":
+        assert public["digest_match"] is True
+        assert public["nonce_match"] is True
+
+
+def test_v1_acknowledge_report_requires_exact_qualified_evidence_and_nonce(tmp_path):
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    tmp_path.chmod(0o700)
+    state = CoreRunState.create(tmp_path, _binding(tmp_path), lifecycle={"schema": 1})
+    attempt = state.reserve("reviewer", "reviewer", 1)
+    digest = "d" * 64
+    evidence = {
+        "provenance": "qualified",
+        "nonce": attempt.correlation_nonce,
+        "run_id": state.binding.run_id,
+        "role": "reviewer",
+        "task_id": "reviewer",
+        "attempt": 1,
+        "report_digest": digest,
+        "core_identity": "core",
+        "parent_address": "parent",
+        "parent_generation": "1",
+        "child_address": "child",
+        "child_generation": "2",
+    }
+    for key, wrong in (("provenance", "unavailable"), ("nonce", "x" * 32),
+                       ("run_id", "b" * 32), ("report_digest", "e" * 64),
+                       ("child_generation", "")):
+        invalid = {**evidence, key: wrong}
+        with pytest.raises(ValueError, match="evidence"):
+            state.acknowledge_report("reviewer", "reviewer", 1, digest,
+                                     evidence=invalid, outcome="approved")
+    with pytest.raises(ValueError, match="outcome"):
+        state.acknowledge_report("reviewer", "reviewer", 1, digest, evidence=evidence)
+    row = state.acknowledge_report(
+        "reviewer", "reviewer", 1, digest, evidence=evidence, outcome="approved"
+    )
+    assert row["receipt"]["provenance"] == "qualified"
+    assert row["receipt"]["nonce"] == attempt.correlation_nonce
+    assert row["outcome"] == "approved"
+    assert state.acknowledge_report(
+        "reviewer", "reviewer", 1, digest, evidence=evidence, outcome="approved"
+    )["receipt"] == row["receipt"]
+    with pytest.raises(ValueError, match="digest conflict"):
+        state.acknowledge_report(
+            "reviewer", "reviewer", 1, "f" * 64, evidence=evidence, outcome="approved"
+        )
+
+
+def test_accept_report_v1_requires_verified_provenance_and_rejects_nonce_mismatch(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    tmp_path.chmod(0o700)
+    state = CoreRunState.create(tmp_path, _binding(tmp_path), lifecycle={"schema": 1})
+    attempt = state.reserve("scout", "scout", 1)
+    row = {
+        "role": "scout", "task_id": "scout", "attempt": 1,
+        "launch_token": attempt.launch_token, "correlation_nonce": attempt.correlation_nonce,
+        "schema_version": 1, "address": "child", "generation": "2",
+        "state": "prompt_accepted", "report_digest": None, "alert_status": None,
+    }
+    ledger_path = tmp_path / "core-run.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["attempts"] = [row]
+    ledger_path.write_text(json.dumps(ledger) + "\n", encoding="utf-8")
+    ledger_path.chmod(0o600)
+    reports = tmp_path / "reports"
+    reports.mkdir(mode=0o700)
+    report = reports / "scout-scout-1.md"
+    report.write_text("# report\n", encoding="utf-8")
+    report.chmod(0o600)
+    monkeypatch.setenv("HC_TERMINAL_ID", "parent")
+    monkeypatch.setattr(ergo_core, "_adapter", lambda *a, **k: object())
+    monkeypatch.setattr(ergo_core, "_rpc", lambda *a, **k: object())
+
+    async def parent(*_args):
+        return object()
+
+    monkeypatch.setattr(ergo_core, "_parent", parent)
+    evidence = {
+        "provenance": "qualified", "nonce": attempt.correlation_nonce,
+        "run_id": state.binding.run_id, "role": "scout", "task_id": "scout",
+        "attempt": 1, "report_digest": hashlib.sha256(report.read_bytes()).hexdigest(),
+        "core_identity": "core", "parent_address": "parent", "parent_generation": "1",
+        "child_address": "child", "child_generation": "2",
+    }
+    async def verify(*_args, **_kwargs):
+        return {"provenance": "qualified", "reason": "exact_final_report"}, dict(evidence)
+
+    monkeypatch.setattr(ergo_core, "_verify_report", verify)
+    bad_nonce = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1", "--nonce", "f" * 32],
+    )
+    assert bad_nonce.exit_code != 0
+    assert "nonce does not match" in bad_nonce.output.lower()
+    assert state.attempts()[0].report_digest is None
+
+    async def unavailable(*_args, **_kwargs):
+        return {"provenance": "unavailable", "reason": "terminal_read_unavailable"}, None
+
+    monkeypatch.setattr(ergo_core, "_verify_report", unavailable)
+    refused = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1"],
+    )
+    assert refused.exit_code != 0
+    assert "provenance is unavailable" in refused.output.lower()
+    assert state.attempts()[0].report_digest is None
+
+    monkeypatch.setattr(ergo_core, "_verify_report", verify)
+    accepted = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1", "--nonce", attempt.correlation_nonce],
+    )
+    assert accepted.exit_code == 0, accepted.output
+    assert state.attempts()[0].receipt["provenance"] == "qualified"
+    replay = CliRunner().invoke(
+        aihead_app,
+        ["core", "ergo", "accept-report", "--run-dir", str(tmp_path), "--role", "scout",
+         "--task", "scout", "--attempt", "1"],
+    )
+    assert replay.exit_code == 0, replay.output
+    assert state.attempts()[0].report_digest == evidence["report_digest"]
+
+
 def _stub_preflight_deps(monkeypatch, tmp_path):
     from herdr_master.cli import ergo_core
     from herdr_master.core import skill_resources

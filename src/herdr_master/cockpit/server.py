@@ -949,6 +949,36 @@ class CockpitServer:
                     ), 200
                 if raw_segments[4] == "dismiss":
                     return await s.dismiss_inbox(raw_segments[3], **on_kw), 200
+            if path == "/api/reminders" or path.startswith("/api/reminders/"):
+                from herdr_master.cockpit.reminders import ReminderConflict
+
+                capability = await s.reminder_capability(on=on_req)
+                if not capability.qualified:
+                    return {
+                        "capability": "unavailable",
+                        "reason": capability.reason or "host_unqualified",
+                        "records": [],
+                    }, 503
+                if path == "/api/reminders" and method == "GET":
+                    return await s.list_reminders(**on_kw), 200
+                if path == "/api/reminders/sync" and method == "POST":
+                    return await s.sync_reminders(**on_kw), 200
+                if path.startswith("/api/reminders/") and method == "POST":
+                    parts = path[len("/api/reminders/") :].split("/")
+                    if len(parts) == 2 and parts[0] and parts[1] == "dismiss":
+                        epoch = data.get("epoch")
+                        if isinstance(epoch, bool) or not isinstance(epoch, int):
+                            raise ValueError("epoch must be an integer")
+                        try:
+                            return await s.dismiss_reminder(
+                                parts[0], epoch, actor="cockpit", **on_kw
+                            ), 200
+                        except ReminderConflict as exc:
+                            return {
+                                "capability": "available",
+                                "error": str(exc),
+                                "code": "conflict",
+                            }, 409
             if path == "/api/plans":
                 if method == "GET":
                     return await s.list_plans(**on_kw), 200

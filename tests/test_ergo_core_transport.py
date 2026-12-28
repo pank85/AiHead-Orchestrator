@@ -851,3 +851,114 @@ def test_request_still_uses_subprocess() -> None:
     body = source[start:source.index("async def terminal_list")]
     assert "create_subprocess_exec" in body
     assert "open_pinned_core" not in body
+
+
+def _pi_transcript(line: str) -> str:
+    """Pi main-screen bytes for one prompt followed by a final assistant report."""
+    reset = "\x1b[0m\x1b]8;;\x07"
+    bg, bg_end = "\x1b[48;5;24m", "\x1b[49m"  # theme userMessageBg
+    zone_start, zone_end = "\x1b]133;A\x07", "\x1b]133;B\x07\x1b]133;C\x07"
+    rows = (
+        zone_start + bg + " finish the task " + bg_end,
+        zone_end + bg + "   " + bg_end,
+        "context 12k tok · sonnet",  # tool echo / chrome rows carry no markers
+        zone_start + "Report follows.",
+        zone_end + line,
+        "\x1b[7m \x1b[27m",
+    )
+    return "".join(row + reset + "\r\n" for row in rows)
+
+
+async def test_read_terminal_production_shape_qualifies_final_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CoreErgoAdapter.read_terminal -> ergo_core._verify_report over real adapter bytes."""
+    import hashlib
+    from types import SimpleNamespace
+
+    from herdr_master.cli import ergo_core
+    from herdr_master.pipeline import final_report
+
+    run_id = "a" * 32
+    nonce = "b" * 32
+    artifact = b"final report body\n"
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir(mode=0o700)
+    report_path = report_dir / "coder-task-1.md"
+    report_path.write_bytes(artifact)
+    report_path.chmod(0o600)
+    digest = hashlib.sha256(artifact).hexdigest()
+    line = final_report.build_final_report_line(
+        run_id=run_id, role="coder", task_id="task", attempt=1, nonce=nonce, report_digest=digest
+    )
+    rpc = pin_rpc(_hello())
+    transport_key = (rpc.version, "pi", "pi-v")
+    assert transport_key == ("1.2.0", "pi", "pi-v")
+    assert transport_key not in final_report.QUALIFIED_TRANSPORTS
+    monkeypatch.setitem(final_report.QUALIFIED_TRANSPORTS, transport_key, final_report.PI_ON_CORE_ADAPTER)
+    labels = {"ergo.run": run_id, "ergo.role": "coder", "ergo.attempt": "1"}
+    binding = SimpleNamespace(
+        run_id=run_id, parent=PARENT, parent_generation=str(PARENT_CREATED),
+        squad={"squad": {"coder": {"kind": "pi", "harness_version": "pi-v"}}},
+    )
+    state = SimpleNamespace(directory=tmp_path, binding=binding, labels=lambda _record: labels)
+    record = SimpleNamespace(
+        schema_version=1, correlation_nonce=nonce, role="coder", task_id="task", attempt=1,
+        address="t7", generation=str(CHILD_CREATED),
+    )
+    child = _terminal(["/bin/pi"], labels={"herdr.kind": "pi", **labels})
+    transcript = _pi_transcript(line)
+    adapter, conn, connects = _adapter(tmp_path, [
+        ("hello", _hello()),
+        ("terminal.get", child),
+        ("hello", _hello()),
+        ("terminal.read", {"text": transcript, "truncated": False}),
+    ])
+    parent_identity = pin_terminal(_parent())
+
+    public, evidence = await ergo_core._verify_report(
+        state, binding, record, adapter, rpc, parent_identity=parent_identity
+    )
+
+    assert [call[0] for call in conn.calls] == ["hello", "terminal.get", "hello", "terminal.read"]
+    assert conn.calls[3][1] == {"terminal": "t7", "lines": 2000}
+    assert len(connects) == 2 and conn.script == []
+    assert public == {
+        "provenance": "qualified",
+        "reason": f"{final_report.PI_ON_CORE_ADAPTER}:exact_final_report",
+        "nonce_match": True,
+        "digest_match": True,
+        "truncated": False,
+        "report_path": str(report_path),
+        "report_digest": digest,
+    }
+    assert evidence == {
+        "provenance": "qualified",
+        "nonce": nonce,
+        "run_id": run_id,
+        "role": "coder",
+        "task_id": "task",
+        "attempt": 1,
+        "report_digest": digest,
+        "core_identity": "core-a:local",
+        "parent_address": PARENT,
+        "parent_generation": str(PARENT_CREATED),
+        "child_address": "t7",
+        "child_generation": str(CHILD_CREATED),
+    }
+
+    # A clipped Core read is unavailable through the same production path.
+    adapter, conn, _connects = _adapter(tmp_path, [
+        ("hello", _hello()),
+        ("terminal.get", child),
+        ("hello", _hello()),
+        ("terminal.read", {"text": transcript, "truncated": True}),
+    ])
+    public, evidence = await ergo_core._verify_report(
+        state, binding, record, adapter, rpc, parent_identity=parent_identity
+    )
+    assert (public["provenance"], public["reason"], public["truncated"]) == (
+        "unavailable", "transcript_clipped", True
+    )
+    assert public["nonce_match"] is None and public["digest_match"] is None
+    assert evidence is None

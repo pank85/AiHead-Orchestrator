@@ -107,6 +107,7 @@ const MACHINE_GET_PATHS = new Set([
   '/api/folders/browse',
   '/api/inbox',
   '/api/plans',
+  '/api/reminders',
   '/api/agent-chat',
   '/api/experts',
   '/api/experts/export',
@@ -122,6 +123,7 @@ const MACHINE_POST_PATHS = new Set([
   '/api/inbox/clear-non-pending',
   '/api/plans',
   '/api/plans/clear-non-pending',
+  '/api/reminders/sync',
   '/api/experts',
   '/api/experts/import',
 ]);
@@ -130,6 +132,7 @@ const MACHINE_DELETE_PATHS = new Set([]);
 function isMachineGetPath(pathname) {
   if (MACHINE_GET_PATHS.has(pathname)) return true;
   if (/^\/api\/plans\/[^/]+$/.test(pathname)) return true;
+  if (/^\/api\/reminders(?:\/sync)?$/.test(pathname)) return true;
   if (/^\/api\/experts\/[^/]+$/.test(pathname)) return true;
   return false;
 }
@@ -137,6 +140,8 @@ function isMachinePostPath(pathname) {
   if (MACHINE_POST_PATHS.has(pathname)) return true;
   if (/^\/api\/inbox\/[^/]+\/(?:reply|dismiss)$/.test(pathname)) return true;
   if (/^\/api\/plans\/[^/]+\/decide$/.test(pathname)) return true;
+  if (/^\/api\/reminders(?:\/sync)?$/.test(pathname)) return true;
+  if (/^\/api\/reminders\/[^/]+\/dismiss$/.test(pathname)) return true;
   if (/^\/api\/experts\/[^/]+\/launch$/.test(pathname)) return true;
   return /^\/api\/host\/harnesses\/[^/]+\/(?:install|update)$/.test(pathname);
 }
@@ -204,7 +209,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -2966,6 +2971,25 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
+async function refreshReminders() {
+  const result = await api('/api/reminders');
+  if (!Array.isArray(result)) return;
+  const host = document.getElementById('reminders-list');
+  if (!host) return;
+  host.replaceChildren();
+  for (const row of result) {
+    const card = document.createElement('div');
+    card.className = 'center-card';
+    const decision = row.answer ? `answered: ${row.answer.text}` : row.state;
+    const delivery = row.delivery?.state || 'not_requested';
+    card.append(text('strong', `${row.kind} ${row.subject}`));
+    card.append(text('div', `${decision} · delivery ${delivery}`));
+    if (row.kind === 'idle_child_check') {
+      card.append(text('code', `aihead core ergo answer-idle --run-id ${row.scope} --reminder ${row.id} --epoch ${row.epoch} --answer <keep|reusable|should_close|resumed|restarted|finished>`));
+    }
+    host.append(card);
+  }
+}
 const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set()};
 try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
@@ -3116,7 +3140,7 @@ function refreshCenters() {
       do {
         refreshCenters.again = false;
         try {
-          await Promise.allSettled([refreshInbox(), refreshPlans()]);
+          await Promise.allSettled([refreshInbox(), refreshPlans(), refreshReminders()]);
         } catch (error) {
           if (!refreshCenters.again) throw error;
         }
