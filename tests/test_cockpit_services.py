@@ -2757,3 +2757,206 @@ async def test_inbox_reply_checks_real_receipt_persists_error_and_retry_succeeds
     assert listed_after["unread_count"] == 0
     assert listed_after["items"][0]["status"] == "answered"
     assert listed_after["items"][0]["delivery_error"] is None
+
+
+def test_cockpit_ensure_aihead_publishes_snapshot_for_local_host_and_skips_it_for_remote_host(
+    tmp_path, monkeypatch
+):
+    from dataclasses import dataclass
+
+    toml_path = tmp_path / ".herdr-master.toml"
+    toml_path.write_text(
+        '[ai_head]\nautomode = true\n\n'
+        '[ai_head.binding]\nkind = "pi"\nmodel = "litellm/coding-flash"\n',
+        encoding="utf-8",
+    )
+
+    @dataclass
+    class Result:
+        state: str = "started"
+        address: str = "t42"
+
+    calls = []
+
+    async def fake_ensure(**kwargs):
+        calls.append(kwargs)
+        return Result()
+
+    monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", fake_ensure)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
+    monkeypatch.setattr(
+        service, "_resolve_host_harness_executable", AsyncMock(return_value="/host/bin/pi")
+    )
+    monkeypatch.setattr(service, "_resolve_launch_cwd", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(
+        service, "_effective_config_path_for_launch", Mock(return_value=toml_path)
+    )
+    monkeypatch.setattr(service, "_label_custom_name", AsyncMock())
+
+    asyncio.run(
+        service.ensure_aihead(
+            kind="pi", model="litellm/coding-flash", effort="high", cwd=str(tmp_path)
+        )
+    )
+    local = calls[-1]
+    snapshot_path = tmp_path / ".orchestration" / "aihead_startup_binding.json"
+    assert snapshot_path.is_file()
+    assert local["snapshot"] is not None
+    assert local["snapshot_path"] == snapshot_path
+    assert local["snapshot"]["coordinator"]["harness"] == "pi"
+    assert local["snapshot"]["coordinator"]["model"] == "litellm/coding-flash"
+    assert local["snapshot"]["coordinator"]["effort"] == "high"
+
+    snapshot_path.unlink()
+    asyncio.run(
+        service.ensure_aihead(
+            kind="pi",
+            model="litellm/coding-flash",
+            effort="high",
+            cwd=str(tmp_path),
+            on="host-b",
+        )
+    )
+    remote = calls[-1]
+    assert remote["snapshot"] is None
+    assert remote["snapshot_path"] is None
+    assert not snapshot_path.exists()
+
+
+def test_reminder_capability_refuses_qualified_result_for_another_project_scope(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.reminders import Qualified, ReminderHostCapability
+
+    service = CockpitServices(project_root=tmp_path, bridge=object())
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    mismatched = ReminderHostCapability(
+        Qualified("local", ("host", "core", str(tmp_path.parent.resolve())))
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.reminder_host.qualify", lambda _root: mismatched
+    )
+    result = asyncio.run(service.reminder_capability())
+    assert result.qualified is False
+    assert result.reason == "scope_mismatch"
+
+
+def test_sync_reminders_anchors_previous_to_first_idle_observation_and_unknown_restarts_grace(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.reminders import Qualified, ReminderHostCapability
+
+    run_id = "a" * 32
+    run_dir = tmp_path / ".orchestration" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "core-run.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lifecycle": {"schema": 1},
+                "binding": {
+                    "run_id": run_id,
+                    "parent": "p1",
+                    "parent_generation": "1",
+                },
+                "attempts": [
+                    {
+                        "schema_version": 1,
+                        "role": "scout",
+                        "task_id": "scout",
+                        "attempt": 1,
+                        "launch_token": "tok1",
+                        "address": "c1",
+                        "generation": "5",
+                        "state": "prompt_accepted",
+                        "report_digest": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class FakeBridge:
+        def __init__(self):
+            self.fail_reads = False
+            self.terminals = [
+                {
+                    "address": "c1",
+                    "parent": "p1",
+                    "created_ms": 5,
+                    "status": {"state": "idle", "app": "pi"},
+                    "labels": {
+                        "ergo.run": run_id,
+                        "ergo.role": "scout",
+                        "ergo.attempt": "1",
+                        "ergo.token": "tok1",
+                        "aihead.binding.harness": "pi",
+                    },
+                }
+            ]
+
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": self.terminals}
+
+        async def get_terminal(self, address):
+            if self.fail_reads:
+                raise OSError("temporary terminal read failure")
+            return next((row for row in self.terminals if row["address"] == address), None)
+
+    bridge = FakeBridge()
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    capability = ReminderHostCapability(
+        Qualified("local", ("host", "local", str(tmp_path.resolve())))
+    )
+    monkeypatch.setattr(
+        service, "_require_reminder_capability", AsyncMock(return_value=capability)
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.time.time", lambda: clock[0]
+    )
+    for value in (0.0, 240.0, 300.0, 360.0):
+        clock[0] = value
+        asyncio.run(service.sync_reminders())
+
+    ledger_path = tmp_path / ".orchestration" / "cockpit_reminders.json"
+    document = json.loads(ledger_path.read_text(encoding="utf-8"))
+    active = [
+        row
+        for row in document["records"]
+        if row["kind"] == "idle_child_check" and row["state"] == "active"
+    ]
+    assert len(active) == 1
+    idle_row = active[0]
+    assert (
+        idle_row["observations"]["previous"]["observed_at"]
+        != idle_row["observations"]["current"]["observed_at"]
+    )
+    assert idle_row["delivery"]["state"] == "not_requested"
+    assert idle_row["delivery"]["attempts"] == 0
+    before = ledger_path.read_bytes()
+
+    bridge.fail_reads = True
+    clock[0] = 390.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+    bridge.fail_reads = False
+
+    bridge.terminals[0]["status"]["state"] = "unknown"
+    clock[0] = 420.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+
+    bridge.terminals[0]["status"]["state"] = "idle"
+    clock[0] = 480.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+    document = json.loads(ledger_path.read_text(encoding="utf-8"))
+    still_active = [
+        row
+        for row in document["records"]
+        if row["kind"] == "idle_child_check" and row["state"] == "active"
+    ]
+    assert len(still_active) == 1
+    assert still_active[0]["id"] == idle_row["id"]

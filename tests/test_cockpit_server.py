@@ -266,6 +266,55 @@ def test_bind_validation():
     )
 
 
+@pytest.mark.asyncio
+async def test_reminder_routes_return_503_for_scope_failure_and_409_for_conflict(server):
+    from herdr_master.cockpit.reminders import (
+        ReminderConflict,
+        ReminderHostCapability,
+        Qualified,
+        Unqualified,
+    )
+
+    class ReminderServices:
+        async def reminder_capability(self, *, on=None):
+            if on is not None:
+                return ReminderHostCapability(Unqualified("remote_host"))
+            return ReminderHostCapability(
+                Qualified("local", ("host", "core", "/project"))
+            )
+
+        async def list_reminders(self, **_kwargs):
+            return []
+
+        async def sync_reminders(self, **_kwargs):
+            return []
+
+        async def dismiss_reminder(self, *_args, **_kwargs):
+            raise ReminderConflict("reminder assignment changed")
+
+    server.services = ReminderServices()
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    remote = await request(server, "/api/reminders?on=host-b", headers=headers)
+    assert b"503 Service Unavailable" in remote
+    assert json.loads(remote.split(b"\r\n\r\n", 1)[1])["reason"] == "remote_host"
+
+    conflict = await request(
+        server, "/api/reminders/rem-1/dismiss", method="POST", headers=headers,
+        body=json.dumps({"epoch": 1}).encode(),
+    )
+    assert b"409 Conflict" in conflict
+    assert json.loads(conflict.split(b"\r\n\r\n", 1)[1])["code"] == "conflict"
+
+    async def scope_mismatch(*, on=None):
+        return ReminderHostCapability(Unqualified("scope_mismatch"))
+
+    server.services.reminder_capability = scope_mismatch
+    mismatch = await request(server, "/api/reminders", headers=headers)
+    assert b"503 Service Unavailable" in mismatch
+    assert json.loads(mismatch.split(b"\r\n\r\n", 1)[1])["reason"] == "scope_mismatch"
+
+
+@pytest.mark.asyncio
 async def test_auth_and_cookie(server):
     assert b"401 Unauthorized" in await request(server, "/api/health")
     response = await request(server, "/?token=secret")
@@ -280,6 +329,7 @@ async def test_auth_and_cookie(server):
     assert b"Referrer-Policy: same-origin\r\n" in response
 
 
+@pytest.mark.asyncio
 async def test_host_origin_and_traversal(server):
     assert b"403 Forbidden" in await request(server, "/api/health", headers={"Host": "evil.test"})
     assert b"403 Forbidden" in await request(

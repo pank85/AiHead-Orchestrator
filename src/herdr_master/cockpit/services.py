@@ -3258,6 +3258,26 @@ class CockpitServices:
             extra["bridge"] = launch_bridge
         if on is not None:
             extra["on"] = on
+            extra["snapshot"] = None
+            extra["snapshot_path"] = None
+        else:
+            from herdr_master.pipeline import startup_binding
+
+            captured = startup_binding.capture_startup_binding(
+                cfg,
+                project_root=resolved_cwd,
+                harness=kind,
+                model=model,
+                effort=effort,
+            )
+            snapshot_file = startup_binding.write_default_startup_binding(
+                resolved_cwd, captured.snapshot
+            )
+            kind = captured.resolved.harness
+            model = captured.resolved.model
+            effort = captured.resolved.effort
+            extra["snapshot"] = captured.snapshot
+            extra["snapshot_path"] = snapshot_file
         result = await ensure_core_aihead(
             backend="core",
             config_path=effective_config_path,
@@ -3997,6 +4017,474 @@ class CockpitServices:
         finally:
             for fd in reversed(fds):
                 os.close(fd)
+
+    async def reminder_capability(self, *, on: str | None = None):
+        from herdr_master.cockpit.reminder_host import qualify
+        from herdr_master.cockpit.reminders import (
+            ReminderHostCapability,
+            Unqualified,
+            Qualified,
+        )
+
+        if on is not None or getattr(self.bridge, "is_remote", False) is True:
+            return ReminderHostCapability(Unqualified("remote_host"))
+        if _in_docker():
+            return ReminderHostCapability(Unqualified("remote_host"))
+        capability = await asyncio.to_thread(qualify, self.project_root)
+        if not isinstance(capability, ReminderHostCapability):
+            return ReminderHostCapability(Unqualified("host_unqualified"))
+        if not capability.qualified:
+            reason = capability.reason or "host_unqualified"
+            return ReminderHostCapability(Unqualified(reason))
+        qualified = getattr(capability, "result", None)
+        scope = getattr(qualified, "scope", None)
+        expected_root = str(self.project_root.resolve())
+        if (
+            not isinstance(scope, (tuple, list))
+            or len(scope) != 3
+            or str(scope[2]) != expected_root
+        ):
+            return ReminderHostCapability(Unqualified("scope_mismatch"))
+        return capability
+
+    async def _require_reminder_capability(self, *, on: str | None = None):
+        from herdr_master.cockpit.reminders import ReminderHostUnsupported
+
+        capability = await self.reminder_capability(on=on)
+        if not capability.qualified:
+            reason = capability.reason or "host_unqualified"
+            raise ReminderHostUnsupported(
+                f"Cockpit reminders are host-local in v1; {reason}"
+            )
+        return capability
+
+    def _reminder_ledgers(self) -> list[dict[str, Any]]:
+        root = self.project_root / ".orchestration"
+        ledgers: list[dict[str, Any]] = []
+        if not root.is_dir() or root.is_symlink():
+            return ledgers
+        for child in sorted(root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            path = child / "core-run.json"
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            lifecycle = data.get("lifecycle") or {}
+            schema = lifecycle.get("schema", 0) if isinstance(lifecycle, dict) else 0
+            binding = data.get("binding")
+            attempts = data.get("attempts")
+            if (
+                schema != 1
+                or not isinstance(binding, dict)
+                or not isinstance(attempts, list)
+            ):
+                continue
+            ledgers.append({"binding": binding, "attempts": attempts})
+        return ledgers
+
+    async def list_reminders(self, *, on: str | None = None) -> list[dict[str, Any]]:
+        from herdr_master.cockpit.reminders import ReminderStore
+
+        capability = await self._require_reminder_capability(on=on)
+        store = ReminderStore(self.project_root, capability=capability)
+        return await asyncio.to_thread(store.list)
+
+    async def sync_reminders(self, *, on: str | None = None) -> list[dict[str, Any]]:
+        from herdr_master.cockpit.activity import normalize_activity
+        from herdr_master.cockpit.reminders import (
+            ReminderStore,
+            _recipient_key,
+            _slot_key,
+            build_idle_reminder_observation,
+            build_task_finished_observation,
+        )
+
+        capability = await self._require_reminder_capability(on=on)
+        store = ReminderStore(self.project_root, capability=capability)
+        ledgers = await asyncio.to_thread(self._reminder_ledgers)
+        existing = await asyncio.to_thread(store.list)
+        existing_by_slot: dict[str, list[dict[str, Any]]] = {}
+        for row in existing:
+            existing_by_slot.setdefault(row.get("slot"), []).append(row)
+        anchors = getattr(self, "_reminder_idle_anchors", None)
+        if anchors is None:
+            anchors = {}
+            self._reminder_idle_anchors = anchors
+        observations: list[dict[str, Any]] = []
+        for ledger in ledgers:
+            binding = ledger["binding"]
+            run_id = str(binding.get("run_id") or "")
+            parent = binding.get("parent")
+            parent_generation = str(binding.get("parent_generation") or "")
+            if not run_id or not isinstance(parent, str) or not parent or not parent_generation:
+                continue
+            rows = [r for r in ledger["attempts"] if isinstance(r, dict)]
+            if not rows:
+                continue
+            actionable = [r for r in rows if r.get("schema_version") == 1]
+            if not actionable:
+                continue
+            has_non_v1 = any(r.get("schema_version") != 1 for r in rows)
+            recipient = {"address": parent, "generation": parent_generation}
+            rpc_info = binding.get("rpc") if isinstance(binding.get("rpc"), Mapping) else {}
+            core_instance = ""
+            if rpc_info.get("core_id") is not None:
+                core_instance = f"{rpc_info.get('core_id')}:{rpc_info.get('core_name')}"
+            elif rpc_info.get("core_name") is not None:
+                core_instance = str(rpc_info.get("core_name"))
+            if not core_instance:
+                core_instance = str(binding.get("endpoint", {}).get("identity") or "")
+            core_host = "local"
+
+            def receipt_verified(row: Mapping[str, Any]) -> bool:
+                receipt = row.get("receipt")
+                return bool(
+                    isinstance(receipt, Mapping)
+                    and receipt.get("provenance") == "qualified"
+                    and isinstance(row.get("report_digest"), str)
+                    and row.get("report_digest")
+                    and receipt.get("report_digest") == row.get("report_digest")
+                    and receipt.get("child_address") == row.get("address")
+                    and str(receipt.get("child_generation") or "")
+                    == str(row.get("generation") or "")
+                    and receipt.get("parent_address") == parent
+                    and str(receipt.get("parent_generation") or "") == parent_generation
+                    and str(receipt.get("child_address") or "") not in ("", parent)
+                )
+
+            reconciled = (
+                not has_non_v1
+                and bool(actionable)
+                and all(receipt_verified(row) for row in actionable)
+            )
+            cleanup_remaining = any(
+                row.get("state") not in {"cleaned", "abandoned"} for row in actionable
+            )
+            digest_material = sorted(
+                (
+                    str(row.get("role") or ""),
+                    str(row.get("task_id") or ""),
+                    int(row.get("attempt") or 0),
+                    str((row.get("receipt") or {}).get("receipt_id") or ""),
+                )
+                for row in actionable
+            )
+            completion_digest = hashlib.sha256(
+                json.dumps(
+                    digest_material,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            row_views: list[tuple[dict[str, Any], dict[str, Any], bool]] = []
+            for row in actionable:
+                address = row.get("address")
+                if not address:
+                    continue
+                address = str(address)
+                assignment = str(row.get("launch_token") or "")
+                status = "unknown"
+                owned = False
+                terminal_missing = False
+                telemetry = "authoritative"
+                child_generation = 0
+                try:
+                    child_generation = int(str(row.get("generation") or "0"))
+                except ValueError:
+                    child_generation = 0
+                try:
+                    terminal = await self.bridge.get_terminal(address)
+                    if isinstance(terminal, Mapping) and isinstance(terminal.get("terminal"), Mapping):
+                        terminal = terminal.get("terminal")
+                    if terminal is None:
+                        terminal_missing = True
+                        telemetry = "authoritative"
+                    elif not isinstance(terminal, Mapping):
+                        telemetry = "unavailable"
+                    elif terminal.get("outcome") == "unknown":
+                        telemetry = "unavailable"
+                    else:
+                        created_ms = terminal.get("created_ms")
+                        if isinstance(created_ms, bool) or created_ms is None:
+                            telemetry = "unavailable"
+                        else:
+                            child_generation = int(created_ms)
+                        labels = terminal.get("labels")
+                        labels = labels if isinstance(labels, Mapping) else {}
+                        expected_labels = {
+                            "ergo.run": run_id,
+                            "ergo.role": str(row.get("role") or ""),
+                            "ergo.attempt": str(row.get("attempt") or ""),
+                            "ergo.token": str(row.get("launch_token") or ""),
+                        }
+                        labels_match = all(
+                            str(labels.get(key) or "") == value
+                            for key, value in expected_labels.items()
+                        )
+                        parent_match = str(terminal.get("parent") or "") == parent
+                        address_match = str(terminal.get("address") or address) == address
+                        generation_match = (
+                            not row.get("generation")
+                            or str(terminal.get("created_ms") or "") == str(row.get("generation"))
+                        )
+                        owned = bool(
+                            isinstance(terminal, Mapping)
+                            and telemetry == "authoritative"
+                            and parent_match
+                            and labels_match
+                            and address_match
+                            and generation_match
+                        )
+                        status_obj = terminal.get("status")
+                        raw_status = None
+                        app_name = ""
+                        if isinstance(status_obj, Mapping):
+                            raw_status = status_obj.get("state")
+                            app_name = str(status_obj.get("app") or "")
+                        harness = str(
+                            labels.get("aihead.binding.harness")
+                            or labels.get("aihead.harness")
+                            or app_name
+                            or ""
+                        )
+                        status = normalize_activity(harness, raw_status)
+                except Exception:
+                    telemetry = "unavailable"
+
+                slot_subject = (
+                    f"{run_id}/{row.get('role')}-{row.get('task_id')}-{row.get('attempt')}"
+                )
+                slot = _slot_key(
+                    run_id, "idle_child_check", slot_subject, _recipient_key(recipient)
+                )
+                previous_rows = existing_by_slot.get(slot) or []
+                active_rows = [r for r in previous_rows if r.get("state") == "active"]
+                if slot in anchors:
+                    previous_current = anchors[slot]
+                else:
+                    previous_current = None
+                    if active_rows:
+                        latest = max(active_rows, key=lambda r: int(r.get("epoch") or 0))
+                        stored = latest.get("observations") or {}
+                        anchor = stored.get("previous")
+                        if not isinstance(anchor, dict):
+                            anchor = stored.get("current")
+                        if isinstance(anchor, dict):
+                            previous_current = anchor
+                receipt = row.get("receipt")
+                completion_verified = receipt_verified(row)
+                observation = build_idle_reminder_observation(
+                    scope=run_id,
+                    subject=slot_subject,
+                    recipient=recipient,
+                    assignment=assignment,
+                    child_address=address,
+                    parent_address=parent,
+                    core_host=core_host,
+                    core_instance=core_instance,
+                    child_generation=child_generation,
+                    parent_generation=int(parent_generation or 0),
+                    observed_at=time.time(),
+                    status=status,
+                    owned=owned,
+                    completion_verified=completion_verified,
+                    previous=previous_current,
+                    telemetry=telemetry,
+                    missing=terminal_missing,
+                )
+                reason = observation.get("reason")
+                if reason == "telemetry_unavailable":
+                    if slot not in anchors and previous_current is not None:
+                        anchors[slot] = previous_current
+                elif reason in {"replaced", "identity_changed", "not_idle"}:
+                    anchors[slot] = observation["observations"]["current"]
+                else:
+                    if reason in {
+                        "status_unknown",
+                        "unowned",
+                        "completion_verified",
+                        "missing",
+                    }:
+                        anchors[slot] = None
+                    elif reason == "grace_pending":
+                        if (
+                            previous_current is None
+                            or not isinstance(previous_current, Mapping)
+                            or previous_current.get("status") != "idle"
+                        ):
+                            anchors[slot] = observation["observations"]["current"]
+                    elif observation.get("eligible"):
+                        if previous_current is None:
+                            anchors[slot] = observation["observations"]["current"]
+                row_views.append((row, observation, owned))
+            if row_views:
+                observations.append(
+                    build_task_finished_observation(
+                        scope=run_id,
+                        run_id=run_id,
+                        recipient=recipient,
+                        completion_digest=completion_digest,
+                        owned_children=[str(r.get("address")) for r, _o, o in row_views if o],
+                        completion_verified=reconciled,
+                        cleanup_remaining=cleanup_remaining,
+                    )
+                )
+                observations.extend(observation for _r, observation, _o in row_views)
+        return await asyncio.to_thread(store.sync, observations)
+
+    async def dismiss_reminder(
+        self, rid: str, epoch: int, *, actor: str, on: str | None = None
+    ) -> dict[str, Any]:
+        from herdr_master.cockpit.reminders import ReminderStore
+
+        capability = await self._require_reminder_capability(on=on)
+        store = ReminderStore(self.project_root, capability=capability)
+        return await asyncio.to_thread(store.dismiss, rid, epoch, actor=actor)
+
+    async def deliver_idle_reminder(
+        self, rid: str, epoch: int, *, on: str | None = None
+    ) -> dict[str, Any]:
+        from herdr_master.cockpit.reminders import ReminderStore
+
+        capability = await self._require_reminder_capability(on=on)
+        store = ReminderStore(self.project_root, capability=capability)
+        row = await asyncio.to_thread(store.get, rid, epoch=epoch)
+        if row is None or row.get("state") != "active":
+            raise CockpitError("Reminder is not active", status_code=409, code="conflict")
+        current = (row.get("observations") or {}).get("current") or {}
+        if not isinstance(current, Mapping):
+            raise CockpitError("Reminder is malformed", status_code=409, code="conflict")
+        parent_address = str(current.get("parent_address") or "")
+        child_address = str(current.get("child_address") or "")
+        assignment = str(current.get("assignment") or "")
+        if not parent_address or not child_address or not assignment:
+            raise CockpitError("Reminder is malformed", status_code=409, code="conflict")
+        destination = {
+            "core_identity": current.get("core_instance"),
+            "parent_address": parent_address,
+            "parent_generation": current.get("parent_generation"),
+            "assignment_epoch": assignment,
+        }
+        await asyncio.to_thread(
+            store.reserve_delivery, rid, epoch, destination=destination
+        )
+
+        def _terminal(value):
+            if isinstance(value, Mapping) and isinstance(value.get("terminal"), Mapping):
+                return value.get("terminal")
+            return value if isinstance(value, Mapping) else None
+
+        async def _identity_matches() -> tuple[bool, str | None]:
+            fresh = await asyncio.to_thread(store.get, rid, epoch=epoch)
+            if (
+                fresh is None
+                or fresh.get("state") != "active"
+                or fresh.get("condition_revision") != row.get("condition_revision")
+                or (fresh.get("observations") or {}).get("current") != dict(current)
+            ):
+                return False, "reminder changed before delivery"
+            parent_terminal = _terminal(await self.bridge.get_terminal(parent_address))
+            child_terminal = _terminal(await self.bridge.get_terminal(child_address))
+            if parent_terminal is None:
+                return False, "parent is absent or unverifiable"
+            if child_terminal is None:
+                return False, "child is absent or unverifiable"
+            if (
+                parent_terminal.get("state") != "live"
+                or str(parent_terminal.get("created_ms") or "")
+                != str(current.get("parent_generation") or "")
+            ):
+                return False, "parent identity changed before delivery"
+            if (
+                child_terminal.get("state") != "live"
+                or str(child_terminal.get("created_ms") or "")
+                != str(current.get("child_generation") or "")
+                or str(child_terminal.get("parent") or "") != parent_address
+            ):
+                return False, "child identity changed before delivery"
+            labels = child_terminal.get("labels")
+            labels = labels if isinstance(labels, Mapping) else {}
+            subject = str(row.get("subject") or "")
+            expected_labels = {
+                "ergo.run": str(row.get("scope") or ""),
+                "ergo.token": assignment,
+            }
+            try:
+                tail = subject.split("/", 1)[1]
+                role, rest = tail.split("-", 1)
+                _task_id, attempt_value = rest.rsplit("-", 1)
+                expected_labels.update(
+                    {
+                        "ergo.role": role,
+                        "ergo.attempt": attempt_value,
+                    }
+                )
+            except (IndexError, ValueError):
+                return False, "reminder subject is malformed"
+            if not all(str(labels.get(k) or "") == v for k, v in expected_labels.items()):
+                return False, "child labels changed before delivery"
+            return True, None
+
+        payload = (
+            f"Cockpit idle observation [reminder={rid} epoch={epoch}]: may be stale. "
+            "Review the current Cockpit reminder and assignment before responding. "
+            "No action authorized by this notice."
+        )
+        try:
+            matched, mismatch_error = await _identity_matches()
+        except Exception as exc:
+            matched, mismatch_error = False, str(exc)
+        if not matched:
+            return await asyncio.to_thread(
+                store.finalize_delivery,
+                rid,
+                epoch,
+                outcome="rejected",
+                post_check="mismatch" if "changed" in str(mismatch_error or "") else "unverified",
+                turn=None,
+                error=mismatch_error or "delivery identity check failed",
+            )
+        try:
+            response = await self.bridge.send_terminal(parent_address, payload)
+            outcome = "confirmed"
+            post_check = "unverified"
+            error = None
+            turn = None
+            if isinstance(response, Mapping) and response.get("turn") is not None:
+                turn = str(response.get("turn"))
+            parent_after = _terminal(await self.bridge.get_terminal(parent_address))
+            if (
+                parent_after is not None
+                and parent_after.get("state") == "live"
+                and str(parent_after.get("created_ms") or "")
+                == str(current.get("parent_generation") or "")
+            ):
+                post_check = "matched"
+            else:
+                outcome = "unknown"
+                post_check = "mismatch" if parent_after is not None else "unverified"
+                error = "parent identity could not be confirmed after delivery"
+        except Exception as exc:
+            outcome = "unknown"
+            post_check = "unverified"
+            turn = None
+            error = str(exc)
+        return await asyncio.to_thread(
+            store.finalize_delivery,
+            rid,
+            epoch,
+            outcome=outcome,
+            post_check=post_check,
+            turn=turn,
+            error=error,
+        )
 
     def _store(self):
         root = self.project_root / ".orchestration"
