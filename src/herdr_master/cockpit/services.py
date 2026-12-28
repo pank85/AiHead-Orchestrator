@@ -3258,6 +3258,10 @@ class CockpitServices:
             extra["bridge"] = launch_bridge
         if on is not None:
             extra["on"] = on
+        if on is not None or self._uses_core_host_fs(on=on):
+            # Host-fs launches run on the hc host; the local process cannot
+            # publish a binding file there, so the head launches without a
+            # frozen capture (plan §1.4: snapshot/snapshot_path both-or-neither).
             extra["snapshot"] = None
             extra["snapshot_path"] = None
         else:
@@ -3295,6 +3299,8 @@ class CockpitServices:
             **extra,
         )
         payload = asdict(result)
+        if payload.get("snapshot_path") is not None:
+            payload["snapshot_path"] = os.fspath(payload["snapshot_path"])
         await self._label_custom_name(payload.get("address"), name)
         return payload
 

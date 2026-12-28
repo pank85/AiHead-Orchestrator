@@ -142,6 +142,11 @@ def verify_startup_binding(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         or any(part in (".", "..") for part in Path(project_root).parts)
     ):
         raise StartupBindingError("Startup binding snapshot requires a canonical absolute project_root")
+    # Plan §1.2: the digest covers the whole payload exactly as captured or as
+    # stored.  Writers always persist the normalized verify output, so both
+    # raw captures and stored documents verify against their own bytes; the
+    # normalization below never feeds the digest.
+    expected = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
     coordinator = _normalize_binding(payload.get("coordinator"))
     payload["coordinator"] = coordinator
     ergo = payload.get("ergo")
@@ -180,7 +185,6 @@ def verify_startup_binding(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "core_name": core_name,
             "binding": head_binding,
         }
-    expected = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
     if snapshot.get("snapshot_digest") != expected:
         raise StartupBindingError("Startup binding snapshot digest mismatch")
     return _with_digest(payload)

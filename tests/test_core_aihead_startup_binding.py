@@ -231,6 +231,7 @@ def test_ensure_core_aihead_reuses_matching_head_without_terminal_run(monkeypatc
 
     document = json.loads(path.read_text(encoding="utf-8"))
     document["head"]["address"] = "other-head"
+    document = sb._with_digest(sb._snapshot_payload(document))
     path.write_text(json.dumps(document) + "\n", encoding="utf-8")
     path.chmod(0o600)
     events.clear()

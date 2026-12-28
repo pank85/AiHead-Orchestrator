@@ -1164,7 +1164,9 @@ def test_inbox_and_plans_lifecycle(tmp_path):
 
     async def run():
         bridge = Bridge()
-        service = CockpitServices(project_root=tmp_path, bridge=bridge)
+        service = CockpitServices(
+            project_root=tmp_path, bridge=bridge, dropbox_dir=tmp_path / "dropbox"
+        )
         item = await service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
         assert (await service.list_inbox())["unread_count"] == 2
         reply = await service.reply_inbox(item["id"], "answer")
@@ -1210,7 +1212,7 @@ def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
     marker = run / progress
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text('{"approved_by": "ai"}' if progress == "approval.json" else "Done")
-    service = CockpitServices(project_root=tmp_path, bridge=None)
+    service = CockpitServices(project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox")
     assert asyncio.run(service.get_plan("run:progressed"))["status"] == "approved_by_ai"
     assert asyncio.run(service.get_plan("run:pending"))["status"] == "pending"
     assert asyncio.run(service.list_plans())["pending_count"] == 1
@@ -1220,13 +1222,15 @@ def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
 
 
 def test_create_ai_approved_plan_persists(tmp_path):
-    service = CockpitServices(project_root=tmp_path, bridge=None)
+    service = CockpitServices(project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox")
     plan = asyncio.run(
         service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
     )
     assert plan["status"] == "approved_by_ai"
     reloaded = asyncio.run(
-        CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+        CockpitServices(
+            project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox"
+        ).get_plan(plan["id"])
     )
     assert reloaded["status"] == "approved_by_ai"
     assert asyncio.run(service.list_plans())["pending_count"] == 0
@@ -1253,7 +1257,9 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
             return {"terminals": [{"address": "t1", "labels": {"aihead.view": "question"}}]}
 
     async def run():
-        service = CockpitServices(project_root=tmp_path, bridge=Bridge())
+        service = CockpitServices(
+            project_root=tmp_path, bridge=Bridge(), dropbox_dir=tmp_path / "dropbox"
+        )
         pending = await service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
         done = await service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
         await service.dismiss_inbox(done["id"])

@@ -47,14 +47,16 @@ def test_cli_help_and_core_backend_guard(monkeypatch) -> None:
         res = runner.invoke(aihead_app, args)
         assert res.exit_code == 0, f"{args} failed: {res.output}"
 
-    # Legacy/non-core backends and unsupported legacy subcommands must fail closed
+    # Legacy/non-core backends and unsupported legacy subcommands must fail closed.
+    # `head` is the supported core launch path (plan §1.2), so the gate case uses
+    # a subcommand that stays unsupported on the core backend.
     monkeypatch.setenv("HC_TERMINAL_SOCKET", "/tmp/core-test.sock")
     res = runner.invoke(aihead_app, ["--backend", "herdr", "--no-attach"])
     assert res.exit_code != 0
     assert "must be core" in res.output.lower()
-    res_head = runner.invoke(aihead_app, ["head"])
-    assert res_head.exit_code != 0
-    assert "does not support" in res_head.output.lower()
+    res_pipeline = runner.invoke(aihead_app, ["pipeline"])
+    assert res_pipeline.exit_code != 0
+    assert "does not support" in res_pipeline.output.lower()
 
 
 def test_catalog_rate_worker_tier_cli_and_mutual_exclusion(isolated_home: Path) -> None:

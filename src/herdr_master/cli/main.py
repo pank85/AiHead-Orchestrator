@@ -1520,7 +1520,6 @@ def launch_standalone_aihead(
         _abort("--backend must be core. Legacy Herdr backend has been removed.")
     ctx.ensure_object(dict)["backend"] = "core"
     core_unsupported_commands = {
-        "head",
         "pipeline",
         "tui",
         "workspace",

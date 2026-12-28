@@ -862,7 +862,10 @@ def idle_transition_eligible(
         if obs.get("completion_verified") is True:
             return False
     for field in _IDLE_IDENTITY_FIELDS:
-        if previous.get(field) != current.get(field) or current.get(field) in (None, ""):
+        # Plan §3.2: a field mismatch means the child was replaced; equal values
+        # (including equal empty values such as a binding without rpc identity)
+        # are the same identity and must not block the grace window.
+        if previous.get(field) != current.get(field):
             return False
     if min_interval_seconds < 0:
         raise ReminderError("min_interval_seconds cannot be negative")

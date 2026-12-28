@@ -405,7 +405,7 @@ async def ensure_core_aihead(
                     )
                 except startup.StartupBindingError as exc:
                     raise CoreAiHeadError(f"invalid startup binding snapshot: {exc}") from exc
-                recorded_binding = bound["head"]["binding"]
+                recorded_binding = bound["head"]
         return CoreAiHeadResult(
             address,
             False,
@@ -607,7 +607,7 @@ async def ensure_core_aihead(
                     core_id=core_id,
                     core_name=core_name,
                 )
-                recorded_binding = bound["head"]["binding"]
+                recorded_binding = bound["head"]
         except Exception:
             recorded_binding = None
     return CoreAiHeadResult(

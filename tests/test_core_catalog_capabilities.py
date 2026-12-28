@@ -40,7 +40,7 @@ EXPECTED_POLICIES = {
     "claude": ("positional_sep", None, "--", None, True, "argv"),
     "opencode": ("flag", "--prompt", "--prompt", None, True, "argv"),
     "hermes": ("query_file", "--query-file", "--query-file", "--reasoning", False, "query_file"),
-    "codex": ("positional_sep", None, "--", None, False, "argv"),
+    "codex": ("positional_sep", None, "--", "-c", False, "argv"),
     "gemini": ("flag", "--prompt-interactive", "--prompt-interactive", None, False, "argv"),
     "kilo": ("positional_sep", None, "--", None, True, "argv"),
 }

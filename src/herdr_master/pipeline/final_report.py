@@ -83,9 +83,17 @@ def _validate_values(payload: Mapping[str, Any]) -> None:
 def parse_final_report_line(text: str) -> FinalReport | None:
     if not isinstance(text, str):
         return None
-    line = text.strip()
-    if not line.startswith(FINAL_REPORT_PREFIX + " "):
+    # Transcripts may carry the report on one line among other output. Find
+    # candidate report lines; anything that is not exactly one canonical line
+    # (or carries trailing prose) parses as None.
+    candidates = [
+        stripped
+        for stripped in (raw.strip() for raw in text.splitlines())
+        if stripped.startswith(FINAL_REPORT_PREFIX + " ")
+    ]
+    if len(candidates) != 1:
         return None
+    line = candidates[0]
     raw_payload = line[len(FINAL_REPORT_PREFIX) + 1 :]
     pairs: list[tuple[str, Any]] = []
 
@@ -190,12 +198,13 @@ def match_final_report(final_text: str) -> tuple[str, str, FinalReport | None]:
                 continue
             report = parse_final_report_line(line)
             candidate = line
-            for offset in range(index + 1, len(paragraph)):
-                # A wrap directly after the prefix dropped the separating space.
-                candidate += (" " if candidate == FINAL_REPORT_PREFIX else "") + paragraph[offset]
-                report = parse_final_report_line(candidate)
-                if report is not None:
-                    break
+            if report is None:
+                for offset in range(index + 1, len(paragraph)):
+                    # A wrap directly after the prefix dropped the separating space.
+                    candidate += (" " if candidate == FINAL_REPORT_PREFIX else "") + paragraph[offset]
+                    report = parse_final_report_line(candidate)
+                    if report is not None:
+                        break
             if report is None:
                 return "mismatch", "malformed_final_report", None
             found.append(report)

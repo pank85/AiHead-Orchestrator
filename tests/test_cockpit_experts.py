@@ -1109,11 +1109,15 @@ def test_build_core_argv_optional_model_all_8_harnesses():
         "codex", None, None, executable="/bin/codex", prompt_text="hello"
     ) == ["/bin/codex", "--", "hello"]
     assert build_core_argv(
+        "codex", None, "high", executable="/bin/codex", prompt_text="hello"
+    ) == ["/bin/codex", "-c", "model_reasoning_effort=high", "--", "hello"]
+    assert build_core_argv(
         "gemini", "", None, executable="/bin/gemini", prompt_text="hello"
     ) == ["/bin/gemini", "--prompt-interactive", "hello"]
 
     # Effort rejected on harnesses without effort_flag or prompt_effort
-    for no_effort in ("codex", "gemini"):
+    # (codex now carries effort via -c model_reasoning_effort, so it accepts it)
+    for no_effort in ("gemini",):
         with pytest.raises(CatalogError, match="no effort"):
             build_core_argv(
                 no_effort, None, "high", executable=f"/bin/{no_effort}", prompt_text="hello"

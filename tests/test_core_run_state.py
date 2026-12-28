@@ -31,7 +31,7 @@ def _write_row(state, row):
     path.chmod(0o600)
 
 
-def _row(state, *, state_name="prompt_accepted", address="child", cleanup=None):
+def _row(state=None, *, state_name="prompt_accepted", address="child", cleanup=None):
     return {
         "schema_version": 1,
         "role": "scout",
@@ -399,6 +399,7 @@ def test_cleanup_owned_sweep_never_kills_abandonment_rows(tmp_path):
     report_labels = state._labels_for_row(report)
     parent = SimpleNamespace(state="live", created_ms=1)
     child = SimpleNamespace(
+        address="child",
         state="live", created_ms=2, parent="parent",
         labels=CoreTerminalLabels(tuple(sorted(report_labels.items()))),
     )

@@ -928,7 +928,12 @@ def test_verify_report_classifies_raw_transcript_and_ledger_artifact(
     assert result.exit_code == 0, result.output
     public = json.loads(result.stdout)
     assert public["provenance"] == provenance
-    assert public["reason"] == reason
+    if scenario == "unreadable_artifact":
+        # Plan §2.3: the reason carries the unreadable-artifact token plus the
+        # OSError detail (exact errno text varies by platform).
+        assert public["reason"].startswith("report_artifact_unreadable")
+    else:
+        assert public["reason"] == reason
     if scenario == "ledger_digest":
         assert public["digest_match"] is False
         assert public["report_digest"] == ledger_digest

@@ -746,7 +746,9 @@ def test_inbox_plans_dispatch(tmp_path):
 
     async def run():
         bridge = Bridge()
-        services = CockpitServices(project_root=tmp_path, bridge=bridge)
+        services = CockpitServices(
+            project_root=tmp_path, bridge=bridge, dropbox_dir=tmp_path / "dropbox"
+        )
         server = CockpitServer(
             CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
         )

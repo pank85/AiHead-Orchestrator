@@ -1105,6 +1105,9 @@ def test_cockpit_send_reenables_and_refresh_is_single_flight():
     refresh_centers = source[
         source.index("function refreshCenters() {") : source.index("$$('.navigation")
     ]
+    refresh_reminders = source[
+        source.index("async function refreshReminders() {") : source.index("const agentChat = ")
+    ]
     send_js = source[
         source.index("$('#send-form').onsubmit") : source.index("$('#quick-keys')")
     ]
@@ -1148,6 +1151,7 @@ function hang(url) {
   return new Promise(() => {});
 }
 const document = {
+  getElementById() { return null; },
   createElement(tag) {
     return {
       tag, className: '', value: '', disabled: false, children: [],
@@ -1205,6 +1209,7 @@ global.fetch = async url => {
         + refresh_fleet
         + refresh_inbox
         + refresh_plans
+        + refresh_reminders
         + refresh_centers
         + """
 const fleetCalls = () => apiCalls.filter(url => String(url).startsWith('/api/terminals')).length;

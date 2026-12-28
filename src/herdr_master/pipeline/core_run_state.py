@@ -1128,7 +1128,7 @@ class CoreRunState:
                 ):
                     raise ValueError("v1 report evidence does not match the ledger attempt")
                 if row["report_digest"] == digest:
-                    return
+                    return row
                 if role == "reviewer":
                     chosen = outcome if outcome is not None else evidence.get("outcome")
                     if chosen not in {"approved", "changes_requested"}:
