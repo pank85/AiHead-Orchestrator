@@ -127,7 +127,7 @@ def _inspect_manifest(manifest):
     }
 
 
-def _inspect_core_manifest(manifest):
+def _inspect_core_manifest(manifest, *, local_approval: bool = False):
     from herdr_master.core.model_ratings import (
         effective_worker_tier,
         lookup_rating,
@@ -163,7 +163,10 @@ def _inspect_core_manifest(manifest):
     ratings = validate_ratings_map(snapshot["ratings"])
     tasks = []
     for task in manifest.tasks:
-        validate_core_assignment(manifest, preflight, task.id, snapshot, run_policy)
+        validate_core_assignment(
+            manifest, preflight, task.id, snapshot, run_policy,
+            local_human_approved=local_approval,
+        )
         rating = lookup_rating(ratings, task.kind, task.model)
         tier = effective_worker_tier(rating) if rating is not None else None
         tasks.append(
@@ -459,8 +462,11 @@ def approval_create_cmd(
         Path | None,
         typer.Option("--frozen-reference", help="Verify bound Core authority approval."),
     ] = None,
+    local_approval: Annotated[
+        bool, typer.Option("--local-approval", help="Use self-reported local human approval for Core; identity is not authenticated.")
+    ] = False,
 ) -> None:
-    """Record an existing external approval; this command does not authenticate it."""
+    """Record an approval attestation; this command does not authenticate it."""
     from herdr_master.pipeline.worker_dispatch import WorkerApproval, WorkerDispatchError
 
     try:
@@ -471,7 +477,13 @@ def approval_create_cmd(
         if not approver.strip():
             raise ValueError("Approver must not be blank.")
         document = _load_manifest(manifest)
-        if frozen_reference is not None:
+        if local_approval:
+            if frozen_reference is not None or document.schema_version != 2 or approver_type != "human":
+                raise WorkerDispatchError("invalid_mode", "Local approval requires Core, a human attestation, and no frozen reference.")
+            if len(document.tasks) != 1:
+                raise WorkerDispatchError("invalid_manifest", "Local approval requires exactly one task.")
+            inspected = _inspect_core_manifest(document, local_approval=True)
+        elif frozen_reference is not None:
             from herdr_master.pipeline.worker_dispatch import (
                 assert_new_approval_path,
                 canonical_digest,
@@ -734,8 +746,11 @@ def dispatch_cmd(
     frozen_reference: Annotated[
         Path | None, typer.Option("--frozen-reference", help="Enrolled frozen-run reference JSON.")
     ] = None,
+    local_approval: Annotated[
+        bool, typer.Option("--local-approval", help="Use self-reported local human approval, not service authority.")
+    ] = False,
 ) -> None:
-    """Validate the approved assignment; Core is currently read-only."""
+    """Dispatch through the selected controlled backend."""
     from herdr_master.pipeline.worker_dispatch import WorkerDispatchError, dispatch_worker
 
     try:
@@ -744,6 +759,7 @@ def dispatch_cmd(
             task_id=task_id,
             approval_path=approval,
             frozen_reference_path=frozen_reference,
+            local_approval=local_approval,
         )
     except WorkerDispatchError as exc:
         sys.stdout.write(json.dumps({"ok": False, "code": exc.code, "error": str(exc)}) + "\n")

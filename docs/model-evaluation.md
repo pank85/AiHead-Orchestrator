@@ -94,4 +94,23 @@ and policy drift requires a new snapshot, manifest and external approval. Artifa
 never overwritten. Unmediated launches outside the controlled path are outside this
 application-level guarantee; this is not a sandbox.
 
+### Core local approval
+
+For controlled schema-v2 Core dispatch, `worker approval create` and `worker dispatch`
+accept an explicit `--local-approval` option. Use it on both commands, without
+`--frozen-reference`, only for a manifest containing exactly one task and after a human
+has reviewed and approved the exact manifest and snapshot digests, including the task,
+selected startup worker pool, model, effort,
+run, parent and attempt. The approval file must be in the private run directory. The
+local path permits those exact selected pins even when automatic tier or effort choices
+would differ; it still checks the frozen and current harness state, selected enabled
+pool, launch legality, fingerprint, policy and live parent. The existing service-backed
+path remains available with `--frozen-reference` and is never silently downgraded.
+
+This is self-reported local human approval, not authenticated identity or an external
+pin authority. CoreRunState reserves an attempt only within that run; it does not
+prevent cross-run duplicates or same-UID tampering. An ambiguous launch requires manual
+reconciliation, not an automatic retry. A launch does not prove proxy-applied effort.
+Unmanaged Pi-native calls are not intercepted by this controlled Core path.
+
 [Back to documentation index](../README.md#documentation-index)
