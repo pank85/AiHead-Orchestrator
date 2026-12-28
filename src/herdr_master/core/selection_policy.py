@@ -547,6 +547,7 @@ def resolve_effort(
     pinned_effort: Optional[str] = None,
     approved_effort: Optional[str] = None,
     encoded_pin: bool = False,
+    preserve_omitted: bool = False,
 ) -> EffortDecision:
     """Choose a certified effort or reject. Never silently rewrite an approved assignment.
 
@@ -589,6 +590,28 @@ def resolve_effort(
             cache,
         )
     omitted = _probe(cache, kind, model, None, mode)
+    if (
+        preserve_omitted
+        and omitted.classification == "configurable"
+        and omitted.control == "flag"
+        and omitted.launch_legal
+    ):
+        return _decision(
+            legal=True,
+            role=role_key,
+            profile=profile_key,
+            evidence=omitted,
+            ceiling=ceiling,
+            floor=floor,
+            desired=desired,
+            effective=None,
+            applied=None,
+            certifies=False,
+            preserved_pin=False,
+            above_ceiling=False,
+            reason="Frozen omission is preserved; no effort flag is applied.",
+            code="omitted_preserved",
+        )
     if (
         trusted
         and encoded_pin
