@@ -3484,9 +3484,7 @@ class CockpitServices:
             argv = build_core_argv(spec.kind, model, effort, executable=exe)
         else:
             # Without an explicit model, let the harness use its own defaults.
-            argv = [exe, "chat"] if spec.core.prompt_delivery == "query_file" else [exe]
-            if effort:
-                argv.extend([spec.core.effort_flag, effort])
+            argv = build_core_argv(spec.kind, None, effort, executable=exe)
         run_kwargs: dict[str, Any] = {"argv": argv, "cwd": cwd, "name": name}
         if on is not None:
             run_kwargs["on"] = on

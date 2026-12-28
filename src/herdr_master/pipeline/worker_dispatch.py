@@ -1674,6 +1674,7 @@ def core_launch_fingerprint(kind: str, model: str, effort: str | None, executabl
             "effort": effort,
             "argv": argv,
             "effort_flag": descriptor.effort_flag,
+            "effort_config_key": descriptor.effort_config_key,
             "permission_flags": list(descriptor.permission_flags),
             "prompt_separator": descriptor.prompt_separator,
             "prompt_visibility": descriptor.prompt_visibility,

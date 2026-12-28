@@ -162,6 +162,7 @@ class CoreHarnessDescriptor:
     kind: str
     executable: str
     effort_flag: str | None
+    effort_config_key: str | None
     prompt_effort: bool
     permission_flags: tuple[str, ...]
     prompt_separator: str
@@ -226,6 +227,7 @@ def descriptor_for(kind: str) -> CoreHarnessDescriptor:
         kind=spec.kind,
         executable=spec.kind,
         effort_flag=policy.effort_flag,
+        effort_config_key=policy.effort_config_key,
         prompt_effort=policy.prompt_effort,
         permission_flags=(),
         prompt_separator=policy.prompt_separator,

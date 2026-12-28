@@ -123,6 +123,7 @@ class CorePolicy:
     prompt_flag: str | None
     prompt_separator: str
     effort_flag: str | None
+    effort_config_key: str | None
     prompt_effort: bool
     interactive: bool
     head_supported: bool
@@ -169,6 +170,7 @@ def _core(
     prompt_flag: str | None = None,
     prompt_separator: str = "--",
     effort_flag: str | None = None,
+    effort_config_key: str | None = None,
     prompt_effort: bool = False,
     interactive: bool = True,
     head_supported: bool = True,
@@ -181,6 +183,7 @@ def _core(
         prompt_flag=prompt_flag,
         prompt_separator=prompt_separator,
         effort_flag=effort_flag,
+        effort_config_key=effort_config_key,
         prompt_effort=prompt_effort,
         interactive=interactive,
         head_supported=head_supported,
@@ -413,7 +416,10 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="codex",
             label="Codex",
-            summary=("Core explicit-model passthrough. No native adapter or default."),
+            summary=(
+                "Core explicit-model passthrough; effort uses Codex config. "
+                "No native adapter or default."
+            ),
             supports_native=False,
             supports_core=True,
             default_model=None,
@@ -422,7 +428,8 @@ def _build_specs() -> dict[str, HarnessSpec]:
                 prompt_delivery="positional_sep",
                 prompt_flag=None,
                 prompt_separator="--",
-                effort_flag=None,
+                effort_flag="-c",
+                effort_config_key="model_reasoning_effort",
                 prompt_effort=False,
                 prompt_visibility="argv",
             ),
@@ -795,14 +802,30 @@ def _hermes_model_args(model: str, effort: str | None) -> list[str]:
     return args
 
 
-def _passthrough_args(kind: str, model: str, effort: str | None) -> list[str]:
+def _passthrough_args(
+    kind: str,
+    model: str,
+    effort: str | None,
+    effort_config_key: str | None = None,
+) -> list[str]:
     exact = _require_model(kind, model)
     if effort is not None:
-        raise CatalogError(
-            f"Harness {kind} has no effort flag and no prompt-effort recipe. "
-            "Omit effort or choose agy, pi, claude, or opencode."
-        )
+        if kind != "codex" or not effort_config_key:
+            raise CatalogError(
+                f"Harness {kind} has no effort flag and no prompt-effort recipe. "
+                "Omit effort or choose agy, pi, claude, or opencode."
+            )
+        return ["--model", exact, "-c", f"{effort_config_key}={effort}"]
     return ["--model", exact]
+
+
+def core_effort_args(kind: str, effort: str | None) -> list[str]:
+    """Return the configured effort argv tokens for a Core harness."""
+    policy = get_harness(kind).core
+    if policy is None or policy.effort_flag is None or effort is None:
+        return []
+    value = f"{policy.effort_config_key}={effort}" if policy.effort_config_key else effort
+    return [policy.effort_flag, value]
 
 
 # Native Pi encodes effort as a single trailing ``:effort`` token. Hyphen suffixes
@@ -1437,7 +1460,7 @@ def build_agent_args(
     elif kind == "kilo":
         args = ["--model", _require_model(kind, model)]
     elif kind in {"codex", "gemini"}:
-        args = _passthrough_args(kind, model, effort_key)
+        args = _passthrough_args(kind, model, effort_key, spec.core.effort_config_key)
     else:
         raise CatalogError(f"Harness '{kind}' has no argv recipe.")
     return args
@@ -1502,13 +1525,14 @@ def build_core_argv(
                 spec.kind, cleaned_model, effort_key, skip_permissions=skip_permissions
             )
         )
-        if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
-            agent_args.extend([policy.effort_flag, effort_key])
+        effort_args = core_effort_args(spec.kind, effort_key)
+        if effort_args and policy.effort_flag not in agent_args:
+            agent_args.extend(effort_args)
     else:
         agent_args = []
         if effort_key:
             if policy.effort_flag:
-                agent_args.extend([policy.effort_flag, effort_key])
+                agent_args.extend(core_effort_args(spec.kind, effort_key))
             elif not policy.prompt_effort:
                 raise CatalogError(
                     f"Harness {spec.kind} has no effort flag and no prompt-effort recipe. "
@@ -1628,6 +1652,7 @@ def core_capability_matrix() -> dict[str, Any]:
             "prompt_flag": policy.prompt_flag,
             "prompt_separator": policy.prompt_separator,
             "effort_flag": policy.effort_flag,
+            "effort_config_key": policy.effort_config_key,
             "prompt_effort": policy.prompt_effort,
             "interactive": policy.interactive,
             "head_supported": policy.head_supported,
