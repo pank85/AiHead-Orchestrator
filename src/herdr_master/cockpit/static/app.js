@@ -3068,25 +3068,26 @@ function agentChatTabFor(sessionId) {
     .find(candidate => candidate.dataset.sessionId === sessionId);
   return button?.parentElement || null;
 }
+function positionAgentChatMenu(sessionId) {
+  if (typeof window === 'undefined') return;
+  const tab = agentChatTabFor(sessionId);
+  const caret = tab?.querySelector('.agent-chat-caret');
+  const menu = tab?.querySelector('.agent-chat-menu');
+  if (!caret || !menu) return;
+  const rect = caret.getBoundingClientRect();
+  menu.style.top = (rect.bottom + 6) + 'px';
+  menu.style.left = rect.left + 'px';
+  if (rect.left + menu.offsetWidth > window.innerWidth - 8) {
+    menu.style.left = Math.max(8, window.innerWidth - menu.offsetWidth - 8) + 'px';
+  }
+  if (rect.bottom + 6 + menu.offsetHeight > window.innerHeight - 8) {
+    menu.style.top = Math.max(8, rect.top - menu.offsetHeight - 6) + 'px';
+  }
+}
 function openAgentChatMenu(sessionId, focusTarget = null) {
   agentChat.openMenu = sessionId;
   renderAgentChat();
   const tab = agentChatTabFor(sessionId);
-  if (typeof window !== 'undefined') {
-    const caret = tab?.querySelector('.agent-chat-caret');
-    const menu = tab?.querySelector('.agent-chat-menu');
-    if (caret && menu) {
-      const rect = caret.getBoundingClientRect();
-      menu.style.top = (rect.bottom + 6) + 'px';
-      menu.style.left = rect.left + 'px';
-      if (rect.left + menu.offsetWidth > window.innerWidth - 8) {
-        menu.style.left = Math.max(8, window.innerWidth - menu.offsetWidth - 8) + 'px';
-      }
-      if (rect.bottom + 6 + menu.offsetHeight > window.innerHeight - 8) {
-        menu.style.top = Math.max(8, rect.top - menu.offsetHeight - 6) + 'px';
-      }
-    }
-  }
   const items = agentChatMenuItems(tab?.querySelector('.agent-chat-menu'));
   if (focusTarget === 'first') items[0]?.focus();
   else if (focusTarget === 'last') items.at(-1)?.focus();
@@ -3171,12 +3172,13 @@ function renderAgentChatSession(session, depth, ancestors) {
     const items = agentChatMenuItems(menu);
     if (!items.length) return;
     const idx = items.indexOf(document.activeElement);
+    const current = idx < 0 ? (event.key === 'ArrowUp' ? items.length : -1) : idx;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      items[(idx + 1 + items.length) % items.length]?.focus();
+      items[(current + 1 + items.length) % items.length]?.focus();
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      items[(idx - 1 + items.length) % items.length]?.focus();
+      items[(current - 1 + items.length) % items.length]?.focus();
     } else if (event.key === 'Home') {
       event.preventDefault();
       items[0]?.focus();
@@ -3210,6 +3212,7 @@ function renderAgentChat() {
   const prevOpenMenu = agentChat.openMenu;
   const prevFocusItemId = (prevOpenMenu && prevFocus && typeof prevFocus.closest === 'function' && prevFocus.closest('.agent-chat-menu.open')) ? String(prevFocus.dataset?.sessionId || '') : '';
   filters.replaceChildren(allButton, ...agentChatRoots(sessions, tree).map(root => renderAgentChatSession(root, 0, new Set())));
+  if (agentChat.openMenu) positionAgentChatMenu(agentChat.openMenu);
   const list = $('#agent-chat-list');
   const previousScroll = list.scrollTop;
   const followLatest = agentChat.renderedSelection !== agentChat.selected ||
