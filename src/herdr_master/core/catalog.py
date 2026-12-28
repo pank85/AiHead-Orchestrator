@@ -1934,7 +1934,7 @@ def _allowed_efforts(kind: str, model: str, *, mode: str) -> list[str]:
         return ["low", "medium", "high"]
     if kind_key == "agy":
         return list(_VALID_EFFORTS)
-    if kind_key in {"pi", "hermes"}:
+    if kind_key in {"pi", "hermes", "codex"}:
         return list(_VALID_EFFORTS)
     if kind_key in {"claude", "opencode", "kilo"}:
         return list(_VALID_EFFORTS)
@@ -2006,7 +2006,12 @@ def worker_route_note(
             "(think / think hard / think harder / ultrathink); "
             f"route: --model {model}"
         )
-    if kind_key in {"codex", "gemini"}:
+    if kind_key == "codex":
+        return (
+            "per-task efforts: low, medium, high, max; "
+            f"route: --model {model} -c model_reasoning_effort=<low|medium|high|max>"
+        )
+    if kind_key == "gemini":
         return f"no effort flag; route: --model {model}"
     return f"route: --model {model}"
 
