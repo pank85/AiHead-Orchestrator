@@ -113,6 +113,13 @@ def _executable_basename(value: object) -> str:
     return base
 
 
+def _parent_address(term) -> str:
+    parent = term.get("parent")
+    if isinstance(parent, dict):
+        return str(parent.get("address") or "")
+    return str(parent or "")
+
+
 def terminal_session(term):
     labels = term.get("labels") or {}
     foreground = term.get("foreground") or {}
@@ -171,7 +178,7 @@ def terminal_session(term):
         "status": str(state or term.get("state") or "idle").lower(),
         "head": labels.get("aihead.role") == "head"
         or str(term.get("name") or "").startswith("aihead-"),
-        "parent": bool(term.get("parent")),
+        "parent": _parent_address(term),
     }
 
 
@@ -439,7 +446,16 @@ class AgentChat:
             session["id"]: {
                 **{
                     field: session[field]
-                    for field in ("id", "address", "name", "kind", "live", "status")
+                    for field in (
+                        "id",
+                        "address",
+                        "name",
+                        "kind",
+                        "live",
+                        "status",
+                        "parent",
+                        "head",
+                    )
                 },
                 "linked": session["id"] in self.links,
             }
