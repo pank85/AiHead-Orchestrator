@@ -51,7 +51,6 @@ class HarnessKind(str, Enum):
     CLAUDE = "claude"
     OPENCODE = "opencode"
     CODEX = "codex"
-    GEMINI = "gemini"
     HERMES = "hermes"
     KILO = "kilo"
 
@@ -441,26 +440,6 @@ def _build_specs() -> dict[str, HarnessSpec]:
                     "Codex skill",
                 ),
             ),
-        ),
-        HarnessSpec(
-            kind="gemini",
-            label="Gemini",
-            summary=(
-                "Core explicit-model passthrough. No native adapter, install target, or default."
-            ),
-            supports_native=False,
-            supports_core=True,
-            default_model=None,
-            native=None,
-            core=_core(
-                prompt_delivery="flag",
-                prompt_flag="--prompt-interactive",
-                prompt_separator="--prompt-interactive",
-                effort_flag=None,
-                prompt_effort=False,
-                prompt_visibility="argv",
-            ),
-            install_targets=(),
         ),
         HarnessSpec(
             kind="kilo",
@@ -1459,7 +1438,7 @@ def build_agent_args(
         args = ["mini", "--model", _normalize_opencode_model(model)]
     elif kind == "kilo":
         args = ["--model", _require_model(kind, model)]
-    elif kind in {"codex", "gemini"}:
+    elif kind == "codex":
         args = _passthrough_args(kind, model, effort_key, spec.core.effort_config_key)
     else:
         raise CatalogError(f"Harness '{kind}' has no argv recipe.")
@@ -2011,8 +1990,6 @@ def worker_route_note(
             "per-task efforts: low, medium, high, max; "
             f"route: --model {model} -c model_reasoning_effort=<low|medium|high|max>"
         )
-    if kind_key == "gemini":
-        return f"no effort flag; route: --model {model}"
     return f"route: --model {model}"
 
 

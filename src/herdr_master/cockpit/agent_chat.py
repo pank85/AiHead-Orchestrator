@@ -18,7 +18,7 @@ from . import agent_chat_host
 from .core_bridge import CockpitError
 
 POLL_SECONDS = 15
-HARNESS_NAMES = {"agy", "claude", "codex", "gemini", "hermes", "kilo", "opencode", "pi"}
+HARNESS_NAMES = {"agy", "claude", "codex", "hermes", "kilo", "opencode", "pi"}
 SHELL_NAMES = {"bash", "sh", "zsh", "fish", "dash", "cmd", "powershell", "pwsh"}
 EXCLUDED_NAMES = re.compile(r"(?i)\b(?:app-gate|bg-worker)\b")
 _PYTHON_CANDIDATES: tuple[tuple[str, ...], ...] = (

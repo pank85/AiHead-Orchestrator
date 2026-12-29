@@ -260,6 +260,13 @@ for rel in "$@"; do
 done
 """
 
+_WINDOWS_LIST_DRIVES_SCRIPT = (
+    "$ErrorActionPreference = 'SilentlyContinue'; "
+    "$drives = @([char[]](65..90) | ForEach-Object { \"$($_):\\\" } | "
+    "Where-Object { Test-Path -LiteralPath $_ }); "
+    "ConvertTo-Json -Compress -InputObject @{ drives = $drives }"
+)
+
 _WINDOWS_BROWSE_SCRIPT = (
     "$ErrorActionPreference = 'Stop'; "
     "$p = $env:AIHEAD_TARGET; "
@@ -269,10 +276,7 @@ _WINDOWS_BROWSE_SCRIPT = (
     "if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { exit 3 }; "
     "$dirs = @(Get-ChildItem -LiteralPath $item.FullName -Directory -Force -ErrorAction Stop | "
     "Where-Object { "
-    "-not $_.Name.StartsWith('.') -and "
-    "-not ($_.Attributes -band [System.IO.FileAttributes]::Hidden) -and "
-    "-not ($_.Attributes -band [System.IO.FileAttributes]::System) -and "
-    "-not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) "
+    "-not $_.Name.StartsWith('.') "
     "} | Select-Object -First $max -ExpandProperty Name); "
     "ConvertTo-Json -Compress -InputObject @{ path = $item.FullName; directories = $dirs }"
 )
@@ -533,12 +537,8 @@ class CockpitServices:
                         else "Harness has no native reviewer adapter."
                     )
                 else:
-                    supported = hs.kind != "gemini"
-                    blocked_reason = (
-                        None
-                        if supported
-                        else "Gemini one-shot route is unavailable."
-                    )
+                    supported = True
+                    blocked_reason = None
                 if supported and not policy_enabled:
                     blocked_reason = "Harness is disabled by project policy."
                 allowed = enabled_model_ids(cfg.models.available, allow_mode, hs.kind)
@@ -961,6 +961,31 @@ class CockpitServices:
                 code="folder_unavailable",
             ) from None
 
+    @staticmethod
+    def _windows_local_drives() -> list[str]:
+        """Return all existing Windows drive roots A:\\ through Z:\\ (including mapped drives)."""
+        drives: list[str] = []
+        bitmask = 0
+        try:
+            import ctypes
+
+            bitmask = ctypes.windll.kernel32.GetLogicalDrives()  # type: ignore[attr-defined]
+        except (AttributeError, ImportError, OSError):
+            bitmask = 0
+        if bitmask:
+            for i in range(26):
+                if bitmask & (1 << i):
+                    drives.append(f"{chr(65 + i)}:\\")
+            return drives
+        for i in range(26):
+            root = f"{chr(65 + i)}:\\"
+            try:
+                if os.path.exists(root):
+                    drives.append(root)
+            except OSError:
+                continue
+        return drives
+
     def _browse_local_folders(self, path: str | None, projects: ProjectsConfig) -> dict[str, Any]:
         configured = [
             self.project_root, projects.default_folder, *(f.path for f in projects.favorites)
@@ -978,6 +1003,17 @@ class CockpitServices:
                 roots[folder] = resolved
 
         if path is None or not path.strip():
+            if os.name == "nt":
+                drives = self._windows_local_drives()
+                return {
+                    "path": None,
+                    "parent": None,
+                    "directories": [
+                        {"name": drive, "path": drive}
+                        for drive in drives[:MAX_BROWSE_ENTRIES]
+                    ],
+                    "truncated": len(drives) > MAX_BROWSE_ENTRIES,
+                }
             return {
                 "path": None,
                 "parent": None,
@@ -1193,6 +1229,38 @@ class CockpitServices:
         on: str | None,
         forbidden: CockpitError,
     ) -> dict[str, Any]:
+        if path is None:
+            code, raw_stdout = await self._host_exec_bytes(
+                ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_LIST_DRIVES_SCRIPT],
+                on=on,
+                timeout=5.0,
+            )
+            if code != 0:
+                raise ValueError(f"Windows drive list exited with status {code}")
+            payload = json.loads(raw_stdout.decode("utf-8", errors="replace") or "{}")
+            raw_drives = payload.get("drives") if isinstance(payload, dict) else None
+            if isinstance(raw_drives, str):
+                drive_candidates = [raw_drives]
+            elif isinstance(raw_drives, list):
+                drive_candidates = [item for item in raw_drives if isinstance(item, str)]
+            else:
+                drive_candidates = []
+            drives = sorted(
+                {
+                    f"{d[0].upper()}:\\"
+                    for d in drive_candidates
+                    if len(d) >= 2 and d[0].isascii() and d[0].isalpha() and d[1] == ":"
+                }
+            )
+            return {
+                "path": None,
+                "parent": None,
+                "directories": [
+                    {"name": d, "path": d} for d in drives[:MAX_BROWSE_ENTRIES]
+                ],
+                "truncated": len(drives) > MAX_BROWSE_ENTRIES,
+            }
+
         base = PureWindowsPath(home_str)
         if not self._windows_browse_visible(base):
             raise forbidden
@@ -1200,12 +1268,10 @@ class CockpitServices:
         def allowed(candidate: PureWindowsPath) -> bool:
             return self._windows_browse_visible(candidate) and _win_is_relative_to(candidate, base)
 
-        target = base
-        if path:
-            requested = self._windows_host_path(path, base)
-            if requested is None or not allowed(requested):
-                raise forbidden
-            target = requested
+        requested = self._windows_host_path(path, base)
+        if requested is None or not allowed(requested):
+            raise forbidden
+        target = requested
 
         code, raw_stdout = await self._host_exec_bytes(
             ["powershell.exe", "-NoProfile", "-Command", _WINDOWS_BROWSE_SCRIPT],

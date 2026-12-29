@@ -137,7 +137,7 @@ def build_core_aihead_prompt(
         "CORE WORKFLOWS & CAPABILITIES:\n"
         "Inspect the declared Core harness capability matrix with "
         "`aihead core capabilities --json` "
-        "(all 8 catalog harnesses: agy, pi, claude, opencode, codex, gemini, hermes, kilo; "
+        "(all 7 catalog harnesses: agy, pi, claude, opencode, codex, hermes, kilo; "
         "`route_verified` distinguishes catalog/simulated readiness from live-agent verification). "
         "Resolve Core squad bindings with `aihead catalog squad --mode core`.\n"
         "- Single-worker delegation: `aihead core work <objective> --harness <harness> "

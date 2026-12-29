@@ -31,7 +31,7 @@ from herdr_master.pipeline.ergo_core_transport import (
     descriptor_for,
 )
 
-ALL_HARNESSES = ("agy", "pi", "claude", "opencode", "codex", "gemini", "hermes", "kilo")
+ALL_HARNESSES = ("agy", "pi", "claude", "opencode", "codex", "hermes", "kilo")
 BYPASS_FLAGS = ("--yolo", "--dangerously-skip-permissions", "--auto", "--print", "--oneshot")
 
 EXPECTED_POLICIES = {
@@ -41,7 +41,6 @@ EXPECTED_POLICIES = {
     "opencode": ("flag", "--prompt", "--prompt", None, True, "argv"),
     "hermes": ("query_file", "--query-file", "--query-file", "--reasoning", False, "query_file"),
     "codex": ("positional_sep", None, "--", "-c", False, "argv"),
-    "gemini": ("flag", "--prompt-interactive", "--prompt-interactive", None, False, "argv"),
     "kilo": ("positional_sep", None, "--", None, True, "argv"),
 }
 
@@ -67,7 +66,7 @@ def test_harness_spec_core_policy_contract(kind: str) -> None:
 def test_supported_harnesses_core_derived_from_specs() -> None:
     expected = [member.value for member in HarnessKind]
     assert supported_harnesses(mode="core") == expected
-    assert len(expected) == 8
+    assert len(expected) == 7
 
 
 ROUTE_NOTE_MODELS = {
@@ -76,7 +75,6 @@ ROUTE_NOTE_MODELS = {
     "claude": "claude-sonnet",
     "opencode": "openai/gpt",
     "codex": "gpt-6",
-    "gemini": "gemini-3.8-flash",
     "hermes": "openai/gpt",
     "kilo": "claude-sonnet",
 }
@@ -121,12 +119,6 @@ def test_worker_route_note_never_teaches_permission_bypass(mode: str) -> None:
             "o3",
             None,
             ["/bin/codex", "--model", "o3", "--", "hello"],
-        ),
-        (
-            "gemini",
-            "gemini-2.5-pro",
-            None,
-            ["/bin/gemini", "--model", "gemini-2.5-pro", "--prompt-interactive", "hello"],
         ),
         (
             "kilo",
@@ -214,7 +206,6 @@ def test_build_core_argv_does_not_double_prefix_effort_phrase() -> None:
         ("claude", "claude-sonnet", "medium", "think hard"),
         ("opencode", "openai/gpt-5", "low", "think"),
         ("codex", "o3", None, None),
-        ("gemini", "gemini-2.5-pro", None, None),
         ("hermes", "openai/gpt-5", "max", None),
         ("kilo", "kilo/kilo-auto/free", "high", "think harder"),
     ],

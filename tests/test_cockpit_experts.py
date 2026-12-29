@@ -1111,17 +1111,6 @@ def test_build_core_argv_optional_model_all_8_harnesses():
     assert build_core_argv(
         "codex", None, "high", executable="/bin/codex", prompt_text="hello"
     ) == ["/bin/codex", "-c", "model_reasoning_effort=high", "--", "hello"]
-    assert build_core_argv(
-        "gemini", "", None, executable="/bin/gemini", prompt_text="hello"
-    ) == ["/bin/gemini", "--prompt-interactive", "hello"]
-
-    # Effort rejected on harnesses without effort_flag or prompt_effort
-    # (codex now carries effort via -c model_reasoning_effort, so it accepts it)
-    for no_effort in ("gemini",):
-        with pytest.raises(CatalogError, match="no effort"):
-            build_core_argv(
-                no_effort, None, "high", executable=f"/bin/{no_effort}", prompt_text="hello"
-            )
 
     # Never emit bypass flags even without model
     with pytest.raises(CatalogError, match="permission-bypass"):
@@ -1170,8 +1159,6 @@ def test_build_expert_prompt_with_and_without_task():
         ("kilo", None, "low", "prompt_effort"),
         ("codex", "o3", None, "positional_sep"),
         ("codex", None, None, "positional_sep"),
-        ("gemini", "gemini-2.5-pro", None, "flag"),
-        ("gemini", None, None, "flag"),
         ("hermes", "openai/gpt-5", "medium", "query_file"),
         ("hermes", None, "high", "query_file"),
     ],

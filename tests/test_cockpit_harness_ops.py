@@ -116,8 +116,8 @@ def test_allowlist_covers_all_catalog_harnesses_and_rejects_invalid_inputs():
     assert display == "agy update"
     assert prereqs == ()
 
-    # All other 7 harnesses allow both install and update
-    for kind in ("pi", "claude", "opencode", "codex", "gemini", "hermes", "kilo"):
+    # All other 6 harnesses allow both install and update
+    for kind in ("pi", "claude", "opencode", "codex", "hermes", "kilo"):
         for action in ("install", "update"):
             r, cmd_argv, cmd_display, _ = resolve_harness_command(kind, action)
             assert r.kind == kind
@@ -126,7 +126,7 @@ def test_allowlist_covers_all_catalog_harnesses_and_rejects_invalid_inputs():
             assert cmd_display in cmd_argv[2]
 
     # Reject unknown harnesses / shell injection attempts
-    for bad in ("", "unknown", "claude; rm -rf /", "CLAUDE", "../pi"):
+    for bad in ("", "unknown", "gemini", "claude; rm -rf /", "CLAUDE", "../pi"):
         with pytest.raises(CockpitError) as exc:
             resolve_harness_command(bad, "install")
         assert exc.value.status_code == 400
@@ -215,7 +215,7 @@ async def test_job_manager_concurrency_locks_prerequisites_and_spawn_rollback():
         assert dup_err.value.code == "harness_op_in_progress"
 
         # Second distinct harness allowed up to max_concurrent=2
-        j2 = await mgr.start_operation("gemini", "install")
+        j2 = await mgr.start_operation("hermes", "install")
         # Third concurrent harness hits global cap -> 409
         with pytest.raises(CockpitError) as cap_err:
             await mgr.start_operation("kilo", "install")
@@ -311,7 +311,7 @@ async def test_job_manager_aclose_kills_running_terminals_best_effort():
 
     # Two running jobs remain active at shutdown.
     j1 = await mgr.start_operation("codex", "install")
-    j2 = await mgr.start_operation("gemini", "install")
+    j2 = await mgr.start_operation("hermes", "install")
 
     original_kill = bridge.kill_terminal
 
@@ -360,7 +360,7 @@ def test_windows_harness_recipes_and_os_family_normalization():
     assert prereqs == ()
 
     # npm-managed tools on Windows
-    for kind in ("pi", "codex", "gemini", "kilo", "opencode"):
+    for kind in ("pi", "codex", "kilo", "opencode"):
         _, install_argv, install_disp, install_prereqs = resolve_harness_command(
             kind, "install", os_family="windows"
         )

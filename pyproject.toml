@@ -76,7 +76,6 @@ packages = ["src/herdr_master"]
 "skills/aihead/harnesses/agy.md" = "herdr_master/_skills/aihead/harnesses/agy.md"
 "skills/aihead/harnesses/claude.md" = "herdr_master/_skills/aihead/harnesses/claude.md"
 "skills/aihead/harnesses/codex.md" = "herdr_master/_skills/aihead/harnesses/codex.md"
-"skills/aihead/harnesses/gemini.md" = "herdr_master/_skills/aihead/harnesses/gemini.md"
 "skills/aihead/harnesses/hermes.md" = "herdr_master/_skills/aihead/harnesses/hermes.md"
 "skills/aihead/harnesses/kilo.md" = "herdr_master/_skills/aihead/harnesses/kilo.md"
 "skills/aihead/harnesses/opencode.md" = "herdr_master/_skills/aihead/harnesses/opencode.md"

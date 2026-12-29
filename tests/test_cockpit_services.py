@@ -654,6 +654,8 @@ def test_windows_browse_folders_via_powershell_and_remote_bridge(tmp_path, monke
             raise CockpitError("sh missing", status_code=502, code="core_rpc_error")
         if argv and argv[0] == "cmd.exe":
             return _exec_reply_text("Windows_NT\r\nC:\\Users\\alice\r\nAMD64\r\n")
+        if argv and argv[0] == "powershell.exe" and "AIHEAD_TARGET" not in (env or {}):
+            return _exec_reply_text(json.dumps({"drives": ["C:\\", "D:\\", "Z:\\"]}))
         target = (env or {}).get("AIHEAD_TARGET", "")
         if target.lower().endswith("\\reparse"):
             return _exec_reply_text("", code=3)
@@ -676,16 +678,16 @@ def test_windows_browse_folders_via_powershell_and_remote_bridge(tmp_path, monke
 
     root = asyncio.run(service.browse_folders(None))
     assert root == {
-        "path": "C:\\Users\\alice",
+        "path": None,
         "parent": None,
         "directories": [
-            {"name": "Projects", "path": "C:\\Users\\alice\\Projects"},
-            {"name": "work", "path": "C:\\Users\\alice\\work"},
+            {"name": "C:\\", "path": "C:\\"},
+            {"name": "D:\\", "path": "D:\\"},
+            {"name": "Z:\\", "path": "Z:\\"},
         ],
         "truncated": False,
     }
     assert calls[-1]["argv"][0] == "powershell.exe"
-    assert calls[-1]["env"]["AIHEAD_TARGET"] == "C:\\Users\\alice"
 
     child = asyncio.run(service.browse_folders("~/work"))
     assert child == {
@@ -1309,7 +1311,7 @@ def test_persona_store(tmp_path):
     one_by_id = {h["id"]: h for h in initial["launch_options"]["oneshot"]["harnesses"]}
     assert sub_by_id["agy"]["supported"] is True
     assert sub_by_id["codex"]["supported"] is False and sub_by_id["codex"]["blocked_reason"]
-    assert one_by_id["gemini"]["supported"] is False and one_by_id["gemini"]["blocked_reason"]
+    assert "gemini" not in one_by_id
     assert one_by_id["codex"]["supported_efforts"] == [] and one_by_id["codex"]["effort_hint"]
     assert one_by_id["pi"]["supported_efforts"] == ["low", "medium", "high", "max"]
 
@@ -2136,7 +2138,7 @@ async def test_host_harnesses_discovery_versions_tools_and_cache_invalidation(tm
         assert listing["hostname"] == "workstation"
         assert listing["tools"] == {"npm": True, "curl": True, "git": False}
         by_kind = {item["kind"]: item for item in listing["harnesses"]}
-        assert len(by_kind) == 8
+        assert len(by_kind) == 7
         assert by_kind["agy"]["installed"] is True
         assert by_kind["agy"]["version"] == "1.6.0"
         assert by_kind["agy"]["manual_only_install"] is True
@@ -2187,7 +2189,7 @@ async def test_discover_host_capabilities_parallel_version_probe_handles_hanging
     write_bin("pi", 'echo "pi 1.10.0"')
     # Three binaries that hang: serial timeout=2s would take >=6s; parallel takes ~2s.
     write_bin("codex", "exec sleep 10")
-    write_bin("gemini", "exec sleep 10")
+    write_bin("hermes", "exec sleep 10")
     write_bin("kilo", "exec sleep 10")
 
     class SubprocessBridge:
@@ -2216,11 +2218,11 @@ async def test_discover_host_capabilities_parallel_version_probe_handles_hanging
 
     # Parallel 2s timeout across 3 hanging binaries completes well under serial 6s.
     assert elapsed < 4.5, f"Version probes appear serial ({elapsed:.2f}s)"
-    assert set(caps["harnesses"]) >= {"claude", "pi", "codex", "gemini", "kilo"}
+    assert set(caps["harnesses"]) >= {"claude", "pi", "codex", "hermes", "kilo"}
     assert caps["versions"]["claude"] == "claude 2.1.0"
     assert caps["versions"]["pi"] == "pi 1.10.0"
     assert "codex" not in caps["versions"]
-    assert "gemini" not in caps["versions"]
+    assert "hermes" not in caps["versions"]
     assert "kilo" not in caps["versions"]
     # Temp directory must be cleaned up by the probe script.
     assert list(probe_tmp.iterdir()) == []

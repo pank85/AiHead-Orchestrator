@@ -338,7 +338,7 @@ def select_triage_models(
             notes=notes,
         )
 
-    # Non-native host harness (e.g. kilo, codex, hermes, gemini): headless CLI fallback
+    # Non-native host harness (e.g. kilo, codex, hermes): headless CLI fallback
     adapter = "headless_cli"
     notes.append(
         f"Host harness '{host}' has no per-model native subagent tool; "

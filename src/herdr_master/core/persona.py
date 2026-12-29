@@ -140,8 +140,6 @@ def resolve_persona_launch(persona_id: str, *, spec: PersonaLaunchSpec | dict, c
             descriptor = describe_native_agent(hs.kind, model, effort, role="reviewer", native_harness=parent)
             actual_model = model
         else:
-            if hs.kind == "gemini":
-                raise PersonaLaunchError("Gemini one-shot route is unavailable", field="launch_spec.harness", code="persona_route_unavailable")
             if hs.kind in {"opencode", "kilo", "codex"} and effort is not None:
                 raise PersonaLaunchError("Explicit effort is unsupported for this one-shot route", field="launch_spec.effort")
             args = build_agent_args(hs.kind, model, effort, skip_permissions=False)

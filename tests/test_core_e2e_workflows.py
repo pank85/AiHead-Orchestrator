@@ -38,7 +38,7 @@ from herdr_master.pipeline.ergo_core_transport import (
 from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
-ALL_HARNESSES = ("agy", "pi", "claude", "opencode", "codex", "gemini", "hermes", "kilo")
+ALL_HARNESSES = ("agy", "pi", "claude", "opencode", "codex", "hermes", "kilo")
 NATIVE_HARNESSES = frozenset({"agy", "pi", "claude", "opencode"})
 HARNESS_MODELS = {
     "agy": "gemini-3.8-flash-medium",
@@ -46,7 +46,6 @@ HARNESS_MODELS = {
     "claude": "claude-sonnet-4-6",
     "opencode": "openai/gpt-5",
     "codex": "gpt-5",
-    "gemini": "gemini-2.5-pro",
     "hermes": "openai/gpt-5",
     "kilo": "kilo-fast",
 }

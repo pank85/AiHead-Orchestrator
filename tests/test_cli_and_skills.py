@@ -584,7 +584,7 @@ def test_persona_config_validates_explicit_saves_against_project_config(monkeypa
     runner = CliRunner()
     launch_file = tmp_path / ".herdr-master" / "persona" / "human-architect.launch.json"
 
-    # Unsupported oneshot route rejected with exit 2 and nothing persisted
+    # Unknown/removed harness rejected with exit 2 and nothing persisted
     res = runner.invoke(
         aihead_app,
         [
@@ -594,7 +594,6 @@ def test_persona_config_validates_explicit_saves_against_project_config(monkeypa
         ],
     )
     assert res.exit_code == 2
-    assert json.loads(res.stdout)["code"] == "persona_route_unavailable"
     assert not launch_file.exists()
 
     # Policy-blocked harness rejected with exit 2 and nothing persisted
@@ -621,7 +620,7 @@ def test_persona_config_validates_explicit_saves_against_project_config(monkeypa
         [
             "persona", "config", "human-architect",
             "--mode", "subagent", "--model-source", "explicit",
-            "--harness", "gemini", "--model", "m", "--json",
+            "--harness", "codex", "--model", "m", "--json",
         ],
     )
     assert res.exit_code == 2

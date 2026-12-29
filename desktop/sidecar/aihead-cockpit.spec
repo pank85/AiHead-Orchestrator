@@ -32,7 +32,6 @@ _SKILL_FILES = (
     ("skills/aihead/harnesses/agy.md", "herdr_master/_skills/aihead/harnesses"),
     ("skills/aihead/harnesses/claude.md", "herdr_master/_skills/aihead/harnesses"),
     ("skills/aihead/harnesses/codex.md", "herdr_master/_skills/aihead/harnesses"),
-    ("skills/aihead/harnesses/gemini.md", "herdr_master/_skills/aihead/harnesses"),
     ("skills/aihead/harnesses/hermes.md", "herdr_master/_skills/aihead/harnesses"),
     ("skills/aihead/harnesses/kilo.md", "herdr_master/_skills/aihead/harnesses"),
     ("skills/aihead/harnesses/opencode.md", "herdr_master/_skills/aihead/harnesses"),
