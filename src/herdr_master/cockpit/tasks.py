@@ -106,7 +106,7 @@ def _read_document(path: Path) -> dict[str, Any]:
 
 
 def _newest_first(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(reversed(tasks), key=lambda t: -(t.get("created_ms") or 0))
+    return sorted(tasks, key=lambda t: -(t.get("created_ms") or 0))
 
 
 class TaskStore:
@@ -186,7 +186,7 @@ class TaskStore:
         }
 
         def apply(doc: dict[str, Any]) -> None:
-            doc["tasks"].append(task)
+            doc["tasks"].insert(0, task)
             # cap the ledger so it cannot grow without bound between prunes
             doc["tasks"] = _newest_first(doc["tasks"])[:500]
 
