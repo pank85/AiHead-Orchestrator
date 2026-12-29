@@ -25,6 +25,7 @@ from .auth import AuthError, CockpitAuthStore, RateLimitError
 from .connections import ConnectionManager
 from .crons import CRON_LABEL, CronError, CronScheduler, CronStore, terminal_status
 from .experts import ExpertStore
+from .onboarding import SessionOnboarder
 from .tasks import TaskStore
 
 
@@ -128,8 +129,10 @@ class CockpitServer:
         # Crons + tasks live cockpit-side, next to the auth ledger (never on hc hosts).
         self.crons = CronStore(self.auth_store.auth_dir)
         self.tasks = TaskStore(self.auth_store.auth_dir)
+        self.onboarder = SessionOnboarder(self.auth_store.auth_dir)
         self.scheduler = CronScheduler(self.crons, self._run_cron)
         self._jobs_task: asyncio.Task | None = None
+        self._onboarding_tasks: set[asyncio.Task] = set()
         # ``finished`` events seen for an address no run is registered under yet
         # (bounded; consumed by the post-launch reconcile in ``_run_cron``).
         self._early_finished: dict[str, str] = {}
@@ -198,6 +201,11 @@ class CockpitServer:
             self._jobs_task.cancel()
             await asyncio.gather(self._jobs_task, return_exceptions=True)
             self._jobs_task = None
+        for task in list(self._onboarding_tasks):
+            task.cancel()
+        if self._onboarding_tasks:
+            await asyncio.gather(*self._onboarding_tasks, return_exceptions=True)
+            self._onboarding_tasks.clear()
         if self.server:
             self.server.close()
         for task in list(self._clients):
@@ -390,17 +398,38 @@ class CockpitServer:
         except Exception as exc:  # never fail a launch because the ledger hiccuped
             logger.warning("cockpit tasks: could not record %s launch: %s", origin, exc)
 
+    def _schedule_onboarding(self, event: dict, *, bridge) -> None:
+        """Dispatch one-time session onboarding without blocking ``_jobs_loop``."""
+
+        async def _run() -> None:
+            try:
+                await self.onboarder.handle_event(event, bridge=bridge)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("cockpit onboarding: event handling failed: %s", exc)
+
+        task = asyncio.create_task(_run())
+        self._onboarding_tasks.add(task)
+        task.add_done_callback(self._onboarding_tasks.discard)
+
     async def _jobs_loop(self) -> None:
-        """Follow Core events to release finished cron runs and close running tasks."""
+        """Follow Core events to release finished cron runs, close running tasks, and onboard root sessions."""
         while True:
             events = None
             try:
-                events = self.bridge.subscribe_events()
+                bridge = self.bridge
+                events = bridge.subscribe_events()
                 async for event in events:
                     if not isinstance(event, dict):
                         continue
-                    if event.get("type") == "finished":
+                    event_type = event.get("type")
+                    if event_type == "finished":
                         self._park_early_finish(event)
+                    elif event_type == "snapshot":
+                        self.onboarder.record_snapshot(event)
+                    elif self.onboarder.is_new_session_event(event):
+                        self._schedule_onboarding(event, bridge=bridge)
                     try:
                         self.scheduler.handle_event(event)
                         self.tasks.handle_event(event)
@@ -1040,6 +1069,32 @@ class CockpitServer:
 
         b, s = await self._resolve_target(query)
         on_query = self._parse_on(query)
+
+        if path == "/api/vault":
+            if method == "GET":
+                return s.list_vault_secrets(scope=q("scope")), 200
+            if method == "POST":
+                if not isinstance(data, dict):
+                    raise HTTPError(400, "Payload must be an object")
+                key = required("key", str)
+                value = required("value", str)
+                return s.set_vault_secret(
+                    key,
+                    value,
+                    label=data.get("label"),
+                    description=data.get("description"),
+                    scope=data.get("scope"),
+                ), 200
+            raise HTTPError(404, "Not found", "not_found")
+        if (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "vault"]
+            and raw_segments[3]
+        ):
+            if method == "DELETE":
+                return s.delete_vault_secret(raw_segments[3]), 200
+            raise HTTPError(404, "Not found", "not_found")
 
         if path == "/api/persona" and method == "GET":
             return s.get_persona(), 200

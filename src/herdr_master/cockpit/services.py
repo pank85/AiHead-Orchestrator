@@ -154,6 +154,7 @@ from .stt import (
     build_stt_provider,
     resolve_provider_kind,
 )
+from .vault import VaultStore
 
 logger = logging.getLogger(__name__)
 MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -441,6 +442,7 @@ class CockpitServices:
         )
         self._experts_lock = asyncio.Lock()
         self.stt_secrets = STTSecretsStore(auth_dir)
+        self.vault = VaultStore(auth_dir)
         self.agent_chat = AgentChat(self.bridge, self.stt_secrets.auth_dir)
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
@@ -493,6 +495,34 @@ class CockpitServices:
 
     def start(self) -> None:
         self.agent_chat.start()
+
+    def list_vault_secrets(self, *, scope: str | None = None) -> dict[str, Any]:
+        """Return safe metadata for all vault secrets (never raw values)."""
+        return {"secrets": self.vault.list_secrets(scope=scope)}
+
+    def set_vault_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        label: str | None = None,
+        description: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a vault secret and return safe metadata."""
+        return self.vault.set_secret(
+            key,
+            value,
+            label=label,
+            description=description,
+            scope=scope,
+        )
+
+    def delete_vault_secret(self, key: str) -> dict[str, Any]:
+        """Delete a vault secret by key."""
+        if not self.vault.delete_secret(key):
+            raise CockpitError(f"Secret not found: {key}", status_code=404, code="not_found")
+        return {"deleted": key}
 
     async def aclose(self) -> None:
         await self.agent_chat.aclose()
