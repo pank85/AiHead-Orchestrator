@@ -59,6 +59,7 @@ def test_cockpit_launcher_js_cwd_sanitization_and_payloads():
 const assert = require('node:assert/strict');
 const dom = {};
 const $ = key => dom[key] ??= {};
+const action = fn => fn;
 const form = $('#spawn-form');
 form.elements = Object.fromEntries(
   [
@@ -79,6 +80,7 @@ form.elements.cwd.dispatchEvent = function(event) {
 $('#folder-dialog').open = false;
 $('#folder-dialog').showModal = function() { this.open = true; };
 $('#folder-dialog').close = function() { this.open = false; };
+$('#folder-dialog').addEventListener = () => {};
 $('#folder-entries').children = [];
 $('#folder-entries').contains = () => false;
 $('#folder-entries').replaceChildren = function() { this.children = []; };
