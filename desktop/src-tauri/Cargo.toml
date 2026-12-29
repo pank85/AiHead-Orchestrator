@@ -1,6 +1,6 @@
 [package]
 name = "aihead-cockpit-desktop"
-version = "0.7.3"
+version = "0.7.4"
 description = "Thin Tauri v2 Windows desktop shell for AiHead Cockpit"
 edition = "2021"
 license = "MIT"
