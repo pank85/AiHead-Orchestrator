@@ -5762,10 +5762,92 @@ function showVaultError(message) {
   el.textContent = message || 'Vault request failed.';
   el.hidden = false;
 }
+function setVaultFieldError(fieldId, errorId, message) {
+  const input = $(`#${fieldId}`);
+  const err = $(`#${errorId}`);
+  if (input) {
+    if (message) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+  if (err) {
+    err.textContent = message || '';
+    err.hidden = !message;
+  }
+}
+function setVaultFormFeedback(message, isError = false) {
+  const el = $('#vault-form-feedback');
+  if (!el) return;
+  el.textContent = message || '';
+  el.classList.toggle('is-error', Boolean(isError));
+  el.hidden = !message;
+}
+function clearVaultFormValidation() {
+  setVaultFieldError('vault-key', 'vault-key-error', '');
+  setVaultFieldError('vault-value', 'vault-value-error', '');
+  setVaultFormFeedback('');
+}
+function resetVaultFormMode() {
+  const form = $('#vault-form');
+  const title = $('#vault-form-title');
+  const submit = $('#vault-submit');
+  const cancel = $('#vault-form-reset');
+  const valueInput = $('#vault-value');
+  const toggleBtn = $('#vault-value-toggle');
+  if (form) form.reset();
+  if (title) title.textContent = 'Add / Update secret';
+  if (submit) submit.textContent = 'Save secret';
+  if (cancel) cancel.hidden = true;
+  if (valueInput) valueInput.type = 'password';
+  if (toggleBtn) {
+    toggleBtn.textContent = 'Show';
+    toggleBtn.setAttribute('aria-pressed', 'false');
+    toggleBtn.setAttribute('aria-label', 'Show entered secret value');
+  }
+  clearVaultFormValidation();
+}
+function prefillVaultForm(item) {
+  const keyInput = $('#vault-key');
+  const valueInput = $('#vault-value');
+  const labelInput = $('#vault-label');
+  const scopeInput = $('#vault-scope');
+  const descInput = $('#vault-description');
+  const title = $('#vault-form-title');
+  const submit = $('#vault-submit');
+  const cancel = $('#vault-form-reset');
+  const keyVal = String(item?.key || '');
+  if (keyInput) keyInput.value = keyVal;
+  if (labelInput) labelInput.value = String(item?.label || '');
+  if (scopeInput) scopeInput.value = String(item?.scope || '');
+  if (descInput) descInput.value = String(item?.description || '');
+  if (valueInput) {
+    valueInput.value = '';
+    valueInput.type = 'password';
+  }
+  const toggleBtn = $('#vault-value-toggle');
+  if (toggleBtn) {
+    toggleBtn.textContent = 'Show';
+    toggleBtn.setAttribute('aria-pressed', 'false');
+    toggleBtn.setAttribute('aria-label', 'Show entered secret value');
+  }
+  if (title) title.textContent = keyVal ? `Update secret: ${keyVal}` : 'Add / Update secret';
+  if (submit) submit.textContent = keyVal ? 'Update secret' : 'Save secret';
+  if (cancel) cancel.hidden = false;
+  clearVaultFormValidation();
+  valueInput?.focus();
+}
+function formatVaultUpdated(item) {
+  if (item?.updated_at) return String(item.updated_at);
+  if (typeof item?.updated_ms === 'number' && Number.isFinite(item.updated_ms)) {
+    return new Date(item.updated_ms).toLocaleString();
+  }
+  return '';
+}
 async function loadVaultView({preserveStatus = false} = {}) {
   const listEl = $('#vault-list');
   const emptyEl = $('#vault-empty');
+  const emptyTextEl = $('#vault-empty-text');
   const tableEl = $('#vault-table');
+  const countEl = $('#vault-count');
   if (!listEl) return;
   const scopeInput = $('#vault-scope-filter');
   const scope = scopeInput ? scopeInput.value.trim() : '';
@@ -5779,12 +5861,17 @@ async function loadVaultView({preserveStatus = false} = {}) {
     return;
   }
   const secrets = Array.isArray(data?.secrets) ? data.secrets : [];
+  if (countEl) {
+    countEl.textContent = `${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`;
+  }
   listEl.innerHTML = '';
   if (secrets.length === 0) {
     if (tableEl) tableEl.hidden = true;
-    if (emptyEl) {
-      emptyEl.textContent = scope ? `No secrets found for scope "${scope}".` : 'No secrets stored in the Vault yet.';
-      emptyEl.hidden = false;
+    if (emptyEl) emptyEl.hidden = false;
+    if (emptyTextEl) {
+      emptyTextEl.textContent = scope
+        ? `No secrets found for scope "${scope}".`
+        : 'No secrets stored in the Vault yet. Add a credential to store it encrypted at rest.';
     }
     return;
   }
@@ -5793,39 +5880,132 @@ async function loadVaultView({preserveStatus = false} = {}) {
   for (const item of secrets) {
     const tr = document.createElement('tr');
     const keyVal = String(item?.key || '');
-    for (const val of [
-      keyVal,
-      String(item?.label || ''),
-      String(item?.scope || ''),
-      String(item?.description || ''),
-      String(item?.updated_at || ''),
-    ]) {
-      const td = document.createElement('td');
-      td.textContent = val;
-      tr.appendChild(td);
+
+    const keyTd = document.createElement('td');
+    keyTd.className = 'vault-key-cell';
+    keyTd.textContent = keyVal;
+    tr.appendChild(keyTd);
+
+    const labelTd = document.createElement('td');
+    labelTd.textContent = String(item?.label || '');
+    tr.appendChild(labelTd);
+
+    const scopeTd = document.createElement('td');
+    const scopeVal = String(item?.scope || '');
+    if (scopeVal) {
+      const chip = document.createElement('span');
+      chip.className = 'vault-scope-chip';
+      chip.textContent = scopeVal;
+      scopeTd.appendChild(chip);
     }
+    tr.appendChild(scopeTd);
+
+    const descTd = document.createElement('td');
+    descTd.textContent = String(item?.description || '');
+    tr.appendChild(descTd);
+
+    const updatedTd = document.createElement('td');
+    updatedTd.textContent = formatVaultUpdated(item);
+    tr.appendChild(updatedTd);
+
     const actionsTd = document.createElement('td');
+    actionsTd.className = 'vault-actions-col';
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'vault-row-actions';
+
+    const updateBtn = document.createElement('button');
+    updateBtn.type = 'button';
+    updateBtn.textContent = 'Update';
+    updateBtn.setAttribute('aria-label', `Update secret ${keyVal}`);
+    updateBtn.addEventListener('click', () => prefillVaultForm(item));
+    actionsWrap.appendChild(updateBtn);
+
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'danger';
     delBtn.textContent = 'Delete';
-    delBtn.addEventListener('click', async () => {
-      if (!window.confirm(`Delete secret "${keyVal}"? This cannot be undone.`)) return;
+    delBtn.setAttribute('aria-label', `Delete secret ${keyVal}`);
+
+    const confirmWrap = document.createElement('span');
+    confirmWrap.className = 'vault-confirm-group';
+    confirmWrap.hidden = true;
+
+    const confirmLabel = document.createElement('span');
+    confirmLabel.className = 'vault-confirm-label';
+    confirmLabel.textContent = 'Delete?';
+
+    const confirmYes = document.createElement('button');
+    confirmYes.type = 'button';
+    confirmYes.className = 'danger';
+    confirmYes.textContent = 'Confirm';
+    confirmYes.setAttribute('aria-label', `Confirm delete secret ${keyVal}`);
+
+    const confirmNo = document.createElement('button');
+    confirmNo.type = 'button';
+    confirmNo.textContent = 'Cancel';
+    confirmNo.setAttribute('aria-label', `Cancel delete secret ${keyVal}`);
+
+    delBtn.addEventListener('click', () => {
+      delBtn.hidden = true;
+      updateBtn.hidden = true;
+      confirmWrap.hidden = false;
+      confirmYes.focus();
+    });
+    confirmNo.addEventListener('click', () => {
+      confirmWrap.hidden = true;
+      delBtn.hidden = false;
+      updateBtn.hidden = false;
+      delBtn.focus();
+    });
+    confirmYes.addEventListener('click', async () => {
+      confirmYes.disabled = true;
+      confirmNo.disabled = true;
       try {
         await api(`/api/vault/${encodeURIComponent(keyVal)}`, 'DELETE');
         showVaultStatus(`Deleted secret "${keyVal}".`);
         await loadVaultView({preserveStatus: true});
       } catch (err) {
         showVaultError(err?.message || `Failed to delete secret "${keyVal}".`);
+        confirmYes.disabled = false;
+        confirmNo.disabled = false;
       }
     });
-    actionsTd.appendChild(delBtn);
+
+    confirmWrap.appendChild(confirmLabel);
+    confirmWrap.appendChild(confirmYes);
+    confirmWrap.appendChild(confirmNo);
+    actionsWrap.appendChild(delBtn);
+    actionsWrap.appendChild(confirmWrap);
+    actionsTd.appendChild(actionsWrap);
     tr.appendChild(actionsTd);
     listEl.appendChild(tr);
   }
 }
 function bindVaultView() {
   $('#vault-refresh')?.addEventListener('click', () => loadVaultView());
+  $('#vault-empty-add')?.addEventListener('click', () => {
+    $('#vault-key')?.focus();
+  });
+  $('#vault-form-reset')?.addEventListener('click', () => {
+    resetVaultFormMode();
+    $('#vault-key')?.focus();
+  });
+  $('#vault-value-toggle')?.addEventListener('click', () => {
+    const input = $('#vault-value');
+    const btn = $('#vault-value-toggle');
+    if (!input || !btn) return;
+    const isHidden = input.type === 'password';
+    input.type = isHidden ? 'text' : 'password';
+    btn.textContent = isHidden ? 'Hide' : 'Show';
+    btn.setAttribute('aria-pressed', String(isHidden));
+    btn.setAttribute('aria-label', isHidden ? 'Hide entered secret value' : 'Show entered secret value');
+  });
+  $('#vault-key')?.addEventListener('input', () => {
+    setVaultFieldError('vault-key', 'vault-key-error', '');
+  });
+  $('#vault-value')?.addEventListener('input', () => {
+    setVaultFieldError('vault-value', 'vault-value-error', '');
+  });
   $('#vault-filter-form')?.addEventListener('submit', e => {
     e.preventDefault();
     loadVaultView();
@@ -5840,17 +6020,33 @@ function bindVaultView() {
     const form = e.currentTarget;
     const payload = fields(form);
     const key = String(payload.key || '').trim();
-    if (!key || !payload.value) {
-      showVaultError('Key and value are required.');
+    const val = String(payload.value || '');
+    clearVaultFormValidation();
+    let hasError = false;
+    if (!key) {
+      setVaultFieldError('vault-key', 'vault-key-error', 'Enter a secret key.');
+      hasError = true;
+    }
+    if (!val) {
+      setVaultFieldError('vault-value', 'vault-value-error', 'Enter a secret value.');
+      hasError = true;
+    }
+    if (hasError) {
+      setVaultFormFeedback('Fix the highlighted fields before saving.', true);
+      if (!key) $('#vault-key')?.focus();
+      else $('#vault-value')?.focus();
       return;
     }
     try {
       await api('/api/vault', 'POST', payload);
-      form.reset();
+      resetVaultFormMode();
       showVaultStatus(`Saved secret "${key}".`);
+      setVaultFormFeedback(`Saved "${key}".`);
       await loadVaultView({preserveStatus: true});
     } catch (err) {
-      showVaultError(err?.message || `Failed to save secret "${key}".`);
+      const msg = err?.message || `Failed to save secret "${key}".`;
+      showVaultError(msg);
+      setVaultFormFeedback(msg, true);
     }
   });
 }
