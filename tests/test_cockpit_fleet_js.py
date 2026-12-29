@@ -560,6 +560,7 @@ function makeEl(tag = 'div') {
   };
 }
 const dom = {};
+const state = {experts: []};
 const $ = sel => dom[sel] ??= makeEl(sel === '#folder-dialog' ? 'dialog' : 'div');
 const document = {activeElement: null, createElement: tag => makeEl(tag)};
 const text = (tag, value, className) => Object.assign(makeEl(tag), {textContent: String(value ?? ''), className});
