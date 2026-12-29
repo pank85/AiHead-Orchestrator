@@ -2680,7 +2680,8 @@ async def test_inbox_reply_and_decide_plan_qualify_bare_terminal_with_on(tmp_pat
     service._load_store = fake_load  # type: ignore[method-assign]
     service._save_store_async = fake_save  # type: ignore[method-assign]
 
-    res2 = await service.reply_inbox(item_bare["id"], "yes", on="winbox")
+    # force=True: the item is already answered, and the non-forced guard skips redelivery
+    res2 = await service.reply_inbox(item_bare["id"], "yes", True, on="winbox")
     assert res2["delivered"] is True
     assert sent[-1][0] == "winbox/t42"
 
@@ -2763,6 +2764,66 @@ async def test_inbox_reply_checks_real_receipt_persists_error_and_retry_succeeds
     assert listed_after["unread_count"] == 0
     assert listed_after["items"][0]["status"] == "answered"
     assert listed_after["items"][0]["delivery_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_inbox_reply_skips_redelivery_once_answered_unless_forced(tmp_path):
+    dropbox = tmp_path / "dropbox"
+    inbox_dir = dropbox / "inbox"
+    inbox_dir.mkdir(parents=True)
+    (inbox_dir / "q1.md").write_text(
+        "---\ntitle: Deploy?\nkind: question\nsource_terminal: t78\n---\nReady?"
+    )
+
+    sent: list[tuple[str, str]] = []
+
+    class Bridge:
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            sent.append((address, text, force))
+            return {"turn": 1, "started": True, "status": "running"}
+
+    service = CockpitServices(project_root=tmp_path, bridge=Bridge(), dropbox_dir=dropbox)
+
+    # Pending item delivers normally.
+    first = await service.reply_inbox("drop:q1", "Ship it")
+    assert first["delivered"] is True
+    assert first["item"]["status"] == "answered"
+    assert len(sent) == 1
+
+    # Second POST on the answered item: no delivery, nothing persisted, HTTP-200-shaped result.
+    second = await service.reply_inbox("drop:q1", "Ship it again")
+    assert second["delivered"] is False
+    assert second["delivery"] == {"sent": False, "skipped": True, "reason": "not_pending"}
+    assert second["item"]["status"] == "answered"
+    assert second["item"]["reply"] == "Ship it"
+    assert len(sent) == 1
+    # The skipped text was not written to the dropbox either.
+    persisted = await service._find_inbox("drop:q1")
+    assert persisted["status"] == "answered"
+    assert persisted["reply"] == "Ship it"
+
+    # Retry path on a failed delivery stays pending, so it still delivers.
+    (inbox_dir / "q2.md").write_text(
+        "---\ntitle: Rollback?\nkind: blocker\nsource_terminal: t79\n---\nNow?"
+    )
+    failed = await service._update_inbox(
+        await service._find_inbox("drop:q2"), reply="no", delivery_status="failed"
+    )
+    assert failed["status"] == "pending"
+    retried = await service.reply_inbox("drop:q2", "no")
+    assert retried["delivered"] is True
+    assert retried["item"]["status"] == "answered"
+    assert len(sent) == 2
+
+    # force=True bypasses the guard and re-delivers an answered item.
+    forced = await service.reply_inbox("drop:q1", "Ship it again", True)
+    assert forced["delivered"] is True
+    assert forced["item"]["reply"] == "Ship it again"
+    assert len(sent) == 3
+    assert sent[-1] == ("t78", "Inbox reply (Deploy?): Ship it again", True)
 
 
 def test_cockpit_ensure_aihead_publishes_snapshot_for_local_host_and_skips_it_for_remote_host(

@@ -100,6 +100,10 @@ function notice(message) {
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
 const apiTimeoutMs = 30000;
+// Inbox replies block on the source terminal's turn start (server RPC allows up to 75s).
+const inboxReplyTimeoutMs = 80000;
+// force: only the follow-up form on already-answered items opts in; the server skips redelivery to non-pending items otherwise.
+const inboxReply = (item, text, force=false) => api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',force?{text,force:true}:{text},{timeoutMs:inboxReplyTimeoutMs});
 const MACHINE_GET_PATHS = new Set([
   '/api/host/capabilities',
   '/api/host/harnesses',
@@ -197,9 +201,9 @@ function decorateApiRequest(url, method, body) {
   }
   return {url: nextUrl, body: nextBody};
 }
-async function api(url, method='GET', body) {
+async function api(url, method='GET', body, {timeoutMs=apiTimeoutMs}={}) {
   const req = decorateApiRequest(url, method, body);
-  const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
+  const options={method, headers:{}, signal: AbortSignal.timeout(timeoutMs)};
   if(req.body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(req.body); }
   const response=await fetch(req.url,options); let result; try { result=await response.json(); } catch { result={}; }
   if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.status=response.status; err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
@@ -2862,7 +2866,7 @@ function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl
   const form=document.createElement('form'); form.className='composer';
   const input=document.createElement('textarea'); input.rows=2; input.required=true; input.placeholder=placeholder; input.setAttribute('aria-label',`${followUp?'Follow-up reply':'Reply'} to ${item.title||'item'}`);
   const send=text('button','Send Reply','primary'); send.type='submit';
-  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();form.requestSubmit();}});
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();if(!e.repeat&&!send.disabled)form.requestSubmit();}});
   form.append(input,send);
   form.onsubmit=action(async e=>{
     e.preventDefault();
@@ -2870,12 +2874,18 @@ function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl
     if(!value) return;
     send.disabled=true;
     try {
-      const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});
+      const result=await inboxReply(item,value,followUp);
+      if(result.delivery?.skipped) {
+        // Item is no longer pending: nothing was recorded, so keep the user's text.
+        // Keep the stale card and the typed text; the periodic poll refreshes the list.
+        notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');
+        return;
+      }
       input.value='';
       if(result.delivered===false) {
         const err=result.delivery?.error;
         notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');
-      } else notice(followUp?'Follow-up reply sent.':'Reply sent.');
+      } else notice(followUp?'Follow-up reply delivered.':'Reply delivered.');
       await refreshInbox();
     } finally {
       send.disabled=false;
@@ -2916,21 +2926,26 @@ function renderInbox() {
     if(item.delivery_status==='failed'||item.delivery_error) {
       const errBox=document.createElement('div'); errBox.className='center-delivery-error';
       errBox.append(text('span',`Delivery failed: ${item.delivery_error||'Not delivered to source session.'}`));
-      if(item.reply) {
-        errBox.append(centerButton('Retry',async()=>{
-          const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:item.reply});
-          if(result.delivered===false) {
-            const err=result.delivery?.error;
-            notice(err?`Delivery failed: ${err}`:'Delivery retry failed.');
-          } else notice('Reply delivered.');
-          await refreshInbox();
+      if(item.status==='pending'&&item.reply) {
+        errBox.append(centerButton('Retry',async event=>{
+          const button=event?.currentTarget; if(button) button.disabled=true;
+          try {
+            const result=await inboxReply(item,item.reply);
+            if(result.delivered===false) {
+              const err=result.delivery?.error;
+              notice(err?`Delivery failed: ${err}`:'Delivery retry failed.');
+            } else notice('Reply delivered.');
+            await refreshInbox();
+          } finally {
+            if(button) button.disabled=false;
+          }
         },'primary'));
       }
       card.append(errBox);
     }
     const controls=document.createElement('div'); controls.className='button-row';
     if(item.status==='pending') {
-      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async()=>{const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}await refreshInbox();},recommended?'primary':''));}card.append(choices);}
+      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async event=>{const button=event?.currentTarget; if(button) button.disabled=true; try {const result=await inboxReply(item,value);if(result.delivery?.skipped){notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');return;}if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}else notice('Reply delivered.');await refreshInbox();} finally {if(button) button.disabled=false; }},recommended?'primary':''));}card.append(choices);}
       card.append(buildInboxReplyForm(item));
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
     } else if(item.source_terminal) {
@@ -3402,7 +3417,8 @@ function refreshCenters() {
       do {
         refreshCenters.again = false;
         try {
-          await Promise.allSettled([refreshInbox(), refreshPlans(), refreshReminders()]);
+          const [inboxResult] = await Promise.allSettled([refreshInbox(), refreshPlans(), refreshReminders()]);
+          if(inboxResult.status==='rejected') notice(inboxResult.reason?.message ? `Inbox refresh failed: ${inboxResult.reason.message}` : 'Inbox refresh failed.');
         } catch (error) {
           if (!refreshCenters.again) throw error;
         }

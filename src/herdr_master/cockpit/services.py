@@ -5354,6 +5354,19 @@ class CockpitServices:
         if not isinstance(text, str) or not text.strip() or not isinstance(force, bool):
             raise ValueError("text must be non-empty and force must be a boolean")
         item = await self._find_inbox(item_id, on=on)
+        if item.get("status") != "pending" and not force:
+            logger.info(
+                "Inbox reply to %s skipped: status=%s (terminal=%s, on=%s)",
+                item_id,
+                item.get("status"),
+                item.get("source_terminal"),
+                on,
+            )
+            return {
+                "item": item,
+                "delivered": False,
+                "delivery": {"sent": False, "skipped": True, "reason": "not_pending"},
+            }
         source_terminal = item.get("source_terminal")
         delivery = await self._deliver(
             source_terminal, f"Inbox reply ({item['title']}): {text}", force, on=on
