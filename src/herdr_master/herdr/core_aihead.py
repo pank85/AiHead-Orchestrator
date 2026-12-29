@@ -225,6 +225,7 @@ async def ensure_core_aihead(
     run_config=None, bridge: Any = None, on: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
     snapshot_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -538,6 +539,9 @@ async def ensure_core_aihead(
     if on is not None:
         run_params["on"] = on
     run_env: dict[str, str] = {}
+    if env:
+        # Cockpit-injected vars (e.g. X-Cockpit-Token) so the head can call the API.
+        run_env.update({str(k): str(v) for k, v in env.items()})
     if effective_run_config is not None:
         run_env[RUN_CONFIG_ENV] = effective_run_config.to_env_json()
     if captured is not None:

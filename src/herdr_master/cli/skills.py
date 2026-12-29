@@ -350,6 +350,9 @@ def install_skills(
     console.print(
         "  • [cyan]/expertcreator [focus][/cyan] — Capture a workflow as a reusable Cockpit Expert"
     )
+    console.print(
+        "  • [cyan]/crons [list|create|run|delete][/cyan] — Schedule recurring Cockpit jobs"
+    )
 
 
 @skills_app.command("list")

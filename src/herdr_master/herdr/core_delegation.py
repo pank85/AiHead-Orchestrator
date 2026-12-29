@@ -85,6 +85,7 @@ async def delegate_core_child(
     executable: str = "hc",
     bridge: Any = None,
     on: str | None = None,
+    keep: bool | None = None,
 ) -> CoreDelegationResult:
     """Spawn a single-hop child terminal on herdr-core without retrying ambiguous outcomes."""
     if not argv or not all(isinstance(arg, str) and arg for arg in argv):
@@ -125,6 +126,8 @@ async def delegate_core_child(
                 params["labels"] = dict(labels)
             if env:
                 params["env"] = dict(env)
+            if keep is not None:
+                params["keep"] = bool(keep)
             if resolved_parent and not allow_standalone:
                 params["parent"] = resolved_parent
             if on is not None:
@@ -142,6 +145,7 @@ async def delegate_core_child(
                 wait=wait,
                 timeout=effective_timeout,
                 executable=executable,
+                **({"keep": keep} if keep is not None else {}),
             )
     except CoreDelegationError:
         raise
@@ -462,8 +466,16 @@ async def delegate_core_task(
     bridge: Any = None,
     on: str | None = None,
     verify_cwd: bool = True,
+    keep: bool | None = None,
+    extra_labels: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
+    standalone: bool = False,
 ) -> CoreDelegationResult:
-    """Spawn an owned Core worker. Does not resolve a squad."""
+    """Spawn an owned Core worker. Does not resolve a squad.
+
+    ``standalone=True`` allows a parentless spawn (cockpit cron jobs); ``keep`` /
+    ``extra_labels`` / ``env`` are forwarded to the terminal.run RPC.
+    """
     from herdr_master.core.catalog import (
         CatalogError,
         get_harness,
@@ -496,10 +508,15 @@ async def delegate_core_task(
     ):
         raise CoreDelegationError(f"Harness {spec.kind!r} does not support Core worker delegation")
 
-    resolved_parent = (
-        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
-    )
-    if not resolved_parent:
+    if isinstance(parent, str) and parent.strip():
+        resolved_parent = parent.strip()
+    elif standalone:
+        # Standalone spawns (cockpit cron runs) have no parent session to
+        # report to: never inherit the Cockpit's own HC_TERMINAL_ID.
+        resolved_parent = ""
+    else:
+        resolved_parent = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not resolved_parent and not standalone:
         raise CoreDelegationError(
             "Core task delegation requires a direct parent (HC_TERMINAL_ID or explicit parent)"
         )
@@ -601,11 +618,14 @@ async def delegate_core_task(
             raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
         resolved_worker_exe = str(Path(worker_exe).resolve())
 
-    prompt = (
-        f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
-        f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
-        f"Task:\n{objective}"
-    )
+    if resolved_parent:
+        prompt = (
+            f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
+            f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
+            f"Task:\n{objective}"
+        )
+    else:
+        prompt = objective
     argv = await _build_core_launch_argv_async(
         kind=spec.kind,
         model=effective_model,
@@ -619,23 +639,27 @@ async def delegate_core_task(
         verify_cwd=verify_cwd,
     )
     child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    if env:
+        child_env = {**(child_env or {}), **dict(env)}
+    labels: dict[str, str] = {"aihead.role": "worker", "aihead.harness": spec.kind}
+    if resolved_parent:
+        labels["aihead.parent"] = resolved_parent
+    if extra_labels:
+        labels.update(extra_labels)
     return await delegate_core_child(
         argv,
         cwd=cwd,
         name=name,
-        labels={
-            "aihead.role": "worker",
-            "aihead.parent": resolved_parent,
-            "aihead.harness": spec.kind,
-        },
+        labels=labels,
         env=child_env,
         parent=resolved_parent,
-        allow_standalone=False,
+        allow_standalone=standalone and not resolved_parent,
         wait=False,
         timeout=timeout,
         executable=executable,
         bridge=bridge,
         on=on,
+        keep=keep,
     )
 
 

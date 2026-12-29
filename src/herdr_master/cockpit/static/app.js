@@ -209,7 +209,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -2698,6 +2698,8 @@ function resolveInitialRoute(pathname = location.pathname, hash = location.hash)
     return {view: 'settings', settingsTab};
   }
   if (pathname === '/system') return {view: 'system', subtab: 'harnesses'};
+  if (parts[0] === 'crons') return {view: 'crons'};
+  if (parts[0] === 'tasks') return {view: 'tasks'};
   return {view: 'terminals'};
 }
 
@@ -3425,7 +3427,7 @@ function applyRoute(route) {
 }
 window.addEventListener('hashchange', () => {
   const route = resolveInitialRoute();
-  if (route.view === 'system' || route.view === 'settings' || route.view === 'experts') applyRoute(route);
+  if (['system', 'settings', 'experts', 'crons', 'tasks'].includes(route.view)) applyRoute(route);
 });
 const CONN_STORAGE_KEY = 'cockpit.connectionId';
 const MACHINE_STORAGE_KEY = 'cockpit.machineTarget';
@@ -4158,6 +4160,8 @@ async function bootstrapCockpit() {
     refreshFleet().then(health).catch(() => {});
     refreshCenters();
     refreshAgentChat();
+    if (!$('#view-crons')?.hidden) refreshCrons().catch(() => {});
+    if (!$('#view-tasks')?.hidden) refreshTasks().catch(() => {});
   }, 15000);
 }
 bootstrapCockpit();
@@ -4798,6 +4802,292 @@ function bindExpertsView() {
   });
 }
 bindExpertsView();
+
+// --- Crons (scheduled jobs) + Tasks (job tracker) ---
+// Both stores live in the Cockpit itself (not on the hc host), so these calls are never machine-routed by decorateApiRequest.
+const crons = {items: [], volatile: false, key: '', editingId: null};
+const tasks = {items: [], key: ''};
+const CRON_KIND_LABELS = {prompt: 'Prompt', command: 'Command'};
+const TASK_STATUS_LABELS = {running: 'Running', done: 'Done', failed: 'Failed', cancelled: 'Cancelled'};
+const TASK_ORIGIN_LABELS = {ai: 'AiHead', cron: 'Cron', user: 'You', expert: 'Expert'};
+
+function relTime(ms) {
+  const value = Number(ms);
+  if (!value) return 'never';
+  const diff = Date.now() - value;
+  if (diff < 0) return 'soon';
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return new Date(value).toLocaleDateString();
+}
+function absTime(ms) {
+  const value = Number(ms);
+  return value ? new Date(value).toLocaleString() : '';
+}
+function cronBadge(value, className) {
+  const el = text('span', value, `chip ${className}`);
+  return el;
+}
+async function refreshCrons() {
+  const data = await api('/api/crons');
+  crons.items = Array.isArray(data?.crons) ? data.crons : [];
+  crons.volatile = Boolean(data?.volatile);
+  const failed = crons.items.filter(c => c.enabled !== false && c.last_status === 'failed').length;
+  countBadge('#crons-badge', failed);
+  const volatileBadge = $('#crons-volatile');
+  if (volatileBadge) volatileBadge.hidden = !crons.volatile;
+  const key = JSON.stringify([crons.items, crons.volatile]);
+  if (key === crons.key) return;
+  crons.key = key;
+  renderCrons();
+}
+function renderCrons() {
+  const list = $('#crons-list');
+  list.replaceChildren();
+  if (!crons.items.length) {
+    list.append(text('p', crons.volatile ? 'No crons. This Cockpit runs in non-persistent mode: crons are discarded when the app closes.' : 'No crons yet. Create one with New Cron, or ask an AiHead session to schedule one.'));
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'cron-table';
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const h of ['Enabled', 'Name', 'Schedule', 'Kind', 'Host', 'Source', 'Last run', 'Actions']) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  }
+  head.append(headRow);
+  const body = document.createElement('tbody');
+  for (const cron of crons.items) {
+    const row = document.createElement('tr');
+    row.className = 'cron-row';
+    row.dataset.id = cron.id;
+
+    const enabledCell = document.createElement('td');
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = cron.enabled !== false;
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', `${toggle.checked ? 'Disable' : 'Enable'} cron ${cron.name}`);
+    toggle.title = toggle.checked ? 'Enabled — uncheck to pause this cron' : 'Disabled — check to enable this cron';
+    toggle.onchange = action(async () => {
+      const enabled = toggle.checked;
+      toggle.disabled = true;
+      try {
+        await api(`/api/crons/${encodeURIComponent(cron.id)}`, 'PATCH', {enabled});
+        cron.enabled = enabled;
+        crons.key = JSON.stringify([crons.items, crons.volatile]);
+        notice(`${cron.name}: ${enabled ? 'enabled' : 'disabled'}.`);
+      } catch (error) {
+        toggle.checked = !enabled;
+        throw error;
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+    enabledCell.append(toggle);
+
+    const nameCell = document.createElement('td');
+    const nameStrong = text('strong', cron.name || cron.id);
+    nameStrong.title = cron.prompt || cron.line || '';
+    nameCell.append(nameStrong);
+    const detail = document.createElement('small');
+    detail.className = 'cron-detail';
+    const spec = [cron.harness, cron.model, cron.effort].filter(Boolean).join(' · ');
+    detail.append(document.createTextNode([spec, cron.cwd, cron.timeout_s ? `timeout ${cron.timeout_s}s` : ''].filter(Boolean).join(' · ')));
+    if (detail.textContent) nameCell.append(detail);
+
+    const scheduleCell = document.createElement('td');
+    scheduleCell.append(text('code', cron.schedule || '', 'cron-schedule'));
+    const kindCell = document.createElement('td');
+    kindCell.append(cronBadge(CRON_KIND_LABELS[cron.kind] || nice(cron.kind), `cron-kind kind-${cron.kind}`));
+    const hostCell = document.createElement('td');
+    hostCell.append(text('span', cron.on || 'local', 'cron-host'));
+    const sourceCell = document.createElement('td');
+    const source = cron.source === 'ai' ? 'AI' : cron.source === 'user' ? 'User' : nice(cron.source);
+    const sourceChip = cronBadge(source, `cron-source source-${cron.source || 'unknown'}`);
+    if (cron.source === 'ai') sourceChip.title = 'Created by an AiHead session';
+    sourceCell.append(sourceChip);
+
+    const lastCell = document.createElement('td');
+    const lastStatus = cron.last_status ? nice(cron.last_status) : 'not run';
+    const lastClass = ['running', 'done', 'failed', 'cancelled'].includes(cron.last_status) ? cron.last_status : 'idle';
+    const last = text('span', lastStatus, `status ${lastClass}`);
+    last.title = absTime(cron.last_run_ms);
+    lastCell.append(last, text('span', cron.last_run_ms ? relTime(cron.last_run_ms) : '', 'cron-rel'));
+    if (cron.run_count) lastCell.append(text('span', `${cron.run_count} run${cron.run_count === 1 ? '' : 's'}`, 'cron-rel'));
+
+    const actionsCell = document.createElement('td');
+    const actionRow = document.createElement('div');
+    actionRow.className = 'cron-actions';
+    const runBtn = text('button', 'Run now');
+    runBtn.type = 'button';
+    runBtn.className = 'cron-action';
+    runBtn.setAttribute('aria-label', `Run cron ${cron.name} now`);
+    runBtn.onclick = action(async () => {
+      runBtn.disabled = true;
+      try {
+        const result = await api(`/api/crons/${encodeURIComponent(cron.id)}/run`, 'POST', {});
+        const session = String(result?.session_address || '');
+        notice(session ? `${cron.name}: started in session ${session}.` : `${cron.name}: started.`);
+        await Promise.allSettled([refreshTasks(), refreshCrons(), refreshFleet()]);
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+    const editBtn = text('button', 'Edit');
+    editBtn.type = 'button';
+    editBtn.className = 'cron-action';
+    editBtn.setAttribute('aria-label', `Edit cron ${cron.name}`);
+    editBtn.onclick = action(() => openCronDialog(cron));
+    const delBtn = text('button', '×');
+    delBtn.type = 'button';
+    delBtn.className = 'cron-delete';
+    const delTitle = `Delete cron ${cron.name}`;
+    delBtn.title = delTitle;
+    delBtn.setAttribute('aria-label', delTitle);
+    delBtn.onclick = action(async () => {
+      if (!await confirmDeletion(`Delete cron "${cron.name}"? Its schedule is removed; running sessions are not killed.`)) return;
+      await api(`/api/crons/${encodeURIComponent(cron.id)}`, 'DELETE');
+      notice(`Cron "${cron.name}" deleted.`);
+      await refreshCrons();
+    });
+    actionRow.append(runBtn, editBtn, delBtn);
+    actionsCell.append(actionRow);
+
+    row.append(enabledCell, nameCell, scheduleCell, kindCell, hostCell, sourceCell, lastCell, actionsCell);
+    body.append(row);
+  }
+  table.append(head, body);
+  list.append(table);
+}
+function openCronDialog(cron) {
+  const dialog = $('#cron-dialog');
+  const form = $('#cron-form');
+  form.reset();
+  crons.editingId = cron?.id || null;
+  $('#cron-title').textContent = cron ? 'Edit Cron' : 'New Cron';
+  const hosts = $('#cron-host-options');
+  hosts.replaceChildren();
+  const seen = new Set();
+  for (const name of (Array.isArray(state.machines) ? state.machines : []).map(machineEntryName).filter(Boolean)) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    hosts.append(new Option(name, name));
+  }
+  if (cron) {
+    for (const key of ['name', 'schedule', 'kind', 'on', 'cwd', 'harness', 'model', 'effort']) form.elements[key].value = cron[key] ?? '';
+    form.elements.prompt.value = cron.kind === 'command' ? (cron.line ?? '') : (cron.prompt ?? '');
+    form.elements.timeout_s.value = cron.timeout_s ?? '';
+    form.elements.enabled.checked = cron.enabled !== false;
+  }
+  syncCronPromptLabel();
+  if (!dialog.open) dialog.showModal();
+  form.elements.name.focus();
+}
+function syncCronPromptLabel() {
+  const form = $('#cron-form');
+  const isCommand = form.elements.kind.value === 'command';
+  const wrap = $('#cron-prompt-wrap');
+  wrap.firstChild.textContent = isCommand ? 'Command line' : 'Prompt';
+  form.elements.prompt.placeholder = isCommand ? 'Shell command to run on the host' : 'Describe the job for the AiHead worker';
+}
+$('#cron-form').elements.kind.addEventListener('change', syncCronPromptLabel);
+$('#cron-new').onclick = () => openCronDialog(null);
+$('#crons-refresh').onclick = action(refreshCrons);
+$('#cron-form').onsubmit = action(async e => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const data = fields(form);
+  const kind = data.kind === 'command' ? 'command' : 'prompt';
+  // Edits keep the cron's origin (an AI-created cron must not flip to user); creates default to user.
+  const editing = crons.editingId ? crons.items.find(item => item.id === crons.editingId) : null;
+  const source = editing?.source === 'ai' ? 'ai' : 'user';
+  const payload = {name: data.name, schedule: data.schedule, kind, enabled: form.elements.enabled.checked, source};
+  if (kind === 'command') payload.line = data.prompt; else payload.prompt = data.prompt;
+  for (const key of ['on', 'cwd', 'harness', 'model', 'effort']) if (data[key]) payload[key] = data[key];
+  if (data.timeout_s !== undefined && data.timeout_s !== '') payload.timeout_s = Number(data.timeout_s);
+  if (crons.editingId) await api(`/api/crons/${encodeURIComponent(crons.editingId)}`, 'PATCH', payload);
+  else await api('/api/crons', 'POST', payload);
+  $('#cron-dialog').close();
+  notice(`Cron "${payload.name}" ${crons.editingId ? 'saved' : 'created'}.`);
+  await refreshCrons();
+});
+
+async function refreshTasks() {
+  const data = await api('/api/tasks');
+  tasks.items = Array.isArray(data?.tasks) ? data.tasks : [];
+  countBadge('#tasks-badge', tasks.items.filter(t => t.status === 'running').length);
+  const key = JSON.stringify(tasks.items);
+  if (key === tasks.key) return;
+  tasks.key = key;
+  renderTasks();
+}
+function renderTasks() {
+  const list = $('#tasks-list');
+  list.replaceChildren();
+  if (!tasks.items.length) {
+    list.append(text('p', 'No tasks recorded yet.'));
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'task-table';
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const h of ['Status', 'Objective', 'Origin', 'Host', 'Created', 'Updated', 'Session']) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  }
+  head.append(headRow);
+  const body = document.createElement('tbody');
+  const live = new Set(state.terminals.map(addr));
+  for (const task of tasks.items) {
+    const row = document.createElement('tr');
+    row.className = 'task-row';
+    row.dataset.id = task.id;
+    const statusCell = document.createElement('td');
+    const statusClass = ['running', 'done', 'failed', 'cancelled'].includes(task.status) ? task.status : 'idle';
+    statusCell.append(text('span', TASK_STATUS_LABELS[task.status] || nice(task.status), `status ${statusClass}`));
+    const objectiveCell = document.createElement('td');
+    const objective = text('span', task.objective || task.id, 'task-objective');
+    objective.title = task.objective || '';
+    objectiveCell.append(objective);
+    const originCell = document.createElement('td');
+    originCell.append(cronBadge(TASK_ORIGIN_LABELS[task.origin] || nice(task.origin), `task-origin origin-${task.origin || 'unknown'}`));
+    const hostCell = document.createElement('td');
+    hostCell.append(text('span', task.host || 'local', 'cron-host'));
+    const createdCell = document.createElement('td');
+    const created = text('span', relTime(task.created_ms), 'cron-rel');
+    created.title = absTime(task.created_ms);
+    createdCell.append(created);
+    const updatedCell = document.createElement('td');
+    const updated = text('span', relTime(task.updated_ms), 'cron-rel');
+    updated.title = absTime(task.updated_ms);
+    updatedCell.append(updated);
+    const sessionCell = document.createElement('td');
+    const session = String(task.session_address || '');
+    if (session && live.has(session)) {
+      const open = text('button', 'Open session');
+      open.type = 'button';
+      open.className = 'cron-action';
+      open.title = session;
+      open.setAttribute('aria-label', `Open session for task ${task.objective || task.id}`);
+      open.onclick = action(() => openTerminal(session));
+      sessionCell.append(open);
+    } else {
+      sessionCell.append(text('span', session ? 'closed' : '—', 'cron-rel'));
+    }
+    row.append(statusCell, objectiveCell, originCell, hostCell, createdCell, updatedCell, sessionCell);
+    body.append(row);
+  }
+  table.append(head, body);
+  list.append(table);
+}
+$('#tasks-refresh').onclick = action(refreshTasks);
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;

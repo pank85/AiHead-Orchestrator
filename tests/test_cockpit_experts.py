@@ -1478,6 +1478,7 @@ async def test_api_experts_launch_overrides_404_and_env_token_safety(tmp_path, m
         assert pub_calls[-1]["env"] == {
             "AIHEAD_COCKPIT_URL": "https://cockpit.internal:7420",
             "AIHEAD_COCKPIT_TOKEN": token,
+            "X-Cockpit-Token": token,
         }
     finally:
         await server_pub.stop()

@@ -3234,7 +3234,7 @@ class CockpitServices:
         self, *, kind=None, model=None, effort=None, task=None, automode=None,
         use_merge_requests=None,
         cwd: str | None = None, name: str | None = None,
-        run_config=None, on: str | None = None,
+        run_config=None, on: str | None = None, env: dict | None = None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
@@ -3296,6 +3296,7 @@ class CockpitServices:
             executable=self.executable,
             harness_executable=host_exe,
             run_config=parsed_run_config,
+            env=env,
             **extra,
         )
         payload = asdict(result)
@@ -3854,6 +3855,11 @@ class CockpitServices:
         name=None,
         parent,
         on: str | None = None,
+        keep: bool | None = None,
+        labels: dict[str, str] | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        standalone: bool = False,
     ):
         if on is not None:
             host_exe = await self._resolve_host_harness_executable(harness, on=on)
@@ -3869,7 +3875,7 @@ class CockpitServices:
             extra["verify_cwd"] = False
         result = await delegate_core_task(
             objective,
-            cwd=await self._resolve_launch_cwd(None, on=on),
+            cwd=await self._resolve_launch_cwd(cwd, on=on),
             harness=harness,
             model=model,
             effort=effort,
@@ -3878,6 +3884,10 @@ class CockpitServices:
             parent=parent,
             executable=self.executable,
             harness_executable=host_exe,
+            keep=keep,
+            extra_labels=labels,
+            env=env,
+            standalone=standalone,
             **extra,
         )
         return asdict(result)

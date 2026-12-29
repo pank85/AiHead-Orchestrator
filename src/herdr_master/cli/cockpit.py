@@ -651,6 +651,41 @@ def expert_list(
         typer.echo(f"{item['id']}  {item['name']}{defaults_str}{desc}")
 
 
+@cockpit_app.command("cron-list")
+def cron_list(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """List Cockpit crons (requires AIHEAD_COCKPIT_URL + AIHEAD_COCKPIT_TOKEN)."""
+    try:
+        http_cfg = _resolve_cockpit_http_config(None)
+        if http_cfg is None:
+            typer.echo("AIHEAD_COCKPIT_URL and AIHEAD_COCKPIT_TOKEN are not set.", err=True)
+            raise typer.Exit(1)
+        base_url, token = http_cfg
+        payload = _cockpit_http_json(base_url, token, "GET", "/api/crons")
+    except (_CockpitClientError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    if payload.get("volatile"):
+        typer.echo("Volatile mode: crons are not persisted across restarts.")
+    items = payload.get("crons", [])
+    if not items:
+        typer.echo("No crons.")
+        return
+    for item in items:
+        state = "enabled" if item.get("enabled", True) else "disabled"
+        runs = item.get("run_count") or 0
+        last = item.get("last_status") or "not run"
+        typer.echo(
+            f"{item['id']}  [{state}]  {item['schedule']}  {item.get('kind')}  "
+            f"{item['name']}  (on {item.get('on') or 'local'}, {runs} run(s), last: {last})"
+        )
+
+
 @cockpit_app.command("expert-show")
 def expert_show(
     expert_id: str = typer.Argument(..., help="Expert slug id."),

@@ -118,9 +118,12 @@ async def terminal_run(
     wait: bool = False,
     timeout: float = 5.0,
     executable: str = "hc",
+    keep: bool | None = None,
 ) -> Any:
     """Spawn a terminal via ``terminal.run`` on herdr-core."""
     params: dict[str, Any] = {"argv": argv, "no_parent": no_parent, "wait": wait}
+    if keep is not None:
+        params["keep"] = bool(keep)
     if cwd is not None:
         params["cwd"] = cwd
     if name is not None:

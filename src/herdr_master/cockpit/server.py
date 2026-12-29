@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import mimetypes
 import os
 import secrets
@@ -22,7 +23,9 @@ from herdr_master.herdr.core_delegation import CoreDelegationError
 
 from .auth import AuthError, CockpitAuthStore, RateLimitError
 from .connections import ConnectionManager
+from .crons import CRON_LABEL, CronError, CronScheduler, CronStore, terminal_status
 from .experts import ExpertStore
+from .tasks import TaskStore
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,9 @@ class HTTPError(Exception):
         self.status_code, self.code = status_code, code
 
 
+logger = logging.getLogger(__name__)
+
+
 class CockpitServer:
     def __init__(
         self,
@@ -119,6 +125,14 @@ class CockpitServer:
         self.experts = (
             experts_store if experts_store is not None else ExpertStore(resolved_experts_dir)
         )
+        # Crons + tasks live cockpit-side, next to the auth ledger (never on hc hosts).
+        self.crons = CronStore(self.auth_store.auth_dir)
+        self.tasks = TaskStore(self.auth_store.auth_dir)
+        self.scheduler = CronScheduler(self.crons, self._run_cron)
+        self._jobs_task: asyncio.Task | None = None
+        # ``finished`` events seen for an address no run is registered under yet
+        # (bounded; consumed by the post-launch reconcile in ``_run_cron``).
+        self._early_finished: dict[str, str] = {}
         self.connections = (
             connections
             if connections is not None
@@ -173,9 +187,17 @@ class CockpitServer:
         except BaseException:
             await self.connections.close_all()
             raise
+        self.scheduler.start()
+        if self._jobs_task is None:
+            self._jobs_task = asyncio.create_task(self._jobs_loop())
         return self
 
     async def stop(self):
+        await self.scheduler.aclose()
+        if self._jobs_task is not None:
+            self._jobs_task.cancel()
+            await asyncio.gather(self._jobs_task, return_exceptions=True)
+            self._jobs_task = None
         if self.server:
             self.server.close()
         for task in list(self._clients):
@@ -244,10 +266,157 @@ class CockpitServer:
                 url = f"http://{bind_host}:{self.port}"
         if not url:
             return None
+        token_env = self.config.token.strip()
         return {
             "AIHEAD_COCKPIT_URL": url,
-            "AIHEAD_COCKPIT_TOKEN": token,
+            "AIHEAD_COCKPIT_TOKEN": token_env,
+            # Header-style alias so spawned AI sessions can call /api/crons, /api/tasks.
+            "X-Cockpit-Token": token_env,
         }
+
+    # --- crons + tasks -----------------------------------------------------
+
+    async def _run_cron(self, cron: dict) -> str | None:
+        """Execute one cron on its target host; returns the spawned session address.
+
+        The scheduler has already reserved the cron's slot (``live[cron_id]``)
+        before awaiting us, so the only remaining race is a ``finished`` event
+        that arrives before the address is bound and the task recorded.  Such
+        events are parked in ``_early_finished`` by ``_jobs_loop``; after the
+        launch returns we reconcile once against them and against the live
+        terminal state, so a fast-exiting run is never lost.
+        """
+        b, s = await self._resolve_target({})
+        on = cron.get("on") or None
+        if on == "local":
+            on = None
+        labels = {CRON_LABEL: cron["id"]}
+        if cron.get("name"):
+            labels["aihead.name"] = cron["name"]
+        if cron.get("kind") == "command":
+            result = await b.run_terminal(
+                line=cron["line"],
+                cwd=cron.get("cwd"),
+                on=on,
+                keep=False,
+                labels=labels,
+                no_parent=True,
+            )
+        else:
+            result = await s.launch_worker(
+                objective=cron["prompt"],
+                harness=cron.get("harness") or "pi",
+                model=cron.get("model"),
+                effort=cron.get("effort"),
+                name=cron.get("name"),
+                parent=None,
+                on=on,
+                keep=False,
+                labels=labels,
+                cwd=cron.get("cwd"),
+                env=self._cockpit_env_for_target(b, on=on),
+                standalone=True,
+            )
+        address = result.get("address") if isinstance(result, dict) else None
+        if not address:
+            return None
+        task = self.tasks.record(
+            cron.get("prompt") or cron.get("line"),
+            session_address=address,
+            origin="cron",
+            host=cron.get("on"),
+        )
+        await self._reconcile_cron_run(cron, address, task["id"], bridge=b)
+        return address
+
+    async def _reconcile_cron_run(
+        self, cron: dict, address: str, task_id: str, *, bridge
+    ) -> None:
+        """Complete a freshly launched cron run if it already finished.
+
+        A fast-exiting terminal can emit ``finished`` before this run was
+        registered; the slot would then stay live forever (blocking every later
+        fire) and the task would stay ``running`` forever.  Checks the parked
+        events first, then the terminal's live state, and releases both.
+        """
+        status = self._early_finished.pop(address, None)
+        if status is None and bridge is not None:
+            try:
+                term = await bridge.get_terminal(address)
+            except Exception as exc:  # best effort; the event path still works
+                logger.debug("cockpit crons: cannot inspect %s: %s", address, exc)
+                term = None
+            if isinstance(term, dict) and (
+                term.get("state") == "finished" or term.get("exit_code") is not None
+            ):
+                status = terminal_status(
+                    {"exit_code": term.get("exit_code"), "reason": term.get("reason")}
+                )
+        if status is None:
+            return
+        self.scheduler.finish(cron["id"], status)
+        self.tasks.finish(task_id, status)
+        logger.info(
+            "cockpit crons: %s (%s) finished before registration -> %s",
+            cron.get("name"), cron["id"], status,
+        )
+
+    def _park_early_finish(self, event: dict) -> None:
+        """Remember a ``finished`` event so a not-yet-registered run can pick it up."""
+        address = event.get("terminal")
+        if not isinstance(address, str) or not address:
+            return
+        if address in self.scheduler.live.values():
+            return  # already registered; handle_event will complete it
+        if len(self._early_finished) >= 200:
+            self._early_finished.pop(next(iter(self._early_finished)))
+        self._early_finished[address] = terminal_status(
+            event.get("data") if isinstance(event.get("data"), dict) else {}
+        )
+
+    def _record_launch(self, result, objective, *, origin: str, on: str | None) -> None:
+        """Record a running task for a freshly spawned session (best effort)."""
+        try:
+            if not isinstance(result, dict):
+                return
+            address = result.get("address")
+            if not isinstance(address, str) or not address:
+                return
+            if origin == "ai" and result.get("created") is False:
+                return  # re-used an existing AiHead session, nothing new is running
+            self.tasks.record(
+                objective, session_address=address, origin=origin, host=on or "local"
+            )
+        except Exception as exc:  # never fail a launch because the ledger hiccuped
+            logger.warning("cockpit tasks: could not record %s launch: %s", origin, exc)
+
+    async def _jobs_loop(self) -> None:
+        """Follow Core events to release finished cron runs and close running tasks."""
+        while True:
+            events = None
+            try:
+                events = self.bridge.subscribe_events()
+                async for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "finished":
+                        self._park_early_finish(event)
+                    try:
+                        self.scheduler.handle_event(event)
+                        self.tasks.handle_event(event)
+                    except Exception as exc:
+                        logger.warning("cockpit jobs: event handling failed: %s", exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("cockpit jobs: event stream lost (%s); retrying", exc)
+            finally:
+                if events is not None:
+                    try:
+                        await events.aclose()
+                    except Exception:
+                        pass
+            await asyncio.sleep(1.0)
 
     def _valid_token(self, value):
         return isinstance(value, str) and hmac.compare_digest(
@@ -864,6 +1033,11 @@ class CockpitServer:
                 return {"deleted": deleted_id}, 200
             raise HTTPError(404, "Not found", "not_found")
 
+        if path == "/api/tasks" and method == "GET":
+            return {"tasks": self.tasks.list()}, 200
+        if path == "/api/crons" or raw_segments[1:3] == ["api", "crons"]:
+            return await self._dispatch_crons(method, raw_segments, data)
+
         b, s = await self._resolve_target(query)
         on_query = self._parse_on(query)
 
@@ -1176,7 +1350,9 @@ class CockpitServer:
                     cockpit_env = self._cockpit_env_for_target(b, on=on_target)
                     if cockpit_env:
                         expert_kwargs["env"] = cockpit_env
-                    return await s.launch_expert(expert, **expert_kwargs), 201
+                    result = await s.launch_expert(expert, **expert_kwargs)
+                    self._record_launch(result, expert, origin="expert", on=on_target)
+                    return result, 201
                 if path == "/api/aihead/ensure":
                     if "use_merge_requests" in data:
                         required("use_merge_requests", bool)
@@ -1188,7 +1364,14 @@ class CockpitServer:
                         ensure_kwargs["on"] = on_target
                     elif "on" in ensure_kwargs and ensure_kwargs["on"] is None:
                         ensure_kwargs.pop("on")
-                    return await s.ensure_aihead(**ensure_kwargs), 200
+                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    if cockpit_env:
+                        ensure_kwargs.setdefault("env", cockpit_env)
+                    result = await s.ensure_aihead(**ensure_kwargs)
+                    self._record_launch(
+                        result, data.get("task") or "AiHead session", origin="ai", on=on_target
+                    )
+                    return result, 200
                 if path == "/api/aihead/send":
                     required("text", str)
                     if not isinstance(data.get("force", False), bool):
@@ -1209,7 +1392,14 @@ class CockpitServer:
                         wk_kwargs["on"] = on_target
                     elif "on" in wk_kwargs and wk_kwargs["on"] is None:
                         wk_kwargs.pop("on")
-                    return await s.launch_worker(**wk_kwargs), 201
+                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    if cockpit_env and not isinstance(wk_kwargs.get("env"), dict):
+                        wk_kwargs["env"] = cockpit_env
+                    result = await s.launch_worker(**wk_kwargs)
+                    self._record_launch(
+                        result, wk_kwargs.get("objective"), origin="user", on=on_target
+                    )
+                    return result, 201
                 if path == "/api/host/skills/install":
                     install_kwargs = {
                         "harnesses": data.get("harnesses"),
@@ -1282,6 +1472,55 @@ class CockpitServer:
                 return await s.update_aihead_settings(**data), 200
         except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
             raise HTTPError(400, str(exc)) from exc
+        raise HTTPError(404, "Not found", "not_found")
+
+    async def _dispatch_crons(self, method, raw_segments, data):
+        """GET/POST /api/crons, GET/PATCH/DELETE /api/crons/{id}, POST .../run."""
+        try:
+            segments = raw_segments[1:]
+            if segments == ["api", "crons"]:
+                if method == "GET":
+                    return {"crons": self.crons.list(), "volatile": self.crons.volatile}, 200
+                if method == "POST":
+                    if not isinstance(data, dict):
+                        raise CronError("Payload must be an object")
+                    return self.crons.create(data), 201
+            if len(segments) in {3, 4} and segments[:2] == ["api", "crons"] and segments[2]:
+                cron_id, action = segments[2], (segments[3] if len(segments) == 4 else "")
+                if not action:
+                    if method == "GET":
+                        cron = self.crons.get(cron_id)
+                        if cron is None:
+                            raise CronError("Cron not found", status_code=404, code="not_found")
+                        return cron, 200
+                    if method == "PATCH":
+                        if not isinstance(data, dict):
+                            raise CronError("Payload must be an object")
+                        return self.crons.update(cron_id, data), 200
+                    if method == "DELETE":
+                        if not self.crons.delete(cron_id):
+                            raise CronError("Cron not found", status_code=404, code="not_found")
+                        return {"deleted": cron_id}, 200
+                elif action == "run" and method == "POST":
+                    cron = self.crons.get(cron_id)
+                    if cron is None:
+                        raise CronError("Cron not found", status_code=404, code="not_found")
+                    if self.scheduler.is_live(cron_id):
+                        raise CronError(
+                            f"Cron {cron_id} already running ({self.scheduler.live[cron_id]})",
+                            status_code=409,
+                            code="conflict",
+                        )
+                    address = await self.scheduler.fire(cron)
+                    if address is None:  # lost a race with a scheduled fire
+                        raise CronError(
+                            f"Cron {cron_id} already running ({self.scheduler.live.get(cron_id)})",
+                            status_code=409,
+                            code="conflict",
+                        )
+                    return {"ok": True, "session_address": address or None}, 200
+        except CronError as exc:
+            raise HTTPError(exc.status_code, str(exc), exc.code) from exc
         raise HTTPError(404, "Not found", "not_found")
 
     async def _sse(self, writer, query=None):

@@ -24,7 +24,7 @@ Or download **`AiHead.Cockpit_*_x64-setup.exe`** (or `.msi`) manually from [GitH
    READY http://127.0.0.1:<port>
    ```
 4. The Tauri host validates that the URL is HTTP on loopback, then navigates the WebView2 window directly to `http://127.0.0.1:<port>/?token=<token>`. `CockpitServer` validates the token, sets the `HttpOnly; SameSite=Strict` `aihead_cockpit_session` cookie, and redirects (`302`) to `/`.
-5. Closing the window or selecting **Quit** from the system tray drops the sidecar's `stdin` pipe (triggering clean EOF shutdown) and terminates the process if it does not exit within the grace period.
+5. Selecting **Quit** from the system tray drops the sidecar's `stdin` pipe (triggering clean EOF shutdown) and terminates the process if it does not exit within the grace period. Closing the window does **not** exit: see [Close to tray](#close-to-tray) below.
 
 ## Connecting to Local & Remote `hc` Instances (No Docker Required)
 
@@ -106,6 +106,14 @@ Installers are written to:
 
 - `desktop/src-tauri/target/release/bundle/nsis/`
 - `desktop/src-tauri/target/release/bundle/msi/`
+
+## Close to tray
+
+Closing the Cockpit window (**X**, Alt+F4) hides the window instead of exiting. The Tauri host and the bundled sidecar keep running, so live terminals, crons, and the scheduler are not interrupted; the app stays in the system tray. Double-click the tray icon or choose **Open AiHead Cockpit** to bring the window back. **Quit** in the tray menu is the only real exit: it stops the sidecar (stdin EOF, then a forced kill after the grace period) and terminates the process. The auto-updater is unaffected — `download_and_install` stops the sidecar explicitly and then calls `app.restart()`, which does not go through the window close path.
+
+### Crons in the Windows app are non-persistent
+
+The sidecar is spawned with `AIHEAD_COCKPIT_CRONS_VOLATILE=1`, so scheduled crons (the **Crons** pane) live only in memory and are discarded when the app quits. The Crons pane shows a **Non-persistent (Windows app)** badge while this mode is active. Running crons that you want to keep across restarts belong in a Docker or user-service Cockpit, where crons persist in the `cockpit-home` state directory.
 
 ## Signed Auto-Updater Setup (One-Time 2-Step Configuration)
 

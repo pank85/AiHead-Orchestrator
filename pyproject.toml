@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "herdr-master"
-version = "0.6.4"
+version = "0.7.0"
 description = "Universal multi-master, multi-worker cross-harness AI orchestrator and TUI built on Herdr"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -48,6 +48,7 @@ dependencies = [
     "tomli>=2.0.1;python_version<'3.11'",
     "tomli-w>=1.0.0",
     "ruamel.yaml>=0.18,<0.19",
+    "croniter>=3.0",
 ]
 
 [project.urls]
@@ -85,6 +86,7 @@ packages = ["src/herdr_master"]
 "skills/ergo/SKILL.md" = "herdr_master/_skills/ergo/SKILL.md"
 "skills/ergo/backends/core.md" = "herdr_master/_skills/ergo/backends/core.md"
 "skills/expertcreator/SKILL.md" = "herdr_master/_skills/expertcreator/SKILL.md"
+"skills/crons/SKILL.md" = "herdr_master/_skills/crons/SKILL.md"
 "scripts/herdr-ask.sh" = "herdr_master/_scripts/herdr-ask.sh"
 "skills/orchestration/SKILL.md" = "herdr_master/_skills/orchestration/SKILL.md"
 "skills/orchestration/backends/core.md" = "herdr_master/_skills/orchestration/backends/core.md"

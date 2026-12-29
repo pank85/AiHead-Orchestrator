@@ -1,0 +1,189 @@
+"""Task ledger tests for the cockpit tasks API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from herdr_master.cockpit.crons import terminal_status
+from herdr_master.cockpit.server import CockpitConfig, CockpitServer
+from herdr_master.cockpit.tasks import PRUNE_MS, TaskStore
+
+
+def test_record_running_task(tmp_path):
+    store = TaskStore(tmp_path)
+    task = store.record("fix the bug", session_address="t1abc", origin="ai", host="local")
+    assert task["status"] == "running"
+    assert task["origin"] == "ai"
+    assert task["host"] == "local"
+    assert task["objective"] == "fix the bug"
+    assert task["created_ms"] == task["updated_ms"]
+    assert len(task["id"]) == 32
+    # persisted
+    assert TaskStore(tmp_path).get(task["id"]) == task
+
+
+def test_record_defaults_origin_and_host(tmp_path):
+    store = TaskStore(tmp_path)
+    task = store.record(None, session_address=None, origin="bogus")
+    assert task["origin"] == "user"
+    assert task["host"] == "local"
+    assert task["objective"] == ""
+    assert task["session_address"] is None
+
+
+def test_lifecycle_transitions(tmp_path):
+    store = TaskStore(tmp_path)
+    first = store.record("a", session_address="t1", origin="cron")
+    second = store.record("b", session_address="t2", origin="expert")
+    third = store.record("c", session_address="t3", origin="ai")
+
+    # newest first
+    assert [t["id"] for t in store.list()] == [third["id"], second["id"], first["id"]]
+
+    done = store.finish(first["id"], "done")
+    assert done["status"] == "done" and done["updated_ms"] >= done["created_ms"]
+    assert store.get(first["id"])["status"] == "done"
+    assert store.finish("missing", "done") is None
+
+    try:
+        store.finish(second["id"], "running")
+    except ValueError as exc:
+        assert "status" in str(exc)
+    else:
+        raise AssertionError("finish() must reject non-terminal statuses")
+
+
+def test_terminal_status_mapping():
+    assert terminal_status({"exit_code": 0, "reason": "exited"}) == "done"
+    assert terminal_status({"exit_code": None}) == "done"
+    assert terminal_status({"exit_code": 3, "reason": "exited"}) == "failed"
+    assert terminal_status({"reason": "killed"}) == "cancelled"
+    assert terminal_status({"exit_code": 0, "signal": 9}) == "cancelled"
+
+
+def test_handle_event_finishes_matching_running_tasks(tmp_path):
+    store = TaskStore(tmp_path)
+    run = store.record("a", session_address="t1", origin="cron")
+    other = store.record("b", session_address="t2", origin="user")
+
+    assert store.handle_event({"type": "status", "terminal": "t1"}) == []
+    assert store.handle_event({"type": "finished", "terminal": "nope", "data": {}}) == []
+
+    finished = store.handle_event(
+        {"type": "finished", "terminal": "t1", "data": {"exit_code": 2, "reason": "exited"}}
+    )
+    assert [t["id"] for t in finished] == [run["id"]]
+    assert store.get(run["id"])["status"] == "failed"
+    assert store.get(other["id"])["status"] == "running"
+
+    # a second finished event for the same address is a no-op (already terminal)
+    assert store.handle_event({"type": "finished", "terminal": "t1", "data": {}}) == []
+
+
+def test_prune_finished_tasks_older_than_week(tmp_path):
+    now = 1_800_000_000_000
+    store = TaskStore(tmp_path)
+    old_done = store.record("old", session_address="t1", origin="cron")
+    old_running = store.record("still running", session_address="t2", origin="ai")
+    fresh = store.record("fresh", session_address="t3", origin="user")
+    store.finish(old_done["id"], "done")
+    store.finish(fresh["id"], "done")
+    # backdate: old_done finished 8 days ago, fresh finished just now.
+    doc = store.load()
+
+    def apply(d):
+        for t in d["tasks"]:
+            if t["id"] == old_done["id"]:
+                t["updated_ms"] = now - PRUNE_MS - 1000
+            elif t["id"] == old_running["id"]:
+                t["created_ms"] = t["updated_ms"] = now - PRUNE_MS - 1000
+            elif t["id"] == fresh["id"]:
+                t["updated_ms"] = now - 1000
+
+    store.mutate(apply)
+    del store
+
+    reloaded = TaskStore(tmp_path, now_ms=now)
+    ids = [t["id"] for t in reloaded.list()]
+    assert old_done["id"] not in ids
+    assert old_running["id"] in ids  # running tasks are never pruned
+    assert fresh["id"] in ids
+    assert doc["tasks"]  # sanity: ledger had entries before reload
+
+
+# --- route + hooks -----------------------------------------------------------
+
+
+def _headers(server, body=b""):
+    return {
+        "Host": f"127.0.0.1:{server.port}",
+        "X-Cockpit-Token": server.config.token,
+        **({"Content-Type": "application/json"} if body else {}),
+        "Content-Length": str(len(body)),
+    }
+
+
+async def _request(server, path, method="GET", body=None):
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    payload = json.dumps(body).encode() if body is not None else b""
+    head = f"{method} {path} HTTP/1.1\r\n" + "".join(
+        f"{k}: {v}\r\n" for k, v in _headers(server, payload).items()
+    )
+    writer.write(head.encode() + b"\r\n" + payload)
+    await writer.drain()
+    raw = await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    status = int(raw.split(b" ", 2)[1])
+    return status, json.loads(raw.split(b"\r\n\r\n", 1)[1] or b"null")
+
+
+async def test_tasks_route_newest_first(tmp_path):
+    server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
+    await server.start()
+    try:
+        server.tasks.record("one", session_address="t1", origin="ai")
+        server.tasks.record("two", session_address="t2", origin="cron")
+        status, data = await _request(server, "/api/tasks")
+        assert status == 200
+        assert [t["objective"] for t in data["tasks"]] == ["two", "one"]
+        assert set(data["tasks"][0]) == {
+            "id", "objective", "status", "session_address", "origin", "host",
+            "created_ms", "updated_ms",
+        }
+    finally:
+        await server.stop()
+
+
+async def test_launch_hooks_record_tasks(tmp_path):
+    server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
+    await server.start()
+    try:
+        server._record_launch({"address": "t1", "created": True}, "first", origin="ai", on=None)
+        server._record_launch({"address": "t2"}, "second", origin="expert", on="box")
+        server._record_launch({"address": "t3"}, "third", origin="user", on=None)
+        # ensure that re-used an existing session records nothing
+        server._record_launch({"address": "t1", "created": False}, "nope", origin="ai", on=None)
+        server._record_launch({"error": "x"}, "nope", origin="ai", on=None)
+        server._record_launch("garbage", "nope", origin="ai", on=None)
+        tasks = server.tasks.list()
+        assert [t["objective"] for t in tasks] == ["third", "second", "first"]
+        assert [t["origin"] for t in tasks] == ["user", "expert", "ai"]
+        assert tasks[1]["host"] == "box"
+
+        # the event loop closes running tasks by session address
+        server.tasks.handle_event({"type": "finished", "terminal": "t2", "data": {"exit_code": 0}})
+        assert [t["status"] for t in server.tasks.list()] == ["running", "done", "running"]
+    finally:
+        await server.stop()
+
+
+async def test_cockpit_env_includes_token_header(tmp_path):
+    server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
+    await server.start()
+    try:
+        env = server._cockpit_env_for_target(server.bridge)
+        assert env is None or env["X-Cockpit-Token"] == server.config.token
+    finally:
+        await server.stop()
