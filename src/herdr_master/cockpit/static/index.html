@@ -428,66 +428,91 @@
   <div class="page-heading">
     <div>
       <span class="eyebrow">SECRETS &amp; CREDENTIALS</span>
-      <h2>Vault</h2>
+      <div class="vault-title-row">
+        <h2>Vault</h2>
+        <span id="vault-count" class="vault-badge" aria-live="polite">0 secrets</span>
+      </div>
       <p>Store encrypted secrets safely. Values are write-only and never returned by the API.</p>
     </div>
     <div class="button-row">
-      <button type="button" id="vault-refresh">Refresh</button>
+      <button type="button" id="vault-refresh" aria-label="Refresh vault secrets">Refresh</button>
     </div>
   </div>
   <details class="help">
     <summary>? Vault help</summary>
-    <p>Secrets stored in the Vault are encrypted at rest. Only safe metadata (key, label, scope, description, updated timestamp) is listed here. To rotate a secret, submit the same key with a new value.</p>
+    <p>Secrets stored in the Vault are encrypted at rest. Only safe metadata (key, label, scope, description, updated timestamp) is listed here. To rotate a secret, click <strong>Update</strong> on a row or submit the same key with a new value.</p>
   </details>
-  <p id="vault-status" role="status" aria-live="polite" hidden></p>
+  <p id="vault-status" class="vault-status" role="status" aria-live="polite" hidden></p>
   <p id="vault-error" class="field-error" role="alert" hidden></p>
-  <div class="grid two">
-    <article class="card wide">
-      <div class="page-heading">
+  <div class="vault-layout">
+    <article class="card vault-list-card">
+      <div class="vault-toolbar">
         <h3>Stored secrets</h3>
-        <form id="vault-filter-form" class="button-row">
+        <form id="vault-filter-form" class="button-row vault-filter-form" role="search" aria-label="Filter secrets by scope">
           <label class="sr-only" for="vault-scope-filter">Filter by scope</label>
-          <input id="vault-scope-filter" type="search" placeholder="Filter by scope...">
+          <input id="vault-scope-filter" type="search" placeholder="Filter by scope..." aria-label="Filter by scope">
           <button type="submit">Filter</button>
           <button type="button" id="vault-scope-clear">Clear</button>
         </form>
       </div>
-      <div class="table-wrap">
-        <table id="vault-table">
+      <div class="table-wrap vault-table-wrap">
+        <table id="vault-table" class="vault-table">
           <thead>
             <tr>
-              <th>Key</th>
-              <th>Label</th>
-              <th>Scope</th>
-              <th>Description</th>
-              <th>Updated</th>
-              <th>Actions</th>
+              <th scope="col">Key</th>
+              <th scope="col">Label</th>
+              <th scope="col">Scope</th>
+              <th scope="col">Description</th>
+              <th scope="col">Updated</th>
+              <th scope="col" class="vault-actions-col">Actions</th>
             </tr>
           </thead>
           <tbody id="vault-list"></tbody>
         </table>
       </div>
-      <p id="vault-empty" class="empty" hidden>No secrets found.</p>
+      <div id="vault-empty" class="vault-empty" hidden>
+        <p id="vault-empty-text" class="empty">No secrets stored in the Vault yet.</p>
+        <button type="button" id="vault-empty-add" class="primary">Add your first secret</button>
+      </div>
     </article>
-    <article class="card">
-      <h3>Add / Update secret</h3>
-      <form id="vault-form" class="form-grid">
-        <label>Key
-          <input name="key" id="vault-key" required autocomplete="off" placeholder="OPENAI_API_KEY">
-        </label>
-        <label>Value
-          <input name="value" id="vault-value" type="password" required autocomplete="new-password" placeholder="Secret value (write-only)">
-        </label>
-        <label>Label
+    <article class="card vault-form-card">
+      <div class="vault-form-header">
+        <h3 id="vault-form-title">Add / Update secret</h3>
+        <button type="button" id="vault-form-reset" class="vault-link-btn" hidden>Cancel update</button>
+      </div>
+      <p class="vault-helper">Submitting an existing key rotates its value. Stored values cannot be viewed after saving.</p>
+      <form id="vault-form" class="form-grid" novalidate>
+        <div class="vault-field">
+          <label for="vault-key">Key <span class="vault-required" aria-hidden="true">*</span></label>
+          <input name="key" id="vault-key" required autocomplete="off" placeholder="OPENAI_API_KEY" aria-describedby="vault-key-help vault-key-error">
+          <span id="vault-key-help" class="vault-field-help">Letters, numbers, underscores, or hyphens.</span>
+          <span id="vault-key-error" class="field-error" role="alert" hidden></span>
+        </div>
+        <div class="vault-field">
+          <label for="vault-value">Value <span class="vault-required" aria-hidden="true">*</span></label>
+          <div class="vault-password-wrap">
+            <input name="value" id="vault-value" type="password" required autocomplete="new-password" placeholder="Secret value (write-only)" aria-describedby="vault-value-help vault-value-error">
+            <button type="button" id="vault-value-toggle" class="vault-toggle-btn" aria-controls="vault-value" aria-pressed="false" aria-label="Show entered secret value">Show</button>
+          </div>
+          <span id="vault-value-help" class="vault-field-help">Only toggles visibility while typing; never reveals stored secrets.</span>
+          <span id="vault-value-error" class="field-error" role="alert" hidden></span>
+        </div>
+        <div class="vault-field">
+          <label for="vault-label">Label</label>
           <input name="label" id="vault-label" autocomplete="off" placeholder="Optional display label">
-        </label>
-        <label>Scope
+        </div>
+        <div class="vault-field">
+          <label for="vault-scope">Scope</label>
           <input name="scope" id="vault-scope" autocomplete="off" placeholder="e.g. global, project">
-        </label>
-        <label>Description
+        </div>
+        <div class="vault-field">
+          <label for="vault-description">Description</label>
           <textarea name="description" id="vault-description" rows="2" placeholder="Optional description"></textarea>
-        </label>
-        <button type="submit" class="primary">Save secret</button>
+        </div>
+        <p id="vault-form-feedback" class="vault-form-feedback" role="status" aria-live="polite" hidden></p>
+        <div class="button-row vault-form-actions">
+          <button type="submit" id="vault-submit" class="primary">Save secret</button>
+        </div>
       </form>
     </article>
   </div>
