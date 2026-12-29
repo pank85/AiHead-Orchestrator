@@ -226,6 +226,7 @@ async def ensure_core_aihead(
     snapshot: Mapping[str, Any] | None = None,
     snapshot_path: Path | None = None,
     env: Mapping[str, str] | None = None,
+    allow_multiple: bool = False,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -302,39 +303,44 @@ async def ensure_core_aihead(
     else:
         effort = None
     digest = sha256(str(project).encode("utf-8")).hexdigest()
-    name = f"aihead-{digest[:24]}"
+    name = (
+        f"aihead-{digest[:24]}-{uuid.uuid4().hex[:6]}"
+        if allow_multiple
+        else f"aihead-{digest[:24]}"
+    )
     labels = {"aihead.role": "head", "aihead.project": digest}
 
-    if bridge is not None:
-        try:
-            if hasattr(bridge, "list_terminals"):
-                listing = await bridge.list_terminals(all_terminals=True)
-            else:
-                rpc_fn = getattr(bridge, "rpc", None) or bridge._rpc
-                listing = await rpc_fn("terminal.list", {"all": True}, timeout=timeout)
-        except Exception as exc:
-            raise CoreAiHeadError(f"Core terminal list failed: {exc}") from exc
-    else:
-        listing = await core_client.terminal_list(timeout=timeout, executable=executable)
-    if not isinstance(listing, dict) or not isinstance(listing.get("terminals"), list):
-        raise CoreAiHeadError("invalid Core terminal list; refusing to start")
     matches = []
-    for terminal in listing["terminals"]:
-        if not isinstance(terminal, dict) or terminal.get("state") not in ("live", "finished"):
-            raise CoreAiHeadError("invalid Core terminal entry; refusing to start")
-        if terminal["state"] != "live":
-            continue
-        terminal_labels = terminal.get("labels")
-        if not isinstance(terminal_labels, dict):
-            raise CoreAiHeadError("invalid Core terminal labels; refusing to start")
-        by_name = terminal.get("name") == name
-        by_label = all(terminal_labels.get(k) == v for k, v in labels.items())
-        if by_name != by_label:
-            raise CoreAiHeadError("conflicting Core AiHead identity; refusing to start")
-        if by_name:
-            matches.append(terminal)
-    if len(matches) > 1:
-        raise CoreAiHeadError("multiple Core AiHeads match this project")
+    if not allow_multiple:
+        if bridge is not None:
+            try:
+                if hasattr(bridge, "list_terminals"):
+                    listing = await bridge.list_terminals(all_terminals=True)
+                else:
+                    rpc_fn = getattr(bridge, "rpc", None) or bridge._rpc
+                    listing = await rpc_fn("terminal.list", {"all": True}, timeout=timeout)
+            except Exception as exc:
+                raise CoreAiHeadError(f"Core terminal list failed: {exc}") from exc
+        else:
+            listing = await core_client.terminal_list(timeout=timeout, executable=executable)
+        if not isinstance(listing, dict) or not isinstance(listing.get("terminals"), list):
+            raise CoreAiHeadError("invalid Core terminal list; refusing to start")
+        for terminal in listing["terminals"]:
+            if not isinstance(terminal, dict) or terminal.get("state") not in ("live", "finished"):
+                raise CoreAiHeadError("invalid Core terminal entry; refusing to start")
+            if terminal["state"] != "live":
+                continue
+            terminal_labels = terminal.get("labels")
+            if not isinstance(terminal_labels, dict):
+                raise CoreAiHeadError("invalid Core terminal labels; refusing to start")
+            by_name = terminal.get("name") == name
+            by_label = all(terminal_labels.get(k) == v for k, v in labels.items())
+            if by_name != by_label:
+                raise CoreAiHeadError("conflicting Core AiHead identity; refusing to start")
+            if by_name:
+                matches.append(terminal)
+        if len(matches) > 1:
+            raise CoreAiHeadError("multiple Core AiHeads match this project")
     if matches:
         address = matches[0].get("address")
         if not isinstance(address, str) or not address.strip():
