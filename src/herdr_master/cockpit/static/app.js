@@ -5136,6 +5136,14 @@ function syncCronPromptLabel() {
   form.elements.prompt.placeholder = isCommand ? 'Shell command to run on the host' : 'Describe the job for the AiHead worker';
 }
 $('#cron-form').elements.kind.addEventListener('change', syncCronPromptLabel);
+$('#cron-schedule-help')?.addEventListener('click', e => {
+  const btn = e.target.closest('button[data-cron-example]');
+  if (!btn) return;
+  const input = $('#cron-form').elements.schedule;
+  input.value = btn.dataset.cronExample;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.focus();
+});
 $('#cron-new').onclick = () => openCronDialog(null);
 $('#crons-refresh').onclick = action(refreshCrons);
 $('#cron-form').onsubmit = action(async e => {
