@@ -28,14 +28,17 @@ from herdr_master.cockpit.experts import (
     validate_slug,
 )
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer, validate_bind_config
+from herdr_master.cockpit.vault import VaultStore
 
 cockpit_app = typer.Typer(
     invoke_without_command=True, help="Start or manage the AiHead Web Cockpit."
 )
 auth_app = typer.Typer(help="Manage authenticator settings.")
 service_app = typer.Typer(help="Manage the user service.")
+vault_app = typer.Typer(help="Manage Cockpit secrets vault.")
 cockpit_app.add_typer(auth_app, name="auth")
 cockpit_app.add_typer(service_app, name="service")
+cockpit_app.add_typer(vault_app, name="vault")
 
 
 def build_connect_command(
@@ -837,3 +840,89 @@ def expert_post(
         typer.echo(json.dumps(saved, indent=2))
         return
     typer.echo(f"Saved expert '{saved['id']}' ({saved['name']})")
+
+
+@vault_app.command("set")
+def vault_set(
+    key: str = typer.Argument(..., help="Secret key (slug or environment variable name)."),
+    value: str = typer.Option(..., "--value", help="Secret value to store."),
+    label: Optional[str] = typer.Option(None, "--label", help="Optional label/description."),
+    scope: Optional[str] = typer.Option(
+        None, "--scope", help="Optional scope ('global' or 'project')."
+    ),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Store or update a secret in the Cockpit vault."""
+    try:
+        meta = VaultStore(auth_dir).set_secret(key, value, label=label, scope=scope)
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Saved secret '{meta['key']}' (scope={meta['scope']})")
+
+
+@vault_app.command("list")
+def vault_list(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    scope: Optional[str] = typer.Option(
+        None, "--scope", help="Optional scope filter ('global' or 'project')."
+    ),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """List stored vault secret metadata (never prints raw values)."""
+    try:
+        items = VaultStore(auth_dir).list_secrets(scope=scope)
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if as_json:
+        typer.echo(json.dumps({"secrets": items}, indent=2))
+        return
+    if not items:
+        typer.echo("No secrets stored.")
+        return
+    for item in items:
+        label_suffix = f"  — {item['label']}" if item.get("label") else ""
+        typer.echo(f"{item['key']}  [{item['scope']}]{label_suffix}")
+
+
+@vault_app.command("get")
+def vault_get(
+    key: str = typer.Argument(..., help="Secret key to retrieve."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Retrieve a raw secret value by key."""
+    try:
+        value = VaultStore(auth_dir).get_secret(key)
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if value is None:
+        typer.echo(f"Secret not found: {key}", err=True)
+        raise typer.Exit(1)
+    typer.echo(value)
+
+
+@vault_app.command("delete")
+def vault_delete(
+    key: str = typer.Argument(..., help="Secret key to delete."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Delete a secret from the Cockpit vault."""
+    try:
+        deleted = VaultStore(auth_dir).delete_secret(key)
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not deleted:
+        typer.echo(f"Secret not found: {key}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Deleted secret '{key}'")
