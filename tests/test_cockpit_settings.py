@@ -422,17 +422,17 @@ async def test_settings_harnesses_do_not_shadow_ancestor_disables(tmp_path: Path
     await services.save_settings(
         {
             "expected_revision": snap["revision"],
-            "values": {"aihead": {"automode": True}, "harnesses": {"gemini": False}},
+            "values": {"aihead": {"automode": True}, "harnesses": {"hermes": False}},
         }
     )
     reloaded = load_project_config(child_cfg)
-    assert reloaded.models.harnesses == {"gemini": False}
+    assert reloaded.models.harnesses == {"hermes": False}
     assert "codex" not in reloaded.models.harnesses
     assert "pi" not in reloaded.models.harnesses
 
     effective = load_effective_models_state(child_cfg)
     assert "codex" in effective.disabled_harnesses
-    assert "gemini" in effective.disabled_harnesses
+    assert "hermes" in effective.disabled_harnesses
 
 
 @pytest.mark.parametrize(

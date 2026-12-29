@@ -28,7 +28,6 @@ ALL_HARNESSES = [
     ("claude", "claude-sonnet-4-6", "medium", "argv_unconfirmed"),
     ("opencode", "openai/gpt-5", "high", "argv_unconfirmed"),
     ("codex", "gpt-5", None, "argv_unconfirmed"),
-    ("gemini", "gemini-2.5-pro", None, "argv_unconfirmed"),
     ("hermes", "openai/gpt-5", "medium", "query_file_unconfirmed"),
     ("kilo", "kilo-fast", "low", "argv_unconfirmed"),
 ]
@@ -1018,7 +1017,6 @@ def test_launch_core_workflow_all_skills_and_native_gate(
 
 @pytest.mark.parametrize("non_native_kind,model", [
     ("codex", "gpt-5"),
-    ("gemini", "gemini-2.5-pro"),
     ("hermes", "openai/gpt-5"),
     ("kilo", "kilo-fast"),
 ])

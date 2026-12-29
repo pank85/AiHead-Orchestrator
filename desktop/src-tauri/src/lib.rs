@@ -616,11 +616,120 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct InstallHcResult {
+    ok: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn hc_binary_names() -> &'static [&'static str] {
+    if cfg!(windows) { &["hc.exe", "hc.cmd", "hc"] } else { &["hc"] }
+}
+
+fn find_local_hc() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        for var in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles", "ProgramData"] {
+            if let Some(base) = env::var_os(var).map(PathBuf::from) {
+                for sub in ["Herdr", "Herdr\\bin", "Programs\\Herdr", "Programs\\Herdr\\bin", "herdr", "herdr\\bin", "bin", ".herdr\\bin", ".local\\bin"] {
+                    dirs.push(base.join(sub));
+                }
+            }
+        }
+    }
+    dirs.iter()
+        .flat_map(|d| hc_binary_names().iter().map(move |n| d.join(n)))
+        .find(|c| c.is_file())
+}
+
+/// Returns the path to a local `hc` executable, or `None` when it is missing.
+#[tauri::command]
+fn check_local_hc() -> Option<String> {
+    find_local_hc().map(|p| p.display().to_string())
+}
+
+#[tauri::command]
+async fn install_local_hc() -> Result<InstallHcResult, String> {
+    if !cfg!(windows) {
+        return Err("Installing hc from the desktop app is only supported on Windows.".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "irm https://releases.herdr.dev/app/install.ps1 | iex"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().map_err(|e| format!("Failed to run powershell: {e}"))?;
+        Ok(InstallHcResult {
+            ok: out.status.success(),
+            exit_code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_local_folder() -> Result<Option<String>, String> {
+    if !cfg!(windows) {
+        return Err("Native folder picker is only supported on Windows".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Select a project folder'
+$dlg.ShowNewFolderButton = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.SelectedPath)
+}"#;
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to open folder picker: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("Folder picker exited with status {}", out.status)
+            } else {
+                stderr
+            });
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if selected.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(selected))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(SidecarState::new())
+        .invoke_handler(tauri::generate_handler![
+            check_local_hc,
+            install_local_hc,
+            pick_local_folder
+        ])
         .setup(|app| {
             let updater_configured = configured_updater_pubkey(app.config()).is_some();
             if updater_configured {

@@ -1102,8 +1102,22 @@ async function browseFolders(path) {
     }
   }
 }
-$('#folder-browse').onclick=()=>{
+$('#folder-browse').onclick=async ()=>{
   const cwd=$('#spawn-form').elements.cwd;
+  const tauriInvoke=window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
+  const isWindows=/Win/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '');
+  if(tauriInvoke && isWindows) {
+    try {
+      const picked=await tauriInvoke('pick_local_folder');
+      if(picked) {
+        cwd.value=picked;
+        cwd.dispatchEvent(new Event('input', {bubbles: true}));
+      }
+      return;
+    } catch(_err) {
+      // Fall back to the web folder dialog if native picker fails or is unsupported.
+    }
+  }
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
@@ -5710,3 +5724,24 @@ $('#persona-add-form').onsubmit = action(async e => {
   if ($('#persona-decisions-status')) $('#persona-decisions-status').textContent = 'Decision added.';
   if ($('#persona-status')) $('#persona-status').textContent = 'Decision added.';
 });
+
+(() => {
+  const tauri = window.__TAURI__?.core?.invoke ? window.__TAURI__.core.invoke : window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
+  if (!tauri) return;
+  const banner = $('#hc-banner'), text = $('#hc-banner-text'), btn = $('#hc-install');
+  const check = async () => {
+    try { const found = await tauri('check_local_hc'); banner.hidden = !!found; if (found) text.textContent = ''; return !!found; }
+    catch (e) { return true; }
+  };
+  $('#hc-dismiss').addEventListener('click', () => { banner.hidden = true; });
+  btn.addEventListener('click', async () => {
+    btn.disabled = true; text.textContent = 'Installing hc… this may take a minute.';
+    try {
+      const r = await tauri('install_local_hc');
+      const found = await check();
+      if (!found) { banner.hidden = false; text.textContent = (r.ok ? 'Installer finished but hc was not found (restart may be required). ' : `Install failed (exit ${r.exit_code ?? '?'}). `) + String(r.stderr || r.stdout || '').slice(0, 300); }
+    } catch (e) { banner.hidden = false; text.textContent = `Install failed: ${e}`; }
+    btn.disabled = false;
+  });
+  check();
+})();

@@ -456,8 +456,6 @@ def detect_model_family(harness: Union[HarnessKind, str], model_id: str) -> str:
         return "google"
     if h_key == "claude":
         return "anthropic"
-    if h_key == "gemini":
-        return "google"
     if h_key == "codex":
         return "openai"
     return "unknown"

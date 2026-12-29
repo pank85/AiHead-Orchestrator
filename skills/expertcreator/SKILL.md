@@ -42,14 +42,14 @@ Draft every field cleanly before showing the proposal to the user:
 
 **Mandatory authoring rules:**
 - **Never include secrets, credentials, or repo-specific ephemera**: omit API keys, tokens, passwords, private endpoints, personal paths, one-off branch/PR/ticket IDs, and temporary workspace paths. Generalize repository-specific details into discovery steps (e.g. "inspect the project's test runner and config files first") or explicit placeholders.
-- **Harness-agnostic instructions**: keep saved Markdown instructions portable across all 8 Herdr Core harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`). Avoid single-harness CLI flags, vendor-only tool names, or host-specific slash-command internals unless explicitly requested by the user.
+- **Harness-agnostic instructions**: keep saved Markdown instructions portable across all 7 Herdr Core harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `hermes`, `kilo`). Avoid single-harness CLI flags, vendor-only tool names, or host-specific slash-command internals unless explicitly requested by the user.
 
 ### 4. Propose default harness, model, and effort
 Proactively propose advisory launch defaults suited to this Expert's workload and **briefly explain why** each choice fits:
 
-- **`harness`**: One of the 8 valid catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `gemini`, `hermes`, `kilo`), or unset (`Default`) if any harness works equally well.
+- **`harness`**: One of the 7 valid catalog harnesses (`agy`, `pi`, `claude`, `opencode`, `codex`, `hermes`, `kilo`), or unset (`Default`) if any harness works equally well.
 - **`model`**: A catalog-appropriate model ID for the proposed harness (check available models if relevant), or unset (`Default`) to use the harness's configured default model.
-- **`effort`**: One of `low`, `medium`, `high`, or `max` (or unset/`Auto`). Note that `codex` and `gemini` do not accept an explicit effort flag — leave `effort` unset when proposing those harnesses.
+- **`effort`**: One of `low`, `medium`, `high`, or `max` (or unset/`Auto`). Note that `codex` does not accept an explicit effort flag — leave `effort` unset when proposing those harnesses.
 
 Remind the user that saved defaults are advisory and remain editable at launch time.
 

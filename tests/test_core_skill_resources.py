@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_load_core_backend_overlay_for_workflow_skills() -> None:
     ergo_overlay = load_core_backend_overlay("ergo")
     assert ergo_overlay == load_ergo_core_overlay()
-    assert "all 8 catalog harnesses" in ergo_overlay
+    assert "all 7 catalog harnesses" in ergo_overlay
     assert "route_verified" in ergo_overlay
     assert "aihead core ergo preflight" in ergo_overlay
 
@@ -116,7 +116,6 @@ _AIHEAD_HARNESS_HEADINGS = {
     "claude": "## Claude Code (`claude`) Harness Notes",
     "opencode": "## OpenCode (`opencode`) Harness Notes",
     "codex": "## Codex (`codex`) Harness Notes",
-    "gemini": "## Gemini (`gemini`) Harness Notes",
     "hermes": "## Hermes (`hermes`) Harness Notes",
     "kilo": "## Kilo (`kilo`) Harness Notes",
 }

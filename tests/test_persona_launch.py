@@ -127,8 +127,8 @@ def test_native_and_allowlists():
     assert resolve_persona_launch("human-architect", spec=explicit, config=config)["kind"] == "pi"
     with pytest.raises(PersonaLaunchError, match="match"):
         resolve_persona_launch("human-architect", spec=PersonaLaunchSpec(model_source="explicit", harness="pi", model="p/m"), config=config, parent_harness="claude")
-    with pytest.raises(PersonaLaunchError, match="unavailable"):
-        resolve_persona_launch("human-architect", spec=PersonaLaunchSpec(mode="oneshot", model_source="explicit", harness="gemini", model="model"), config=config)
+    with pytest.raises(ValueError):
+        PersonaLaunchSpec(mode="oneshot", model_source="explicit", harness="gemini", model="model")
 
 
 async def test_timeout_partial_missing_and_failure(tmp_path, monkeypatch):

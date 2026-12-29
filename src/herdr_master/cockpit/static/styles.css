@@ -2735,3 +2735,7 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
   .task-table th:nth-child(4),
   .task-table td:nth-child(4) { display: none; }
 }
+
+.hc-banner{position:fixed;top:0;left:0;right:0;z-index:1000;display:flex;gap:.75rem;align-items:center;padding:.5rem 1rem;background:#7a4b00;color:#fff;font-size:13px}
+.hc-banner[hidden]{display:none}
+.hc-banner span{flex:1}

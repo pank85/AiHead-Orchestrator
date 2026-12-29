@@ -755,7 +755,7 @@ def run_aihead(
         None,
         "--harness",
         help=(
-            "Interactive harness override (agy, pi, claude, opencode, codex, gemini, hermes, kilo)."
+            "Interactive harness override (agy, pi, claude, opencode, codex, hermes, kilo)."
         ),
     ),
     model: Optional[str] = typer.Option(
@@ -1437,7 +1437,7 @@ def launch_standalone_aihead(
         None,
         "--harness",
         help=(
-            "Interactive harness override (agy, pi, claude, opencode, codex, gemini, hermes, kilo)."
+            "Interactive harness override (agy, pi, claude, opencode, codex, hermes, kilo)."
         ),
     ),
     model: Optional[str] = typer.Option(

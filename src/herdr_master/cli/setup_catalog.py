@@ -109,7 +109,7 @@ def is_compatible_harness_model(
         if low in _NON_PI_BARE_MODELS or low.endswith(_AGY_EFFORT_SUFFIXES):
             return False
         return True
-    if kind_key in ("claude", "codex", "gemini"):
+    if kind_key in ("claude", "codex"):
         return "/" not in cleaned
     return True
 
@@ -373,8 +373,6 @@ def _catalog_herdr_models() -> Dict[str, List[ChoiceOption]]:
         add("hermes", model, "hermes catalog fallback")
     for model in _CODEX_FALLBACK_MODELS:
         add("codex", model, "codex catalog fallback")
-    for model in _GEMINI_FALLBACK_MODELS:
-        add("gemini", model, "gemini catalog fallback")
     for model in _KILO_FALLBACK_MODELS:
         add("kilo", model, "kilo catalog fallback")
 

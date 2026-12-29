@@ -17,6 +17,11 @@
   <script type="module" src="/static/app.js?v=29"></script>
 </head>
 <body>
+<div id="hc-banner" class="hc-banner" role="alert" hidden>
+  <span id="hc-banner-text">Local <code>hc</code> was not found on this machine.</span>
+  <button id="hc-install" type="button">Install hc</button>
+  <button id="hc-dismiss" type="button" aria-label="Dismiss">&times;</button>
+</div>
 <div class="shell">
 <aside id="fleet" aria-label="Fleet sidebar">
   <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite">CONNECTING</span></div><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar">&laquo;</button></div>
