@@ -1061,7 +1061,7 @@ async function loadFolders() {
 }
 const folderDialog=$('#folder-dialog'), folderEntries=$('#folder-entries');
 const folderRoots=$('#folder-roots'), folderParent=$('#folder-parent'), folderUse=$('#folder-use');
-let folderRequest=0, selectedFolder=null;
+let folderRequest=0, selectedFolder=null, folderFastLaunch=false;
 async function browseFolders(path) {
   const request=++folderRequest;
   const status=$('#folder-status'), location=$('#folder-path');
@@ -1102,9 +1102,34 @@ $('#folder-browse').onclick=()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
+// Fast AiHead: the shared Browse dialog resumes into a default-options ensure instead of the spawn form.
+$('#fast-aihead-open').onclick=action(()=>{
+  folderFastLaunch=true;
+  folderDialog.showModal();
+  browseFolders(null);
+});
+folderDialog.addEventListener('close',()=>{folderFastLaunch=false;});
 folderRoots.onclick=()=>browseFolders(null);
-folderUse.onclick=()=>{
+folderUse.onclick=async()=>{
   if(!selectedFolder) return;
+  const target=selectedFolder;
+  if(folderFastLaunch) {
+    const button=$('#fast-aihead-open');
+    folderFastLaunch=false;
+    folderDialog.close();
+    button.disabled=true;
+    try {
+      const result=await api('/api/aihead/ensure','POST',{cwd:target});
+      await refreshFleet();
+      if(result.address) openTerminal(result.address);
+      else notice(result.reason||result.state||'AiHead launch did not return a terminal address');
+    } catch(error) {
+      notice(error.message);
+    } finally {
+      button.disabled=false;
+    }
+    return;
+  }
   const cwd=$('#spawn-form').elements.cwd;
   cwd.value=selectedFolder;
   cwd.dispatchEvent(new Event('input'));
