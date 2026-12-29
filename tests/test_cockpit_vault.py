@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import ctypes
 import json
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -14,7 +17,7 @@ from typer.testing import CliRunner
 from herdr_master.cli.cockpit import cockpit_app
 from herdr_master.cockpit import vault as vault_module
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer
-from herdr_master.cockpit.vault import VaultStore
+from herdr_master.cockpit.vault import VaultDecryptionError, VaultStore
 
 
 def test_vault_permissions_0600_and_dir_0700(tmp_path: Path):
@@ -31,9 +34,15 @@ def test_vault_permissions_0600_and_dir_0700(tmp_path: Path):
 
     vault_file = auth_dir / "vault.json"
     assert vault_file.is_file()
+    raw_on_disk = vault_file.read_text(encoding="utf-8")
+    assert "sk-super-secret-1234" not in raw_on_disk
     if os.name != "nt":
+        key_file = auth_dir / "vault.key"
+        assert key_file.is_file()
+        assert len(key_file.read_bytes()) == 32
         assert stat.S_IMODE(os.stat(auth_dir).st_mode) == 0o700
         assert stat.S_IMODE(os.stat(vault_file).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(key_file).st_mode) == 0o600
 
 
 def test_vault_atomic_write_and_file_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -254,3 +263,241 @@ async def test_vault_http_routes_never_leak_values(tmp_path: Path):
         assert empty_data == {"secrets": []}
     finally:
         await server.stop()
+
+
+# --- Encryption at rest tests ------------------------------------------------
+
+
+def test_vault_encrypts_at_rest_and_round_trips(tmp_path: Path):
+    store = VaultStore(tmp_path)
+    secret_plain = "sk-live-very-secret-value-42-🔐"
+    secret_prefixed = "enc:literal-user-secret"
+
+    store.set_secret("API_KEY", secret_plain, label="Main")
+    store.set_secret("PREFIXED", secret_prefixed)
+
+    raw_text = (tmp_path / "vault.json").read_text(encoding="utf-8")
+    assert secret_plain not in raw_text
+    assert secret_prefixed not in raw_text
+
+    doc = json.loads(raw_text)
+    stored_a = doc["secrets"]["API_KEY"]["value"]
+    stored_b = doc["secrets"]["PREFIXED"]["value"]
+    assert stored_a.startswith("enc:")
+    assert stored_b.startswith("enc:")
+
+    # Re-writing the same secret uses a fresh nonce (non-deterministic ciphertext)
+    store.set_secret("API_KEY", secret_plain)
+    stored_a2 = json.loads((tmp_path / "vault.json").read_text(encoding="utf-8"))["secrets"][
+        "API_KEY"
+    ]["value"]
+    assert stored_a2 != stored_a
+
+    # Transparent round-trip decryption and delete
+    assert store.get_secret("API_KEY") == secret_plain
+    assert store.get_secret("PREFIXED") == secret_prefixed
+    assert store.delete_secret("API_KEY") is True
+    assert store.get_secret("API_KEY") is None
+
+
+def test_vault_backwards_compatible_legacy_plaintext_and_upgrade(tmp_path: Path):
+    vault_file = tmp_path / "vault.json"
+    vault_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "secrets": {
+                    "LEGACY_KEY": {
+                        "key": "LEGACY_KEY",
+                        "value": "old-plaintext-secret",
+                        "label": "Legacy",
+                        "scope": "global",
+                        "created_ms": 1000,
+                        "updated_ms": 1000,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = VaultStore(tmp_path)
+    assert store.get_secret("LEGACY_KEY") == "old-plaintext-secret"
+
+    # Re-saving upgrades the entry to encrypted at rest
+    store.set_secret("LEGACY_KEY", "old-plaintext-secret")
+    raw_text = vault_file.read_text(encoding="utf-8")
+    assert "old-plaintext-secret" not in raw_text
+    assert store.get_secret("LEGACY_KEY") == "old-plaintext-secret"
+
+
+def test_vault_corrupt_or_wrong_key_fails_closed(tmp_path: Path):
+    store = VaultStore(tmp_path)
+    store.set_secret("TOKEN", "top-secret-token")
+    vault_file = tmp_path / "vault.json"
+    key_file = tmp_path / "vault.key"
+
+    # 1. Tampered ciphertext / tag fails closed
+    doc = json.loads(vault_file.read_text(encoding="utf-8"))
+    orig_val = doc["secrets"]["TOKEN"]["value"]
+    prefix, payload = orig_val.rsplit(":", 1)
+    tampered_bytes = bytearray(base64.urlsafe_b64decode(payload.encode("ascii")))
+    tampered_bytes[-1] ^= 0xFF
+    doc["secrets"]["TOKEN"]["value"] = (
+        f"{prefix}:{base64.urlsafe_b64encode(bytes(tampered_bytes)).decode('ascii')}"
+    )
+    vault_file.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("TOKEN")
+
+    # 2. Invalid base64 fails closed
+    doc["secrets"]["TOKEN"]["value"] = f"{prefix}:!!!not-base64!!!"
+    vault_file.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("TOKEN")
+
+    # 3. Unknown enc: prefix fails closed
+    doc["secrets"]["TOKEN"]["value"] = "enc:unknown:abc123"
+    vault_file.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("TOKEN")
+
+    # 4. Restore valid ciphertext, then replace vault.key with a different key -> fails closed
+    doc["secrets"]["TOKEN"]["value"] = orig_val
+    vault_file.write_text(json.dumps(doc), encoding="utf-8")
+    assert store.get_secret("TOKEN") == "top-secret-token"
+
+    orig_key = key_file.read_bytes()
+    key_file.write_bytes(bytes(b ^ 0xAA for b in orig_key))
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("TOKEN")
+
+    # 5. Missing vault.key fails closed (and does NOT auto-create a new key)
+    key_file.unlink()
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("TOKEN")
+    assert not key_file.exists()
+
+    # list_secrets remains metadata-only and does not need the key
+    items = store.list_secrets()
+    assert len(items) == 1
+    assert items[0]["key"] == "TOKEN"
+    assert "value" not in items[0]
+
+
+def test_vault_fernet_backend_and_missing_cryptography_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    class _FakeInvalidToken(Exception):
+        pass
+
+    class _FakeFernet:
+        def __init__(self, key: bytes) -> None:
+            raw = base64.urlsafe_b64decode(key)
+            assert len(raw) == 32
+            self._key = raw
+
+        def encrypt(self, data: bytes) -> bytes:
+            xored = bytes(b ^ self._key[i % len(self._key)] for i, b in enumerate(data))
+            return base64.urlsafe_b64encode(b"F1" + xored)
+
+        def decrypt(self, token: bytes) -> bytes:
+            try:
+                raw = base64.urlsafe_b64decode(token)
+            except Exception as exc:
+                raise _FakeInvalidToken() from exc
+            if not raw.startswith(b"F1"):
+                raise _FakeInvalidToken()
+            body = raw[2:]
+            return bytes(b ^ self._key[i % len(self._key)] for i, b in enumerate(body))
+
+    monkeypatch.setattr(vault_module, "_get_fernet_cls", lambda: (_FakeFernet, _FakeInvalidToken))
+    store = VaultStore(tmp_path)
+    store.set_secret("FERNET_KEY", "fernet-secret-value")
+
+    raw_text = (tmp_path / "vault.json").read_text(encoding="utf-8")
+    assert "fernet-secret-value" not in raw_text
+    stored_val = json.loads(raw_text)["secrets"]["FERNET_KEY"]["value"]
+    assert stored_val.startswith("enc:fernet:")
+    assert store.get_secret("FERNET_KEY") == "fernet-secret-value"
+
+    # Corrupt Fernet token fails closed
+    doc = json.loads(raw_text)
+    doc["secrets"]["FERNET_KEY"]["value"] = "enc:fernet:not-a-valid-token"
+    (tmp_path / "vault.json").write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("FERNET_KEY")
+
+    # Restore valid Fernet entry and simulate cryptography uninstalled -> clear error
+    doc["secrets"]["FERNET_KEY"]["value"] = stored_val
+    (tmp_path / "vault.json").write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setattr(vault_module, "_get_fernet_cls", lambda: (None, None))
+    with pytest.raises(VaultDecryptionError, match="cryptography"):
+        store.get_secret("FERNET_KEY")
+
+
+def test_vault_windows_dpapi_codepath(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    allocated_buffers: list[ctypes.Array] = []
+    freed_ptrs: list[int] = []
+    flags_seen: list[int] = []
+
+    def fake_protect(blob_in_ptr, _descr, _entropy, _reserved, _prompt, flags, blob_out_ptr):
+        flags_seen.append(flags)
+        blob_in = blob_in_ptr._obj
+        raw = ctypes.string_at(blob_in.pbData, blob_in.cbData)
+        enc = b"DPAPI:" + bytes(b ^ 0x5A for b in raw)
+        buf = ctypes.create_string_buffer(enc, len(enc))
+        allocated_buffers.append(buf)
+        blob_out = blob_out_ptr._obj
+        blob_out.cbData = len(enc)
+        blob_out.pbData = ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))
+        return 1
+
+    def fake_unprotect(blob_in_ptr, _descr, _entropy, _reserved, _prompt, flags, blob_out_ptr):
+        flags_seen.append(flags)
+        blob_in = blob_in_ptr._obj
+        raw = ctypes.string_at(blob_in.pbData, blob_in.cbData)
+        if not raw.startswith(b"DPAPI:"):
+            return 0
+        dec = bytes(b ^ 0x5A for b in raw[6:])
+        buf = ctypes.create_string_buffer(dec, len(dec))
+        allocated_buffers.append(buf)
+        blob_out = blob_out_ptr._obj
+        blob_out.cbData = len(dec)
+        blob_out.pbData = ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))
+        return 1
+
+    def fake_local_free(ptr):
+        freed_ptrs.append(ptr)
+        return 0
+
+    fake_windll = SimpleNamespace(
+        crypt32=SimpleNamespace(
+            CryptProtectData=fake_protect,
+            CryptUnprotectData=fake_unprotect,
+        ),
+        kernel32=SimpleNamespace(LocalFree=fake_local_free),
+    )
+
+    monkeypatch.setattr(vault_module, "_is_windows", lambda: True)
+    monkeypatch.setattr(vault_module.ctypes, "windll", fake_windll, raising=False)
+
+    store = VaultStore(tmp_path)
+    store.set_secret("WIN_SECRET", "windows-dpapi-secret")
+
+    raw_text = (tmp_path / "vault.json").read_text(encoding="utf-8")
+    assert "windows-dpapi-secret" not in raw_text
+    stored_val = json.loads(raw_text)["secrets"]["WIN_SECRET"]["value"]
+    assert stored_val.startswith("enc:dpapi:")
+    assert not (tmp_path / "vault.key").exists()
+
+    assert store.get_secret("WIN_SECRET") == "windows-dpapi-secret"
+    assert flags_seen == [0x1, 0x1]
+    assert len(freed_ptrs) == 2
+
+    # Corrupt DPAPI ciphertext fails closed
+    doc = json.loads(raw_text)
+    doc["secrets"]["WIN_SECRET"]["value"] = "enc:dpapi:" + base64.b64encode(b"corrupt").decode()
+    (tmp_path / "vault.json").write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(VaultDecryptionError):
+        store.get_secret("WIN_SECRET")
