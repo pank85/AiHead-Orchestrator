@@ -659,6 +659,19 @@ def test_windows_browse_folders_via_powershell_and_remote_bridge(tmp_path, monke
         target = (env or {}).get("AIHEAD_TARGET", "")
         if target.lower().endswith("\\reparse"):
             return _exec_reply_text("", code=3)
+        if target.lower() == "c:\\":
+            return _exec_reply_text(
+                json.dumps(
+                    {
+                        "path": "C:\\",
+                        "directories": ["Projects", "Users", "Windows", "$Recycle.Bin", ".git"],
+                    }
+                )
+            )
+        if target.lower() == "d:\\projects":
+            return _exec_reply_text(
+                json.dumps({"path": "D:\\Projects", "directories": ["demo", "app"]})
+            )
         if target.lower().endswith("\\work"):
             return _exec_reply_text(
                 json.dumps(
@@ -700,8 +713,38 @@ def test_windows_browse_folders_via_powershell_and_remote_bridge(tmp_path, monke
         "truncated": False,
     }
 
-    # Outside home and hidden paths rejected with 403
-    for bad in ("C:\\Windows\\System32", "C:\\Users\\alice\\.ssh", "C:\\Users\\alice\\reparse"):
+    # Drive root C:\ allowed; system/hidden entries filtered out
+    c_root = asyncio.run(service.browse_folders("C:\\"))
+    assert c_root == {
+        "path": "C:\\",
+        "parent": None,
+        "directories": [
+            {"name": "Projects", "path": "C:\\Projects"},
+            {"name": "Users", "path": "C:\\Users"},
+        ],
+        "truncated": False,
+    }
+
+    # Browsing folders outside home on Windows allowed
+    d_projects = asyncio.run(service.browse_folders("D:\\Projects"))
+    assert d_projects == {
+        "path": "D:\\Projects",
+        "parent": "D:\\",
+        "directories": [
+            {"name": "app", "path": "D:\\Projects\\app"},
+            {"name": "demo", "path": "D:\\Projects\\demo"},
+        ],
+        "truncated": False,
+    }
+
+    # Private/system, hidden, and reparse paths still rejected with 403
+    for bad in (
+        "C:\\Windows\\System32",
+        "C:\\$Recycle.Bin",
+        "C:\\System Volume Information",
+        "C:\\Users\\alice\\.ssh",
+        "C:\\Users\\alice\\reparse",
+    ):
         with pytest.raises(CockpitError) as exc:
             asyncio.run(service.browse_folders(bad))
         assert (exc.value.status_code, exc.value.code) == (403, "folder_forbidden")

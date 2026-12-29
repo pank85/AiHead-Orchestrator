@@ -161,6 +161,12 @@ MAX_ARTIFACT_BYTES = 1024 * 1024
 MAX_BROWSE_ENTRIES = 200
 UNSET: Any = object()
 _BROWSE_PRIVATE_TREES = tuple(map(PurePosixPath, ("/dev", "/etc", "/proc", "/run", "/sys")))
+_WINDOWS_PRIVATE_DIRS = (
+    "windows",
+    "system volume information",
+    "$recycle.bin",
+    "recovery",
+)
 _CONTAINER_BROWSE_TREES = (PurePosixPath("/app"), PurePosixPath("/data/home"))
 
 # Portable POSIX sh physical canonicalizer (works on Linux, macOS, BSD without GNU realpath -mz).
@@ -864,11 +870,15 @@ class CockpitServices:
 
     @staticmethod
     def _windows_browse_visible(path: PureWindowsPath) -> bool:
-        if not path.is_absolute() or not path.drive or len(path.parts) <= 1:
+        if not path.is_absolute() or not path.drive or len(path.parts) < 1:
             return False
         if ".." in path.parts:
             return False
-        return not any(part.startswith(".") for part in path.parts[1:])
+        if any(part.startswith(".") for part in path.parts[1:]):
+            return False
+        if len(path.parts) >= 2 and path.parts[1].casefold() in _WINDOWS_PRIVATE_DIRS:
+            return False
+        return True
 
     async def _host_exec_bytes(
         self,
@@ -1296,7 +1306,7 @@ class CockpitServices:
             raise forbidden
 
         def allowed(candidate: PureWindowsPath) -> bool:
-            return self._windows_browse_visible(candidate) and _win_is_relative_to(candidate, base)
+            return self._windows_browse_visible(candidate)
 
         requested = self._windows_host_path(path, base)
         if requested is None or not allowed(requested):
