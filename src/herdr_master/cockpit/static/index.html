@@ -57,6 +57,7 @@
         <button id="tab-experts" type="button" role="menuitem" aria-controls="view-experts" data-view="experts">Experts</button>
         <button id="tab-system" type="button" role="menuitem" aria-controls="view-system" data-view="system">System / Tools</button>
         <button id="tab-persona" type="button" role="menuitem" aria-controls="view-persona" data-view="persona">Persona</button>
+        <button id="tab-vault" type="button" role="menuitem" aria-controls="view-vault" data-view="vault">Vault</button>
       </div>
     </div>
   </div>
@@ -419,6 +420,74 @@
           <button type="button" id="persona-discard-launch" disabled>Discard edits</button>
           <button type="button" id="persona-restore-launch">Restore launch defaults</button>
         </div>
+      </form>
+    </article>
+  </div>
+</section>
+<section id="view-vault" class="view vault-view" role="tabpanel" aria-labelledby="tab-vault" aria-label="Vault" hidden>
+  <div class="page-heading">
+    <div>
+      <span class="eyebrow">SECRETS &amp; CREDENTIALS</span>
+      <h2>Vault</h2>
+      <p>Store encrypted secrets safely. Values are write-only and never returned by the API.</p>
+    </div>
+    <div class="button-row">
+      <button type="button" id="vault-refresh">Refresh</button>
+    </div>
+  </div>
+  <details class="help">
+    <summary>? Vault help</summary>
+    <p>Secrets stored in the Vault are encrypted at rest. Only safe metadata (key, label, scope, description, updated timestamp) is listed here. To rotate a secret, submit the same key with a new value.</p>
+  </details>
+  <p id="vault-status" role="status" aria-live="polite" hidden></p>
+  <p id="vault-error" class="field-error" role="alert" hidden></p>
+  <div class="grid two">
+    <article class="card wide">
+      <div class="page-heading">
+        <h3>Stored secrets</h3>
+        <form id="vault-filter-form" class="button-row">
+          <label class="sr-only" for="vault-scope-filter">Filter by scope</label>
+          <input id="vault-scope-filter" type="search" placeholder="Filter by scope...">
+          <button type="submit">Filter</button>
+          <button type="button" id="vault-scope-clear">Clear</button>
+        </form>
+      </div>
+      <div class="table-wrap">
+        <table id="vault-table">
+          <thead>
+            <tr>
+              <th>Key</th>
+              <th>Label</th>
+              <th>Scope</th>
+              <th>Description</th>
+              <th>Updated</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="vault-list"></tbody>
+        </table>
+      </div>
+      <p id="vault-empty" class="empty" hidden>No secrets found.</p>
+    </article>
+    <article class="card">
+      <h3>Add / Update secret</h3>
+      <form id="vault-form" class="form-grid">
+        <label>Key
+          <input name="key" id="vault-key" required autocomplete="off" placeholder="OPENAI_API_KEY">
+        </label>
+        <label>Value
+          <input name="value" id="vault-value" type="password" required autocomplete="new-password" placeholder="Secret value (write-only)">
+        </label>
+        <label>Label
+          <input name="label" id="vault-label" autocomplete="off" placeholder="Optional display label">
+        </label>
+        <label>Scope
+          <input name="scope" id="vault-scope" autocomplete="off" placeholder="e.g. global, project">
+        </label>
+        <label>Description
+          <textarea name="description" id="vault-description" rows="2" placeholder="Optional description"></textarea>
+        </label>
+        <button type="submit" class="primary">Save secret</button>
       </form>
     </article>
   </div>

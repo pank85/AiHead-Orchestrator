@@ -213,7 +213,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault'].includes(name)); closeFleetSettings(); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -5745,3 +5745,113 @@ $('#persona-add-form').onsubmit = action(async e => {
   });
   check();
 })();
+
+function showVaultStatus(message) {
+  const el = $('#vault-status');
+  const err = $('#vault-error');
+  if (err) { err.hidden = true; err.textContent = ''; }
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+function showVaultError(message) {
+  const el = $('#vault-error');
+  const status = $('#vault-status');
+  if (status) { status.hidden = true; status.textContent = ''; }
+  if (!el) return;
+  el.textContent = message || 'Vault request failed.';
+  el.hidden = false;
+}
+async function loadVaultView({preserveStatus = false} = {}) {
+  const listEl = $('#vault-list');
+  const emptyEl = $('#vault-empty');
+  const tableEl = $('#vault-table');
+  if (!listEl) return;
+  const scopeInput = $('#vault-scope-filter');
+  const scope = scopeInput ? scopeInput.value.trim() : '';
+  if (!preserveStatus) showVaultStatus('');
+  const url = scope ? `/api/vault?scope=${encodeURIComponent(scope)}` : '/api/vault';
+  let data;
+  try {
+    data = await api(url);
+  } catch (err) {
+    showVaultError(err?.message || 'Failed to load vault secrets.');
+    return;
+  }
+  const secrets = Array.isArray(data?.secrets) ? data.secrets : [];
+  listEl.innerHTML = '';
+  if (secrets.length === 0) {
+    if (tableEl) tableEl.hidden = true;
+    if (emptyEl) {
+      emptyEl.textContent = scope ? `No secrets found for scope "${scope}".` : 'No secrets stored in the Vault yet.';
+      emptyEl.hidden = false;
+    }
+    return;
+  }
+  if (tableEl) tableEl.hidden = false;
+  if (emptyEl) emptyEl.hidden = true;
+  for (const item of secrets) {
+    const tr = document.createElement('tr');
+    const keyVal = String(item?.key || '');
+    for (const val of [
+      keyVal,
+      String(item?.label || ''),
+      String(item?.scope || ''),
+      String(item?.description || ''),
+      String(item?.updated_at || ''),
+    ]) {
+      const td = document.createElement('td');
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    const actionsTd = document.createElement('td');
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', async () => {
+      if (!window.confirm(`Delete secret "${keyVal}"? This cannot be undone.`)) return;
+      try {
+        await api(`/api/vault/${encodeURIComponent(keyVal)}`, 'DELETE');
+        showVaultStatus(`Deleted secret "${keyVal}".`);
+        await loadVaultView({preserveStatus: true});
+      } catch (err) {
+        showVaultError(err?.message || `Failed to delete secret "${keyVal}".`);
+      }
+    });
+    actionsTd.appendChild(delBtn);
+    tr.appendChild(actionsTd);
+    listEl.appendChild(tr);
+  }
+}
+function bindVaultView() {
+  $('#vault-refresh')?.addEventListener('click', () => loadVaultView());
+  $('#vault-filter-form')?.addEventListener('submit', e => {
+    e.preventDefault();
+    loadVaultView();
+  });
+  $('#vault-scope-clear')?.addEventListener('click', () => {
+    const input = $('#vault-scope-filter');
+    if (input) input.value = '';
+    loadVaultView();
+  });
+  $('#vault-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const payload = fields(form);
+    const key = String(payload.key || '').trim();
+    if (!key || !payload.value) {
+      showVaultError('Key and value are required.');
+      return;
+    }
+    try {
+      await api('/api/vault', 'POST', payload);
+      form.reset();
+      showVaultStatus(`Saved secret "${key}".`);
+      await loadVaultView({preserveStatus: true});
+    } catch (err) {
+      showVaultError(err?.message || `Failed to save secret "${key}".`);
+    }
+  });
+}
+bindVaultView();
