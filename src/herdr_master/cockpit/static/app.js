@@ -1104,7 +1104,7 @@ async function browseFolders(path) {
 }
 $('#folder-browse').onclick=async ()=>{
   const cwd=$('#spawn-form').elements.cwd;
-  const tauriInvoke=window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
+  const tauriInvoke=typeof window!=='undefined' && (window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__));
   const isWindows=/Win/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '');
   if(tauriInvoke && isWindows) {
     try {
@@ -5726,7 +5726,7 @@ $('#persona-add-form').onsubmit = action(async e => {
 });
 
 (() => {
-  const tauri = window.__TAURI__?.core?.invoke ? window.__TAURI__.core.invoke : window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
+  const tauri = typeof window !== 'undefined' ? (window.__TAURI__?.core?.invoke ? window.__TAURI__.core.invoke : window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__)) : null;
   if (!tauri) return;
   const banner = $('#hc-banner'), text = $('#hc-banner-text'), btn = $('#hc-install');
   const check = async () => {
