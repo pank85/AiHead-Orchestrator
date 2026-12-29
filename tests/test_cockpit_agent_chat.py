@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 
 from herdr_master.cockpit.agent_chat import AgentChat, terminal_session
-from herdr_master.cockpit.agent_chat_host import candidate, completed_messages, correlate, scan
+from herdr_master.cockpit.agent_chat_host import (
+    candidate,
+    completed_messages,
+    correlate,
+    human_text,
+    scan,
+    useful_answer,
+)
 from herdr_master.cockpit.core_bridge import CockpitError
 
 START = 1_798_000_000_000
@@ -393,9 +400,9 @@ def test_stdin_bootstrap_runs_host_reader_with_tiny_argv(tmp_path):
     assert len(source) > 10_000
     assert len(_HOST_BOOTSTRAP) < 300
 
-    envelope = json.dumps(
-        {"code": source, "payload": {"terminals": [], "links": {}}}
-    ).encode("utf-8")
+    envelope = json.dumps({"code": source, "payload": {"terminals": [], "links": {}}}).encode(
+        "utf-8"
+    )
     proc = subprocess.run(
         [sys.executable, "-c", _HOST_BOOTSTRAP],
         input=envelope,
@@ -891,3 +898,108 @@ async def test_agent_chat_detect_python_does_not_swallow_or_cache_transient_erro
     assert recovered["error"] == ""
     assert [m["id"] for m in recovered["messages"]] == ["msg-recovered"]
     assert recovered["sessions"][0]["linked"] is True
+
+
+HC_BLOCK = '<hc from="t9" to="me">\ninter-session delivery\nline two\n</hc>'
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param(
+            f'<pasted_content id="a1b2">{HC_BLOCK}</pasted_content>', "", id="pasted-wrapped-hc"
+        ),
+        pytest.param(HC_BLOCK, "", id="bare-anchored-hc"),
+        pytest.param(f"before\n{HC_BLOCK}\nafter", "before\n\nafter", id="mid-string-hc-stripped"),
+        pytest.param(
+            'real question\n<hc from="t9">truncated tail',
+            "real question",
+            id="unclosed-trailing-open-tag",
+        ),
+        pytest.param(
+            '<pasted_content id="c3d">def f():\n    return 1\n\nprint(f())</pasted_content>',
+            '<pasted_content id="c3d">def f():\n    return 1\n\nprint(f())</pasted_content>',
+            id="plain-multiline-paste-kept",
+        ),
+        pytest.param(
+            f'<pasted_content id="a1b2">{HC_BLOCK}</pasted_content>\nwhat do you think?',
+            "what do you think?",
+            id="pasted-hc-plus-trailing-typed-text-keeps-question",
+        ),
+        pytest.param(
+            f'what do you think?\n<pasted_content id="a1b2">{HC_BLOCK}</pasted_content>',
+            "what do you think?",
+            id="typed-text-before-pasted-hc-still-kept",
+        ),
+    ],
+)
+def test_human_text_drops_hc_deliveries(raw, expected):
+    assert human_text(raw) == expected
+    assert useful_answer(raw) == expected
+
+
+async def test_payload_hides_legacy_leaked_hc_entries_at_serve_time(tmp_path):
+    chat = AgentChat(Bridge(), tmp_path)
+    chat.messages = [
+        {
+            "id": "leak",
+            "session_id": "t1",
+            "text": f'<pasted_content id="x">{HC_BLOCK}</pasted_content>',
+            "user_text": HC_BLOCK,
+        },
+        {"id": "kept", "session_id": "t1", "text": "Response 1", "user_text": "hello"},
+    ]
+    chat.links["t1"] = {"machine": "m1"}
+    chat.sessions = {
+        "t1": {
+            "id": "t1",
+            "address": "t1",
+            "name": "Main",
+            "kind": "codex",
+            "live": True,
+            "status": "working",
+            "parent": None,
+            "head": None,
+        }
+    }
+    payload = chat._payload()
+    assert [message["id"] for message in payload["messages"]] == ["kept"]
+    assert len(chat.messages) == 2  # store untouched
+
+
+async def test_payload_hides_realistic_legacy_leak_but_keeps_genuine_user_text(tmp_path):
+    # Legacy shape: a genuine assistant answer whose user_text was the leaked paste-wrapped
+    # hc delivery recorded from the OLD human_text (the question itself was never typed).
+    chat = AgentChat(Bridge(), tmp_path)
+    chat.messages = [
+        {"id": "legacy", "session_id": "t1", "text": "The answer is 4.", "user_text": HC_BLOCK},
+        {
+            "id": "prompt-only",
+            "session_id": "t1",
+            "text": f'<pasted_content id="x">{HC_BLOCK}</pasted_content>',
+            "user_text": "what is 2+2?",
+        },
+        {"id": "leak", "session_id": "t1", "text": "", "user_text": HC_BLOCK},
+    ]
+    chat.links["t1"] = {"machine": "m1"}
+    chat.sessions = dict(chat.sessions, t1=dict(SESSION, id="t1", address="t1"))
+    payload = chat._payload()
+    # The leaked hc user_text is hidden from the You bubble; the genuine answer stays. A
+    # message with nothing human left on either side is dropped entirely.
+    assert [(m["id"], m["text"], m["user_text"]) for m in payload["messages"]] == [
+        ("legacy", "The answer is 4.", ""),
+        ("prompt-only", "", "what is 2+2?"),
+    ]
+    assert len(chat.messages) == 3  # store untouched
+
+
+SESSION = {
+    "id": "t1",
+    "address": "t1",
+    "name": "Main",
+    "kind": "codex",
+    "live": True,
+    "status": "working",
+    "parent": None,
+    "head": None,
+}

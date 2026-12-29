@@ -467,7 +467,17 @@ class AgentChat:
             heads[0] if len(heads) == 1 else roots[0] if not heads and len(roots) == 1 else None
         )
         return {
-            "messages": [message for message in self.messages if message["session_id"] in sessions],
+            # Serve-time filter: legacy entries that leaked hc deliveries disappear without
+            # rewriting the store file (the prune will remove them eventually). Mirrors the
+            # ingest path: the answer and the prompt are each judged on their human text.
+            "messages": [
+                {**message, "text": answer, "user_text": prompt}
+                for message in self.messages
+                if message["session_id"] in sessions
+                for answer in [agent_chat_host.human_text(message["text"])]
+                for prompt in [agent_chat_host.human_text(message.get("user_text", ""))]
+                if answer or prompt
+            ],
             "sessions": list(sessions.values()),
             "default_session": default["id"] if default else None,
             "error": self.error,

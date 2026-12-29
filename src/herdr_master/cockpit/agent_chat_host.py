@@ -84,7 +84,14 @@ def text_content(content):
     return ""
 
 
-def human_text(value):
+# A complete inter-session Herdr-Core delivery, wherever it appears in the text.
+_HC_BLOCK_RE = re.compile(r"(?is)<hc\b[^>]*>.*?</hc\s*>")
+# A bracketed-paste wrapper as Claude transcripts record it (id repeated in the closing tag).
+_PASTED_RE = re.compile(r"(?is)^<pasted_content\b[^>]*>(.*?)</pasted_content\s*>")
+
+
+def _strip_hc(value):
+    """Drop hc deliveries from *value*; empty string means nothing human remains."""
     value = value.strip()
     if not value or re.match(
         r"(?is)^(?:<hc\b|<agent[_ -]?message\b|<subagent_notification\b|"
@@ -95,7 +102,23 @@ def human_text(value):
         value,
     ):
         return ""
-    return value[:MAX_TEXT]
+    pasted = _PASTED_RE.match(value)
+    if pasted and pasted.end() == len(value) and not _strip_hc(pasted.group(1)):
+        # Unwrap-and-drop only when the wrapper spans the whole value: a paste whose body is
+        # exactly one hc block. Otherwise fall through so a typed question after the paste
+        # survives (only the hc block itself is removed).
+        return ""
+    stripped = _HC_BLOCK_RE.sub("", value)
+    # Defensive: an unclosed trailing open-tag tail (truncated delivery).
+    stripped = re.sub(r"(?is)<hc\b[^>]*>[^<]*$", "", stripped)
+    # A paste wrapper left empty once its hc block was removed carries nothing human.
+    stripped = re.sub(r"(?is)<pasted_content\b[^>]*>\s*</pasted_content\s*>", "", stripped)
+    stripped = stripped.strip()
+    return stripped[:MAX_TEXT] if stripped else ""
+
+
+def human_text(value):
+    return _strip_hc(value)
 
 
 def useful_answer(value):
