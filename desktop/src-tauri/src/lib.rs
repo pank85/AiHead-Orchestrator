@@ -252,6 +252,9 @@ fn launch_sidecar_and_navigate(app: AppHandle) {
         .arg("--port")
         .arg("0")
         .env("AIHEAD_COCKPIT_TOKEN", &token)
+        // Windows app: crons are volatile (kept in memory only, discarded on close) because the
+        // app has no stable state directory across launches; the Cockpit UI shows a non-persistent badge.
+        .env("AIHEAD_COCKPIT_CRONS_VOLATILE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -641,10 +644,17 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Destroyed = event {
+        .on_window_event(|window, event| match event {
+            // Close (X button, Alt+F4) hides to the tray instead of exiting; the sidecar keeps running.
+            // Tray Quit remains the only real exit path (it stops the sidecar and calls app.exit).
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            WindowEvent::Destroyed => {
                 window.app_handle().state::<SidecarState>().stop();
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building AiHead Cockpit desktop shell");

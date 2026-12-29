@@ -14,7 +14,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
-CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead", "expertcreator")
+CANONICAL_SKILLS = ("council", "ergo", "orchestration", "aihead", "expertcreator", "crons")
 LaunchMode = Literal["herdr", "native", "core"]
 PromptDelivery = Literal["positional_sep", "flag", "query_file"]
 
@@ -123,6 +123,7 @@ class CorePolicy:
     prompt_flag: str | None
     prompt_separator: str
     effort_flag: str | None
+    effort_config_key: str | None
     prompt_effort: bool
     interactive: bool
     head_supported: bool
@@ -169,6 +170,7 @@ def _core(
     prompt_flag: str | None = None,
     prompt_separator: str = "--",
     effort_flag: str | None = None,
+    effort_config_key: str | None = None,
     prompt_effort: bool = False,
     interactive: bool = True,
     head_supported: bool = True,
@@ -181,6 +183,7 @@ def _core(
         prompt_flag=prompt_flag,
         prompt_separator=prompt_separator,
         effort_flag=effort_flag,
+        effort_config_key=effort_config_key,
         prompt_effort=prompt_effort,
         interactive=interactive,
         head_supported=head_supported,
@@ -302,7 +305,12 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="pi",
             label="Pi",
-            summary="Pi CLI. Provider and model are split on the first slash; LiteLLM is refused.",
+            summary=(
+                "Pi CLI. Provider and model are split on the first slash; LiteLLM proxy "
+                "aliases are accepted via CLI --thinking. certifies_bound denotes the "
+                "chosen Pi CLI --thinking routing policy, NOT proof of proxy-side effort "
+                "behavior; proxy-side behavior is unverified."
+            ),
             supports_native=True,
             supports_core=True,
             default_model=None,
@@ -408,7 +416,10 @@ def _build_specs() -> dict[str, HarnessSpec]:
         HarnessSpec(
             kind="codex",
             label="Codex",
-            summary=("Core explicit-model passthrough. No native adapter or default."),
+            summary=(
+                "Core explicit-model passthrough; effort uses Codex config. "
+                "No native adapter or default."
+            ),
             supports_native=False,
             supports_core=True,
             default_model=None,
@@ -417,7 +428,8 @@ def _build_specs() -> dict[str, HarnessSpec]:
                 prompt_delivery="positional_sep",
                 prompt_flag=None,
                 prompt_separator="--",
-                effort_flag=None,
+                effort_flag="-c",
+                effort_config_key="model_reasoning_effort",
                 prompt_effort=False,
                 prompt_visibility="argv",
             ),
@@ -790,14 +802,30 @@ def _hermes_model_args(model: str, effort: str | None) -> list[str]:
     return args
 
 
-def _passthrough_args(kind: str, model: str, effort: str | None) -> list[str]:
+def _passthrough_args(
+    kind: str,
+    model: str,
+    effort: str | None,
+    effort_config_key: str | None = None,
+) -> list[str]:
     exact = _require_model(kind, model)
     if effort is not None:
-        raise CatalogError(
-            f"Harness {kind} has no effort flag and no prompt-effort recipe. "
-            "Omit effort or choose agy, pi, claude, or opencode."
-        )
+        if kind != "codex" or not effort_config_key:
+            raise CatalogError(
+                f"Harness {kind} has no effort flag and no prompt-effort recipe. "
+                "Omit effort or choose agy, pi, claude, or opencode."
+            )
+        return ["--model", exact, "-c", f"{effort_config_key}={effort}"]
     return ["--model", exact]
+
+
+def core_effort_args(kind: str, effort: str | None) -> list[str]:
+    """Return the configured effort argv tokens for a Core harness."""
+    policy = get_harness(kind).core
+    if policy is None or policy.effort_flag is None or effort is None:
+        return []
+    value = f"{policy.effort_config_key}={effort}" if policy.effort_config_key else effort
+    return [policy.effort_flag, value]
 
 
 # Native Pi encodes effort as a single trailing ``:effort`` token. Hyphen suffixes
@@ -876,6 +904,8 @@ class EffortEvidence:
     recognized_efforts: tuple[str, ...]
     emitted_model: str | None
     reason: str
+    cli_flag_accepted: bool = False
+    proxy_behavior_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -896,6 +926,8 @@ def _evidence(
     certifies_bound: bool = False,
     recognized_efforts: tuple[str, ...] = (),
     emitted_model: str | None = None,
+    cli_flag_accepted: bool = False,
+    proxy_behavior_verified: bool = False,
 ) -> EffortEvidence:
     return EffortEvidence(
         kind=kind,
@@ -911,6 +943,8 @@ def _evidence(
         recognized_efforts=recognized_efforts,
         emitted_model=emitted_model,
         reason=reason,
+        cli_flag_accepted=cli_flag_accepted,
+        proxy_behavior_verified=proxy_behavior_verified,
     )
 
 
@@ -982,8 +1016,10 @@ def adapter_effort_evidence(
     """Classify effort by what the adapter launches, not by slug spelling.
 
     Hyphen suffixes are not encoded effort. Native Pi ``:effort`` and the agy
-    Flash family map are the only catalog-recognized encodings. Proxy aliases
-    and prompt-only phrases never certify an automatic bound.
+    Flash family map are the only catalog-recognized encodings. Pi Core/CLI
+    proxy aliases accept ``--thinking`` as the chosen CLI routing policy only,
+    not proof of proxy-side effort behavior; other proxy aliases and prompt-only
+    phrases never certify an automatic bound.
     """
     requested = str(model).strip()
     try:
@@ -1003,6 +1039,63 @@ def adapter_effort_evidence(
 
     if is_proxy_alias(requested):
         legal, err, emitted = _probe_launch(kind_key, requested, effort_key, mode_key)
+        if (
+            kind_key == "pi"
+            and mode_key in ("herdr", "core")
+            and get_harness("pi").core is not None
+            and get_harness("pi").core.effort_flag == "--thinking"
+        ):
+            if effort_key is not None:
+                reason = (
+                    "Pi CLI accepts --thinking for LiteLLM proxy aliases; "
+                    "certifies_bound denotes the chosen Pi CLI --thinking routing policy, "
+                    "not proof of proxy-side effort behavior; routing uses the CLI flag. "
+                    "Proxy-side effort behavior is not verified."
+                )
+                if err:
+                    reason = f"{reason} {err}"
+                return _evidence(
+                    kind=kind_key,
+                    mode=mode_key,
+                    model=requested,
+                    requested_effort=effort_key,
+                    classification="configurable",
+                    control="flag",
+                    effective_effort=effort_key if legal else None,
+                    applied_effort=effort_key if legal else None,
+                    launch_legal=legal,
+                    certifies_bound=legal,
+                    recognized_efforts=_VALID_EFFORTS,
+                    emitted_model=emitted,
+                    reason=reason,
+                    cli_flag_accepted=True,
+                    proxy_behavior_verified=False,
+                )
+            reason = (
+                "Pi CLI accepts --thinking for LiteLLM proxy aliases, but omitted effort "
+                "cannot certify a bound; certifies_bound denotes the chosen Pi CLI "
+                "--thinking routing policy, not proof of proxy-side effort behavior. "
+                "Proxy-side effort behavior is not verified."
+            )
+            if err:
+                reason = f"{reason} {err}"
+            return _evidence(
+                kind=kind_key,
+                mode=mode_key,
+                model=requested,
+                requested_effort=None,
+                classification="configurable",
+                control="flag",
+                effective_effort=None,
+                applied_effort=None,
+                launch_legal=legal,
+                certifies_bound=False,
+                recognized_efforts=_VALID_EFFORTS,
+                emitted_model=emitted,
+                reason=reason,
+                cli_flag_accepted=True,
+                proxy_behavior_verified=False,
+            )
         reason = "Proxy alias effort control is not catalog-proven."
         if err:
             reason = f"{reason} {err}"
@@ -1367,7 +1460,7 @@ def build_agent_args(
     elif kind == "kilo":
         args = ["--model", _require_model(kind, model)]
     elif kind in {"codex", "gemini"}:
-        args = _passthrough_args(kind, model, effort_key)
+        args = _passthrough_args(kind, model, effort_key, spec.core.effort_config_key)
     else:
         raise CatalogError(f"Harness '{kind}' has no argv recipe.")
     return args
@@ -1432,13 +1525,14 @@ def build_core_argv(
                 spec.kind, cleaned_model, effort_key, skip_permissions=skip_permissions
             )
         )
-        if policy.effort_flag and effort_key and policy.effort_flag not in agent_args:
-            agent_args.extend([policy.effort_flag, effort_key])
+        effort_args = core_effort_args(spec.kind, effort_key)
+        if effort_args and policy.effort_flag not in agent_args:
+            agent_args.extend(effort_args)
     else:
         agent_args = []
         if effort_key:
             if policy.effort_flag:
-                agent_args.extend([policy.effort_flag, effort_key])
+                agent_args.extend(core_effort_args(spec.kind, effort_key))
             elif not policy.prompt_effort:
                 raise CatalogError(
                     f"Harness {spec.kind} has no effort flag and no prompt-effort recipe. "
@@ -1558,6 +1652,7 @@ def core_capability_matrix() -> dict[str, Any]:
             "prompt_flag": policy.prompt_flag,
             "prompt_separator": policy.prompt_separator,
             "effort_flag": policy.effort_flag,
+            "effort_config_key": policy.effort_config_key,
             "prompt_effort": policy.prompt_effort,
             "interactive": policy.interactive,
             "head_supported": policy.head_supported,
@@ -1839,7 +1934,7 @@ def _allowed_efforts(kind: str, model: str, *, mode: str) -> list[str]:
         return ["low", "medium", "high"]
     if kind_key == "agy":
         return list(_VALID_EFFORTS)
-    if kind_key in {"pi", "hermes"}:
+    if kind_key in {"pi", "hermes", "codex"}:
         return list(_VALID_EFFORTS)
     if kind_key in {"claude", "opencode", "kilo"}:
         return list(_VALID_EFFORTS)
@@ -1911,7 +2006,12 @@ def worker_route_note(
             "(think / think hard / think harder / ultrathink); "
             f"route: --model {model}"
         )
-    if kind_key in {"codex", "gemini"}:
+    if kind_key == "codex":
+        return (
+            "per-task efforts: low, medium, high, max; "
+            f"route: --model {model} -c model_reasoning_effort=<low|medium|high|max>"
+        )
+    if kind_key == "gemini":
         return f"no effort flag; route: --model {model}"
     return f"route: --model {model}"
 

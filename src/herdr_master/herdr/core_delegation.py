@@ -85,6 +85,7 @@ async def delegate_core_child(
     executable: str = "hc",
     bridge: Any = None,
     on: str | None = None,
+    keep: bool | None = None,
 ) -> CoreDelegationResult:
     """Spawn a single-hop child terminal on herdr-core without retrying ambiguous outcomes."""
     if not argv or not all(isinstance(arg, str) and arg for arg in argv):
@@ -125,6 +126,8 @@ async def delegate_core_child(
                 params["labels"] = dict(labels)
             if env:
                 params["env"] = dict(env)
+            if keep is not None:
+                params["keep"] = bool(keep)
             if resolved_parent and not allow_standalone:
                 params["parent"] = resolved_parent
             if on is not None:
@@ -142,6 +145,7 @@ async def delegate_core_child(
                 wait=wait,
                 timeout=effective_timeout,
                 executable=executable,
+                **({"keep": keep} if keep is not None else {}),
             )
     except CoreDelegationError:
         raise
@@ -462,8 +466,16 @@ async def delegate_core_task(
     bridge: Any = None,
     on: str | None = None,
     verify_cwd: bool = True,
+    keep: bool | None = None,
+    extra_labels: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
+    standalone: bool = False,
 ) -> CoreDelegationResult:
-    """Spawn an owned Core worker. Does not resolve a squad."""
+    """Spawn an owned Core worker. Does not resolve a squad.
+
+    ``standalone=True`` allows a parentless spawn (cockpit cron jobs); ``keep`` /
+    ``extra_labels`` / ``env`` are forwarded to the terminal.run RPC.
+    """
     from herdr_master.core.catalog import (
         CatalogError,
         get_harness,
@@ -496,10 +508,15 @@ async def delegate_core_task(
     ):
         raise CoreDelegationError(f"Harness {spec.kind!r} does not support Core worker delegation")
 
-    resolved_parent = (
-        parent.strip() if isinstance(parent, str) else os.environ.get("HC_TERMINAL_ID", "").strip()
-    )
-    if not resolved_parent:
+    if isinstance(parent, str) and parent.strip():
+        resolved_parent = parent.strip()
+    elif standalone:
+        # Standalone spawns (cockpit cron runs) have no parent session to
+        # report to: never inherit the Cockpit's own HC_TERMINAL_ID.
+        resolved_parent = ""
+    else:
+        resolved_parent = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not resolved_parent and not standalone:
         raise CoreDelegationError(
             "Core task delegation requires a direct parent (HC_TERMINAL_ID or explicit parent)"
         )
@@ -601,11 +618,14 @@ async def delegate_core_task(
             raise CoreDelegationError(f"{spec.kind} executable not found on PATH")
         resolved_worker_exe = str(Path(worker_exe).resolve())
 
-    prompt = (
-        f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
-        f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
-        f"Task:\n{objective}"
-    )
+    if resolved_parent:
+        prompt = (
+            f"Report your completion to your direct parent terminal {resolved_parent} using:\n"
+            f'hc send {resolved_parent} "REPORT: <summary>"\n\n'
+            f"Task:\n{objective}"
+        )
+    else:
+        prompt = objective
     argv = await _build_core_launch_argv_async(
         kind=spec.kind,
         model=effective_model,
@@ -619,23 +639,27 @@ async def delegate_core_task(
         verify_cwd=verify_cwd,
     )
     child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    if env:
+        child_env = {**(child_env or {}), **dict(env)}
+    labels: dict[str, str] = {"aihead.role": "worker", "aihead.harness": spec.kind}
+    if resolved_parent:
+        labels["aihead.parent"] = resolved_parent
+    if extra_labels:
+        labels.update(extra_labels)
     return await delegate_core_child(
         argv,
         cwd=cwd,
         name=name,
-        labels={
-            "aihead.role": "worker",
-            "aihead.parent": resolved_parent,
-            "aihead.harness": spec.kind,
-        },
+        labels=labels,
         env=child_env,
         parent=resolved_parent,
-        allow_standalone=False,
+        allow_standalone=standalone and not resolved_parent,
         wait=False,
         timeout=timeout,
         executable=executable,
         bridge=bridge,
         on=on,
+        keep=keep,
     )
 
 
@@ -734,6 +758,112 @@ def _resolve_core_workflow_project_dir(
     return win if is_win_abs else posix
 
 
+async def _core_read_rpc(
+    bridge: Any,
+    *,
+    on: str | None,
+    executable: str,
+    method: str,
+    params: Mapping[str, Any],
+    timeout: float,
+) -> Any:
+    body = dict(params)
+    if on is not None:
+        body["on"] = on
+    try:
+        if bridge is not None:
+            rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
+            if rpc_fn is None:
+                raise CoreDelegationError("Core bridge does not support RPC")
+            return await rpc_fn(method, body, timeout=timeout)
+        return await core_client.request(
+            method, body, timeout=timeout, executable=executable
+        )
+    except CoreDelegationError:
+        raise
+    except Exception as exc:
+        raise CoreDelegationError(
+            f"Core {method} failed while checking AiHead startup binding: {exc}"
+        ) from exc
+
+
+async def _validated_startup_snapshot(
+    project: Any,
+    *,
+    bridge: Any,
+    on: str | None,
+    executable: str,
+    timeout: float,
+) -> dict[str, Any] | None:
+    from hashlib import sha256
+
+    from herdr_master.pipeline import startup_binding
+
+    try:
+        snapshot = startup_binding.load_startup_binding_from_env()
+    except startup_binding.StartupBindingError as exc:
+        raise CoreDelegationError(f"Invalid AiHead startup binding: {exc}") from exc
+    if snapshot is None:
+        return None
+    try:
+        same_project = (
+            Path(snapshot["project_root"]).resolve() == Path(project).resolve()
+        )
+    except (OSError, TypeError, ValueError):
+        same_project = False
+    if not same_project:
+        raise CoreDelegationError("AiHead startup binding belongs to a different project")
+    hello = await _core_read_rpc(
+        bridge,
+        on=on,
+        executable=executable,
+        method="hello",
+        params={"framed": False},
+        timeout=timeout,
+    )
+    core = hello.get("core") if isinstance(hello, Mapping) else None
+    core_id = core.get("id") if isinstance(core, Mapping) else None
+    if not isinstance(core_id, str) or not core_id:
+        raise CoreDelegationError("Core hello has no core identity")
+    head = snapshot.get("head")
+    if head is None:
+        raise CoreDelegationError("AiHead startup binding is not bound to a live head")
+    if head["core_id"] != core_id:
+        raise CoreDelegationError("AiHead startup binding was captured on a different Core")
+    identity = await _core_read_rpc(
+        bridge,
+        on=on,
+        executable=executable,
+        method="terminal.get",
+        params={"terminal": head["address"]},
+        timeout=timeout,
+    )
+    digest = sha256(str(project).encode("utf-8")).hexdigest()
+    created_ms = identity.get("created_ms") if isinstance(identity, Mapping) else None
+    labels = identity.get("labels") if isinstance(identity, Mapping) else None
+    valid = (
+        isinstance(identity, Mapping)
+        and identity.get("state") == "live"
+        and not identity.get("parent")
+        and isinstance(created_ms, int)
+        and not isinstance(created_ms, bool)
+        and str(created_ms) == head["generation"]
+        and isinstance(labels, Mapping)
+        and labels.get("aihead.role") == "head"
+        and labels.get("aihead.project") == digest
+    )
+    if not valid:
+        raise CoreDelegationError(
+            "The AiHead that captured the startup binding is absent or replaced"
+        )
+    caller = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if caller and caller != head["address"]:
+        raise CoreDelegationError(
+            "The AiHead that captured the startup binding is absent or replaced"
+        )
+    return snapshot
+
+
 async def launch_core_workflow(
     skill: str,
     intent: str,
@@ -787,6 +917,13 @@ async def launch_core_workflow(
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
     project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)
+    startup_snapshot = await _validated_startup_snapshot(
+        project,
+        bridge=bridge,
+        on=on,
+        executable=executable,
+        timeout=timeout,
+    )
 
     effective_cfg_path = config_path or find_project_config_path(project)
     try:
@@ -818,7 +955,58 @@ async def launch_core_workflow(
         queried = query_enrolled_contract(frozen_run)
         enrolled_host = enrolled_role_binding(queried["comparison"], "scout")
 
+    effective_coordinator = None
+    if skill_key == "ergo" and startup_snapshot is not None:
+        from herdr_master.pipeline import startup_binding
+
+        base = startup_snapshot["coordinator"]
+        explicit_coordinator = None
+        if harness is not None or model is not None or effort is not None:
+            explicit_coordinator = {
+                "harness": harness if harness is not None else base["harness"],
+                "model": model if model is not None else base["model"],
+                "effort": effort,
+            }
+        try:
+            if enrolled_host is not None:
+                frozen_coordinator = {
+                    "harness": enrolled_host["kind"],
+                    "model": enrolled_host["model"],
+                    "effort": enrolled_host.get("applied_effort"),
+                }
+                effective_coordinator = startup_binding.resolve_delegated_coordinator(
+                    startup_snapshot,
+                    explicit=explicit_coordinator,
+                    frozen=frozen_coordinator,
+                )
+            else:
+                caller = os.environ.get("HC_TERMINAL_ID", "").strip()
+                in_session = bool(
+                    caller
+                    and startup_snapshot.get("head")
+                    and caller == startup_snapshot["head"]["address"]
+                )
+                if in_session:
+                    head_binding = startup_snapshot["coordinator"]
+                    if explicit_coordinator is not None and not startup_binding._same_binding(
+                        explicit_coordinator, head_binding
+                    ):
+                        raise startup_binding.StartupBindingError(
+                            "requested coordinator conflicts with the current AiHead session binding"
+                        )
+                    effective_coordinator = head_binding
+                else:
+                    effective_coordinator = startup_binding.resolve_delegated_coordinator(
+                        startup_snapshot,
+                        explicit=explicit_coordinator,
+                        frozen=None,
+                    )
+        except startup_binding.StartupBindingError as exc:
+            raise CoreDelegationError(str(exc)) from exc
+
     resolved_kind = harness
+    if effective_coordinator is not None:
+        resolved_kind = effective_coordinator["harness"]
     if resolved_kind is None and enrolled_host is not None:
         resolved_kind = str(enrolled_host["kind"])
     if resolved_kind is None:
@@ -850,7 +1038,15 @@ async def launch_core_workflow(
     allowed = core_allowlist_for_harness(models_state.available, spec.kind)
     head_binding = cfg.ai_head.binding
     resolved_effort = effort
-    if enrolled_host is not None:
+    if skill_key == "ergo" and startup_snapshot is not None:
+        if effective_coordinator is None:
+            raise CoreDelegationError(
+                f"Harness {spec.kind!r} requires an explicit model or enrolled reference "
+                f"for Core {skill_key} launch. Refusing to resolve a squad or use the allowlist."
+            )
+        resolved_model = effective_coordinator["model"]
+        resolved_effort = effective_coordinator["effort"]
+    elif enrolled_host is not None:
         if enrolled_host["kind"] != spec.kind:
             raise CoreDelegationError(
                 "Enrolled scout harness does not match the Core host. Refusing to re-resolve."
@@ -872,7 +1068,8 @@ async def launch_core_workflow(
             f"for Core {skill_key} launch. Refusing to resolve a squad or use the allowlist."
         )
     if (
-        enrolled_host is None
+        startup_snapshot is None
+        and enrolled_host is None
         and resolved_effort is None
         and head_binding.kind.value == spec.kind
         and head_binding.model == resolved_model
@@ -957,6 +1154,13 @@ async def launch_core_workflow(
         labels["aihead.parent"] = resolved_parent
 
     child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    if startup_snapshot is not None:
+        from herdr_master.pipeline.startup_binding import STARTUP_BINDING_ENV
+
+        binding_path = os.environ.get(STARTUP_BINDING_ENV)
+        if binding_path:
+            child_env = dict(child_env or {})
+            child_env[STARTUP_BINDING_ENV] = binding_path
     return await delegate_core_child(
         argv,
         cwd=project,

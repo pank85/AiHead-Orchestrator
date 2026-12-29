@@ -34,4 +34,6 @@ When running the Web Cockpit in Docker, all canonical skills and per-harness ove
 
 > **Prompt visibility & verification note**: In Core terminal metadata, `argv`-delivered prompts are visible in `terminal.list`/`terminal.get` `argv`, whereas `hermes` writes prompts to a private mode-`0600` file inside a mode-`0700` directory (`prompt_visibility="query_file"`). All 8 harnesses are verified against an isolated `FakeCore` Unix-socket server and fake executables; `route_verified` remains `false` until live-agent interactive verification is completed.
 
+> **Pi LiteLLM proxy alias effort policy**: For Pi Core/CLI routes, LiteLLM proxy aliases are accepted via the standard `--thinking <low|medium|high|max>` flag (`--provider litellm --model <alias> --thinking <effort>`). This is CLI acceptance only: `certifies_bound` denotes the chosen CLI routing policy, not proof of proxy-side effort behavior; proxy-side effort behavior is unverified, `proxy_behavior_verified` remains `false`, and `route_verified=false` until live verification. Native Pi proxy aliases and non-Pi harnesses remain opaque/unverifiable for effort control.
+
 [Back to documentation index](../README.md#documentation-index)

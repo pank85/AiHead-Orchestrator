@@ -1071,6 +1071,7 @@ def preflight_worker_assignment(
     require_artifact: bool = False,
     inspection: bool = False,
     canonical_pool: list[dict[str, Any]] | None = None,
+    local_human_approved: bool = False,
 ) -> dict[str, object]:
     """Validate one exact worker task against frozen policy. Never re-picks or launches.
 
@@ -1230,7 +1231,7 @@ def preflight_worker_assignment(
     tier = effective_worker_tier(rating)
     if tier not in (1, 2, 3):
         raise WorkerDispatchError("unknown_tier", "Worker tier is unknown.")
-    if not worker_tier_allowed(tier, very_hard=very_hard, worker_mode=worker_mode):
+    if not local_human_approved and not worker_tier_allowed(tier, very_hard=very_hard, worker_mode=worker_mode):
         raise WorkerDispatchError(
             "ineligible_tier",
             "Tier 3 is not eligible for ordinary work unless very-hard facts qualify "
@@ -1551,6 +1552,7 @@ def dispatch_worker(
     task_id: str,
     approval_path: Path,
     frozen_reference_path: Path | None = None,
+    local_approval: bool = False,
 ) -> dict[str, object]:
     """Validate and start the exact approved assignment through its declared backend."""
     manifest_doc = _read_json(manifest_path)
@@ -1560,11 +1562,17 @@ def dispatch_worker(
         and type(manifest_doc.get("schema_version")) is int
         and manifest_doc["schema_version"] == 2
     ):
+        if local_approval:
+            if frozen_reference_path is not None:
+                raise WorkerDispatchError("invalid_mode", "Local approval and frozen reference are mutually exclusive.")
+            return _dispatch_core_local(manifest_doc, approval_doc, approval_path, task_id)
         return _dispatch_core(
             _prepare_core_context(
                 manifest_doc, approval_doc, approval_path, task_id, frozen_reference_path
             )
         )
+    if local_approval:
+        raise WorkerDispatchError("invalid_mode", "Local approval is only supported for Core.")
     try:
         manifest = WorkerManifest.model_validate(manifest_doc)
         approval = WorkerApproval.model_validate(approval_doc)
@@ -1666,6 +1674,7 @@ def core_launch_fingerprint(kind: str, model: str, effort: str | None, executabl
             "effort": effort,
             "argv": argv,
             "effort_flag": descriptor.effort_flag,
+            "effort_config_key": descriptor.effort_config_key,
             "permission_flags": list(descriptor.permission_flags),
             "prompt_separator": descriptor.prompt_separator,
             "prompt_visibility": descriptor.prompt_visibility,
@@ -1910,6 +1919,7 @@ def validate_core_assignment(
     *,
     approval_path: Path | None = None,
     operator_boundary: object | None = None,
+    local_human_approved: bool = False,
 ) -> CoreWorkerTask:
     """Pure Core approval and eligibility gate. Does not reserve or launch."""
     validate_core_policy(manifest, run_policy)
@@ -1944,6 +1954,19 @@ def validate_core_assignment(
     content = run_policy.frozen_content if isinstance(run_policy.frozen_content, dict) else None
     pool_rows = canonical_frozen_worker_pool(content) if content is not None else None
     pins = _live_pin_kwargs(operator_boundary, content, kind=task.kind, model=task.model)
+    if local_human_approved:
+        from herdr_master.pipeline.squad import validated_frozen_eligibility
+
+        if content is None:
+            raise WorkerDispatchError("unverified_context", "Local approval requires frozen startup selection.")
+        eligibility = validated_frozen_eligibility(content)
+        if eligibility["harnesses"].get(task.kind) is False:
+            raise WorkerDispatchError("harness_disabled", "Frozen harness is disabled.")
+        pins = {
+            "pin_source": "authorized_run", "workers_pinned": True,
+            "effort_pin_source": "authorized_run", "pinned_effort": task.effort,
+            "encoded_fixed": False, "encoded_pin_source": None,
+        }
     preflight_worker_assignment(
         mode="core",
         kind=task.kind,
@@ -1964,6 +1987,7 @@ def validate_core_assignment(
         approved_profile=manifest.worker_mode,
         canonical_pool=pool_rows,
         pool_digest=canonical_digest(pool_rows) if pool_rows is not None else None,
+        local_human_approved=local_human_approved,
     )
     return task
 
@@ -2135,6 +2159,7 @@ async def _launch_reserved(
     name: str | None,
     token: str,
     authority_attempt_id: str,
+    attempt_label: str = "ergo.authority_attempt",
 ) -> str:
     rpc = await _confirm_core_parent(
         manifest.parent_terminal_id, manifest.parent_generation, manifest.endpoint
@@ -2180,7 +2205,7 @@ async def _launch_reserved(
         role="coder",
         effort=task.effort,
         name=name,
-        labels={"ergo.token": token, "ergo.authority_attempt": authority_attempt_id},
+        labels={"ergo.token": token, attempt_label: authority_attempt_id},
     )
     launched_address = launched.identity.address
     if launched.identity.state != "live":
@@ -2207,7 +2232,7 @@ async def _launch_reserved(
         observed is None
         or observed.state != "live"
         or not launched.identity.matches(observed)
-        or not observed.labels.contains({"ergo.authority_attempt": authority_attempt_id})
+        or not observed.labels.contains({attempt_label: authority_attempt_id})
     ):
         raise WorkerDispatchError("authority_hold", "Core launch identity could not be verified.")
     return observed.address
@@ -2479,6 +2504,40 @@ async def _observe_core_attempt(
             "labels": labels,
         }
     )
+
+
+def _dispatch_core_local(manifest_doc: object, approval_doc: object, approval_path: Path, task_id: str) -> dict[str, object]:
+    """Launch once using a self-reported local human approval, not service authority."""
+    from herdr_master.pipeline.core_run_state import CoreRunState
+
+    manifest, approval = _parse_core_documents(manifest_doc, approval_doc)
+    if len(manifest.tasks) != 1:
+        raise WorkerDispatchError("invalid_manifest", "Local approval requires exactly one task.")
+    policy = load_core_run_policy(manifest)
+    task = validate_core_assignment(
+        manifest, approval, task_id, policy_snapshot(Path(manifest.worktree)), policy,
+        approval_path=approval_path, local_human_approved=True,
+    )
+    executable = resolve_core_executable(task.kind)
+    asyncio.run(_confirm_core_parent(manifest.parent_terminal_id, manifest.parent_generation, manifest.endpoint))
+    state = CoreRunState.open(manifest.run_dir, _core_binding(manifest))
+    if not state.watcher_ready():
+        raise WorkerDispatchError("watcher_not_ready", "Core child watcher is not ready.")
+    if core_launch_fingerprint(task.kind, task.model, task.effort, executable) != task.launch_fingerprint:
+        raise WorkerDispatchError("approval_mismatch", "Core launch executable changed.")
+    try:
+        reserved = state.reserve("coder", task.id, task.attempt, approved_digest=approval.manifest_digest)
+        address = asyncio.run(_launch_reserved(
+            manifest, task, state, executable=executable,
+            name=reserved.name if _LAUNCH_NAME.fullmatch(reserved.name) else None,
+            token=reserved.launch_token, authority_attempt_id=reserved.launch_token,
+            attempt_label="ergo.local_attempt",
+        ))
+    except Exception as exc:
+        raise WorkerDispatchError("local_hold", "Core attempt may be reserved or sent; reconcile before retrying.") from exc
+    receipt = _core_receipt(manifest, task, state="confirmed", terminal_id=address)
+    receipt.update({"approval_scope": "local_self_reported_human", "identity_authenticated": False})
+    return receipt
 
 
 def _dispatch_core(prepared: _PreparedCoreContext) -> dict[str, object]:

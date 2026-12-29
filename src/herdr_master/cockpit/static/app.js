@@ -100,6 +100,10 @@ function notice(message) {
   if (message) noticeTimer = setTimeout(() => { el.textContent = ''; noticeTimer = null; }, 3500);
 }
 const apiTimeoutMs = 30000;
+// Inbox replies block on the source terminal's turn start (server RPC allows up to 75s).
+const inboxReplyTimeoutMs = 80000;
+// force: only the follow-up form on already-answered items opts in; the server skips redelivery to non-pending items otherwise.
+const inboxReply = (item, text, force=false) => api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',force?{text,force:true}:{text},{timeoutMs:inboxReplyTimeoutMs});
 const MACHINE_GET_PATHS = new Set([
   '/api/host/capabilities',
   '/api/host/harnesses',
@@ -107,6 +111,7 @@ const MACHINE_GET_PATHS = new Set([
   '/api/folders/browse',
   '/api/inbox',
   '/api/plans',
+  '/api/reminders',
   '/api/agent-chat',
   '/api/experts',
   '/api/experts/export',
@@ -122,6 +127,7 @@ const MACHINE_POST_PATHS = new Set([
   '/api/inbox/clear-non-pending',
   '/api/plans',
   '/api/plans/clear-non-pending',
+  '/api/reminders/sync',
   '/api/experts',
   '/api/experts/import',
 ]);
@@ -130,6 +136,7 @@ const MACHINE_DELETE_PATHS = new Set([]);
 function isMachineGetPath(pathname) {
   if (MACHINE_GET_PATHS.has(pathname)) return true;
   if (/^\/api\/plans\/[^/]+$/.test(pathname)) return true;
+  if (/^\/api\/reminders(?:\/sync)?$/.test(pathname)) return true;
   if (/^\/api\/experts\/[^/]+$/.test(pathname)) return true;
   return false;
 }
@@ -137,6 +144,8 @@ function isMachinePostPath(pathname) {
   if (MACHINE_POST_PATHS.has(pathname)) return true;
   if (/^\/api\/inbox\/[^/]+\/(?:reply|dismiss)$/.test(pathname)) return true;
   if (/^\/api\/plans\/[^/]+\/decide$/.test(pathname)) return true;
+  if (/^\/api\/reminders(?:\/sync)?$/.test(pathname)) return true;
+  if (/^\/api\/reminders\/[^/]+\/dismiss$/.test(pathname)) return true;
   if (/^\/api\/experts\/[^/]+\/launch$/.test(pathname)) return true;
   return /^\/api\/host\/harnesses\/[^/]+\/(?:install|update)$/.test(pathname);
 }
@@ -192,19 +201,19 @@ function decorateApiRequest(url, method, body) {
   }
   return {url: nextUrl, body: nextBody};
 }
-async function api(url, method='GET', body) {
+async function api(url, method='GET', body, {timeoutMs=apiTimeoutMs}={}) {
   const req = decorateApiRequest(url, method, body);
-  const options={method, headers:{}, signal: AbortSignal.timeout(apiTimeoutMs)};
+  const options={method, headers:{}, signal: AbortSignal.timeout(timeoutMs)};
   if(req.body !== undefined) { options.headers['Content-Type']='application/json'; options.body=JSON.stringify(req.body); }
   const response=await fetch(req.url,options); let result; try { result=await response.json(); } catch { result={}; }
-  if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
+  if(!response.ok) { const msg = typeof result.error === 'string' ? result.error : (result.error?.message || `${response.status} ${response.statusText}`); const err=new Error(msg); err.status=response.status; err.code=result.code || result.error?.code; err.field=result.field || result.error?.field; err.field_errors=result.field_errors || result.error?.field_errors; throw err; } return result;
 }
 function action(fn) { return async event => { try { await fn(event); } catch(error) { notice(error.message); } }; }
 $('#attach-file').addEventListener('click', () => $('#attachment-input').click());
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') refreshInbox().catch(e=>notice(e.message)); if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona'].includes(name)); closeFleetSettings(); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -422,7 +431,12 @@ function renderFleet() {
     const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
     detail.append(document.createTextNode([managed,t.status?.kind||t.labels?.['status.kind'],t.status?.msg||t.labels?.['status.msg'],folder||addr(t)].filter(Boolean).join(' · ')));
     button.append(detail); button.onclick=()=>openTerminal(addr(t));
-    return button;
+    // Close control is a real button sibling of the row button (not nested inside it): keyboard reachable, valid interactive nesting.
+    const close=document.createElement('button'); close.type='button'; close.className='fleet-row-close';
+    const closeTitle=`Close ${label(t)}`; close.title=closeTitle; close.setAttribute('aria-label',closeTitle); close.textContent='×';
+    close.onclick=action(async e=>{e.stopPropagation();await closeSession(addr(t),t);});
+    const item=document.createElement('div'); item.className='fleet-row-item'; item.append(button,close);
+    return item;
   };
   const visibleGroups=[];
   for(const group of hostGroups) {
@@ -999,6 +1013,32 @@ $('#label-add').onclick=()=>addLabelRow();
 $('#labels').onclick=()=>{const t=state.terminals.find(x=>addr(x)===state.selected);$('#label-rows').replaceChildren(); for(const [k,v] of Object.entries(t?.labels||{})) addLabelRow(k,v); openDialog('#labels-dialog');};
 $('#labels-form').onsubmit=action(async e=>{e.preventDefault();const labels={}; for(const row of $('#label-rows').children) {const [k,v]=row.querySelectorAll('input'); if(k.value.trim()) labels[k.value.trim()]=v.value;} await terminalAction('label',{labels});$('#labels-dialog').close();});
 $('#kill').onclick=()=>openDialog('#kill-dialog'); $('#kill-confirm').onclick=action(async()=>{if(state.selected) state.openedFinished.delete(state.selected);await terminalAction('kill');$('#kill-dialog').close();});
+async function closeSession(address, t=state.terminals.find(x=>addr(x)===address)) {
+  if(!address) return;
+  const head=!!t && t.labels?.['aihead.role']==='head';
+  const message=`Close ${t?label(t):address}?`+(head?' WARNING: this is an AiHead session; its managed child sessions are NOT killed and will become orphans.':'');
+  if(!await confirmDeletion(message)) return;
+  if(t && !finished(t)) {
+    try { await api(`${path(address)}/kill`,'POST',{}); } catch(error) { if(error.status!==404 && error.status!==409) throw error; }
+  }
+  try { await api(path(address),'DELETE'); }
+  catch(error) {
+    if(error.status===404 || error.status===409) { /* already gone */ }
+    else if(t && !finished(t)) {
+      // Kill may still be settling; retry the delete once.
+      try { await api(path(address),'DELETE'); }
+      catch(retry) {
+        if(retry.status===404) { /* gone on retry */ }
+        else {
+          // 409 on retry means the session is still alive (kill not settled or refused); surface it and refresh rather than pretend it is gone.
+          await refreshFleet(); renderTerminals();
+          throw retry;
+        }
+      }
+    } else throw error;
+  }
+  state.openedFinished.delete(address); closeTab(address); await refreshFleet(); renderTerminals();
+}
 $('#remove').onclick=action(async()=>{const address=state.selected;await api(path(address),'DELETE');closeTab(address);await refreshFleet();renderTerminals();});
 async function loadFolders() {
   const data=await api('/api/folders'), form=$('#spawn-form'), chips=$('#folder-chips'), options=$('#folder-options');
@@ -1021,7 +1061,7 @@ async function loadFolders() {
 }
 const folderDialog=$('#folder-dialog'), folderEntries=$('#folder-entries');
 const folderRoots=$('#folder-roots'), folderParent=$('#folder-parent'), folderUse=$('#folder-use');
-let folderRequest=0, selectedFolder=null;
+let folderRequest=0, selectedFolder=null, folderFastLaunch=false;
 async function browseFolders(path) {
   const request=++folderRequest;
   const status=$('#folder-status'), location=$('#folder-path');
@@ -1062,9 +1102,34 @@ $('#folder-browse').onclick=()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
+// Fast AiHead: the shared Browse dialog resumes into a default-options ensure instead of the spawn form.
+$('#fast-aihead-open').onclick=action(()=>{
+  folderFastLaunch=true;
+  folderDialog.showModal();
+  browseFolders(null);
+});
+folderDialog.addEventListener('close',()=>{folderFastLaunch=false;});
 folderRoots.onclick=()=>browseFolders(null);
-folderUse.onclick=()=>{
+folderUse.onclick=async()=>{
   if(!selectedFolder) return;
+  const target=selectedFolder;
+  if(folderFastLaunch) {
+    const button=$('#fast-aihead-open');
+    folderFastLaunch=false;
+    folderDialog.close();
+    button.disabled=true;
+    try {
+      const result=await api('/api/aihead/ensure','POST',{cwd:target});
+      await refreshFleet();
+      if(result.address) openTerminal(result.address);
+      else notice(result.reason||result.state||'AiHead launch did not return a terminal address');
+    } catch(error) {
+      notice(error.message);
+    } finally {
+      button.disabled=false;
+    }
+    return;
+  }
   const cwd=$('#spawn-form').elements.cwd;
   cwd.value=selectedFolder;
   cwd.dispatchEvent(new Event('input'));
@@ -2662,6 +2727,8 @@ function resolveInitialRoute(pathname = location.pathname, hash = location.hash)
     return {view: 'settings', settingsTab};
   }
   if (pathname === '/system') return {view: 'system', subtab: 'harnesses'};
+  if (parts[0] === 'crons') return {view: 'crons'};
+  if (parts[0] === 'tasks') return {view: 'tasks'};
   return {view: 'terminals'};
 }
 
@@ -2824,7 +2891,7 @@ function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl
   const form=document.createElement('form'); form.className='composer';
   const input=document.createElement('textarea'); input.rows=2; input.required=true; input.placeholder=placeholder; input.setAttribute('aria-label',`${followUp?'Follow-up reply':'Reply'} to ${item.title||'item'}`);
   const send=text('button','Send Reply','primary'); send.type='submit';
-  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();form.requestSubmit();}});
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();if(!e.repeat&&!send.disabled)form.requestSubmit();}});
   form.append(input,send);
   form.onsubmit=action(async e=>{
     e.preventDefault();
@@ -2832,12 +2899,18 @@ function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl
     if(!value) return;
     send.disabled=true;
     try {
-      const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});
+      const result=await inboxReply(item,value,followUp);
+      if(result.delivery?.skipped) {
+        // Item is no longer pending: nothing was recorded, so keep the user's text.
+        // Keep the stale card and the typed text; the periodic poll refreshes the list.
+        notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');
+        return;
+      }
       input.value='';
       if(result.delivered===false) {
         const err=result.delivery?.error;
         notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');
-      } else notice(followUp?'Follow-up reply sent.':'Reply sent.');
+      } else notice(followUp?'Follow-up reply delivered.':'Reply delivered.');
       await refreshInbox();
     } finally {
       send.disabled=false;
@@ -2878,21 +2951,26 @@ function renderInbox() {
     if(item.delivery_status==='failed'||item.delivery_error) {
       const errBox=document.createElement('div'); errBox.className='center-delivery-error';
       errBox.append(text('span',`Delivery failed: ${item.delivery_error||'Not delivered to source session.'}`));
-      if(item.reply) {
-        errBox.append(centerButton('Retry',async()=>{
-          const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:item.reply});
-          if(result.delivered===false) {
-            const err=result.delivery?.error;
-            notice(err?`Delivery failed: ${err}`:'Delivery retry failed.');
-          } else notice('Reply delivered.');
-          await refreshInbox();
+      if(item.status==='pending'&&item.reply) {
+        errBox.append(centerButton('Retry',async event=>{
+          const button=event?.currentTarget; if(button) button.disabled=true;
+          try {
+            const result=await inboxReply(item,item.reply);
+            if(result.delivered===false) {
+              const err=result.delivery?.error;
+              notice(err?`Delivery failed: ${err}`:'Delivery retry failed.');
+            } else notice('Reply delivered.');
+            await refreshInbox();
+          } finally {
+            if(button) button.disabled=false;
+          }
         },'primary'));
       }
       card.append(errBox);
     }
     const controls=document.createElement('div'); controls.className='button-row';
     if(item.status==='pending') {
-      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async()=>{const result=await api(`/api/inbox/${encodeURIComponent(item.id)}/reply`,'POST',{text:value});if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}await refreshInbox();},recommended?'primary':''));}card.append(choices);}
+      if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async event=>{const button=event?.currentTarget; if(button) button.disabled=true; try {const result=await inboxReply(item,value);if(result.delivery?.skipped){notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');return;}if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}else notice('Reply delivered.');await refreshInbox();} finally {if(button) button.disabled=false; }},recommended?'primary':''));}card.append(choices);}
       card.append(buildInboxReplyForm(item));
       controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
     } else if(item.source_terminal) {
@@ -2966,7 +3044,26 @@ function renderPlanDetail() {
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
-const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set()};
+async function refreshReminders() {
+  const result = await api('/api/reminders');
+  if (!Array.isArray(result)) return;
+  const host = document.getElementById('reminders-list');
+  if (!host) return;
+  host.replaceChildren();
+  for (const row of result) {
+    const card = document.createElement('div');
+    card.className = 'center-card';
+    const decision = row.answer ? `answered: ${row.answer.text}` : row.state;
+    const delivery = row.delivery?.state || 'not_requested';
+    card.append(text('strong', `${row.kind} ${row.subject}`));
+    card.append(text('div', `${decision} · delivery ${delivery}`));
+    if (row.kind === 'idle_child_check') {
+      card.append(text('code', `aihead core ergo answer-idle --run-id ${row.scope} --reminder ${row.id} --epoch ${row.epoch} --answer <keep|reusable|should_close|resumed|restarted|finished>`));
+    }
+    host.append(card);
+  }
+}
+const agentChat = {messages: [], sessions: [], selected: '', renderedSelection: null, defaultSession: null, error: '', flight: null, flightForced: false, pendingForce: false, sending: false, key: '', seen: new Set(), openMenu: '', focusAfterRender: ''};
 try {
   const stored = JSON.parse(localStorage.getItem('aihead.agentChat.seen') || '[]');
   if (Array.isArray(stored)) agentChat.seen = new Set(stored);
@@ -2991,20 +3088,228 @@ function agentChatStatus(session) {
   const value = status(session);
   return text('span', value, `status ${value.replace(/[^a-z]/g,'')}`);
 }
+let agentChatMenuSeq = 0;
+let agentChatChildren = new Map();
+function agentChatTree(sessions) {
+  const byAddress = new Map();
+  for (const session of sessions) {
+    const address = String(session.address || '');
+    if (!byAddress.has(address)) byAddress.set(address, []);
+    byAddress.get(address).push(session);
+  }
+  const roots = [];
+  const children = new Map();
+  for (const session of sessions) {
+    const parentAddress = String(session.parent || '');
+    if (!parentAddress) {roots.push(session); continue;}
+    const matches = byAddress.get(parentAddress) || [];
+    if (matches.length !== 1) {roots.push(session); continue;}
+    const parent = matches[0];
+    if (parent.id === session.id) {roots.push(session); continue;}
+    if (!children.has(parent.id)) children.set(parent.id, []);
+    children.get(parent.id).push(session);
+  }
+  return {roots, children};
+}
+function agentChatRoots(sessions, tree) {
+  const {roots, children} = tree;
+  const reachable = new Set();
+  const visit = session => {
+    if (!session || reachable.has(session.id)) return;
+    reachable.add(session.id);
+    for (const child of children.get(session.id) || []) visit(child);
+  };
+  for (const root of roots) visit(root);
+  const all = [...roots];
+  const byId = new Map(sessions.map(session => [session.id, session]));
+  const parentOf = new Map();
+  for (const [parentId, list] of children) {
+    for (const child of list) parentOf.set(child.id, parentId);
+  }
+  // Sessions trapped in a parent cycle are promoted by cycle member so none are hidden.
+  for (const session of sessions) {
+    if (reachable.has(session.id)) continue;
+    let cycleEntry = session;
+    const chain = new Set();
+    while (cycleEntry && !chain.has(cycleEntry.id)) {
+      chain.add(cycleEntry.id);
+      cycleEntry = byId.get(parentOf.get(cycleEntry.id)) || null;
+    }
+    const root = cycleEntry || session;
+    all.push(root);
+    visit(root);
+  }
+  return all.sort((a,b) => a.name.localeCompare(b.name));
+}
+function agentChatDescendantSelected(session, children) {
+  const selected = agentChat.selected;
+  if (!selected) return false;
+  const seen = new Set([session.id]);
+  const stack = [...(children.get(session.id) || [])];
+  while (stack.length) {
+    const child = stack.pop();
+    if (!child || seen.has(child.id)) continue;
+    seen.add(child.id);
+    if (child.id === selected) return true;
+    stack.push(...(children.get(child.id) || []));
+  }
+  return false;
+}
+function agentChatMenuItems(menu) {
+  return menu ? [...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')] : [];
+}
+function agentChatTabFor(sessionId) {
+  const filters = $('#agent-chat-filters');
+  if (!filters) return null;
+  const button = [...filters.querySelectorAll('.agent-chat-tab > button[data-session-id]')]
+    .find(candidate => candidate.dataset.sessionId === sessionId);
+  return button?.parentElement || null;
+}
+function positionAgentChatMenu(sessionId) {
+  if (typeof window === 'undefined') return;
+  const tab = agentChatTabFor(sessionId);
+  const caret = tab?.querySelector('.agent-chat-caret');
+  const menu = tab?.querySelector('.agent-chat-menu');
+  if (!caret || !menu) return;
+  const rect = caret.getBoundingClientRect();
+  menu.style.top = (rect.bottom + 6) + 'px';
+  menu.style.left = rect.left + 'px';
+  if (rect.left + menu.offsetWidth > window.innerWidth - 8) {
+    menu.style.left = Math.max(8, window.innerWidth - menu.offsetWidth - 8) + 'px';
+  }
+  if (rect.bottom + 6 + menu.offsetHeight > window.innerHeight - 8) {
+    menu.style.top = Math.max(8, rect.top - menu.offsetHeight - 6) + 'px';
+  }
+}
+function openAgentChatMenu(sessionId, focusTarget = null) {
+  agentChat.openMenu = sessionId;
+  renderAgentChat();
+  const tab = agentChatTabFor(sessionId);
+  const items = agentChatMenuItems(tab?.querySelector('.agent-chat-menu'));
+  if (focusTarget === 'first') items[0]?.focus();
+  else if (focusTarget === 'last') items.at(-1)?.focus();
+}
+function closeAgentChatMenu({sessionId = '', restoreFocus = false} = {}) {
+  if (!agentChat.openMenu) return;
+  const targetId = sessionId || agentChat.openMenu;
+  agentChat.openMenu = '';
+  renderAgentChat();
+  if (restoreFocus) agentChatTabFor(targetId)?.querySelector('.agent-chat-caret')?.focus();
+}
+function appendAgentChatMenuItems(menu, session, depth, ancestors, children) {
+  for (const child of children.get(session.id) || []) {
+    if (ancestors.has(child.id)) continue;
+    const item = text('button', child.name);
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.dataset.sessionId = child.id;
+    item.style.paddingLeft = `calc(${depth + 1} * 0.9rem)`;
+    item.append(agentChatStatus(child));
+    if (child.id === agentChat.selected) {
+      item.classList.add('active');
+      item.setAttribute('aria-current', 'true');
+    } else if (agentChatDescendantSelected(child, children)) {
+      item.classList.add('has-active');
+    }
+    item.onclick = () => {
+      agentChat.selected = child.id;
+      agentChat.openMenu = '';
+      agentChat.focusAfterRender = child.id;
+      renderAgentChat();
+    };
+    menu.append(item);
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(child.id);
+    appendAgentChatMenuItems(menu, child, depth + 1, nextAncestors, children);
+  }
+}
+function renderAgentChatSession(session, depth, ancestors) {
+  const button = text('button', session.name);
+  button.type = 'button';
+  button.dataset.sessionId = session.id;
+  button.append(agentChatStatus(session));
+  button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
+  button.onclick = () => {agentChat.selected = session.id; agentChat.openMenu = ''; renderAgentChat();};
+  const children = agentChatChildren;
+  if (!(children.get(session.id) || []).length) return button;
+  const wrapper = document.createElement('div');
+  wrapper.className = 'agent-chat-tab';
+  wrapper.append(button);
+  const menuId = `agent-chat-menu-${agentChatMenuSeq++}`;
+  const open = agentChat.openMenu === session.id;
+  const caret = text('button', '▾', 'agent-chat-caret');
+  caret.type = 'button';
+  caret.setAttribute('aria-haspopup', 'menu');
+  caret.setAttribute('aria-expanded', String(open));
+  caret.setAttribute('aria-controls', menuId);
+  caret.setAttribute('aria-label', `Child sessions of ${session.name}`);
+  if (agentChatDescendantSelected(session, children)) caret.classList.add('has-active');
+  wrapper.append(caret);
+  const menu = document.createElement('div');
+  menu.id = menuId;
+  menu.className = `agent-chat-menu${open ? ' open' : ''}`;
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', `Child sessions of ${session.name}`);
+  const nextAncestors = new Set(ancestors);
+  nextAncestors.add(session.id);
+  appendAgentChatMenuItems(menu, session, depth, nextAncestors, children);
+  wrapper.append(menu);
+  caret.onclick = event => {
+    event.stopPropagation();
+    if (agentChat.openMenu === session.id) closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    else openAgentChatMenu(session.id, 'first');
+  };
+  caret.onkeydown = event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    event.stopPropagation();
+    openAgentChatMenu(session.id, event.key === 'ArrowUp' ? 'last' : 'first');
+  };
+  menu.onkeydown = event => {
+    const items = agentChatMenuItems(menu);
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+    const current = idx < 0 ? (event.key === 'ArrowUp' ? items.length : -1) : idx;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(current + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(current - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items.at(-1)?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    } else if (event.key === 'Tab') {
+      closeAgentChatMenu({sessionId: session.id, restoreFocus: true});
+    }
+  };
+  return wrapper;
+}
 function renderAgentChat() {
   const filters = $('#agent-chat-filters');
   const sessions = agentChat.sessions.filter(session => session.live).sort((a,b) => a.name.localeCompare(b.name));
   if (agentChat.selected && !sessions.some(session => session.id === agentChat.selected)) agentChat.selected = '';
-  const choices = [{id:'', name:'All'}, ...sessions];
-  filters.replaceChildren(...choices.map(session => {
-    const button = text('button', session.name);
-    button.type = 'button';
-    button.dataset.sessionId = session.id;
-    if (session.id) button.append(agentChatStatus(session));
-    button.setAttribute('aria-pressed', String(session.id === agentChat.selected));
-    button.onclick = () => {agentChat.selected = session.id; renderAgentChat();};
-    return button;
-  }));
+  if (agentChat.openMenu && !sessions.some(session => session.id === agentChat.openMenu)) agentChat.openMenu = '';
+  const tree = agentChatTree(sessions);
+  agentChatChildren = tree.children;
+  if (agentChat.openMenu && !(agentChatChildren.get(agentChat.openMenu) || []).length) agentChat.openMenu = '';
+  const allButton = text('button', 'All');
+  allButton.type = 'button';
+  allButton.dataset.sessionId = '';
+  allButton.setAttribute('aria-pressed', String(agentChat.selected === ''));
+  allButton.onclick = () => {agentChat.selected = ''; agentChat.openMenu = ''; renderAgentChat();};
+  const prevFocus = document.activeElement;
+  const prevOpenMenu = agentChat.openMenu;
+  const prevFocusItemId = (prevOpenMenu && prevFocus && typeof prevFocus.closest === 'function' && prevFocus.closest('.agent-chat-menu.open')) ? String(prevFocus.dataset?.sessionId || '') : '';
+  filters.replaceChildren(allButton, ...agentChatRoots(sessions, tree).map(root => renderAgentChatSession(root, 0, new Set())));
+  if (agentChat.openMenu) positionAgentChatMenu(agentChat.openMenu);
   const list = $('#agent-chat-list');
   const previousScroll = list.scrollTop;
   const followLatest = agentChat.renderedSelection !== agentChat.selected ||
@@ -3045,6 +3350,22 @@ function renderAgentChat() {
   const status = $('#agent-chat-status');
   status.textContent = agentChat.error;
   status.hidden = !agentChat.error;
+  if (agentChat.focusAfterRender) {
+    const targetId = agentChat.focusAfterRender;
+    agentChat.focusAfterRender = '';
+    const match = [...filters.querySelectorAll('button[data-session-id]')]
+      .find(button => button.dataset.sessionId === targetId);
+    if (match) {
+      if (match.closest('.agent-chat-menu:not(.open)')) match.closest('.agent-chat-tab')?.querySelector('.agent-chat-caret')?.focus();
+      else match.focus();
+    }
+  }
+  if (prevOpenMenu && agentChat.openMenu === prevOpenMenu) {
+    const tab = agentChatTabFor(prevOpenMenu);
+    const items = agentChatMenuItems(tab?.querySelector('.agent-chat-menu'));
+    const target = items.find(item => item.dataset.sessionId === prevFocusItemId) || items[0] || tab?.querySelector('.agent-chat-caret');
+    target?.focus();
+  }
 }
 async function refreshAgentChat(force = false) {
   if (agentChat.flight) {
@@ -3109,6 +3430,11 @@ $('#agent-chat-form').onsubmit = action(async event => {
   const input = $('#agent-chat-text');
   if (await sendAgentChatMessage(input.value, agentChatTarget())) {input.value = ''; input.focus();}
 });
+document.addEventListener('click', event => {
+  if (!agentChat.openMenu) return;
+  if (event.target?.closest?.('.agent-chat-tab')) return;
+  closeAgentChatMenu();
+});
 function refreshCenters() {
   if (refreshCenters.flight) { refreshCenters.again = true; return refreshCenters.flight; }
   refreshCenters.flight = (async () => {
@@ -3116,7 +3442,8 @@ function refreshCenters() {
       do {
         refreshCenters.again = false;
         try {
-          await Promise.allSettled([refreshInbox(), refreshPlans()]);
+          const [inboxResult] = await Promise.allSettled([refreshInbox(), refreshPlans(), refreshReminders()]);
+          if(inboxResult.status==='rejected') notice(inboxResult.reason?.message ? `Inbox refresh failed: ${inboxResult.reason.message}` : 'Inbox refresh failed.');
         } catch (error) {
           if (!refreshCenters.again) throw error;
         }
@@ -3141,7 +3468,7 @@ function applyRoute(route) {
 }
 window.addEventListener('hashchange', () => {
   const route = resolveInitialRoute();
-  if (route.view === 'system' || route.view === 'settings' || route.view === 'experts') applyRoute(route);
+  if (['system', 'settings', 'experts', 'crons', 'tasks'].includes(route.view)) applyRoute(route);
 });
 const CONN_STORAGE_KEY = 'cockpit.connectionId';
 const MACHINE_STORAGE_KEY = 'cockpit.machineTarget';
@@ -3874,6 +4201,8 @@ async function bootstrapCockpit() {
     refreshFleet().then(health).catch(() => {});
     refreshCenters();
     refreshAgentChat();
+    if (!$('#view-crons')?.hidden) refreshCrons().catch(() => {});
+    if (!$('#view-tasks')?.hidden) refreshTasks().catch(() => {});
   }, 15000);
 }
 bootstrapCockpit();
@@ -4514,6 +4843,292 @@ function bindExpertsView() {
   });
 }
 bindExpertsView();
+
+// --- Crons (scheduled jobs) + Tasks (job tracker) ---
+// Both stores live in the Cockpit itself (not on the hc host), so these calls are never machine-routed by decorateApiRequest.
+const crons = {items: [], volatile: false, key: '', editingId: null};
+const tasks = {items: [], key: ''};
+const CRON_KIND_LABELS = {prompt: 'Prompt', command: 'Command'};
+const TASK_STATUS_LABELS = {running: 'Running', done: 'Done', failed: 'Failed', cancelled: 'Cancelled'};
+const TASK_ORIGIN_LABELS = {ai: 'AiHead', cron: 'Cron', user: 'You', expert: 'Expert'};
+
+function relTime(ms) {
+  const value = Number(ms);
+  if (!value) return 'never';
+  const diff = Date.now() - value;
+  if (diff < 0) return 'soon';
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return new Date(value).toLocaleDateString();
+}
+function absTime(ms) {
+  const value = Number(ms);
+  return value ? new Date(value).toLocaleString() : '';
+}
+function cronBadge(value, className) {
+  const el = text('span', value, `chip ${className}`);
+  return el;
+}
+async function refreshCrons() {
+  const data = await api('/api/crons');
+  crons.items = Array.isArray(data?.crons) ? data.crons : [];
+  crons.volatile = Boolean(data?.volatile);
+  const failed = crons.items.filter(c => c.enabled !== false && c.last_status === 'failed').length;
+  countBadge('#crons-badge', failed);
+  const volatileBadge = $('#crons-volatile');
+  if (volatileBadge) volatileBadge.hidden = !crons.volatile;
+  const key = JSON.stringify([crons.items, crons.volatile]);
+  if (key === crons.key) return;
+  crons.key = key;
+  renderCrons();
+}
+function renderCrons() {
+  const list = $('#crons-list');
+  list.replaceChildren();
+  if (!crons.items.length) {
+    list.append(text('p', crons.volatile ? 'No crons. This Cockpit runs in non-persistent mode: crons are discarded when the app closes.' : 'No crons yet. Create one with New Cron, or ask an AiHead session to schedule one.'));
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'cron-table';
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const h of ['Enabled', 'Name', 'Schedule', 'Kind', 'Host', 'Source', 'Last run', 'Actions']) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  }
+  head.append(headRow);
+  const body = document.createElement('tbody');
+  for (const cron of crons.items) {
+    const row = document.createElement('tr');
+    row.className = 'cron-row';
+    row.dataset.id = cron.id;
+
+    const enabledCell = document.createElement('td');
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = cron.enabled !== false;
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-label', `${toggle.checked ? 'Disable' : 'Enable'} cron ${cron.name}`);
+    toggle.title = toggle.checked ? 'Enabled — uncheck to pause this cron' : 'Disabled — check to enable this cron';
+    toggle.onchange = action(async () => {
+      const enabled = toggle.checked;
+      toggle.disabled = true;
+      try {
+        await api(`/api/crons/${encodeURIComponent(cron.id)}`, 'PATCH', {enabled});
+        cron.enabled = enabled;
+        crons.key = JSON.stringify([crons.items, crons.volatile]);
+        notice(`${cron.name}: ${enabled ? 'enabled' : 'disabled'}.`);
+      } catch (error) {
+        toggle.checked = !enabled;
+        throw error;
+      } finally {
+        toggle.disabled = false;
+      }
+    });
+    enabledCell.append(toggle);
+
+    const nameCell = document.createElement('td');
+    const nameStrong = text('strong', cron.name || cron.id);
+    nameStrong.title = cron.prompt || cron.line || '';
+    nameCell.append(nameStrong);
+    const detail = document.createElement('small');
+    detail.className = 'cron-detail';
+    const spec = [cron.harness, cron.model, cron.effort].filter(Boolean).join(' · ');
+    detail.append(document.createTextNode([spec, cron.cwd, cron.timeout_s ? `timeout ${cron.timeout_s}s` : ''].filter(Boolean).join(' · ')));
+    if (detail.textContent) nameCell.append(detail);
+
+    const scheduleCell = document.createElement('td');
+    scheduleCell.append(text('code', cron.schedule || '', 'cron-schedule'));
+    const kindCell = document.createElement('td');
+    kindCell.append(cronBadge(CRON_KIND_LABELS[cron.kind] || nice(cron.kind), `cron-kind kind-${cron.kind}`));
+    const hostCell = document.createElement('td');
+    hostCell.append(text('span', cron.on || 'local', 'cron-host'));
+    const sourceCell = document.createElement('td');
+    const source = cron.source === 'ai' ? 'AI' : cron.source === 'user' ? 'User' : nice(cron.source);
+    const sourceChip = cronBadge(source, `cron-source source-${cron.source || 'unknown'}`);
+    if (cron.source === 'ai') sourceChip.title = 'Created by an AiHead session';
+    sourceCell.append(sourceChip);
+
+    const lastCell = document.createElement('td');
+    const lastStatus = cron.last_status ? nice(cron.last_status) : 'not run';
+    const lastClass = ['running', 'done', 'failed', 'cancelled'].includes(cron.last_status) ? cron.last_status : 'idle';
+    const last = text('span', lastStatus, `status ${lastClass}`);
+    last.title = absTime(cron.last_run_ms);
+    lastCell.append(last, text('span', cron.last_run_ms ? relTime(cron.last_run_ms) : '', 'cron-rel'));
+    if (cron.run_count) lastCell.append(text('span', `${cron.run_count} run${cron.run_count === 1 ? '' : 's'}`, 'cron-rel'));
+
+    const actionsCell = document.createElement('td');
+    const actionRow = document.createElement('div');
+    actionRow.className = 'cron-actions';
+    const runBtn = text('button', 'Run now');
+    runBtn.type = 'button';
+    runBtn.className = 'cron-action';
+    runBtn.setAttribute('aria-label', `Run cron ${cron.name} now`);
+    runBtn.onclick = action(async () => {
+      runBtn.disabled = true;
+      try {
+        const result = await api(`/api/crons/${encodeURIComponent(cron.id)}/run`, 'POST', {});
+        const session = String(result?.session_address || '');
+        notice(session ? `${cron.name}: started in session ${session}.` : `${cron.name}: started.`);
+        await Promise.allSettled([refreshTasks(), refreshCrons(), refreshFleet()]);
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+    const editBtn = text('button', 'Edit');
+    editBtn.type = 'button';
+    editBtn.className = 'cron-action';
+    editBtn.setAttribute('aria-label', `Edit cron ${cron.name}`);
+    editBtn.onclick = action(() => openCronDialog(cron));
+    const delBtn = text('button', '×');
+    delBtn.type = 'button';
+    delBtn.className = 'cron-delete';
+    const delTitle = `Delete cron ${cron.name}`;
+    delBtn.title = delTitle;
+    delBtn.setAttribute('aria-label', delTitle);
+    delBtn.onclick = action(async () => {
+      if (!await confirmDeletion(`Delete cron "${cron.name}"? Its schedule is removed; running sessions are not killed.`)) return;
+      await api(`/api/crons/${encodeURIComponent(cron.id)}`, 'DELETE');
+      notice(`Cron "${cron.name}" deleted.`);
+      await refreshCrons();
+    });
+    actionRow.append(runBtn, editBtn, delBtn);
+    actionsCell.append(actionRow);
+
+    row.append(enabledCell, nameCell, scheduleCell, kindCell, hostCell, sourceCell, lastCell, actionsCell);
+    body.append(row);
+  }
+  table.append(head, body);
+  list.append(table);
+}
+function openCronDialog(cron) {
+  const dialog = $('#cron-dialog');
+  const form = $('#cron-form');
+  form.reset();
+  crons.editingId = cron?.id || null;
+  $('#cron-title').textContent = cron ? 'Edit Cron' : 'New Cron';
+  const hosts = $('#cron-host-options');
+  hosts.replaceChildren();
+  const seen = new Set();
+  for (const name of (Array.isArray(state.machines) ? state.machines : []).map(machineEntryName).filter(Boolean)) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    hosts.append(new Option(name, name));
+  }
+  if (cron) {
+    for (const key of ['name', 'schedule', 'kind', 'on', 'cwd', 'harness', 'model', 'effort']) form.elements[key].value = cron[key] ?? '';
+    form.elements.prompt.value = cron.kind === 'command' ? (cron.line ?? '') : (cron.prompt ?? '');
+    form.elements.timeout_s.value = cron.timeout_s ?? '';
+    form.elements.enabled.checked = cron.enabled !== false;
+  }
+  syncCronPromptLabel();
+  if (!dialog.open) dialog.showModal();
+  form.elements.name.focus();
+}
+function syncCronPromptLabel() {
+  const form = $('#cron-form');
+  const isCommand = form.elements.kind.value === 'command';
+  const wrap = $('#cron-prompt-wrap');
+  wrap.firstChild.textContent = isCommand ? 'Command line' : 'Prompt';
+  form.elements.prompt.placeholder = isCommand ? 'Shell command to run on the host' : 'Describe the job for the AiHead worker';
+}
+$('#cron-form').elements.kind.addEventListener('change', syncCronPromptLabel);
+$('#cron-new').onclick = () => openCronDialog(null);
+$('#crons-refresh').onclick = action(refreshCrons);
+$('#cron-form').onsubmit = action(async e => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const data = fields(form);
+  const kind = data.kind === 'command' ? 'command' : 'prompt';
+  // Edits keep the cron's origin (an AI-created cron must not flip to user); creates default to user.
+  const editing = crons.editingId ? crons.items.find(item => item.id === crons.editingId) : null;
+  const source = editing?.source === 'ai' ? 'ai' : 'user';
+  const payload = {name: data.name, schedule: data.schedule, kind, enabled: form.elements.enabled.checked, source};
+  if (kind === 'command') payload.line = data.prompt; else payload.prompt = data.prompt;
+  for (const key of ['on', 'cwd', 'harness', 'model', 'effort']) if (data[key]) payload[key] = data[key];
+  if (data.timeout_s !== undefined && data.timeout_s !== '') payload.timeout_s = Number(data.timeout_s);
+  if (crons.editingId) await api(`/api/crons/${encodeURIComponent(crons.editingId)}`, 'PATCH', payload);
+  else await api('/api/crons', 'POST', payload);
+  $('#cron-dialog').close();
+  notice(`Cron "${payload.name}" ${crons.editingId ? 'saved' : 'created'}.`);
+  await refreshCrons();
+});
+
+async function refreshTasks() {
+  const data = await api('/api/tasks');
+  tasks.items = Array.isArray(data?.tasks) ? data.tasks : [];
+  countBadge('#tasks-badge', tasks.items.filter(t => t.status === 'running').length);
+  const key = JSON.stringify(tasks.items);
+  if (key === tasks.key) return;
+  tasks.key = key;
+  renderTasks();
+}
+function renderTasks() {
+  const list = $('#tasks-list');
+  list.replaceChildren();
+  if (!tasks.items.length) {
+    list.append(text('p', 'No tasks recorded yet.'));
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'task-table';
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const h of ['Status', 'Objective', 'Origin', 'Host', 'Created', 'Updated', 'Session']) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  }
+  head.append(headRow);
+  const body = document.createElement('tbody');
+  const live = new Set(state.terminals.map(addr));
+  for (const task of tasks.items) {
+    const row = document.createElement('tr');
+    row.className = 'task-row';
+    row.dataset.id = task.id;
+    const statusCell = document.createElement('td');
+    const statusClass = ['running', 'done', 'failed', 'cancelled'].includes(task.status) ? task.status : 'idle';
+    statusCell.append(text('span', TASK_STATUS_LABELS[task.status] || nice(task.status), `status ${statusClass}`));
+    const objectiveCell = document.createElement('td');
+    const objective = text('span', task.objective || task.id, 'task-objective');
+    objective.title = task.objective || '';
+    objectiveCell.append(objective);
+    const originCell = document.createElement('td');
+    originCell.append(cronBadge(TASK_ORIGIN_LABELS[task.origin] || nice(task.origin), `task-origin origin-${task.origin || 'unknown'}`));
+    const hostCell = document.createElement('td');
+    hostCell.append(text('span', task.host || 'local', 'cron-host'));
+    const createdCell = document.createElement('td');
+    const created = text('span', relTime(task.created_ms), 'cron-rel');
+    created.title = absTime(task.created_ms);
+    createdCell.append(created);
+    const updatedCell = document.createElement('td');
+    const updated = text('span', relTime(task.updated_ms), 'cron-rel');
+    updated.title = absTime(task.updated_ms);
+    updatedCell.append(updated);
+    const sessionCell = document.createElement('td');
+    const session = String(task.session_address || '');
+    if (session && live.has(session)) {
+      const open = text('button', 'Open session');
+      open.type = 'button';
+      open.className = 'cron-action';
+      open.title = session;
+      open.setAttribute('aria-label', `Open session for task ${task.objective || task.id}`);
+      open.onclick = action(() => openTerminal(session));
+      sessionCell.append(open);
+    } else {
+      sessionCell.append(text('span', session ? 'closed' : '—', 'cron-rel'));
+    }
+    row.append(statusCell, objectiveCell, originCell, hostCell, createdCell, updatedCell, sessionCell);
+    body.append(row);
+  }
+  table.append(head, body);
+  list.append(table);
+}
+$('#tasks-refresh').onclick = action(refreshTasks);
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;

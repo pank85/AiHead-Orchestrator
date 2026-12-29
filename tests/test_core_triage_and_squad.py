@@ -531,6 +531,60 @@ def test_resolve_core_frugal_preserves_explicit_tier_three_architect_pin(
         )
 
 
+def test_resolve_squad_core_pinned_pi_litellm_allowlist_keeps_ids_and_unverified(
+    tmp_path: Path,
+) -> None:
+    project_dir = tmp_path / "pi_litellm_core"
+    project_dir.mkdir()
+    cfg = HerdrMasterConfig()
+    cfg.models.available = AvailableModels(
+        core={
+            "pi": [
+                "litellm/chatgpt-6-luna",
+                "litellm/chatgpt-6.2-sol",
+                "litellm/chatgpt-6.1-terra",
+            ]
+        }
+    )
+    cfg.models.ratings = {
+        "pi": {
+            "litellm/chatgpt-6-luna": _rating(
+                intelligence=78, coding=79, agentic=76, speed=92, cost_efficiency=90, worker_tier=1
+            ),
+            "litellm/chatgpt-6.2-sol": _rating(
+                intelligence=94, coding=95, agentic=93, speed=65, cost_efficiency=55, worker_tier=3
+            ),
+            "litellm/chatgpt-6.1-terra": _rating(
+                intelligence=88, coding=89, agentic=86, speed=76, cost_efficiency=80, worker_tier=2
+            ),
+        }
+    }
+    cfg_path = save_project_config(cfg, project_dir / ".herdr-master.toml")
+
+    resolved = resolve_squad(
+        cfg_path,
+        mode="core",
+        worker_mode="balanced",
+        overrides={
+            "scout": "pi:litellm/chatgpt-6-luna:low",
+            "architect": "pi:litellm/chatgpt-6.2-sol:medium",
+            "reviewer": "pi:litellm/chatgpt-6.1-terra:medium",
+        },
+    )
+
+    expected_models = {
+        "scout": "litellm/chatgpt-6-luna",
+        "architect": "litellm/chatgpt-6.2-sol",
+        "reviewer": "litellm/chatgpt-6.1-terra",
+    }
+    for role, model in expected_models.items():
+        assert resolved.sources[role] == "override"
+        assert getattr(resolved.squad, role).kind == HarnessKind.PI
+        assert getattr(resolved.squad, role).model == model
+        assert resolved.roles[role]["model"] == model
+        assert resolved.roles[role]["route_verified"] is False
+
+
 def test_resolve_squad_core_validates_all_roles_and_describes_core_agents(
     isolated_home: Path,
 ) -> None:

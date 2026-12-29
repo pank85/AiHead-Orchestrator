@@ -728,6 +728,25 @@ def run_council(
     )
 
 
+def _capture_and_publish_startup_binding(
+    config, *, project_root, harness, model, effort, resolver
+):
+    from herdr_master.pipeline import startup_binding
+
+    capture = startup_binding.capture_startup_binding(
+        config,
+        project_root=project_root,
+        harness=harness,
+        model=model,
+        effort=effort,
+        resolver=resolver,
+    )
+    path = startup_binding.write_default_startup_binding(
+        project_root, capture.snapshot
+    )
+    return capture, path
+
+
 @app.command("aihead")
 @app.command("head")
 @aihead_app.command("head")
@@ -820,36 +839,22 @@ def run_aihead(
     try:
         project_cfg = load_effective_project_config(config if config is not None else cwd)
         head_cfg = project_cfg.ai_head
-
-        eff_harness = (
-            harness
-            if harness is not None
-            else (
-                head_cfg.binding.kind.value if head_cfg.binding and head_cfg.binding.kind else None
-            )
-        )
-        eff_model = (
-            model if model is not None else (head_cfg.binding.model if head_cfg.binding else None)
-        )
-        eff_effort = (
-            effort
-            if effort is not None
-            else (
-                head_cfg.binding.effort.value
-                if head_cfg.binding and head_cfg.binding.effort
-                else None
-            )
-        )
-        kind, model_slug, effort_level = resolve_coordinator_binding(
-            eff_harness, eff_model, eff_effort
-        )
         eff_skip = (
             dangerously_skip_permissions
             if dangerously_skip_permissions is not None
             else head_cfg.dangerously_skip_permissions
         )
         effective_cwd = _effective_aihead_cwd(cwd, head_cfg.cwd if head_cfg else None)
-    except _RESOLVE_ERRORS as err:
+        capture, snapshot_path = _capture_and_publish_startup_binding(
+            project_cfg,
+            project_root=effective_cwd,
+            harness=harness,
+            model=model,
+            effort=effort,
+            resolver=resolve_coordinator_binding,
+        )
+        kind, model_slug, effort_level = capture.resolved
+    except Exception as err:
         _abort(str(err))
 
     from herdr_master.herdr.core_aihead import ensure_core_aihead
@@ -868,6 +873,8 @@ def run_aihead(
                 task=task,
                 automode=automode,
                 use_merge_requests=use_merge_requests,
+                snapshot=capture.snapshot,
+                snapshot_path=snapshot_path,
             )
         )
     except Exception as err:
@@ -1513,7 +1520,6 @@ def launch_standalone_aihead(
         _abort("--backend must be core. Legacy Herdr backend has been removed.")
     ctx.ensure_object(dict)["backend"] = "core"
     core_unsupported_commands = {
-        "head",
         "pipeline",
         "tui",
         "workspace",
@@ -1598,37 +1604,22 @@ def launch_standalone_aihead(
 
     head_cfg = project_cfg.ai_head
     try:
-        eff_harness = (
-            harness
-            if harness is not None
-            else (
-                head_cfg.binding.kind.value if head_cfg.binding and head_cfg.binding.kind else None
-            )
-        )
-        eff_model = (
-            model if model is not None else (head_cfg.binding.model if head_cfg.binding else None)
-        )
-        eff_effort = (
-            effort
-            if effort is not None
-            else (
-                head_cfg.binding.effort.value
-                if head_cfg.binding and head_cfg.binding.effort
-                else None
-            )
-        )
-        kind, model_slug, effort_level = resolve_coordinator_binding(
-            eff_harness,
-            eff_model,
-            eff_effort,
-        )
         eff_skip = (
             dangerously_skip_permissions
             if dangerously_skip_permissions is not None
             else head_cfg.dangerously_skip_permissions
         )
         effective_cwd = _effective_aihead_cwd(cwd, head_cfg.cwd if head_cfg else None)
-    except _RESOLVE_ERRORS as err:
+        capture, snapshot_path = _capture_and_publish_startup_binding(
+            project_cfg,
+            project_root=effective_cwd,
+            harness=harness,
+            model=model,
+            effort=effort,
+            resolver=resolve_coordinator_binding,
+        )
+        kind, model_slug, effort_level = capture.resolved
+    except Exception as err:
         _abort(str(err))
 
     config_path = _config_path_for_launch(config, cwd)
@@ -1647,6 +1638,8 @@ def launch_standalone_aihead(
                 task=task,
                 automode=automode,
                 use_merge_requests=use_merge_requests,
+                snapshot=capture.snapshot,
+                snapshot_path=snapshot_path,
             )
         )
     except Exception as err:

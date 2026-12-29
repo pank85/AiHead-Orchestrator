@@ -89,8 +89,13 @@ const status = t => String(t.status?.state || t.state || 'idle').toLowerCase();
 const harnessOf = () => 'shell';
 const harnessIcon = () => makeEl('span');
 const modelEffortOf = () => '';
+// Stubs for app.js helpers referenced by renderFleet but defined outside the extracted slice.
 const opened = [];
 const openTerminal = id => opened.push(id);
+const notices = [];
+const notice = msg => notices.push(msg);
+const closeSession = async () => {};
+const action = fn => async event => { try { await fn(event); } catch (error) { notice(error.message); } };
 const state = {
   terminals: [],
   selected: 't-local-head',
@@ -147,12 +152,33 @@ assert.equal(roleOf(groups[1])?.textContent, 'peer');
 
 // Check counts, parent->child ordering, selection, and click behavior
 assert.equal(countOf(groups[0]).textContent, '2');
-const localRows = groups[0].children[1].children;
-assert.equal(localRows.length, 2);
+// Each row is a div.fleet-row-item wrapper: child 0 is the .fleet-row button, child 1 the close button.
+const items = groups[0].children[1].children;
+assert.equal(items.length, 2);
+assert.equal(items.every(i => i.className === 'fleet-row-item' && i.children.length === 2), true);
+const localRows = items.map(i => i.children[0]);
+assert.equal(localRows.every(r => r.tagName === 'BUTTON' && r.className.startsWith('fleet-row')), true);
 assert.equal(localRows[0].title, 't-local-head');
 assert.equal(localRows[0].className.includes('selected'), true);
 assert.equal(localRows[1].title, 't-local-child');
 assert.notEqual(localRows[1].style.paddingLeft, localRows[0].style.paddingLeft);
+
+// Close control: real button sibling (not nested in the row), labelled for a11y, wired via action().
+const closes = items.map(i => i.children[1]);
+for (const close of closes) {
+  assert.equal(close.tagName, 'BUTTON');
+  assert.equal(close.type, 'button');
+  assert.equal(close.className, 'fleet-row-close');
+  assert.equal(localRows.includes(close), false);
+  assert.equal(localRows.some(r => r.children.includes(close)), false);
+}
+assert.equal(closes[0].title, 'Close Local Head');
+assert.equal(closes[0].getAttribute('aria-label'), 'Close Local Head');
+assert.equal(closes[1].title, 'Close Local Child');
+assert.equal(closes[1].getAttribute('aria-label'), 'Close Local Child');
+assert.equal(typeof closes[0].onclick, 'function');
+assert.deepEqual(notices, []);
+
 localRows[1].onclick();
 assert.deepEqual(opened, ['t-local-child']);
 
@@ -503,6 +529,104 @@ async function terminalAction(endpoint, body) {
   console.error(err);
   process.exit(1);
 });
+"""
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_fast_aihead_button_launches_with_defaults():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Fast AiHead launch JavaScript")
+
+    app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    source = app.read_text()
+    folder_js = source[
+        source.index("const folderDialog=$('#folder-dialog')") : source.index(
+            "async function loadLauncherData() {"
+        )
+    ]
+    script = (
+        """
+const assert = require('node:assert/strict');
+function makeEl(tag = 'div') {
+  return {
+    tagName: tag.toUpperCase(), className: '', textContent: '', value: '', open: false, disabled: false,
+    contains: () => false, listeners: {},
+    append() {}, replaceChildren() {}, focus() {}, showModal() { this.open = true; },
+    close() { this.open = false; for (const fn of this.listeners.close || []) fn(); },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+  };
+}
+const dom = {};
+const $ = sel => dom[sel] ??= makeEl(sel === '#folder-dialog' ? 'dialog' : 'div');
+const document = {activeElement: null, createElement: tag => makeEl(tag)};
+const text = (tag, value, className) => Object.assign(makeEl(tag), {textContent: String(value ?? ''), className});
+const opened = [];
+const notices = [];
+const notice = msg => notices.push(msg);
+let refreshes = 0;
+const refreshFleet = async () => { refreshes += 1; };
+const openTerminal = address => opened.push(address);
+const action = fn => async event => { try { await fn(event); } catch (error) { notice(error.message); } };
+const calls = [];
+let reply = {address: 'aihead-1', state: 'ready'};
+const api = async (url, method = 'GET', body) => {
+  calls.push({url, method, body});
+  if (url.startsWith('/api/folders/browse')) {
+    const path = new URL(url, 'http://x').searchParams.get('path');
+    return {path: path || '/home/me', parent: null, directories: [{name: 'proj', path: '/home/me/proj'}]};
+  }
+  if (reply instanceof Error) throw reply;
+  return reply;
+};
+URLSearchParams = class { constructor(init) { this.map = new Map(typeof init === 'string' ? init.split('&').filter(Boolean).map(kv => kv.split('=')) : Object.entries(init || {})); }
+  get(k) { return this.map.get(k) ?? null; }
+  toString() { return [...this.map].map(([k, v]) => k + '=' + v).join('&'); } };
+"""
+        + folder_js
+        + """
+// 1. Clicking the Fast AiHead button opens the folder dialog at the browse roots.
+(async () => {
+await $('#fast-aihead-open').onclick({});
+assert.equal($('#folder-dialog').open, true);
+assert.equal(calls[0].url, '/api/folders/browse?');
+assert.equal($('#folder-use').disabled, false);
+
+// 2. Confirming the folder posts ensure with exactly {cwd} and no other launch keys.
+await $('#folder-use').onclick();
+const ensure = calls.find(c => c.url === '/api/aihead/ensure');
+assert.deepEqual(ensure, {url: '/api/aihead/ensure', method: 'POST', body: {cwd: '/home/me'}});
+assert.equal($('#folder-dialog').open, false);
+assert.equal(refreshes, 1);
+assert.deepEqual(opened, ['aihead-1']);
+assert.equal($('#fast-aihead-open').disabled, false);
+assert.deepEqual(notices, []);
+
+// 3. A server error is surfaced verbatim and the button is re-enabled.
+await dom['#fast-aihead-open'].onclick({});
+reply = new Error('Working directory does not exist');
+await $('#fast-aihead-open').onclick({});
+$('#fast-aihead-open').disabled = true;
+await $('#folder-use').onclick();
+assert.deepEqual(notices, ['Working directory does not exist']);
+assert.equal($('#fast-aihead-open').disabled, false);
+assert.equal(refreshes, 1);
+assert.deepEqual(opened, ['aihead-1']);
+assert.equal($('#folder-dialog').open, false);
+
+// 4. Cancelling the dialog drops fast-launch mode: the next folder-use resumes the spawn form.
+const cwdField = {value: '', dispatched: [], dispatchEvent(e) { this.dispatched.push(e.type); }};
+dom['#spawn-form'] = {elements: {cwd: cwdField}};
+await $('#fast-aihead-open').onclick({});
+$('#folder-dialog').close();
+await $('#folder-browse').onclick();
+await $('#folder-use').onclick();
+assert.equal(calls.filter(c => c.url === '/api/aihead/ensure').length, 2);
+assert.equal(cwdField.value, '/home/me');
+assert.deepEqual(cwdField.dispatched, ['input']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
     )
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)

@@ -42,6 +42,7 @@ _SKILL_FILES = (
     ("skills/ergo/SKILL.md", "herdr_master/_skills/ergo"),
     ("skills/ergo/backends/core.md", "herdr_master/_skills/ergo/backends"),
     ("skills/expertcreator/SKILL.md", "herdr_master/_skills/expertcreator"),
+    ("skills/crons/SKILL.md", "herdr_master/_skills/crons"),
     ("skills/orchestration/SKILL.md", "herdr_master/_skills/orchestration"),
     ("skills/orchestration/backends/core.md", "herdr_master/_skills/orchestration/backends"),
     ("skills/orchestration/harnesses/agy.md", "herdr_master/_skills/orchestration/harnesses"),

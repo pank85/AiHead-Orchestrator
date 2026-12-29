@@ -142,6 +142,7 @@ class CoreTerminalIdentity:
     labels: CoreTerminalLabels
     name: str | None = None
     reason: str | None = None
+    status: object | None = None
 
     def matches(self, other: CoreTerminalIdentity) -> bool:
         """Incarnation match. State may change; labels are checked separately."""
@@ -162,6 +163,7 @@ class CoreHarnessDescriptor:
     kind: str
     executable: str
     effort_flag: str | None
+    effort_config_key: str | None
     prompt_effort: bool
     permission_flags: tuple[str, ...]
     prompt_separator: str
@@ -226,6 +228,7 @@ def descriptor_for(kind: str) -> CoreHarnessDescriptor:
         kind=spec.kind,
         executable=spec.kind,
         effort_flag=policy.effort_flag,
+        effort_config_key=policy.effort_config_key,
         prompt_effort=policy.prompt_effort,
         permission_flags=(),
         prompt_separator=policy.prompt_separator,
@@ -353,6 +356,7 @@ def pin_terminal(payload: Mapping[str, Any]) -> CoreTerminalIdentity:
         labels=_typed_labels(payload.get("labels"), address=address),
         name=name,
         reason=reason,
+        status=payload.get("status"),
     )
 
 
@@ -627,6 +631,43 @@ class CoreErgoAdapter:
             if not isinstance(identity.labels, CoreTerminalLabels):
                 raise CoreTransportError("invalid_terminal", "terminal labels are missing.")
             return identity
+        finally:
+            await _close_connection(conn)
+
+    async def read_terminal(
+        self,
+        rpc: CoreRpcPin,
+        address: str,
+        *,
+        lines: int = 200,
+    ) -> dict[str, Any]:
+        """Read a bounded transcript view from a terminal on the pinned core."""
+        target = _address(address, field="terminal")
+        if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 2000:
+            raise CoreTransportError(
+                "invalid_terminal",
+                "terminal.read lines must be an integer between 1 and 2000.",
+                address=target,
+            )
+        conn = await self._open()
+        try:
+            hello = await self._checked(conn, RPC_HELLO, {"framed": False})
+            assert_same_core(rpc, hello)
+            payload = await self._checked(
+                conn, RPC_TERMINAL_READ, {"terminal": target, "lines": lines}
+            )
+            if not isinstance(payload, Mapping) or not isinstance(payload.get("text"), str):
+                raise CoreTransportError(
+                    "unknown",
+                    "terminal.read returned an invalid body.",
+                    address=target,
+                )
+            return {
+                "address": target,
+                "lines": lines,
+                "truncated": bool(payload.get("truncated")),
+                "text": payload["text"],
+            }
         finally:
             await _close_connection(conn)
 

@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       hc_binary_url:
-        description: "Optional URL to a Windows x86_64 hc.exe binary to bundle alongside the sidecar"
+        description: "URL to a Windows x86_64 hc.exe binary (bare .exe or .zip containing herdr-core.exe) to bundle alongside the sidecar (falls back to the HC_WINDOWS_BINARY_URL repository variable; the build fails if neither is set)"
         required: false
-        default: ""
   push:
     tags:
       - "v*"
@@ -57,35 +56,79 @@ jobs:
           New-Item -ItemType Directory -Force -Path "desktop/src-tauri/binaries" | Out-Null
           Copy-Item -Force $src "desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe"
 
-      - name: Stage optional hc.exe sidecar (non-fatal if absent)
+      - name: Stage hc.exe sidecar (required)
         id: hc_bundle
         env:
           HC_URL: ${{ inputs.hc_binary_url || vars.HC_WINDOWS_BINARY_URL || '' }}
         run: |
-          # Optional hc.exe bundling:
-          # Set repository variable HC_WINDOWS_BINARY_URL or workflow_dispatch input
-          # hc_binary_url to include hc.exe beside aihead-cockpit.exe. When unset, the
-          # desktop app still builds cleanly and connects to local PATH hc, WSL2, or SSH hosts.
-          $hcDest = "desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe"
-          if ($env:HC_URL) {
-            try {
-              Write-Host "Downloading optional hc.exe from configured URL..."
-              Invoke-WebRequest -Uri $env:HC_URL -OutFile $hcDest -UseBasicParsing
-              if (Test-Path $hcDest) {
-                $overlay = '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
-                Set-Content -Path "desktop/src-tauri/tauri.hc.conf.json" -Value $overlay -Encoding utf8
-                "bundled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-                Write-Host "Staged optional hc.exe at $hcDest"
+          $ErrorActionPreference = "Stop"
+          function Assert-DownloadedFile {
+            param([string]$Path, [byte[]]$Magic, [string]$What)
+            if (-not (Test-Path $Path)) { throw "Download produced no file at $Path." }
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -eq 0) { throw "Downloaded file $Path is empty; expected $What." }
+            if ($bytes.Length -lt $Magic.Length) { throw "Downloaded file $Path is truncated ($($bytes.Length) bytes); expected $What." }
+            for ($i = 0; $i -lt $Magic.Length; $i++) {
+              if ($bytes[$i] -ne $Magic[$i]) {
+                $head = ($bytes[0..([Math]::Min(15, $bytes.Length - 1))] | ForEach-Object { $_.ToString('X2') }) -join ' '
+                throw "Downloaded file $Path is not $What (first bytes: $head). The URL likely returned an HTML error page or a non-Windows artifact."
               }
-            } catch {
-              Write-Warning "Optional hc.exe download failed ($($_.Exception.Message)); continuing without bundled hc.exe."
-              Remove-Item -Force -ErrorAction SilentlyContinue $hcDest
-              "bundled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             }
-          } else {
-            Write-Host "No HC_WINDOWS_BINARY_URL / hc_binary_url configured; skipping optional hc.exe bundling."
-            "bundled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
+          # Required hc.exe bundling: set repository variable HC_WINDOWS_BINARY_URL or
+          # workflow_dispatch input hc_binary_url (bare .exe or a zip containing herdr-core.exe).
+          # The build fails if neither is set, the download fails, the payload is not a real
+          # Windows executable / zip archive, or no exe is found, so we never silently ship an
+          # installer without hc.exe (or with an HTML error page staged as hc.exe).
+          $hcDest = "desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe"
+          if (-not $env:HC_URL) {
+            throw "hc.exe bundling is required: set the HC_WINDOWS_BINARY_URL repository variable or the hc_binary_url workflow input."
+          }
+          Write-Host "Downloading hc.exe from configured URL..."
+          # The URL is either a bare .exe (copied straight to the destination) or a zip
+          # such as https://releases.herdr.dev/core/0.1.23/herdr-core-windows-x86_64.zip,
+          # which is expanded and its herdr-core.exe is copied to the destination.
+          # Zip detection uses the URL path only: any ?query or #fragment is stripped first.
+          $urlPath = $env:HC_URL.Trim()
+          $cut = $urlPath.IndexOfAny([char[]]@('?', '#'))
+          if ($cut -ge 0) { $urlPath = $urlPath.Substring(0, $cut) }
+          $isZip = $urlPath.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)
+          $hcTmp = Join-Path $env:RUNNER_TEMP "hc-download"
+          # Start from a clean staging dir so a stale herdr-core.exe / hc.exe left by a reused
+          # runner can never satisfy the Test-Path checks below after a bad download.
+          if (Test-Path $hcTmp) {
+            Remove-Item -Recurse -Force $hcTmp
+          }
+          New-Item -ItemType Directory -Force -Path $hcTmp | Out-Null
+          try {
+            if ($isZip) {
+              $zipPath = Join-Path $hcTmp "hc.zip"
+              Invoke-WebRequest -Uri $env:HC_URL -OutFile $zipPath -UseBasicParsing
+              Assert-DownloadedFile -Path $zipPath -Magic @(0x50, 0x4B, 0x03, 0x04) -What "zip archive (PK header)"
+              Expand-Archive -Path $zipPath -DestinationPath (Join-Path $hcTmp "hc") -Force
+              $hcExe = Join-Path $hcTmp "hc/herdr-core.exe"
+              if (-not (Test-Path $hcExe)) {
+                throw "The zip downloaded from '$env:HC_URL' does not contain herdr-core.exe."
+              }
+            } else {
+              $hcExe = Join-Path $hcTmp "hc.exe"
+              Invoke-WebRequest -Uri $env:HC_URL -OutFile $hcExe -UseBasicParsing
+            }
+            Assert-DownloadedFile -Path $hcExe -Magic @(0x4D, 0x5A) -What "Windows executable (MZ / PE header)"
+          } catch {
+            throw "hc.exe download failed ($($_.Exception.Message)). Set HC_WINDOWS_BINARY_URL / hc_binary_url to a valid Windows x86_64 hc.exe URL (bare .exe or .zip containing herdr-core.exe)."
+          }
+          if (-not (Test-Path $hcExe)) {
+            throw "Expected hc.exe at $hcExe after download."
+          }
+          Copy-Item -Force $hcExe $hcDest
+          if (-not (Test-Path $hcDest)) {
+            throw "Expected hc.exe at $hcDest after download."
+          }
+          $overlay = '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
+          Set-Content -Path "desktop/src-tauri/tauri.hc.conf.json" -Value $overlay -Encoding utf8
+          "bundled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Staged hc.exe at $hcDest"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable

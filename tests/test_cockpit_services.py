@@ -1164,7 +1164,9 @@ def test_inbox_and_plans_lifecycle(tmp_path):
 
     async def run():
         bridge = Bridge()
-        service = CockpitServices(project_root=tmp_path, bridge=bridge)
+        service = CockpitServices(
+            project_root=tmp_path, bridge=bridge, dropbox_dir=tmp_path / "dropbox"
+        )
         item = await service.create_inbox({"kind": "question", "title": "Help", "body": "Details"})
         assert (await service.list_inbox())["unread_count"] == 2
         reply = await service.reply_inbox(item["id"], "answer")
@@ -1210,7 +1212,7 @@ def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
     marker = run / progress
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text('{"approved_by": "ai"}' if progress == "approval.json" else "Done")
-    service = CockpitServices(project_root=tmp_path, bridge=None)
+    service = CockpitServices(project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox")
     assert asyncio.run(service.get_plan("run:progressed"))["status"] == "approved_by_ai"
     assert asyncio.run(service.get_plan("run:pending"))["status"] == "pending"
     assert asyncio.run(service.list_plans())["pending_count"] == 1
@@ -1220,13 +1222,15 @@ def test_discovered_plan_progress_is_ai_approved(tmp_path, progress):
 
 
 def test_create_ai_approved_plan_persists(tmp_path):
-    service = CockpitServices(project_root=tmp_path, bridge=None)
+    service = CockpitServices(project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox")
     plan = asyncio.run(
         service.create_plan({"title": "Plan", "plan": "body", "status": "approved_by_ai"})
     )
     assert plan["status"] == "approved_by_ai"
     reloaded = asyncio.run(
-        CockpitServices(project_root=tmp_path, bridge=None).get_plan(plan["id"])
+        CockpitServices(
+            project_root=tmp_path, bridge=None, dropbox_dir=tmp_path / "dropbox"
+        ).get_plan(plan["id"])
     )
     assert reloaded["status"] == "approved_by_ai"
     assert asyncio.run(service.list_plans())["pending_count"] == 0
@@ -1253,7 +1257,9 @@ def test_delete_and_clear_inbox_and_plans(tmp_path):
             return {"terminals": [{"address": "t1", "labels": {"aihead.view": "question"}}]}
 
     async def run():
-        service = CockpitServices(project_root=tmp_path, bridge=Bridge())
+        service = CockpitServices(
+            project_root=tmp_path, bridge=Bridge(), dropbox_dir=tmp_path / "dropbox"
+        )
         pending = await service.create_inbox({"kind": "question", "title": "Keep", "body": "body"})
         done = await service.create_inbox({"kind": "update", "title": "Done", "body": "body"})
         await service.dismiss_inbox(done["id"])
@@ -2674,7 +2680,8 @@ async def test_inbox_reply_and_decide_plan_qualify_bare_terminal_with_on(tmp_pat
     service._load_store = fake_load  # type: ignore[method-assign]
     service._save_store_async = fake_save  # type: ignore[method-assign]
 
-    res2 = await service.reply_inbox(item_bare["id"], "yes", on="winbox")
+    # force=True: the item is already answered, and the non-forced guard skips redelivery
+    res2 = await service.reply_inbox(item_bare["id"], "yes", True, on="winbox")
     assert res2["delivered"] is True
     assert sent[-1][0] == "winbox/t42"
 
@@ -2757,3 +2764,266 @@ async def test_inbox_reply_checks_real_receipt_persists_error_and_retry_succeeds
     assert listed_after["unread_count"] == 0
     assert listed_after["items"][0]["status"] == "answered"
     assert listed_after["items"][0]["delivery_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_inbox_reply_skips_redelivery_once_answered_unless_forced(tmp_path):
+    dropbox = tmp_path / "dropbox"
+    inbox_dir = dropbox / "inbox"
+    inbox_dir.mkdir(parents=True)
+    (inbox_dir / "q1.md").write_text(
+        "---\ntitle: Deploy?\nkind: question\nsource_terminal: t78\n---\nReady?"
+    )
+
+    sent: list[tuple[str, str]] = []
+
+    class Bridge:
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": []}
+
+        async def send_terminal(self, address, text, *, force=False):
+            sent.append((address, text, force))
+            return {"turn": 1, "started": True, "status": "running"}
+
+    service = CockpitServices(project_root=tmp_path, bridge=Bridge(), dropbox_dir=dropbox)
+
+    # Pending item delivers normally.
+    first = await service.reply_inbox("drop:q1", "Ship it")
+    assert first["delivered"] is True
+    assert first["item"]["status"] == "answered"
+    assert len(sent) == 1
+
+    # Second POST on the answered item: no delivery, nothing persisted, HTTP-200-shaped result.
+    second = await service.reply_inbox("drop:q1", "Ship it again")
+    assert second["delivered"] is False
+    assert second["delivery"] == {"sent": False, "skipped": True, "reason": "not_pending"}
+    assert second["item"]["status"] == "answered"
+    assert second["item"]["reply"] == "Ship it"
+    assert len(sent) == 1
+    # The skipped text was not written to the dropbox either.
+    persisted = await service._find_inbox("drop:q1")
+    assert persisted["status"] == "answered"
+    assert persisted["reply"] == "Ship it"
+
+    # Retry path on a failed delivery stays pending, so it still delivers.
+    (inbox_dir / "q2.md").write_text(
+        "---\ntitle: Rollback?\nkind: blocker\nsource_terminal: t79\n---\nNow?"
+    )
+    failed = await service._update_inbox(
+        await service._find_inbox("drop:q2"), reply="no", delivery_status="failed"
+    )
+    assert failed["status"] == "pending"
+    retried = await service.reply_inbox("drop:q2", "no")
+    assert retried["delivered"] is True
+    assert retried["item"]["status"] == "answered"
+    assert len(sent) == 2
+
+    # force=True bypasses the guard and re-delivers an answered item.
+    forced = await service.reply_inbox("drop:q1", "Ship it again", True)
+    assert forced["delivered"] is True
+    assert forced["item"]["reply"] == "Ship it again"
+    assert len(sent) == 3
+    assert sent[-1] == ("t78", "Inbox reply (Deploy?): Ship it again", True)
+
+
+def test_cockpit_ensure_aihead_publishes_snapshot_for_local_host_and_skips_it_for_remote_host(
+    tmp_path, monkeypatch
+):
+    from dataclasses import dataclass
+
+    toml_path = tmp_path / ".herdr-master.toml"
+    toml_path.write_text(
+        '[ai_head]\nautomode = true\n\n'
+        '[ai_head.binding]\nkind = "pi"\nmodel = "litellm/coding-flash"\n',
+        encoding="utf-8",
+    )
+
+    @dataclass
+    class Result:
+        state: str = "started"
+        address: str = "t42"
+
+    calls = []
+
+    async def fake_ensure(**kwargs):
+        calls.append(kwargs)
+        return Result()
+
+    monkeypatch.setattr("herdr_master.cockpit.services.ensure_core_aihead", fake_ensure)
+    service = CockpitServices(project_root=tmp_path, bridge=SimpleNamespace())
+    monkeypatch.setattr(
+        service, "_resolve_host_harness_executable", AsyncMock(return_value="/host/bin/pi")
+    )
+    monkeypatch.setattr(service, "_resolve_launch_cwd", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(
+        service, "_effective_config_path_for_launch", Mock(return_value=toml_path)
+    )
+    monkeypatch.setattr(service, "_label_custom_name", AsyncMock())
+
+    asyncio.run(
+        service.ensure_aihead(
+            kind="pi", model="litellm/coding-flash", effort="high", cwd=str(tmp_path)
+        )
+    )
+    local = calls[-1]
+    snapshot_path = tmp_path / ".orchestration" / "aihead_startup_binding.json"
+    assert snapshot_path.is_file()
+    assert local["snapshot"] is not None
+    assert local["snapshot_path"] == snapshot_path
+    assert local["snapshot"]["coordinator"]["harness"] == "pi"
+    assert local["snapshot"]["coordinator"]["model"] == "litellm/coding-flash"
+    assert local["snapshot"]["coordinator"]["effort"] == "high"
+
+    snapshot_path.unlink()
+    asyncio.run(
+        service.ensure_aihead(
+            kind="pi",
+            model="litellm/coding-flash",
+            effort="high",
+            cwd=str(tmp_path),
+            on="host-b",
+        )
+    )
+    remote = calls[-1]
+    assert remote["snapshot"] is None
+    assert remote["snapshot_path"] is None
+    assert not snapshot_path.exists()
+
+
+def test_reminder_capability_refuses_qualified_result_for_another_project_scope(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.reminders import Qualified, ReminderHostCapability
+
+    service = CockpitServices(project_root=tmp_path, bridge=object())
+    monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    mismatched = ReminderHostCapability(
+        Qualified("local", ("host", "core", str(tmp_path.parent.resolve())))
+    )
+    monkeypatch.setattr(
+        "herdr_master.cockpit.reminder_host.qualify", lambda _root: mismatched
+    )
+    result = asyncio.run(service.reminder_capability())
+    assert result.qualified is False
+    assert result.reason == "scope_mismatch"
+
+
+def test_sync_reminders_anchors_previous_to_first_idle_observation_and_unknown_restarts_grace(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.reminders import Qualified, ReminderHostCapability
+
+    run_id = "a" * 32
+    run_dir = tmp_path / ".orchestration" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "core-run.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lifecycle": {"schema": 1},
+                "binding": {
+                    "run_id": run_id,
+                    "parent": "p1",
+                    "parent_generation": "1",
+                },
+                "attempts": [
+                    {
+                        "schema_version": 1,
+                        "role": "scout",
+                        "task_id": "scout",
+                        "attempt": 1,
+                        "launch_token": "tok1",
+                        "address": "c1",
+                        "generation": "5",
+                        "state": "prompt_accepted",
+                        "report_digest": None,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class FakeBridge:
+        def __init__(self):
+            self.fail_reads = False
+            self.terminals = [
+                {
+                    "address": "c1",
+                    "parent": "p1",
+                    "created_ms": 5,
+                    "status": {"state": "idle", "app": "pi"},
+                    "labels": {
+                        "ergo.run": run_id,
+                        "ergo.role": "scout",
+                        "ergo.attempt": "1",
+                        "ergo.token": "tok1",
+                        "aihead.binding.harness": "pi",
+                    },
+                }
+            ]
+
+        async def list_terminals(self, all_terminals=False):
+            return {"terminals": self.terminals}
+
+        async def get_terminal(self, address):
+            if self.fail_reads:
+                raise OSError("temporary terminal read failure")
+            return next((row for row in self.terminals if row["address"] == address), None)
+
+    bridge = FakeBridge()
+    service = CockpitServices(project_root=tmp_path, bridge=bridge)
+    capability = ReminderHostCapability(
+        Qualified("local", ("host", "local", str(tmp_path.resolve())))
+    )
+    monkeypatch.setattr(
+        service, "_require_reminder_capability", AsyncMock(return_value=capability)
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        "herdr_master.cockpit.services.time.time", lambda: clock[0]
+    )
+    for value in (0.0, 240.0, 300.0, 360.0):
+        clock[0] = value
+        asyncio.run(service.sync_reminders())
+
+    ledger_path = tmp_path / ".orchestration" / "cockpit_reminders.json"
+    document = json.loads(ledger_path.read_text(encoding="utf-8"))
+    active = [
+        row
+        for row in document["records"]
+        if row["kind"] == "idle_child_check" and row["state"] == "active"
+    ]
+    assert len(active) == 1
+    idle_row = active[0]
+    assert (
+        idle_row["observations"]["previous"]["observed_at"]
+        != idle_row["observations"]["current"]["observed_at"]
+    )
+    assert idle_row["delivery"]["state"] == "not_requested"
+    assert idle_row["delivery"]["attempts"] == 0
+    before = ledger_path.read_bytes()
+
+    bridge.fail_reads = True
+    clock[0] = 390.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+    bridge.fail_reads = False
+
+    bridge.terminals[0]["status"]["state"] = "unknown"
+    clock[0] = 420.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+
+    bridge.terminals[0]["status"]["state"] = "idle"
+    clock[0] = 480.0
+    asyncio.run(service.sync_reminders())
+    assert ledger_path.read_bytes() == before
+    document = json.loads(ledger_path.read_text(encoding="utf-8"))
+    still_active = [
+        row
+        for row in document["records"]
+        if row["kind"] == "idle_child_check" and row["state"] == "active"
+    ]
+    assert len(still_active) == 1
+    assert still_active[0]["id"] == idle_row["id"]

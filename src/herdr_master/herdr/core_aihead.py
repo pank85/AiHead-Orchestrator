@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from shutil import which
-from typing import Any
+from typing import Any, Mapping
 
 from herdr_master.core.catalog import (
     CatalogError,
@@ -50,6 +50,8 @@ class CoreAiHeadResult:
     created: bool
     state: str
     prompt_status: str
+    binding: dict | None = None
+    snapshot_path: Path | None = None
 
 
 def write_private_core_query_file(
@@ -176,12 +178,54 @@ def _resolve_core_project_dir(cwd: str | PurePath | None, *, verify_cwd: bool) -
     return win if is_win_abs else posix
 
 
+async def _core_hello_identity(bridge: Any, executable: str, timeout: float) -> tuple[str, str]:
+    if bridge is not None:
+        rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
+        if rpc_fn is None:
+            raise CoreAiHeadError("Core bridge does not support RPC hello")
+        hello = await rpc_fn("hello", {"framed": False}, timeout=timeout)
+    else:
+        hello = await core_client.request(
+            "hello", {"framed": False}, timeout=timeout, executable=executable
+        )
+    if not isinstance(hello, Mapping):
+        raise CoreAiHeadError("Core hello has no core identity")
+    generation = hello.get("generation")
+    version = hello.get("version")
+    if type(generation) is not int or generation < 0:
+        raise CoreAiHeadError("Core hello lacks a valid pin_rpc generation")
+    if not isinstance(version, str) or not version:
+        raise CoreAiHeadError("Core hello lacks a valid pin_rpc version")
+    core = hello.get("core")
+    if not isinstance(core, Mapping):
+        raise CoreAiHeadError("Core hello has no core identity")
+    core_id = core.get("id")
+    core_name = core.get("name")
+    if not isinstance(core_id, str) or not core_id or not isinstance(core_name, str) or not core_name:
+        raise CoreAiHeadError("Core hello lacks core.id or core.name")
+    return core_id, core_name
+
+
+async def _terminal_get(bridge: Any, executable: str, address: str, timeout: float) -> Any:
+    if bridge is not None:
+        rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
+        if rpc_fn is None:
+            raise CoreAiHeadError("Core bridge does not support RPC terminal.get")
+        return await rpc_fn("terminal.get", {"terminal": address}, timeout=timeout)
+    return await core_client.request(
+        "terminal.get", {"terminal": address}, timeout=timeout, executable=executable
+    )
+
+
 async def ensure_core_aihead(
     *, backend: str, config_path=None, cwd=None, kind=None, model=None,
     effort=None, dangerously_skip_permissions=None, task=None, automode=None,
     use_merge_requests=None, verify_cwd: bool = True,
     executable="hc", harness_executable=None, timeout=5.0, query_dir=None,
     run_config=None, bridge: Any = None, on: str | None = None,
+    snapshot: Mapping[str, Any] | None = None,
+    snapshot_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CoreAiHeadResult:
     """Find or start a head on the selected Core, without retrying mutations.
 
@@ -201,6 +245,44 @@ async def ensure_core_aihead(
     except ValueError as exc:
         raise CoreAiHeadError(f"invalid run_config: {exc}") from exc
     project = _resolve_core_project_dir(cwd, verify_cwd=verify_cwd)
+    captured = None
+    snapshot_file: Path | None = None
+    if (snapshot is None) != (snapshot_path is None):
+        raise CoreAiHeadError("snapshot and snapshot_path must be given together")
+    if snapshot is not None:
+        from herdr_master.pipeline import startup_binding as startup
+
+        try:
+            captured = startup.verify_startup_binding(snapshot)
+            expected_path = startup.default_snapshot_path(project)
+        except startup.StartupBindingError as exc:
+            raise CoreAiHeadError(f"invalid startup binding snapshot: {exc}") from exc
+        if captured["project_root"] != str(project):
+            raise CoreAiHeadError(
+                "startup binding snapshot project_root does not match the Core project"
+            )
+        supplied_path = Path(snapshot_path)
+        if (
+            not supplied_path.is_absolute()
+            or Path(supplied_path).resolve() != supplied_path
+            or supplied_path != expected_path
+        ):
+            raise CoreAiHeadError(
+                "startup binding snapshot path is not the project-rooted default"
+            )
+        snapshot_file = supplied_path
+        try:
+            disk = startup.parse_startup_binding(snapshot_file)
+        except Exception as exc:
+            raise CoreAiHeadError(f"invalid startup binding snapshot: {exc}") from exc
+        if (
+            disk["project_root"] != captured["project_root"]
+            or disk["coordinator"] != captured["coordinator"]
+            or disk["ergo"] != captured["ergo"]
+        ):
+            raise CoreAiHeadError(
+                f"startup binding snapshot at {snapshot_file} does not match the captured snapshot; refusing to bind"
+            )
     config = load_project_config(config_path or project)
     models_state = load_effective_models_state(
         config_path or project,
@@ -257,6 +339,7 @@ async def ensure_core_aihead(
         address = matches[0].get("address")
         if not isinstance(address, str) or not address.strip():
             raise CoreAiHeadError("existing Core AiHead has no address")
+        state = "spawn_pending" if matches[0].get("reason") == "spawn_pending" else "live"
         if task is not None:
             raise CoreAiHeadError(f"existing Core AiHead {address}; task was not sent")
         if effective_run_config is not None:
@@ -264,8 +347,74 @@ async def ensure_core_aihead(
                 f"existing Core AiHead {address} is already running; cannot apply new per-run "
                 "configuration without restarting it"
             )
-        state = "spawn_pending" if matches[0].get("reason") == "spawn_pending" else "live"
-        return CoreAiHeadResult(address, False, state, "not_sent")
+        recorded_binding = None
+        if captured is not None:
+            from herdr_master.pipeline import startup_binding as startup
+
+            terminal_labels = matches[0].get("labels")
+            if not isinstance(terminal_labels, Mapping):
+                raise CoreAiHeadError("invalid Core terminal labels; refusing to start")
+            keys = (
+                "aihead.binding.harness",
+                "aihead.binding.model",
+                "aihead.binding.effort",
+            )
+            if any(key not in terminal_labels for key in keys):
+                raise CoreAiHeadError(
+                    f"existing Core AiHead {address} has no recorded startup binding; refusing to reuse or duplicate"
+                )
+            values = [terminal_labels[key] for key in keys]
+            existing = {
+                "harness": None if values[0] == "absent" else values[0],
+                "model": None if values[1] == "absent" else values[1],
+                "effort": None if values[2] == "absent" else values[2],
+            }
+            try:
+                same = startup._same_binding(captured["coordinator"], existing)
+            except startup.StartupBindingError:
+                same = False
+            if not same:
+                raise CoreAiHeadError(
+                    f"existing Core AiHead {address} was started with a different startup binding "
+                    f"({existing['harness']}/{existing['model']}/{existing['effort']}); refusing to reuse or duplicate"
+                )
+            disk_head = disk.get("head") if disk is not None else None
+            if disk_head is not None and (
+                disk_head.get("address") != address
+                or disk_head.get("generation") != str(matches[0].get("created_ms"))
+            ):
+                raise CoreAiHeadError(
+                    f"startup binding is already bound to a different head "
+                    f"({disk_head.get('address')}); refusing to reuse {address}"
+                )
+            if state == "live":
+                created_ms = matches[0].get("created_ms")
+                if isinstance(created_ms, bool) or not isinstance(created_ms, int):
+                    raise CoreAiHeadError(
+                        f"existing Core AiHead {address} has no recorded generation; refusing to bind"
+                    )
+                try:
+                    core_id, core_name = await _core_hello_identity(
+                        bridge, executable, timeout
+                    )
+                    bound = startup.bind_startup_head(
+                        snapshot_file,
+                        address=address,
+                        generation=str(created_ms),
+                        core_id=core_id,
+                        core_name=core_name,
+                    )
+                except startup.StartupBindingError as exc:
+                    raise CoreAiHeadError(f"invalid startup binding snapshot: {exc}") from exc
+                recorded_binding = bound["head"]
+        return CoreAiHeadResult(
+            address,
+            False,
+            state,
+            "not_sent",
+            binding=recorded_binding,
+            snapshot_path=snapshot_file,
+        )
 
     try:
         spec = get_harness(kind)
@@ -370,18 +519,37 @@ async def ensure_core_aihead(
     except CatalogError as exc:
         raise CoreAiHeadError(f"invalid Core AiHead launch arguments: {exc}") from exc
 
+    run_labels = dict(labels)
+    if captured is not None:
+        run_labels["aihead.binding.harness"] = captured["coordinator"]["harness"]
+        run_labels["aihead.binding.model"] = captured["coordinator"]["model"]
+        run_labels["aihead.binding.effort"] = (
+            captured["coordinator"]["effort"]
+            if captured["coordinator"]["effort"] is not None
+            else "absent"
+        )
     run_params: dict[str, object] = {
         "argv": argv,
         "cwd": str(project),
         "name": name,
-        "labels": labels,
+        "labels": run_labels,
         "no_parent": True,
         "wait": False,
     }
     if on is not None:
         run_params["on"] = on
+    run_env: dict[str, str] = {}
+    if env:
+        # Cockpit-injected vars (e.g. X-Cockpit-Token) so the head can call the API.
+        run_env.update({str(k): str(v) for k, v in env.items()})
     if effective_run_config is not None:
-        run_params["env"] = {RUN_CONFIG_ENV: effective_run_config.to_env_json()}
+        run_env[RUN_CONFIG_ENV] = effective_run_config.to_env_json()
+    if captured is not None:
+        from herdr_master.pipeline import startup_binding as startup
+
+        run_env[startup.STARTUP_BINDING_ENV] = str(snapshot_file)
+    if run_env:
+        run_params["env"] = run_env
     try:
         if bridge is not None:
             rpc_fn = getattr(bridge, "rpc", None) or getattr(bridge, "_rpc", None)
@@ -404,8 +572,53 @@ async def ensure_core_aihead(
         raise CoreAiHeadError(f"Core start outcome unknown for {name}; inspect before retrying")
     address = result["address"]
     if result.get("reason") == "spawn_pending":
-        return CoreAiHeadResult(address, True, "spawn_pending", "unknown")
+        return CoreAiHeadResult(
+            address,
+            True,
+            "spawn_pending",
+            "unknown",
+            binding=None,
+            snapshot_path=snapshot_file,
+        )
     state = result.get("state")
     if state not in ("live", "finished"):
         raise CoreAiHeadError(f"Core start state unknown for {address}; inspect before retrying")
-    return CoreAiHeadResult(address, True, state, prompt_status)
+    recorded_binding = None
+    if captured is not None:
+        from herdr_master.pipeline import startup_binding as startup
+
+        try:
+            identity = await _terminal_get(bridge, executable, address, timeout)
+            valid = False
+            created_ms = None
+            if isinstance(identity, Mapping):
+                created_ms = identity.get("created_ms")
+                identity_labels = identity.get("labels")
+                valid = (
+                    identity.get("state") == "live"
+                    and not identity.get("parent")
+                    and isinstance(identity_labels, Mapping)
+                    and all(identity_labels.get(k) == v for k, v in labels.items())
+                    and isinstance(created_ms, int)
+                    and not isinstance(created_ms, bool)
+                )
+            if valid:
+                core_id, core_name = await _core_hello_identity(bridge, executable, timeout)
+                bound = startup.bind_startup_head(
+                    snapshot_file,
+                    address=address,
+                    generation=str(created_ms),
+                    core_id=core_id,
+                    core_name=core_name,
+                )
+                recorded_binding = bound["head"]
+        except Exception:
+            recorded_binding = None
+    return CoreAiHeadResult(
+        address,
+        True,
+        state,
+        prompt_status,
+        binding=recorded_binding,
+        snapshot_path=snapshot_file,
+    )

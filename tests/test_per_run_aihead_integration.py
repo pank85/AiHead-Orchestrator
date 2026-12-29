@@ -233,8 +233,10 @@ async def test_cockpit_to_core_to_pipeline_and_cli_per_run_integration(
     finally:
         await server.stop()
 
-    # Verify terminal.run received HERDR_AIHEAD_RUN_CONFIG and scoped bootstrap prompt
-    assert len(spawned_rpc) == 1
+    # Verify terminal.run received HERDR_AIHEAD_RUN_CONFIG and scoped bootstrap prompt.
+    # The lifecycle flow also issues a post-spawn terminal.get verification (plan §1.4).
+    run_calls = [call for call in spawned_rpc if call["method"] == "terminal.run"]
+    assert len(run_calls) == 1
     assert spawned_rpc[0]["method"] == "terminal.run"
     rpc_params = spawned_rpc[0]["params"]
     emitted_env = rpc_params["env"]

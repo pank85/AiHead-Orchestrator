@@ -37,10 +37,21 @@ class FakePty:
         self.closed = True
 
 
+class _Fanout:
+    """`events.put(...)` fans out to every subscriber, like the real CoreBridge."""
+
+    def __init__(self):
+        self.queues: set = set()
+
+    async def put(self, item):
+        for queue in tuple(self.queues):
+            queue.put_nowait(item)
+
+
 class Bridge:
     def __init__(self):
         self.calls = []
-        self.events = asyncio.Queue()
+        self.events = _Fanout()
         self.pty = None
 
     async def start(self):
@@ -53,9 +64,14 @@ class Bridge:
         return {"connected": True}
 
     async def subscribe_events(self):
-        yield {"type": "snapshot", "terminals": []}
-        while True:
-            yield await self.events.get()
+        queue = asyncio.Queue()
+        self.events.queues.add(queue)
+        try:
+            yield {"type": "snapshot", "terminals": []}
+            while True:
+                yield await queue.get()
+        finally:
+            self.events.queues.discard(queue)
 
     async def open_pty_attach(self, addr, **kwargs):
         self.calls.append(("open_pty_attach", (addr,), kwargs))
@@ -266,6 +282,55 @@ def test_bind_validation():
     )
 
 
+@pytest.mark.asyncio
+async def test_reminder_routes_return_503_for_scope_failure_and_409_for_conflict(server):
+    from herdr_master.cockpit.reminders import (
+        Qualified,
+        ReminderConflict,
+        ReminderHostCapability,
+        Unqualified,
+    )
+
+    class ReminderServices:
+        async def reminder_capability(self, *, on=None):
+            if on is not None:
+                return ReminderHostCapability(Unqualified("remote_host"))
+            return ReminderHostCapability(
+                Qualified("local", ("host", "core", "/project"))
+            )
+
+        async def list_reminders(self, **_kwargs):
+            return []
+
+        async def sync_reminders(self, **_kwargs):
+            return []
+
+        async def dismiss_reminder(self, *_args, **_kwargs):
+            raise ReminderConflict("reminder assignment changed")
+
+    server.services = ReminderServices()
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    remote = await request(server, "/api/reminders?on=host-b", headers=headers)
+    assert b"503 Service Unavailable" in remote
+    assert json.loads(remote.split(b"\r\n\r\n", 1)[1])["reason"] == "remote_host"
+
+    conflict = await request(
+        server, "/api/reminders/rem-1/dismiss", method="POST", headers=headers,
+        body=json.dumps({"epoch": 1}).encode(),
+    )
+    assert b"409 Conflict" in conflict
+    assert json.loads(conflict.split(b"\r\n\r\n", 1)[1])["code"] == "conflict"
+
+    async def scope_mismatch(*, on=None):
+        return ReminderHostCapability(Unqualified("scope_mismatch"))
+
+    server.services.reminder_capability = scope_mismatch
+    mismatch = await request(server, "/api/reminders", headers=headers)
+    assert b"503 Service Unavailable" in mismatch
+    assert json.loads(mismatch.split(b"\r\n\r\n", 1)[1])["reason"] == "scope_mismatch"
+
+
+@pytest.mark.asyncio
 async def test_auth_and_cookie(server):
     assert b"401 Unauthorized" in await request(server, "/api/health")
     response = await request(server, "/?token=secret")
@@ -280,6 +345,7 @@ async def test_auth_and_cookie(server):
     assert b"Referrer-Policy: same-origin\r\n" in response
 
 
+@pytest.mark.asyncio
 async def test_host_origin_and_traversal(server):
     assert b"403 Forbidden" in await request(server, "/api/health", headers={"Host": "evil.test"})
     assert b"403 Forbidden" in await request(
@@ -484,7 +550,102 @@ CASES = [
     ("POST", "/api/route/validate", {"steps": []}, 200, "validate_route_plan"),
     ("GET", "/api/runs", None, 200, "list_runs"),
     ("GET", "/api/runs/artifact?path=run%2Fplan.md", None, 200, "read_artifact"),
+    ("GET", "/api/crons", None, 200, None),
+    ("POST", "/api/crons", {"schedule": "0 9 * * *", "prompt": "x"}, 201, None),
+    ("POST", "/api/crons", {"schedule": "daily", "prompt": "x"}, 400, None),
+    ("GET", "/api/crons/nope", None, 404, None),
+    ("PATCH", "/api/crons/nope", {"enabled": False}, 404, None),
+    ("DELETE", "/api/crons/nope", None, 404, None),
+    ("POST", "/api/crons/nope/run", None, 404, None),
+    ("GET", "/api/tasks", None, 200, None),
 ]
+
+
+@pytest.mark.asyncio
+async def test_crons_and_tasks_routes_smoke(server):
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    body = json.dumps({"name": "lint", "schedule": "0 9 * * 1", "prompt": "run lint"}).encode()
+    created = json.loads(
+        (await request(server, "/api/crons", method="POST", headers=headers, body=body))
+        .split(b"\r\n\r\n", 1)[1]
+    )
+    assert created["enabled"] is True and created["kind"] == "prompt" and created["on"] == "local"
+    raw = await request(server, "/api/crons", headers=headers)
+    listing = json.loads(raw.split(b"\r\n\r\n", 1)[1])
+    assert listing["volatile"] is False
+    assert [c for c in listing["crons"] if c["id"] == created["id"]] == [created]
+    fetched = json.loads(
+        (await request(server, f"/api/crons/{created['id']}", headers=headers))
+        .split(b"\r\n\r\n", 1)[1]
+    )
+    assert fetched == created
+    patched = json.loads(
+        (await request(server, f"/api/crons/{created['id']}", method="PATCH", headers=headers,
+                       body=json.dumps({"effort": "high", "timeout_s": 60}).encode())
+        ).split(b"\r\n\r\n", 1)[1]
+    )
+    assert patched["effort"] == "high"
+    assert patched["timeout_s"] == 60 and patched["name"] == "lint"
+    deleted = json.loads(
+        (await request(server, f"/api/crons/{created['id']}", method="DELETE", headers=headers))
+        .split(b"\r\n\r\n", 1)[1]
+    )
+    assert deleted == {"deleted": created["id"]}
+    assert b"404 Not Found" in await request(server, f"/api/crons/{created['id']}", headers=headers)
+
+    server.tasks.record("smoke task", session_address="t1", origin="ai")
+    raw = await request(server, "/api/tasks", headers=headers)
+    tasks = json.loads(raw.split(b"\r\n\r\n", 1)[1])
+    smoke = [t for t in tasks["tasks"] if t["objective"] == "smoke task"]
+    assert smoke and all(t["status"] == "running" and t["origin"] == "ai" for t in smoke)
+    assert smoke[0] == tasks["tasks"][0]  # newest entry is the one we just recorded
+    assert tasks["tasks"][0]["created_ms"] >= tasks["tasks"][-1]["created_ms"]  # newest first
+
+
+@pytest.mark.asyncio
+async def test_launches_inject_cockpit_token_and_record_tasks(server, monkeypatch):
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://127.0.0.1:8123")
+    recorded: list[dict] = []
+
+    async def fake_launch(**kwargs):
+        recorded.append(kwargs)
+        return {"address": "tw1", "state": "spawned"}
+
+    async def fake_ensure(**kwargs):
+        recorded.append(kwargs)
+        return {"address": "ta1", "state": "started", "created": True}
+
+    server.services.launch_worker = fake_launch
+    server.services.ensure_aihead = fake_ensure
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+    started_ms = server.tasks.list()[0]["created_ms"] if server.tasks.list() else 0
+
+    def fresh() -> list:
+        return [t for t in server.tasks.list() if t["created_ms"] > started_ms]
+
+    response = await request(
+        server, "/api/workers/launch", method="POST", headers=headers,
+        body=json.dumps({"objective": "build it", "parent": "t1"}).encode(),
+    )
+    assert b" 201 " in response
+    response = await request(
+        server, "/api/aihead/ensure", method="POST", headers=headers, body=b'{"kind": "pi"}'
+    )
+    assert b" 200 " in response
+    for call in recorded:
+        assert call["env"]["X-Cockpit-Token"] == "secret"
+        assert call["env"]["AIHEAD_COCKPIT_URL"].startswith("http://127.0.0.1:8123")
+    assert "keep" not in recorded[0] and "standalone" not in recorded[0]  # defaults apply
+    launch_tasks = fresh()
+    assert {t["session_address"] for t in launch_tasks} == {"tw1", "ta1"}
+    assert {t["objective"] for t in launch_tasks} == {"build it", "AiHead session"}
+    assert {t["origin"] for t in launch_tasks} == {"user", "ai"}
+    assert all(t["status"] == "running" for t in launch_tasks)
+    # terminal events close them (this is what _jobs_loop does with Core events)
+    server.tasks.handle_event({"type": "finished", "terminal": "tw1", "data": {"exit_code": 0}})
+    server.tasks.handle_event({"type": "finished", "terminal": "ta1", "data": {"exit_code": 1}})
+    by_addr = {t["session_address"]: t["status"] for t in fresh()}
+    assert by_addr["tw1"] == "done" and by_addr["ta1"] == "failed"
 
 
 @pytest.mark.parametrize("method,path,payload,status,called", CASES)
@@ -696,7 +857,9 @@ def test_inbox_plans_dispatch(tmp_path):
 
     async def run():
         bridge = Bridge()
-        services = CockpitServices(project_root=tmp_path, bridge=bridge)
+        services = CockpitServices(
+            project_root=tmp_path, bridge=bridge, dropbox_dir=tmp_path / "dropbox"
+        )
         server = CockpitServer(
             CockpitConfig(port=0, token="secret"), bridge=bridge, services=services
         )

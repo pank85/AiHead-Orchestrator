@@ -1292,7 +1292,12 @@ def _certify_role_effort(
             **common,
         )
     elif frozen:
-        decision = resolve_effort(binding.kind.value, binding.model, **common)
+        decision = resolve_effort(
+            binding.kind.value,
+            binding.model,
+            preserve_omitted=binding.kind.value == "codex" and mode != "native",
+            **common,
+        )
         if not decision.legal or decision.applied_effort:
             alternatives = ", ".join(decision.alternatives) or "none"
             raise CatalogError(

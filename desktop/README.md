@@ -24,7 +24,7 @@ Or download **`AiHead.Cockpit_*_x64-setup.exe`** (or `.msi`) manually from [GitH
    READY http://127.0.0.1:<port>
    ```
 4. The Tauri host validates that the URL is HTTP on loopback, then navigates the WebView2 window directly to `http://127.0.0.1:<port>/?token=<token>`. `CockpitServer` validates the token, sets the `HttpOnly; SameSite=Strict` `aihead_cockpit_session` cookie, and redirects (`302`) to `/`.
-5. Closing the window or selecting **Quit** from the system tray drops the sidecar's `stdin` pipe (triggering clean EOF shutdown) and terminates the process if it does not exit within the grace period.
+5. Selecting **Quit** from the system tray drops the sidecar's `stdin` pipe (triggering clean EOF shutdown) and terminates the process if it does not exit within the grace period. Closing the window does **not** exit: see [Close to tray](#close-to-tray) below.
 
 ## Connecting to Local & Remote `hc` Instances (No Docker Required)
 
@@ -62,21 +62,32 @@ Copy-Item -Force `
   desktop/src-tauri/binaries/aihead-cockpit-x86_64-pc-windows-msvc.exe
 ```
 
-### 2. Optional: bundle `hc.exe`
+### 2. Required: bundle `hc.exe`
 
-If you want to ship a local Windows `hc.exe` inside the installer, place it at:
+The Windows CI build (`.github/workflows/desktop-windows.yml`) **always bundles a local `hc.exe`** next to the sidecar and **fails if it cannot**. The binary URL comes from either:
+
+- the `hc_binary_url` workflow-dispatch input, or
+- the `HC_WINDOWS_BINARY_URL` repository variable (Settings → Secrets and variables → Actions → Variables).
+
+If neither is set, the download fails, the payload is not a real Windows executable or zip archive, or no executable is found, the build stops with an error instead of silently shipping an installer without `hc.exe`. The URL may be either a **bare Windows x86_64 `hc.exe` / `herdr-core.exe` executable** (used as-is when the URL *path* ends with `.exe`; any `?query` or `#fragment` is ignored for this check) or a **zip containing `herdr-core.exe`** (URL path ends with `.zip`), which the workflow extracts automatically. Every download is validated before it is staged: the file must be non-empty, a zip must start with the `PK` archive header, and a bare executable must start with the `MZ` PE header — so an HTML error page or a truncated download is rejected rather than bundled as `hc.exe`. The recommended value is the pinned upstream Core release zip:
+
+```text
+https://releases.herdr.dev/core/0.1.23/herdr-core-windows-x86_64.zip
+```
+
+In both cases the executable is staged at:
 
 ```text
 desktop/src-tauri/binaries/hc-x86_64-pc-windows-msvc.exe
 ```
 
-and pass an inline config overlay when building:
+For local builds, place the same file there manually and pass an inline config overlay:
 
 ```powershell
 cargo tauri build --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/aihead-cockpit","binaries/hc"]}}'
 ```
 
-At runtime, `aihead_cockpit_sidecar.py` automatically falls back to a sibling `hc.exe` next to `aihead-cockpit.exe` when `hc` is not on `PATH`. If `hc.exe` is omitted, the build still succeeds cleanly.
+At runtime, `aihead_cockpit_sidecar.py` automatically uses a sibling `hc.exe` next to `aihead-cockpit.exe` when `hc` is not on `PATH`. Upstream Herdr Core releases ship `herdr-core.exe` inside a zip (see `https://releases.herdr.dev/core/latest.json` → `targets.windows-x86_64.url`); extract `herdr-core.exe` and host or point the variable at the raw `.exe`.
 
 ### 3. Run or build the Windows installers
 
@@ -95,6 +106,14 @@ Installers are written to:
 
 - `desktop/src-tauri/target/release/bundle/nsis/`
 - `desktop/src-tauri/target/release/bundle/msi/`
+
+## Close to tray
+
+Closing the Cockpit window (**X**, Alt+F4) hides the window instead of exiting. The Tauri host and the bundled sidecar keep running, so live terminals, crons, and the scheduler are not interrupted; the app stays in the system tray. Double-click the tray icon or choose **Open AiHead Cockpit** to bring the window back. **Quit** in the tray menu is the only real exit: it stops the sidecar (stdin EOF, then a forced kill after the grace period) and terminates the process. The auto-updater is unaffected — `download_and_install` stops the sidecar explicitly and then calls `app.restart()`, which does not go through the window close path.
+
+### Crons in the Windows app are non-persistent
+
+The sidecar is spawned with `AIHEAD_COCKPIT_CRONS_VOLATILE=1`, so scheduled crons (the **Crons** pane) live only in memory and are discarded when the app quits. The Crons pane shows a **Non-persistent (Windows app)** badge while this mode is active. Running crons that you want to keep across restarts belong in a Docker or user-service Cockpit, where crons persist in the `cockpit-home` state directory.
 
 ## Signed Auto-Updater Setup (One-Time 2-Step Configuration)
 
