@@ -1079,12 +1079,17 @@ async function browseFolders(path) {
     if(!folderDialog.open || request!==folderRequest) return;
     selectedFolder=data.path;
     location.textContent=data.path || 'Allowed browse roots';
+    const pathInput=$('#folder-path-input');
+    if(pathInput) pathInput.value=data.path || '';
     folderUse.disabled=!data.path;
     folderParent.disabled=!data.parent;
     folderParent.onclick=()=>browseFolders(data.parent);
     for(const entry of data.directories) {
-      const row=document.createElement('li'), button=text('button',entry.name);
+      const row=document.createElement('li'), button=document.createElement('button');
       button.type='button';
+      button.className='folder-entry-btn';
+      button.innerHTML='<svg class="md-icon md-icon-muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>';
+      button.append(text('span', entry.name));
       button.onclick=()=>browseFolders(entry.path);
       row.append(button);
       folderEntries.append(row);
@@ -1102,32 +1107,105 @@ $('#folder-browse').onclick=()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
-// Fast AiHead: the shared Browse dialog resumes into a default-options ensure instead of the spawn form.
+// Fast launch: the shared Browse dialog shows quick Skills & Experts rows and launches with defaults.
+function renderFolderFastExperts() {
+  const wrap = $('#folder-quick-experts');
+  const group = $('#folder-quick-experts-group');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const experts = Array.isArray(state.experts) ? state.experts : [];
+  if (!experts.length) {
+    if (group) group.hidden = true;
+    return;
+  }
+  if (group) group.hidden = false;
+  for (const exp of experts) {
+    const id = exp.id || exp.name;
+    if (!id) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip md-chip';
+    btn.innerHTML = `<svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2zM7.5 13A2.5 2.5 0 0 0 5 15.5 2.5 2.5 0 0 0 7.5 18a2.5 2.5 0 0 0 2.5-2.5A2.5 2.5 0 0 0 7.5 13zm9 0a2.5 2.5 0 0 0-2.5 2.5 2.5 2.5 0 0 0 2.5 2.5 2.5 2.5 0 0 0 2.5-2.5 2.5 2.5 0 0 0-2.5-2.5z"/></svg>`;
+    const label = document.createElement('span');
+    label.textContent = exp.name || id;
+    btn.append(label);
+    btn.dataset.fastExpert = id;
+    btn.onclick = () => runFastLaunch({ expert: id });
+    wrap.append(btn);
+  }
+}
+async function runFastLaunch({ skill = null, expert = null } = {}) {
+  const typed = $('#folder-path-input')?.value?.trim();
+  const target = typed || selectedFolder;
+  if (!target) {
+    notice('Select or type a folder path first.');
+    $('#folder-path-input')?.focus();
+    return;
+  }
+  const button = $('#fast-aihead-open');
+  folderFastLaunch = false;
+  const panel = $('#folder-fast-launch');
+  if (panel) panel.hidden = true;
+  if (folderUse) folderUse.hidden = false;
+  folderDialog.close();
+  if (button) button.disabled = true;
+  try {
+    let result;
+    if (expert) {
+      result = await api('/api/terminals', 'POST', { terminal_type: 'expert', cwd: target, expert });
+    } else if (skill && skill !== 'aihead') {
+      result = await api('/api/terminals', 'POST', { terminal_type: 'agent', cwd: target, skill });
+    } else {
+      result = await api('/api/aihead/ensure', 'POST', { cwd: target });
+    }
+    await refreshFleet();
+    if (result.address) openTerminal(result.address);
+    else notice(result.reason || result.state || 'Launch did not return a terminal address');
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
 $('#fast-aihead-open').onclick=action(()=>{
   folderFastLaunch=true;
+  const panel=$('#folder-fast-launch');
+  if(panel) panel.hidden=false;
+  if(folderUse) folderUse.hidden=true;
+  const input=$('#folder-path-input');
+  if(input) input.value=selectedFolder||'';
+  renderFolderFastExperts();
+  if(typeof loadLauncherExperts==='function') {
+    loadLauncherExperts().then(()=>{if(folderFastLaunch) renderFolderFastExperts();});
+  }
   folderDialog.showModal();
   browseFolders(null);
 });
-folderDialog.addEventListener('close',()=>{folderFastLaunch=false;});
+folderDialog.addEventListener('close',()=>{
+  folderFastLaunch=false;
+  const panel=$('#folder-fast-launch');
+  if(panel) panel.hidden=true;
+  if(folderUse) folderUse.hidden=false;
+});
+$('#folder-path-input')?.addEventListener?.('input',e=>{
+  selectedFolder=e.target.value.trim();
+  if(folderUse) folderUse.disabled=!selectedFolder;
+});
+$('#folder-path-input')?.addEventListener?.('keydown',e=>{
+  if(e.key==='Enter'){
+    e.preventDefault();
+    const val=e.target.value.trim();
+    if(val) browseFolders(val);
+  }
+});
+document.querySelectorAll?.('#folder-quick-skills [data-fast-skill]')?.forEach(btn=>{
+  btn.addEventListener('click',()=>runFastLaunch({skill:btn.dataset.fastSkill}));
+});
 folderRoots.onclick=()=>browseFolders(null);
 folderUse.onclick=async()=>{
   if(!selectedFolder) return;
-  const target=selectedFolder;
   if(folderFastLaunch) {
-    const button=$('#fast-aihead-open');
-    folderFastLaunch=false;
-    folderDialog.close();
-    button.disabled=true;
-    try {
-      const result=await api('/api/aihead/ensure','POST',{cwd:target});
-      await refreshFleet();
-      if(result.address) openTerminal(result.address);
-      else notice(result.reason||result.state||'AiHead launch did not return a terminal address');
-    } catch(error) {
-      notice(error.message);
-    } finally {
-      button.disabled=false;
-    }
+    await runFastLaunch({skill:'aihead'});
     return;
   }
   const cwd=$('#spawn-form').elements.cwd;
@@ -3045,7 +3123,12 @@ function renderPlanDetail() {
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
 async function refreshReminders() {
-  const result = await api('/api/reminders');
+  let result;
+  try {
+    result = await api('/api/reminders');
+  } catch {
+    return;
+  }
   if (!Array.isArray(result)) return;
   const host = document.getElementById('reminders-list');
   if (!host) return;
