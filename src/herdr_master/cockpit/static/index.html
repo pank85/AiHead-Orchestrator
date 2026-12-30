@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>AiHead Cockpit</title>
-  <meta name="theme-color" content="#182226">
+  <meta name="theme-color" content="#0b0f17">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="AiHead">
   <link rel="manifest" href="/static/manifest.webmanifest">
@@ -25,7 +25,7 @@
 </div>
 <div class="shell">
 <aside id="fleet" aria-label="Fleet sidebar">
-  <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite" data-i18n="fleet.connecting">CONNECTING</span></div><div class="fleet-brand-actions"><button id="lang-toggle" type="button" class="lang-toggle" aria-label="Switch language (EN / ΕΛ)" title="Switch language (EN / ΕΛ)" aria-pressed="false"><span class="lang-opt is-active" data-lang-opt="en">EN</span><span class="lang-sep" aria-hidden="true">/</span><span class="lang-opt" data-lang-opt="el">ΕΛ</span></button><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar" data-i18n-aria-label="fleet.collapse" data-i18n-title="fleet.collapse">&laquo;</button></div></div>
+  <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite" data-i18n="fleet.connecting">CONNECTING</span></div><div class="fleet-brand-actions"><button id="lang-toggle" type="button" class="lang-toggle" aria-label="Switch language (EN / ΕΛ)" title="Switch language (EN / ΕΛ)" aria-pressed="false"><span class="lang-opt is-active" data-lang-opt="en">EN</span><span class="lang-sep" aria-hidden="true">/</span><span class="lang-opt" data-lang-opt="el">ΕΛ</span></button><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar" data-i18n-aria-label="fleet.collapse" data-i18n-title="fleet.collapse"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m8.5 4-4 4 4 4M12.5 4l-4 4 4 4"/></svg></button></div></div>
   <div id="conn-switcher" class="conn-switcher" role="region" aria-label="Connection target">
     <div class="conn-switcher-row">
       <span id="conn-status-dot" class="conn-dot is-connecting" title="Connecting" data-i18n-title="conn.connecting" aria-hidden="true"></span>
@@ -49,7 +49,7 @@
   <div class="fleet-footer">
     <details class="events"><summary><span data-i18n="fleet.eventStream">EVENT STREAM</span> <span class="live-dot"></span></summary><div class="event-actions"><button id="events-pause" data-i18n="btn.pause">Pause</button><button id="events-clear" data-i18n="btn.clear">Clear</button></div><ol id="event-list"></ol></details>
     <div class="fleet-settings-wrap">
-      <button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Settings and Connections" title="Settings &amp; Connections" data-i18n-aria-label="fleet.settingsAndConn" data-i18n-title="fleet.settingsAndConn">&#9881;</button>
+      <button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Settings and Connections" title="Settings &amp; Connections" data-i18n-aria-label="fleet.settingsAndConn" data-i18n-title="fleet.settingsAndConn"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 4.5h3.5m3 0h3.5M3 11.5h3.5m3 0h3.5M4.75 2.5v4M11.25 9.5v4"/></svg></button>
       <div id="fleet-settings-menu" class="fleet-settings-menu" role="menu" aria-label="Settings and Connections">
         <button id="conn-manage-open" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="connections-dialog" data-i18n="nav.manageConnections">Manage Connections</button>
         <div class="fleet-settings-divider" role="separator"></div>
@@ -65,7 +65,7 @@
 </aside>
 <div id="fleet-resizer" role="separator" aria-label="Resize fleet sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="560" aria-valuenow="290" tabindex="0"></div>
 <main id="workspace">
-  <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" data-i18n-aria-label="fleet.toggle" aria-expanded="false">&#9776;</button>
+  <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" data-i18n-aria-label="fleet.toggle" aria-expanded="false"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
   <div id="notice" role="status" aria-live="polite"></div>
   <section id="view-terminals" class="view" role="tabpanel" aria-labelledby="tab-terminals" aria-label="Terminal workspace">
     <div id="terminal-skills-warning" hidden>
