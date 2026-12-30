@@ -1194,22 +1194,53 @@ function recordQuickRecentFolder(raw) {
   }
   renderFolderFastRecentFolders();
 }
+function quickAvailableHarnesses() {
+  const catalogNames = Object.keys(state.harnesses || {});
+  return catalogNames.length ? catalogNames : QUICK_DEFAULT_HARNESSES;
+}
 function populateQuickHarnessSelect() {
   const select = $('#folder-quick-harness');
-  if (!select || typeof select.replaceChildren !== 'function') return;
-  const catalogNames = Object.keys(state.harnesses || {});
-  const names = catalogNames.length ? catalogNames : QUICK_DEFAULT_HARNESSES;
-  const defaultLabel = typeof t === 'function' ? t('quick.harnessDefault', 'Default (Auto)') : 'Default (Auto)';
-  const makeOpt = (val, labelText) => {
-    const opt = document.createElement('option');
-    opt.value = val;
-    opt.textContent = labelText;
-    return opt;
-  };
-  const opts = [makeOpt('', defaultLabel), ...names.map(name => makeOpt(name, name))];
-  select.replaceChildren(...opts);
-  const saved = readQuickHarness();
-  select.value = saved && names.includes(saved) ? saved : '';
+  const names = quickAvailableHarnesses();
+  if (select && typeof select.replaceChildren === 'function') {
+    const defaultLabel = typeof t === 'function' ? t('quick.harnessDefault', 'Default (Auto)') : 'Default (Auto)';
+    const makeOpt = (val, labelText) => {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = labelText;
+      return opt;
+    };
+    const opts = [makeOpt('', defaultLabel), ...names.map(name => makeOpt(name, name))];
+    select.replaceChildren(...opts);
+    const saved = readQuickHarness();
+    select.value = saved && names.includes(saved) ? saved : '';
+  }
+  renderFolderFastHarnesses();
+}
+function renderFolderFastHarnesses() {
+  const wrap = $('#folder-quick-harnesses');
+  const group = $('#folder-quick-harnesses-group');
+  if (!wrap) return;
+  if (typeof wrap.replaceChildren === 'function') wrap.replaceChildren();
+  else wrap.innerHTML = '';
+  const names = quickAvailableHarnesses();
+  if (!names.length) {
+    if (group) group.hidden = true;
+    return;
+  }
+  if (group) group.hidden = false;
+  for (const name of names) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip md-chip folder-quick-harness-btn';
+    btn.title = `${typeof t === 'function' ? t('quick.launchHarness', 'Launch harness') : 'Launch harness'}: ${name}`;
+    if (btn.dataset) btn.dataset.fastHarness = name;
+    if (typeof harnessIcon === 'function') btn.append(harnessIcon(name));
+    const label = document.createElement('span');
+    label.textContent = name;
+    btn.append(label);
+    btn.onclick = () => runFastLaunch({ harness: name });
+    wrap.append(btn);
+  }
 }
 function renderFolderFastRecentFolders() {
   const wrap = $('#folder-quick-recent');
@@ -1270,7 +1301,7 @@ function renderFolderFastExperts() {
     wrap.append(btn);
   }
 }
-async function runFastLaunch({ skill = null, expert = null } = {}) {
+async function runFastLaunch({ skill = null, expert = null, harness: directHarness = null } = {}) {
   const typed = $('#folder-path-input')?.value?.trim();
   const target = typed || selectedFolder;
   if (!target) {
@@ -1289,7 +1320,10 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
   if (button) button.disabled = true;
   try {
     let result;
-    if (expert) {
+    if (directHarness) {
+      const payload = { cwd: target, harness: directHarness };
+      result = await api('/api/agents/launch', 'POST', payload);
+    } else if (expert) {
       const payload = { cwd: target };
       if (harness) payload.harness = harness;
       result = await api(`/api/experts/${encodeURIComponent(expert)}/launch`, 'POST', payload);
@@ -1303,7 +1337,8 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
       result = await api('/api/aihead/ensure', 'POST', payload);
     }
     await refreshFleet();
-    if (result.address) openTerminal(result.address);
+    const launchedAddress = result.address || result.terminal?.address;
+    if (launchedAddress) openTerminal(launchedAddress);
     else notice(result.reason || result.state || 'Launch did not return a terminal address');
   } catch (error) {
     notice(error.message);

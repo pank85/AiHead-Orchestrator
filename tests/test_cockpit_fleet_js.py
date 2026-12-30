@@ -744,6 +744,13 @@ URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(
   recentBtns[1].onclick();
   assert.equal($('#folder-path-input').value, '/home/me/zeta');
   assert.equal($('#folder-use').disabled, false);
+
+  // 4. Plain harness buttons: populated from catalog harnesses and launch raw via /api/agents/launch.
+  const harnessBtns = $('#folder-quick-harnesses').children;
+  assert.deepEqual(harnessBtns.map(b => b.dataset.fastHarness), ['codex', 'pi']);
+  assert.equal($('#folder-quick-harnesses-group').hidden, false);
+  await harnessBtns[1].onclick();
+  assert.deepEqual(calls.at(-1), {url: '/api/agents/launch', method: 'POST', body: {cwd: '/home/me/zeta', harness: 'pi'}});
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     )
@@ -751,5 +758,5 @@ URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(
     assert result.returncode == 0, result.stderr
 
     i18n_src = i18n.read_text()
-    for key in ("'quick.harness'", "'quick.harnessDefault'", "'quick.recentFolders'"):
+    for key in ("'quick.harness'", "'quick.harnessDefault'", "'quick.launchHarness'", "'quick.recentFolders'"):
         assert key in i18n_src
