@@ -1328,6 +1328,7 @@ const hideHarnessSyncBanner = () => {{}};
 const countBadge = () => {{}};
 const notice = () => {{}};
 const refreshConnections = async () => {{}};
+const refreshTasks = async () => {{}};
 const refreshMachines = async () => {{ apiCalls.push('machines:' + state.conn); }};
 const refreshFleet = async () => {{ apiCalls.push('fleet:' + state.conn); }};
 const health = async () => {{ apiCalls.push('health:' + state.conn); }};

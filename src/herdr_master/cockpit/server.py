@@ -328,14 +328,22 @@ class CockpitServer:
         address = result.get("address") if isinstance(result, dict) else None
         if not address:
             return None
-        task = await s.record_task_async(
-            self.tasks,
-            cron.get("prompt") or cron.get("line"),
-            session_address=address,
-            origin="cron",
-            host=cron.get("on"),
-            on=on,
-        )
+        if s is not None and hasattr(s, "record_task_async"):
+            task = await s.record_task_async(
+                self.tasks,
+                cron.get("prompt") or cron.get("line"),
+                session_address=address,
+                origin="cron",
+                host=cron.get("on"),
+                on=on,
+            )
+        else:
+            task = self.tasks.record(
+                cron.get("prompt") or cron.get("line"),
+                session_address=address,
+                origin="cron",
+                host=cron.get("on"),
+            )
         await self._reconcile_cron_run(
             cron, address, task["id"], bridge=b, services=s, on=on
         )
@@ -375,7 +383,10 @@ class CockpitServer:
             return
         self.scheduler.finish(cron["id"], status)
         svc = services if services is not None else self.services
-        await svc.finish_task_async(self.tasks, task_id, status, on=on)
+        if svc is not None and hasattr(svc, "finish_task_async"):
+            await svc.finish_task_async(self.tasks, task_id, status, on=on)
+        else:
+            self.tasks.finish(task_id, status)
         logger.info(
             "cockpit crons: %s (%s) finished before registration -> %s",
             cron.get("name"), cron["id"], status,
@@ -407,14 +418,22 @@ class CockpitServer:
             if origin == "ai" and result.get("created") is False:
                 return  # re-used an existing AiHead session, nothing new is running
             svc = services if services is not None else self.services
-            await svc.record_task_async(
-                self.tasks,
-                objective,
-                session_address=address,
-                origin=origin,
-                host=on or "local",
-                on=on,
-            )
+            if svc is not None and hasattr(svc, "record_task_async"):
+                await svc.record_task_async(
+                    self.tasks,
+                    objective,
+                    session_address=address,
+                    origin=origin,
+                    host=on or "local",
+                    on=on,
+                )
+            else:
+                self.tasks.record(
+                    objective,
+                    session_address=address,
+                    origin=origin,
+                    host=on or "local",
+                )
         except Exception as exc:  # never fail a launch because the ledger hiccuped
             logger.warning("cockpit tasks: could not record %s launch: %s", origin, exc)
 
