@@ -115,6 +115,7 @@ const MACHINE_GET_PATHS = new Set([
   '/api/agent-chat',
   '/api/experts',
   '/api/experts/export',
+  '/api/tasks',
 ]);
 const MACHINE_POST_PATHS = new Set([
   '/api/host/skills/install',
@@ -130,6 +131,7 @@ const MACHINE_POST_PATHS = new Set([
   '/api/reminders/sync',
   '/api/experts',
   '/api/experts/import',
+  '/api/tasks',
 ]);
 const MACHINE_PUT_PATHS = new Set([]);
 const MACHINE_DELETE_PATHS = new Set([]);
@@ -157,6 +159,7 @@ function isMachineDeletePath(pathname) {
   if (MACHINE_DELETE_PATHS.has(pathname)) return true;
   if (/^\/api\/inbox\/[^/]+$/.test(pathname)) return true;
   if (/^\/api\/plans\/[^/]+$/.test(pathname)) return true;
+  if (/^\/api\/tasks\/[^/]+$/.test(pathname)) return true;
   return /^\/api\/experts\/[^/]+$/.test(pathname);
 }
 function isExpertLaunchPath(pathname) {
@@ -4050,6 +4053,10 @@ function resetConnectionScopedState() {
     expertsState.activeTag = '';
     expertsState.editingId = null;
   }
+  if (typeof tasks !== 'undefined') {
+    tasks.items = [];
+    tasks.key = '';
+  }
   if ($('#experts-editor-card')) $('#experts-editor-card').hidden = true;
   $('#view-experts .experts-layout')?.classList.remove('has-editor');
   terminalSkillCheck = null;
@@ -4059,11 +4066,13 @@ function resetConnectionScopedState() {
   countBadge('#inbox-badge', 0);
   countBadge('#plans-badge', 0);
   countBadge('#agent-chat-badge', 0);
+  countBadge('#tasks-badge', 0);
   renderFleet();
   renderTerminals();
   renderInbox();
   renderPlanList();
   renderAgentChat();
+  if (typeof renderTasks === 'function') renderTasks();
   if (typeof renderExpertsTagFilters === 'function') renderExpertsTagFilters();
   if (typeof renderExpertsList === 'function') renderExpertsList();
   renderConnectionSwitcher();
@@ -4093,6 +4102,7 @@ async function switchConnection(connId, {activateOnServer = true} = {}) {
     refreshFleet().then(health),
     refreshCenters(),
     refreshAgentChat(true),
+    refreshTasks(),
     loadAihead(),
     templates(),
   ]);
@@ -4132,15 +4142,21 @@ function resetMachineScopedState() {
     expertsState.activeTag = '';
     expertsState.editingId = null;
   }
+  if (typeof tasks !== 'undefined') {
+    tasks.items = [];
+    tasks.key = '';
+  }
   if ($('#experts-editor-card')) $('#experts-editor-card').hidden = true;
   $('#view-experts .experts-layout')?.classList.remove('has-editor');
   if ($('#plan-detail')) $('#plan-detail').replaceChildren(text('p', 'Select a plan to review.'));
   countBadge('#inbox-badge', 0);
   countBadge('#plans-badge', 0);
   countBadge('#agent-chat-badge', 0);
+  countBadge('#tasks-badge', 0);
   renderInbox();
   renderPlanList();
   renderAgentChat();
+  if (typeof renderTasks === 'function') renderTasks();
   if (typeof renderExpertsTagFilters === 'function') renderExpertsTagFilters();
   if (typeof renderExpertsList === 'function') renderExpertsList();
 }
@@ -4157,6 +4173,7 @@ async function switchMachine(machineName) {
   await Promise.allSettled([
     refreshCenters(),
     refreshAgentChat(true),
+    refreshTasks(),
     typeof loadExpertsView === 'function' ? loadExpertsView() : Promise.resolve(),
   ]);
   if (gen !== connectionGeneration) return;
@@ -4294,6 +4311,7 @@ async function bootstrapCockpit() {
   stream();
   refreshCenters();
   refreshAgentChat();
+  refreshTasks().catch(() => {});
   setInterval(() => {
     refreshFleet().then(health).catch(() => {});
     refreshCenters();
@@ -5247,7 +5265,7 @@ function renderTasks() {
       const status = String(task.status || '').toLowerCase();
       const needsConfirm = ['running', 'pending', 'queued', 'scheduled'].includes(status);
       if (needsConfirm && !confirm(`Delete task "${task.objective || task.id}"?`)) return;
-      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {method: 'DELETE'});
+      await api(`/api/tasks/${encodeURIComponent(task.id)}`, 'DELETE');
       await refreshTasks();
     });
     actionsCell.append(del);
@@ -5281,7 +5299,7 @@ $('#task-add-form')?.addEventListener('submit', async (ev) => {
   try {
     const payload = {objective, origin, status};
     if (info) payload.info = info;
-    await api('/api/tasks', {method: 'POST', body: JSON.stringify(payload)});
+    await api('/api/tasks', 'POST', payload);
     form.reset();
     form.hidden = true;
     await refreshTasks();

@@ -1092,7 +1092,7 @@ class CockpitServices:
 
             # Open the canonical path one component at a time without following links,
             # so replacing a directory after resolution cannot redirect the listing.
-            flags = os.O_DIRECTORY | os.O_NOFOLLOW
+            flags = os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
             traverse = getattr(os, "O_PATH", os.O_RDONLY)
             parts = current.parts[1:]
             fd = os.open(current.anchor, flags | (traverse if parts else os.O_RDONLY))
@@ -4096,7 +4096,7 @@ class CockpitServices:
     def read_artifact(self, relative_path):
         self._safe_orchestration_path(relative_path)
         root = self.project_root / ".orchestration"
-        flags = os.O_RDONLY | os.O_NOFOLLOW
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fds = []
         try:
             fd = os.open(root, flags | os.O_DIRECTORY)
@@ -4682,7 +4682,7 @@ class CockpitServices:
     def _read_safe_regular_file(path: Path) -> tuple[str, int] | None:
         if path.is_symlink():
             return None
-        flags = os.O_RDONLY | os.O_NOFOLLOW
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = None
         try:
             fd = os.open(path, flags)
@@ -4974,6 +4974,68 @@ class CockpitServices:
         doc["revision"] = int(doc.get("revision", 0)) + 1
         await self._save_tasks_doc(doc, on=on)
         return True
+
+    async def finish_task_async(
+        self,
+        task_store: Any,
+        task_id: str,
+        status: str,
+        *,
+        verdict: str | None = None,
+        on: str | None = None,
+    ) -> dict[str, Any] | None:
+        from .tasks import FINISHED, _now_ms
+
+        if not self._uses_core_host_fs(on=on):
+            return task_store.finish(task_id, status, verdict=verdict)
+        if status not in FINISHED:
+            raise ValueError(f"status must be one of: {', '.join(FINISHED)}")
+        doc = await self._load_tasks_doc(on=on)
+        updated: dict[str, Any] | None = None
+        for task in doc["tasks"]:
+            if task.get("id") == task_id:
+                task["status"] = status
+                if verdict is not None:
+                    task["verdict"] = str(verdict).strip()[:1000] or None
+                task["updated_ms"] = _now_ms()
+                updated = dict(task)
+                break
+        if updated is not None:
+            doc["revision"] = int(doc.get("revision", 0)) + 1
+            await self._save_tasks_doc(doc, on=on)
+        return updated
+
+    async def handle_task_event_async(
+        self,
+        task_store: Any,
+        event: dict[str, Any],
+        *,
+        on: str | None = None,
+    ) -> list[dict[str, Any]]:
+        from .crons import terminal_status
+        from .tasks import RUNNING, _now_ms
+
+        if not self._uses_core_host_fs(on=on):
+            return task_store.handle_event(event)
+        if not isinstance(event, dict) or event.get("type") != "finished":
+            return []
+        address = event.get("terminal")
+        if not address:
+            return []
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        status = terminal_status(data)
+        doc = await self._load_tasks_doc(on=on)
+        finished: list[dict[str, Any]] = []
+        now = _now_ms()
+        for task in doc["tasks"]:
+            if task.get("status") == RUNNING and task.get("session_address") == address:
+                task["status"] = status
+                task["updated_ms"] = now
+                finished.append(dict(task))
+        if finished:
+            doc["revision"] = int(doc.get("revision", 0)) + 1
+            await self._save_tasks_doc(doc, on=on)
+        return finished
 
     async def _read_referenced_file_async(
         self, raw_path: str | None, *, on: str | None = None

@@ -328,17 +328,28 @@ class CockpitServer:
         address = result.get("address") if isinstance(result, dict) else None
         if not address:
             return None
-        task = self.tasks.record(
+        task = await s.record_task_async(
+            self.tasks,
             cron.get("prompt") or cron.get("line"),
             session_address=address,
             origin="cron",
             host=cron.get("on"),
+            on=on,
         )
-        await self._reconcile_cron_run(cron, address, task["id"], bridge=b)
+        await self._reconcile_cron_run(
+            cron, address, task["id"], bridge=b, services=s, on=on
+        )
         return address
 
     async def _reconcile_cron_run(
-        self, cron: dict, address: str, task_id: str, *, bridge
+        self,
+        cron: dict,
+        address: str,
+        task_id: str,
+        *,
+        bridge,
+        services=None,
+        on: str | None = None,
     ) -> None:
         """Complete a freshly launched cron run if it already finished.
 
@@ -363,7 +374,8 @@ class CockpitServer:
         if status is None:
             return
         self.scheduler.finish(cron["id"], status)
-        self.tasks.finish(task_id, status)
+        svc = services if services is not None else self.services
+        await svc.finish_task_async(self.tasks, task_id, status, on=on)
         logger.info(
             "cockpit crons: %s (%s) finished before registration -> %s",
             cron.get("name"), cron["id"], status,
@@ -382,7 +394,9 @@ class CockpitServer:
             event.get("data") if isinstance(event.get("data"), dict) else {}
         )
 
-    def _record_launch(self, result, objective, *, origin: str, on: str | None) -> None:
+    async def _record_launch(
+        self, result, objective, *, origin: str, on: str | None, services=None
+    ) -> None:
         """Record a running task for a freshly spawned session (best effort)."""
         try:
             if not isinstance(result, dict):
@@ -392,8 +406,14 @@ class CockpitServer:
                 return
             if origin == "ai" and result.get("created") is False:
                 return  # re-used an existing AiHead session, nothing new is running
-            self.tasks.record(
-                objective, session_address=address, origin=origin, host=on or "local"
+            svc = services if services is not None else self.services
+            await svc.record_task_async(
+                self.tasks,
+                objective,
+                session_address=address,
+                origin=origin,
+                host=on or "local",
+                on=on,
             )
         except Exception as exc:  # never fail a launch because the ledger hiccuped
             logger.warning("cockpit tasks: could not record %s launch: %s", origin, exc)
@@ -432,7 +452,7 @@ class CockpitServer:
                         self._schedule_onboarding(event, bridge=bridge)
                     try:
                         self.scheduler.handle_event(event)
-                        self.tasks.handle_event(event)
+                        await self.services.handle_task_event_async(self.tasks, event)
                     except Exception as exc:
                         logger.warning("cockpit jobs: event handling failed: %s", exc)
             except asyncio.CancelledError:
@@ -1062,10 +1082,16 @@ class CockpitServer:
                 return {"deleted": deleted_id}, 200
             raise HTTPError(404, "Not found", "not_found")
 
+        if path == "/api/crons" or raw_segments[1:3] == ["api", "crons"]:
+            return await self._dispatch_crons(method, raw_segments, data)
+
+        b, s = await self._resolve_target(query)
+        on_query = self._parse_on(query)
+
         if path == "/api/tasks":
-            on_query = self._parse_on(query)
+            on_target = self._parse_on(query, data if method != "GET" else None)
             if method == "GET":
-                return {"tasks": await self.services.list_tasks_async(self.tasks, on=on_query)}, 200
+                return {"tasks": await s.list_tasks_async(self.tasks, on=on_target)}, 200
             if method == "POST":
                 objective = data.get("objective")
                 if not isinstance(objective, str) or not objective.strip():
@@ -1089,7 +1115,7 @@ class CockpitServer:
                 verdict = data.get("verdict")
                 if verdict is not None and not isinstance(verdict, str):
                     raise HTTPError(400, "verdict must be a string")
-                task = await self.services.record_task_async(
+                task = await s.record_task_async(
                     self.tasks,
                     objective.strip(),
                     session_address=None,
@@ -1098,7 +1124,7 @@ class CockpitServer:
                     status=status,
                     info=info.strip() if isinstance(info, str) and info.strip() else None,
                     verdict=verdict.strip() if isinstance(verdict, str) and verdict.strip() else None,
-                    on=on_query,
+                    on=on_target,
                 )
                 return {"task": task}, 201
             raise HTTPError(404, "Not found", "not_found")
@@ -1108,18 +1134,13 @@ class CockpitServer:
             and raw_segments[1:3] == ["api", "tasks"]
             and raw_segments[3]
         ):
-            on_query = self._parse_on(query)
+            on_target = self._parse_on(query, data if method != "GET" else None)
             if method == "DELETE":
                 task_id = raw_segments[3]
-                if not await self.services.delete_task_async(self.tasks, task_id, on=on_query):
+                if not await s.delete_task_async(self.tasks, task_id, on=on_target):
                     raise HTTPError(404, "Task not found", "not_found")
                 return {"deleted": task_id}, 200
             raise HTTPError(404, "Not found", "not_found")
-        if path == "/api/crons" or raw_segments[1:3] == ["api", "crons"]:
-            return await self._dispatch_crons(method, raw_segments, data)
-
-        b, s = await self._resolve_target(query)
-        on_query = self._parse_on(query)
 
         if path == "/api/vault":
             if method == "GET":
@@ -1457,7 +1478,9 @@ class CockpitServer:
                     if cockpit_env:
                         expert_kwargs["env"] = cockpit_env
                     result = await s.launch_expert(expert, **expert_kwargs)
-                    self._record_launch(result, expert, origin="expert", on=on_target)
+                    await self._record_launch(
+                        result, expert, origin="expert", on=on_target, services=s
+                    )
                     return result, 201
                 if path == "/api/aihead/ensure":
                     if "use_merge_requests" in data:
@@ -1474,8 +1497,12 @@ class CockpitServer:
                     if cockpit_env:
                         ensure_kwargs.setdefault("env", cockpit_env)
                     result = await s.ensure_aihead(**ensure_kwargs)
-                    self._record_launch(
-                        result, data.get("task") or "AiHead session", origin="ai", on=on_target
+                    await self._record_launch(
+                        result,
+                        data.get("task") or "AiHead session",
+                        origin="ai",
+                        on=on_target,
+                        services=s,
                     )
                     return result, 200
                 if path == "/api/aihead/send":
@@ -1502,8 +1529,8 @@ class CockpitServer:
                     if cockpit_env and not isinstance(wk_kwargs.get("env"), dict):
                         wk_kwargs["env"] = cockpit_env
                     result = await s.launch_worker(**wk_kwargs)
-                    self._record_launch(
-                        result, wk_kwargs.get("objective"), origin="user", on=on_target
+                    await self._record_launch(
+                        result, wk_kwargs.get("objective"), origin="user", on=on_target, services=s
                     )
                     return result, 201
                 if path == "/api/host/skills/install":

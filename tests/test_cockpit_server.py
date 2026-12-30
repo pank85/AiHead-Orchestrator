@@ -104,6 +104,24 @@ class Services:
         self.calls.append(("list_tasks_async", (task_store,), {"on": on}))
         return task_store.list()
 
+    async def record_task_async(self, task_store, objective, *, on=None, **kwargs):
+        self.calls.append(("record_task_async", (task_store, objective), {"on": on, **kwargs}))
+        return task_store.record(objective, **kwargs)
+
+    async def delete_task_async(self, task_store, task_id, *, on=None):
+        self.calls.append(("delete_task_async", (task_store, task_id), {"on": on}))
+        return task_store.delete(task_id)
+
+    async def finish_task_async(self, task_store, task_id, status, *, verdict=None, on=None):
+        self.calls.append(
+            ("finish_task_async", (task_store, task_id, status), {"verdict": verdict, "on": on})
+        )
+        return task_store.finish(task_id, status, verdict=verdict)
+
+    async def handle_task_event_async(self, task_store, event, *, on=None):
+        self.calls.append(("handle_task_event_async", (task_store, event), {"on": on}))
+        return task_store.handle_event(event)
+
     def __getattr__(self, name):
         def call(*args, **kwargs):
             self.calls.append((name, args, kwargs))
@@ -2236,3 +2254,43 @@ async def test_api_inbox_plans_experts_forward_peer_on_query_and_body(tmp_path, 
         assert all(on_val == "hp" for _, on_val in recorded_on), recorded_on
     finally:
         await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_tasks_routes_honor_conn_and_on(server, monkeypatch):
+    remote_services = Services()
+    orig_resolve = server._resolve_target
+
+    async def fake_resolve(query):
+        if query.get("conn") == ["remote-win"]:
+            return server.bridge, remote_services
+        return await orig_resolve(query)
+
+    monkeypatch.setattr(server, "_resolve_target", fake_resolve)
+    headers = {"X-Cockpit-Token": "secret", "Content-Type": "application/json"}
+
+    post_resp = await request(
+        server,
+        "/api/tasks?conn=remote-win",
+        method="POST",
+        headers=headers,
+        body=json.dumps({"objective": "sync tasks", "on": "win-host"}).encode(),
+    )
+    assert b"201 Created" in post_resp
+    created = json.loads(post_resp.split(b"\r\n\r\n", 1)[1])["task"]
+
+    get_resp = await request(server, "/api/tasks?conn=remote-win&on=win-host", headers=headers)
+    assert b"200 OK" in get_resp
+
+    del_resp = await request(
+        server,
+        f"/api/tasks/{created['id']}?conn=remote-win&on=win-host",
+        method="DELETE",
+        headers=headers,
+    )
+    assert b"200 OK" in del_resp
+
+    call_names_and_on = [(name, kw.get("on")) for name, _, kw in remote_services.calls]
+    assert ("record_task_async", "win-host") in call_names_and_on
+    assert ("list_tasks_async", "win-host") in call_names_and_on
+    assert ("delete_task_async", "win-host") in call_names_and_on

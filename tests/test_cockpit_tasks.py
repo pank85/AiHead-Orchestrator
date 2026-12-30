@@ -160,20 +160,26 @@ async def test_launch_hooks_record_tasks(tmp_path):
     server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
     await server.start()
     try:
-        server._record_launch({"address": "t1", "created": True}, "first", origin="ai", on=None)
-        server._record_launch({"address": "t2"}, "second", origin="expert", on="box")
-        server._record_launch({"address": "t3"}, "third", origin="user", on=None)
+        await server._record_launch(
+            {"address": "t1", "created": True}, "first", origin="ai", on=None
+        )
+        await server._record_launch({"address": "t2"}, "second", origin="expert", on=None)
+        await server._record_launch({"address": "t3"}, "third", origin="user", on=None)
         # ensure that re-used an existing session records nothing
-        server._record_launch({"address": "t1", "created": False}, "nope", origin="ai", on=None)
-        server._record_launch({"error": "x"}, "nope", origin="ai", on=None)
-        server._record_launch("garbage", "nope", origin="ai", on=None)
+        await server._record_launch(
+            {"address": "t1", "created": False}, "nope", origin="ai", on=None
+        )
+        await server._record_launch({"error": "x"}, "nope", origin="ai", on=None)
+        await server._record_launch("garbage", "nope", origin="ai", on=None)
         tasks = server.tasks.list()
         assert [t["objective"] for t in tasks] == ["third", "second", "first"]
         assert [t["origin"] for t in tasks] == ["user", "expert", "ai"]
-        assert tasks[1]["host"] == "box"
+        assert tasks[1]["host"] == "local"
 
         # the event loop closes running tasks by session address
-        server.tasks.handle_event({"type": "finished", "terminal": "t2", "data": {"exit_code": 0}})
+        await server.services.handle_task_event_async(
+            server.tasks, {"type": "finished", "terminal": "t2", "data": {"exit_code": 0}}
+        )
         assert [t["status"] for t in server.tasks.list()] == ["running", "done", "running"]
     finally:
         await server.stop()
@@ -444,3 +450,132 @@ async def test_tasks_remote_host_fs_info_and_verdict(tmp_path):
         assert listed["tasks"][0]["verdict"] == "Clean"
     finally:
         await server.stop()
+
+
+async def test_tasks_post_body_on_and_conn_routing(tmp_path, monkeypatch):
+    from herdr_master.cockpit.services import CockpitServices
+
+    local_bridge = _FakeRemoteTasksBridge(home="/local/home")
+    local_bridge.is_remote = False
+    remote_bridge = _FakeRemoteTasksBridge(home="/remote/win", os_name="windows")
+    remote_services = CockpitServices(
+        bridge=remote_bridge,
+        project_root=tmp_path,
+        dropbox_dir=tmp_path / "dropbox",
+    )
+
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)),
+        bridge=local_bridge,
+    )
+    orig_resolve = server._resolve_target
+
+    async def fake_resolve(query):
+        conn_vals = query.get("conn") if isinstance(query, dict) else None
+        if conn_vals and conn_vals[0] == "remote1":
+            return remote_bridge, remote_services
+        return await orig_resolve(query)
+
+    monkeypatch.setattr(server, "_resolve_target", fake_resolve)
+    await server.start()
+    expected_path = r"\remote\win\.herdr-master\cockpit\tasks.json"
+    try:
+        # POST with ?conn=remote1 and `on` in JSON body honors both conn and body on
+        status, created = await _request(
+            server,
+            "/api/tasks?conn=remote1",
+            method="POST",
+            body={"objective": "win task", "on": "win-peer"},
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["host"] == "win-peer"
+        assert (expected_path, "win-peer") in remote_bridge.writes
+        assert not local_bridge.writes
+        assert server.tasks.list() == []
+
+        # GET with ?conn=remote1&on=win-peer reads from remote_services
+        status, listed = await _request(server, "/api/tasks?conn=remote1&on=win-peer")
+        assert status == 200
+        assert [t["id"] for t in listed["tasks"]] == [task["id"]]
+
+        # DELETE with ?conn=remote1&on=win-peer deletes via remote_services
+        status, deleted = await _request(
+            server, f"/api/tasks/{task['id']}?conn=remote1&on=win-peer", method="DELETE"
+        )
+        assert status == 200
+        assert deleted == {"deleted": task["id"]}
+        assert json.loads(remote_bridge.files[expected_path])["tasks"] == []
+    finally:
+        await server.stop()
+
+
+async def test_record_launch_finish_and_event_remote_host_fs(tmp_path):
+    bridge = _FakeRemoteTasksBridge(home="/remote/docker")
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)),
+        bridge=bridge,
+    )
+    await server.start()
+    expected_path = "/remote/docker/.herdr-master/cockpit/tasks.json"
+    try:
+        await server._record_launch(
+            {"address": "t99"}, "remote worker", origin="user", on=None, services=server.services
+        )
+        assert expected_path in bridge.files
+        assert server.tasks.list() == []
+        doc = json.loads(bridge.files[expected_path])
+        assert len(doc["tasks"]) == 1
+        task_id = doc["tasks"][0]["id"]
+        assert doc["tasks"][0]["status"] == "running"
+
+        finished = await server.services.handle_task_event_async(
+            server.tasks,
+            {"type": "finished", "terminal": "t99", "data": {"exit_code": 0}},
+        )
+        assert len(finished) == 1 and finished[0]["status"] == "done"
+        assert json.loads(bridge.files[expected_path])["tasks"][0]["status"] == "done"
+
+        updated = await server.services.finish_task_async(
+            server.tasks, task_id, "failed", verdict="oops"
+        )
+        assert updated is not None and updated["status"] == "failed"
+        assert updated["verdict"] == "oops"
+        saved = json.loads(bridge.files[expected_path])["tasks"][0]
+        assert saved["status"] == "failed" and saved["verdict"] == "oops"
+
+        # Peer-targeted launch records to remote host FS with host="box"
+        await server._record_launch(
+            {"address": "t100"}, "peer expert", origin="expert", on="box", services=server.services
+        )
+        assert (expected_path, "box") in bridge.writes
+        peer_tasks = [
+            t for t in json.loads(bridge.files[expected_path])["tasks"] if t["objective"] == "peer expert"
+        ]
+        assert len(peer_tasks) == 1 and peer_tasks[0]["host"] == "box"
+    finally:
+        await server.stop()
+
+
+def test_o_nofollow_guard_and_no_orchestration_local_fallback(tmp_path, monkeypatch):
+    import os
+
+    from herdr_master.cockpit.services import CockpitServices
+
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    sample = tmp_path / "note.md"
+    sample.write_text("hello windows\n", encoding="utf-8")
+    loaded = CockpitServices._read_safe_regular_file(sample)
+    assert loaded is not None
+    assert loaded[0] == "hello windows\n"
+
+    # Local fallback stays safe when project_root has no .orchestration directory
+    svc = CockpitServices(
+        bridge=_FakeRemoteTasksBridge(),
+        project_root=tmp_path / "no-orch",
+        dropbox_dir=tmp_path / "dropbox",
+    )
+    (tmp_path / "no-orch").mkdir()
+    assert svc._dropbox_dirs("inbox") == []
+    assert svc._store() == {}
+    assert svc.list_runs() == {"runs": []}
