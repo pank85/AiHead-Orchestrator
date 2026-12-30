@@ -1062,8 +1062,47 @@ class CockpitServer:
                 return {"deleted": deleted_id}, 200
             raise HTTPError(404, "Not found", "not_found")
 
-        if path == "/api/tasks" and method == "GET":
-            return {"tasks": self.tasks.list()}, 200
+        if path == "/api/tasks":
+            if method == "GET":
+                return {"tasks": self.tasks.list()}, 200
+            if method == "POST":
+                objective = data.get("objective")
+                if not isinstance(objective, str) or not objective.strip():
+                    raise HTTPError(400, "objective must be a non-empty string")
+                origin = data.get("origin")
+                if origin is None or origin == "":
+                    origin = "manual"
+                elif not isinstance(origin, str):
+                    raise HTTPError(400, "origin must be a string")
+                host = data.get("host")
+                if host is not None and not isinstance(host, str):
+                    raise HTTPError(400, "host must be a string")
+                status = data.get("status")
+                if status is None or status == "":
+                    status = "pending"
+                elif not isinstance(status, str):
+                    raise HTTPError(400, "status must be a string")
+                task = self.tasks.record(
+                    objective.strip(),
+                    session_address=None,
+                    origin=origin,
+                    host=host.strip() if isinstance(host, str) and host.strip() else None,
+                    status=status,
+                )
+                return {"task": task}, 201
+            raise HTTPError(404, "Not found", "not_found")
+        if (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "tasks"]
+            and raw_segments[3]
+        ):
+            if method == "DELETE":
+                task_id = raw_segments[3]
+                if not self.tasks.delete(task_id):
+                    raise HTTPError(404, "Task not found", "not_found")
+                return {"deleted": task_id}, 200
+            raise HTTPError(404, "Not found", "not_found")
         if path == "/api/crons" or raw_segments[1:3] == ["api", "crons"]:
             return await self._dispatch_crons(method, raw_segments, data)
 

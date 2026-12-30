@@ -187,3 +187,53 @@ async def test_cockpit_env_includes_token_header(tmp_path):
         assert env is None or env["X-Cockpit-Token"] == server.config.token
     finally:
         await server.stop()
+
+
+def test_delete_task(tmp_path):
+    store = TaskStore(tmp_path)
+    task = store.record("remove me", origin="manual", status="pending")
+    assert task["origin"] == "manual"
+    assert task["status"] == "pending"
+    assert task["session_address"] is None
+    assert store.delete(task["id"]) is True
+    assert store.get(task["id"]) is None
+    assert TaskStore(tmp_path).get(task["id"]) is None
+    assert store.delete(task["id"]) is False
+    assert store.delete("missing") is False
+
+
+async def test_tasks_post_and_delete_routes(tmp_path):
+    server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
+    await server.start()
+    try:
+        status, err = await _request(server, "/api/tasks", method="POST", body={"objective": "   "})
+        assert status == 400
+        assert "objective" in err["error"]["message"]
+
+        status, created = await _request(
+            server,
+            "/api/tasks",
+            method="POST",
+            body={"objective": "write docs", "origin": "manual", "status": "pending"},
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["objective"] == "write docs"
+        assert task["origin"] == "manual"
+        assert task["status"] == "pending"
+        assert task["session_address"] is None
+        assert task["host"] == "local"
+
+        status, listed = await _request(server, "/api/tasks")
+        assert status == 200
+        assert [t["id"] for t in listed["tasks"]] == [task["id"]]
+
+        status, deleted = await _request(server, f"/api/tasks/{task['id']}", method="DELETE")
+        assert status == 200
+        assert deleted == {"deleted": task["id"]}
+
+        status, missing = await _request(server, f"/api/tasks/{task['id']}", method="DELETE")
+        assert status == 404
+        assert missing["error"]["code"] == "not_found"
+    finally:
+        await server.stop()

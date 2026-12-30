@@ -4946,8 +4946,8 @@ bindExpertsView();
 const crons = {items: [], volatile: false, key: '', editingId: null};
 const tasks = {items: [], key: ''};
 const CRON_KIND_LABELS = {prompt: 'Prompt', command: 'Command'};
-const TASK_STATUS_LABELS = {running: 'Running', done: 'Done', failed: 'Failed', cancelled: 'Cancelled'};
-const TASK_ORIGIN_LABELS = {ai: 'AiHead', cron: 'Cron', user: 'You', expert: 'Expert'};
+const TASK_STATUS_LABELS = {running: 'Running', pending: 'Pending', done: 'Done', failed: 'Failed', cancelled: 'Cancelled'};
+const TASK_ORIGIN_LABELS = {ai: 'AiHead', cron: 'Cron', user: 'You', expert: 'Expert', manual: 'Manual'};
 
 function relTime(ms) {
   const value = Number(ms);
@@ -5185,7 +5185,7 @@ function renderTasks() {
   table.className = 'task-table';
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const h of ['Status', 'Objective', 'Origin', 'Host', 'Created', 'Updated', 'Session']) {
+  for (const h of ['Status', 'Objective', 'Origin', 'Host', 'Created', 'Updated', 'Session', 'Actions']) {
     const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
   }
   head.append(headRow);
@@ -5227,13 +5227,52 @@ function renderTasks() {
     } else {
       sessionCell.append(text('span', session ? 'closed' : '—', 'cron-rel'));
     }
-    row.append(statusCell, objectiveCell, originCell, hostCell, createdCell, updatedCell, sessionCell);
+    const actionsCell = document.createElement('td');
+    const del = text('button', 'Delete');
+    del.type = 'button';
+    del.className = 'cron-action danger';
+    del.setAttribute('aria-label', `Delete task ${task.objective || task.id}`);
+    del.onclick = action(async () => {
+      if (!confirm(`Delete task "${task.objective || task.id}"?`)) return;
+      await api(`/api/tasks/${encodeURIComponent(task.id)}`, {method: 'DELETE'});
+      await refreshTasks();
+    });
+    actionsCell.append(del);
+    row.append(statusCell, objectiveCell, originCell, hostCell, createdCell, updatedCell, sessionCell, actionsCell);
     body.append(row);
   }
   table.append(head, body);
   list.append(table);
 }
 $('#tasks-refresh').onclick = action(refreshTasks);
+$('#task-add')?.addEventListener('click', () => {
+  const form = $('#task-add-form');
+  if (!form) return;
+  form.hidden = !form.hidden;
+  if (!form.hidden) $('#task-objective-input')?.focus();
+});
+$('#task-add-cancel')?.addEventListener('click', () => {
+  const form = $('#task-add-form');
+  if (!form) return;
+  form.reset();
+  form.hidden = true;
+});
+$('#task-add-form')?.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  const objective = String($('#task-objective-input')?.value || '').trim();
+  if (!objective) { notice('Objective is required.'); return; }
+  const origin = $('#task-origin-input')?.value || 'manual';
+  const status = $('#task-status-input')?.value || 'pending';
+  try {
+    await api('/api/tasks', {method: 'POST', body: JSON.stringify({objective, origin, status})});
+    form.reset();
+    form.hidden = true;
+    await refreshTasks();
+  } catch (e) {
+    notice(e.message || 'Could not add task.');
+  }
+});
 
 // Keep Prompt, Decisions, and Launch settings independent.
 let personaLoaded = false;
