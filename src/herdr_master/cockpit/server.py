@@ -1510,6 +1510,10 @@ class CockpitServer:
                     if data.get("run_config") is not None:
                         required("run_config", dict)
                     ensure_kwargs = dict(data)
+                    if "harness" in ensure_kwargs:
+                        harness_val = ensure_kwargs.pop("harness")
+                        if harness_val and not ensure_kwargs.get("kind"):
+                            ensure_kwargs["kind"] = harness_val
                     on_target = self._parse_on(query, data)
                     if on_target is not None:
                         ensure_kwargs["on"] = on_target

@@ -716,8 +716,18 @@
   <p id="folder-status" role="status"></p>
   <ul id="folder-entries" aria-label="Folders"></ul>
   <div id="folder-fast-launch" hidden>
+    <div class="folder-fast-group folder-fast-harness-row">
+      <label class="folder-fast-label" for="folder-quick-harness" data-i18n="quick.harness">Harness</label>
+      <select id="folder-quick-harness" class="folder-fast-select" aria-label="Harness" data-i18n-aria-label="quick.harness">
+        <option value="" data-i18n="quick.harnessDefault">Default (Auto)</option>
+      </select>
+    </div>
+    <div id="folder-quick-recent-group" class="folder-fast-group" hidden>
+      <span class="folder-fast-label" data-i18n="quick.recentFolders">Recent folders</span>
+      <div id="folder-quick-recent" class="folder-chips" role="group" aria-label="Recent folders" data-i18n-aria-label="quick.recentFolders"></div>
+    </div>
     <div class="folder-fast-group">
-      <span class="folder-fast-label">Skills</span>
+      <span class="folder-fast-label" data-i18n="quick.skills">Skills</span>
       <div id="folder-quick-skills" class="folder-chips" role="group" aria-label="Launch skill with defaults">
         <button type="button" class="chip md-chip" data-fast-skill="aihead"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v11h3v9l7-12h-4l4-8z"/></svg><span>/aihead</span></button>
         <button type="button" class="chip md-chip" data-fast-skill="ergo"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg><span>/ergo</span></button>
@@ -726,7 +736,7 @@
       </div>
     </div>
     <div id="folder-quick-experts-group" class="folder-fast-group" hidden>
-      <span class="folder-fast-label">Experts</span>
+      <span class="folder-fast-label" data-i18n="quick.experts">Experts</span>
       <div id="folder-quick-experts" class="folder-chips" role="group" aria-label="Launch expert with defaults"></div>
     </div>
   </div>

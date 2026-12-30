@@ -1387,6 +1387,18 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
   border-top: 1px solid var(--border, rgba(255,255,255,0.1));
 }
 .folder-fast-group { display: flex; flex-direction: column; gap: 6px; }
+.folder-fast-harness-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.folder-fast-select {
+  width: auto;
+  min-width: 140px;
+  max-width: 220px;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}
 .folder-fast-label {
   font-size: 0.72rem;
   font-weight: 600;

@@ -1126,7 +1126,124 @@ $('#folder-browse').onclick=async ()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
-// Fast launch: the shared Browse dialog shows quick Skills & Experts rows and launches with defaults.
+// Fast launch: the shared Browse dialog shows quick Harness, Recent folders, Skills & Experts rows and launches with defaults.
+const QUICK_HARNESS_STORAGE_KEY = 'cockpit.quick.harness';
+const QUICK_RECENT_FOLDERS_KEY = 'cockpit.quick.recentFolders';
+const QUICK_RECENT_FOLDERS_LIMIT = 5;
+const QUICK_DEFAULT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo'];
+
+function readQuickHarness() {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    return (localStorage.getItem(QUICK_HARNESS_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+function saveQuickHarness(value) {
+  const normalized = String(value || '').trim();
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (normalized) localStorage.setItem(QUICK_HARNESS_STORAGE_KEY, normalized);
+    else localStorage.removeItem(QUICK_HARNESS_STORAGE_KEY);
+  } catch {
+    /* Storage may be unavailable. */
+  }
+}
+function normalizeQuickFolderPath(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '/' || /^[A-Za-z]:[\\/]?$/.test(trimmed)) return trimmed;
+  return trimmed.replace(/[\\/]+$/, '');
+}
+function folderBasename(raw) {
+  const normalized = normalizeQuickFolderPath(raw);
+  if (!normalized || normalized === '/' || /^[A-Za-z]:[\\/]?$/.test(normalized)) return normalized;
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : normalized;
+}
+function readQuickRecentFolders() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const parsed = JSON.parse(localStorage.getItem(QUICK_RECENT_FOLDERS_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const normalized = normalizeQuickFolderPath(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= QUICK_RECENT_FOLDERS_LIMIT) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function recordQuickRecentFolder(raw) {
+  const normalized = normalizeQuickFolderPath(raw);
+  if (!normalized) return;
+  const next = [normalized, ...readQuickRecentFolders().filter(p => p !== normalized)].slice(0, QUICK_RECENT_FOLDERS_LIMIT);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(QUICK_RECENT_FOLDERS_KEY, JSON.stringify(next));
+    }
+  } catch {
+    /* Storage may be unavailable. */
+  }
+  renderFolderFastRecentFolders();
+}
+function populateQuickHarnessSelect() {
+  const select = $('#folder-quick-harness');
+  if (!select || typeof select.replaceChildren !== 'function') return;
+  const catalogNames = Object.keys(state.harnesses || {});
+  const names = catalogNames.length ? catalogNames : QUICK_DEFAULT_HARNESSES;
+  const defaultLabel = typeof t === 'function' ? t('quick.harnessDefault', 'Default (Auto)') : 'Default (Auto)';
+  const makeOpt = (val, labelText) => {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = labelText;
+    return opt;
+  };
+  const opts = [makeOpt('', defaultLabel), ...names.map(name => makeOpt(name, name))];
+  select.replaceChildren(...opts);
+  const saved = readQuickHarness();
+  select.value = saved && names.includes(saved) ? saved : '';
+}
+function renderFolderFastRecentFolders() {
+  const wrap = $('#folder-quick-recent');
+  const group = $('#folder-quick-recent-group');
+  if (!wrap) return;
+  if (typeof wrap.replaceChildren === 'function') wrap.replaceChildren();
+  else wrap.innerHTML = '';
+  const recent = readQuickRecentFolders();
+  if (!recent.length) {
+    if (group) group.hidden = true;
+    return;
+  }
+  if (group) group.hidden = false;
+  for (const folder of recent) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip md-chip folder-quick-recent-btn';
+    btn.title = folder;
+    if (btn.dataset) btn.dataset.recentFolder = folder;
+    const label = document.createElement('span');
+    label.textContent = folderBasename(folder);
+    btn.append(label);
+    btn.onclick = () => {
+      selectedFolder = folder;
+      const input = $('#folder-path-input');
+      if (input) {
+        input.value = folder;
+        input.focus();
+      }
+      if (folderUse) folderUse.disabled = !selectedFolder;
+    };
+    wrap.append(btn);
+  }
+}
 function renderFolderFastExperts() {
   const wrap = $('#folder-quick-experts');
   const group = $('#folder-quick-experts-group');
@@ -1161,6 +1278,8 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
     $('#folder-path-input')?.focus();
     return;
   }
+  recordQuickRecentFolder(target);
+  const harness = ($('#folder-quick-harness')?.value || '').trim();
   const button = $('#fast-aihead-open');
   folderFastLaunch = false;
   const panel = $('#folder-fast-launch');
@@ -1171,11 +1290,17 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
   try {
     let result;
     if (expert) {
-      result = await api('/api/terminals', 'POST', { terminal_type: 'expert', cwd: target, expert });
+      const payload = { cwd: target };
+      if (harness) payload.harness = harness;
+      result = await api(`/api/experts/${encodeURIComponent(expert)}/launch`, 'POST', payload);
     } else if (skill && skill !== 'aihead') {
-      result = await api('/api/terminals', 'POST', { terminal_type: 'agent', cwd: target, skill });
+      const payload = { cwd: target, skill, intent: '', allow_standalone: true };
+      if (harness) payload.harness = harness;
+      result = await api('/api/workflows/launch', 'POST', payload);
     } else {
-      result = await api('/api/aihead/ensure', 'POST', { cwd: target });
+      const payload = { cwd: target };
+      if (harness) payload.kind = harness;
+      result = await api('/api/aihead/ensure', 'POST', payload);
     }
     await refreshFleet();
     if (result.address) openTerminal(result.address);
@@ -1186,6 +1311,12 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
     if (button) button.disabled = false;
   }
 }
+$('#folder-quick-harness')?.addEventListener?.('change', e => {
+  saveQuickHarness(e.target?.value || '');
+});
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cockpit:langchange', () => populateQuickHarnessSelect());
+}
 $('#fast-aihead-open').onclick=action(()=>{
   folderFastLaunch=true;
   const panel=$('#folder-fast-launch');
@@ -1193,7 +1324,12 @@ $('#fast-aihead-open').onclick=action(()=>{
   if(folderUse) folderUse.hidden=true;
   const input=$('#folder-path-input');
   if(input) input.value=selectedFolder||'';
+  populateQuickHarnessSelect();
+  renderFolderFastRecentFolders();
   renderFolderFastExperts();
+  if(typeof populateHarnesses==='function' && !Object.keys(state.harnesses||{}).length) {
+    populateHarnesses().catch(()=>{});
+  }
   if(typeof loadLauncherExperts==='function') {
     loadLauncherExperts().then(()=>{if(folderFastLaunch) renderFolderFastExperts();});
   }
@@ -1919,7 +2055,7 @@ $('#auth-logout').onclick=action(async()=>{if(settingsController.isDirty() && !c
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
 function renderModels(data) { const node=$('#models'); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; if(node) { node.replaceChildren(text('h4','Models & ratings')); for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); } const list=$('#model-options'); if(list) { list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } } }
-async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
+async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } if(typeof populateQuickHarnessSelect==='function') populateQuickHarnessSelect(); }
 async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;state.models=data.harness_models||data.available_models?.core||data.available_models?.herdr||{};const panel=$('#aihead-status');if(panel) { panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); } renderModels(data);const settingsForm=$('#settings-form');if(settingsForm?.elements) { if(settingsForm.elements.automode) settingsForm.elements.automode.checked=!!data.automode; if(settingsForm.elements.routing_profile) settingsForm.elements.routing_profile.value=data.routing_profile||'balanced'; } const list=$('#inspectors');if(list) { list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});

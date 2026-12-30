@@ -330,6 +330,13 @@
     'dialog.savedConnections': 'Αποθηκευμένες συνδέσεις',
     'dialog.addConnection': 'Προσθήκη σύνδεσης',
     'dialog.importExperts': 'Εισαγωγή Ειδικών',
+
+    // Quick launch
+    'quick.harness': 'Πλαίσιο (Harness)',
+    'quick.harnessDefault': 'Προεπιλογή (Αυτόματο)',
+    'quick.recentFolders': 'Πρόσφατοι φάκελοι',
+    'quick.skills': 'Δεξιότητες',
+    'quick.experts': 'Ειδικοί',
   };
 
   function readSavedLang() {
