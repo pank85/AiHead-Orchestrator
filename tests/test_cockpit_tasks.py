@@ -237,3 +237,125 @@ async def test_tasks_post_and_delete_routes(tmp_path):
         assert missing["error"]["code"] == "not_found"
     finally:
         await server.stop()
+
+
+class _FakeRemoteTasksBridge:
+    is_remote = True
+
+    def __init__(self, home="/remote/alice", os_name="linux"):
+        self.home = home
+        self.os_name = os_name
+        self.files: dict[str, str] = {}
+        self.reads: list[tuple[str, str | None]] = []
+        self.writes: list[tuple[str, str | None]] = []
+
+    async def probe_host_profile(self, *, on=None, refresh=False):
+        return {"os": self.os_name, "home": self.home}
+
+    async def file_read(self, path, *, on=None):
+        from herdr_master.cockpit.services import CockpitError
+
+        self.reads.append((path, on))
+        if path not in self.files:
+            raise CockpitError("not found", status_code=404, code="not_found")
+        return {"text": self.files[path]}
+
+    async def file_write(self, path, text, *, on=None):
+        self.writes.append((path, on))
+        self.files[path] = text
+        return {"ok": True}
+
+    async def connect(self):
+        return None
+
+    async def close(self):
+        return None
+
+    async def subscribe_events(self):
+        if False:
+            yield {}
+
+    async def unsubscribe_events(self):
+        return None
+
+
+async def test_tasks_remote_host_fs_crud(tmp_path):
+    bridge = _FakeRemoteTasksBridge()
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)),
+        bridge=bridge,
+    )
+    await server.start()
+    expected_path = "/remote/alice/.herdr-master/cockpit/tasks.json"
+    try:
+        # Missing remote tasks.json returns empty list
+        status, listed = await _request(server, "/api/tasks")
+        assert status == 200
+        assert listed == {"tasks": []}
+        assert (expected_path, None) in bridge.reads
+
+        # POST writes remote tasks.json, never local TaskStore
+        status, created = await _request(
+            server,
+            "/api/tasks",
+            method="POST",
+            body={"objective": "remote job", "origin": "manual", "status": "pending"},
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["objective"] == "remote job"
+        assert task["origin"] == "manual"
+        assert task["status"] == "pending"
+        assert expected_path in bridge.files
+        assert server.tasks.list() == []
+        assert not (Path(tmp_path) / "tasks.json").exists()
+
+        # GET reads back created task
+        status, listed = await _request(server, "/api/tasks")
+        assert status == 200
+        assert [t["id"] for t in listed["tasks"]] == [task["id"]]
+
+        # DELETE removes from remote tasks.json; second DELETE returns 404
+        status, deleted = await _request(server, f"/api/tasks/{task['id']}", method="DELETE")
+        assert status == 200
+        assert deleted == {"deleted": task["id"]}
+        assert json.loads(bridge.files[expected_path])["tasks"] == []
+
+        status, missing = await _request(server, f"/api/tasks/{task['id']}", method="DELETE")
+        assert status == 404
+        assert missing["error"]["code"] == "not_found"
+    finally:
+        await server.stop()
+
+
+async def test_tasks_on_query_uses_remote_host_fs(tmp_path):
+    bridge = _FakeRemoteTasksBridge()
+    bridge.is_remote = False
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)),
+        bridge=bridge,
+    )
+    await server.start()
+    expected_path = "/remote/alice/.herdr-master/cockpit/tasks.json"
+    try:
+        status, created = await _request(
+            server,
+            "/api/tasks?on=box1",
+            method="POST",
+            body={"objective": "boxed task"},
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["host"] == "box1"
+        assert (expected_path, "box1") in bridge.writes
+        assert server.tasks.list() == []
+
+        status, listed = await _request(server, "/api/tasks?on=box1")
+        assert status == 200
+        assert [t["id"] for t in listed["tasks"]] == [task["id"]]
+
+        status, deleted = await _request(server, f"/api/tasks/{task['id']}?on=box1", method="DELETE")
+        assert status == 200
+        assert deleted == {"deleted": task["id"]}
+    finally:
+        await server.stop()

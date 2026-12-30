@@ -4868,6 +4868,105 @@ class CockpitServices:
         store_path = self._join_remote_path(target_os, root, "cockpit_inbox.json")
         await self.bridge.file_write(store_path, json.dumps(store), on=on)
 
+    async def _load_tasks_doc(self, *, on: str | None = None) -> dict[str, Any]:
+        from .tasks import TASKS_FILENAME, _empty_document
+
+        target_os, root = await self._remote_cockpit_root(on=on)
+        tasks_path = self._join_remote_path(target_os, root, TASKS_FILENAME)
+        text = await self._remote_read_text(tasks_path, on=on)
+        if not text or not text.strip():
+            return _empty_document()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return _empty_document()
+        if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
+            return _empty_document()
+        tasks = [t for t in data["tasks"] if isinstance(t, dict)]
+        return {"tasks": tasks, "revision": int(data.get("revision", 0) or 0)}
+
+    async def _save_tasks_doc(self, doc: dict[str, Any], *, on: str | None = None) -> None:
+        from .tasks import TASKS_FILENAME
+
+        if not hasattr(self.bridge, "file_write"):
+            raise CockpitError(
+                "Host file write is unavailable on this bridge",
+                status_code=501,
+                code="core_unavailable",
+            )
+        target_os, root = await self._remote_cockpit_root(on=on)
+        tasks_path = self._join_remote_path(target_os, root, TASKS_FILENAME)
+        payload = json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+        await self.bridge.file_write(tasks_path, payload, on=on)
+
+    async def list_tasks_async(
+        self, task_store: Any, *, on: str | None = None
+    ) -> list[dict[str, Any]]:
+        from .tasks import _newest_first
+
+        if not self._uses_core_host_fs(on=on):
+            return task_store.list()
+        doc = await self._load_tasks_doc(on=on)
+        return _newest_first(doc["tasks"])
+
+    async def record_task_async(
+        self,
+        task_store: Any,
+        objective: Any,
+        *,
+        session_address: str | None = None,
+        origin: str = "manual",
+        host: str | None = None,
+        status: str | None = None,
+        on: str | None = None,
+    ) -> dict[str, Any]:
+        import uuid as _uuid
+
+        from .tasks import ORIGINS, RUNNING, STATUSES, _newest_first, _now_ms
+
+        if not self._uses_core_host_fs(on=on):
+            return task_store.record(
+                objective,
+                session_address=session_address,
+                origin=origin,
+                host=host,
+                status=status,
+            )
+        if origin not in ORIGINS:
+            origin = "user"
+        task_status = status if status in STATUSES else RUNNING
+        now = _now_ms()
+        task = {
+            "id": _uuid.uuid4().hex,
+            "objective": str(objective or "")[:500],
+            "status": task_status,
+            "session_address": session_address or None,
+            "origin": origin,
+            "host": host or (on if on else "local"),
+            "created_ms": now,
+            "updated_ms": now,
+        }
+        doc = await self._load_tasks_doc(on=on)
+        doc["tasks"].insert(0, task)
+        doc["tasks"] = _newest_first(doc["tasks"])[:500]
+        doc["revision"] = int(doc.get("revision", 0)) + 1
+        await self._save_tasks_doc(doc, on=on)
+        return task
+
+    async def delete_task_async(
+        self, task_store: Any, task_id: str, *, on: str | None = None
+    ) -> bool:
+        if not self._uses_core_host_fs(on=on):
+            return task_store.delete(task_id)
+        doc = await self._load_tasks_doc(on=on)
+        before = len(doc["tasks"])
+        doc["tasks"] = [t for t in doc["tasks"] if t.get("id") != task_id]
+        if len(doc["tasks"]) == before:
+            return False
+        doc["revision"] = int(doc.get("revision", 0)) + 1
+        await self._save_tasks_doc(doc, on=on)
+        return True
+
     async def _read_referenced_file_async(
         self, raw_path: str | None, *, on: str | None = None
     ) -> tuple[str, str | None]:

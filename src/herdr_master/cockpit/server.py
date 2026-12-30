@@ -1063,8 +1063,9 @@ class CockpitServer:
             raise HTTPError(404, "Not found", "not_found")
 
         if path == "/api/tasks":
+            on_query = self._parse_on(query)
             if method == "GET":
-                return {"tasks": self.tasks.list()}, 200
+                return {"tasks": await self.services.list_tasks_async(self.tasks, on=on_query)}, 200
             if method == "POST":
                 objective = data.get("objective")
                 if not isinstance(objective, str) or not objective.strip():
@@ -1082,12 +1083,14 @@ class CockpitServer:
                     status = "pending"
                 elif not isinstance(status, str):
                     raise HTTPError(400, "status must be a string")
-                task = self.tasks.record(
+                task = await self.services.record_task_async(
+                    self.tasks,
                     objective.strip(),
                     session_address=None,
                     origin=origin,
                     host=host.strip() if isinstance(host, str) and host.strip() else None,
                     status=status,
+                    on=on_query,
                 )
                 return {"task": task}, 201
             raise HTTPError(404, "Not found", "not_found")
@@ -1097,9 +1100,10 @@ class CockpitServer:
             and raw_segments[1:3] == ["api", "tasks"]
             and raw_segments[3]
         ):
+            on_query = self._parse_on(query)
             if method == "DELETE":
                 task_id = raw_segments[3]
-                if not self.tasks.delete(task_id):
+                if not await self.services.delete_task_async(self.tasks, task_id, on=on_query):
                     raise HTTPError(404, "Task not found", "not_found")
                 return {"deleted": task_id}, 200
             raise HTTPError(404, "Not found", "not_found")
