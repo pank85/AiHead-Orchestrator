@@ -5233,7 +5233,9 @@ function renderTasks() {
     del.className = 'cron-action danger';
     del.setAttribute('aria-label', `Delete task ${task.objective || task.id}`);
     del.onclick = action(async () => {
-      if (!confirm(`Delete task "${task.objective || task.id}"?`)) return;
+      const status = String(task.status || '').toLowerCase();
+      const needsConfirm = ['running', 'pending', 'queued', 'scheduled'].includes(status);
+      if (needsConfirm && !confirm(`Delete task "${task.objective || task.id}"?`)) return;
       await api(`/api/tasks/${encodeURIComponent(task.id)}`, {method: 'DELETE'});
       await refreshTasks();
     });
