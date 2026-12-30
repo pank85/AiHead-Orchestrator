@@ -14,136 +14,137 @@
   <link rel="stylesheet" href="/static/styles.css?v=29">
   <script src="/static/vendor/xterm.js" defer></script>
   <script src="/static/vendor/addon-fit.js" defer></script>
+  <script src="/static/i18n.js" defer></script>
   <script type="module" src="/static/app.js?v=29"></script>
 </head>
 <body>
 <div id="hc-banner" class="hc-banner" role="alert" hidden>
   <span id="hc-banner-text">Local <code>hc</code> was not found on this machine.</span>
-  <button id="hc-install" type="button">Install hc</button>
-  <button id="hc-dismiss" type="button" aria-label="Dismiss">&times;</button>
+  <button id="hc-install" type="button" data-i18n="btn.installHc">Install hc</button>
+  <button id="hc-dismiss" type="button" aria-label="Dismiss" data-i18n-aria-label="btn.dismiss">&times;</button>
 </div>
 <div class="shell">
 <aside id="fleet" aria-label="Fleet sidebar">
-  <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite">CONNECTING</span></div><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar">&laquo;</button></div>
+  <div class="fleet-brand-bar"><div class="fleet-brand-meta"><a class="brand" href="/">AIHEAD <span>/ COCKPIT</span></a><span id="connection" class="connection" role="status" aria-live="polite" data-i18n="fleet.connecting">CONNECTING</span></div><div class="fleet-brand-actions"><button id="lang-toggle" type="button" class="lang-toggle" aria-label="Switch language (EN / ΕΛ)" title="Switch language (EN / ΕΛ)" aria-pressed="false"><span class="lang-opt is-active" data-lang-opt="en">EN</span><span class="lang-sep" aria-hidden="true">/</span><span class="lang-opt" data-lang-opt="el">ΕΛ</span></button><button id="fleet-collapse" class="icon-button" aria-label="Collapse fleet sidebar" data-i18n-aria-label="fleet.collapse" data-i18n-title="fleet.collapse">&laquo;</button></div></div>
   <div id="conn-switcher" class="conn-switcher" role="region" aria-label="Connection target">
     <div class="conn-switcher-row">
-      <span id="conn-status-dot" class="conn-dot is-connecting" title="Connecting" aria-hidden="true"></span>
-      <span id="conn-status-sr" class="sr-only" role="status" aria-live="polite">Connecting</span>
-      <label class="conn-label" for="conn-select" title="Active hc connection or peer">hc</label>
-      <select id="conn-select" aria-label="Connection"><option value="conn:local">Local</option></select>
+      <span id="conn-status-dot" class="conn-dot is-connecting" title="Connecting" data-i18n-title="conn.connecting" aria-hidden="true"></span>
+      <span id="conn-status-sr" class="sr-only" role="status" aria-live="polite" data-i18n="conn.connecting">Connecting</span>
+      <label class="conn-label" for="conn-select" title="Active hc connection or peer" data-i18n-title="conn.activeConnection">hc</label>
+      <select id="conn-select" aria-label="Connection" data-i18n-aria-label="conn.connection"><option value="conn:local" data-i18n="fleet.local">Local</option></select>
     </div>
   </div>
   <nav aria-label="Primary views" class="fleet-nav navigation" role="tablist">
-    <button id="tab-terminals" role="tab" aria-controls="view-terminals" data-view="terminals">Terminals</button>
-    <button id="tab-inbox" role="tab" aria-controls="view-inbox" data-view="inbox">Inbox <span id="inbox-badge" class="count-badge" hidden></span></button>
-    <button id="tab-agent-chat" role="tab" aria-controls="view-agent-chat" data-view="agent-chat">AgentChat <span id="agent-chat-badge" class="count-badge" hidden></span></button>
-    <button id="tab-plans" role="tab" aria-controls="view-plans" data-view="plans">Plans <span id="plans-badge" class="count-badge" hidden></span></button>
-    <button id="tab-crons" role="tab" aria-controls="view-crons" data-view="crons">Crons <span id="crons-badge" class="count-badge" hidden></span></button>
-    <button id="tab-tasks" role="tab" aria-controls="view-tasks" data-view="tasks">Tasks <span id="tasks-badge" class="count-badge" hidden></span></button>
+    <button id="tab-terminals" role="tab" aria-controls="view-terminals" data-view="terminals" data-i18n="nav.terminals">Terminals</button>
+    <button id="tab-inbox" role="tab" aria-controls="view-inbox" data-view="inbox"><span data-i18n="nav.inbox">Inbox</span> <span id="inbox-badge" class="count-badge" hidden></span></button>
+    <button id="tab-agent-chat" role="tab" aria-controls="view-agent-chat" data-view="agent-chat"><span data-i18n="nav.agentChat">AgentChat</span> <span id="agent-chat-badge" class="count-badge" hidden></span></button>
+    <button id="tab-plans" role="tab" aria-controls="view-plans" data-view="plans"><span data-i18n="nav.plans">Plans</span> <span id="plans-badge" class="count-badge" hidden></span></button>
+    <button id="tab-crons" role="tab" aria-controls="view-crons" data-view="crons"><span data-i18n="nav.crons">Crons</span> <span id="crons-badge" class="count-badge" hidden></span></button>
+    <button id="tab-tasks" role="tab" aria-controls="view-tasks" data-view="tasks"><span data-i18n="nav.tasks">Tasks</span> <span id="tasks-badge" class="count-badge" hidden></span></button>
   </nav>
-  <div class="fleet-heading"><div><span class="eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1>Fleet <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6.5 16.5l1.4-1.4L10.3 12.7 7.9 10.3 6.5 11.7l1 1-1 1zm5.5.5h5v-2h-5v2z"/></svg></button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></button><button id="fast-aihead-open" class="icon-button icon-button-accent" aria-label="Fast launch: pick folder, launch with defaults" title="Fast launch: pick folder, launch with defaults"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v11h3v9l7-12h-4l4-8z"/></svg></button></div></div>
-  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label">Connecting…</span><span class="health-meta"></span></div>
-  <div class="fleet-filter-row"><label class="sr-only" for="fleet-search">Filter terminals</label><input id="fleet-search" type="search" placeholder="Filter… (/)" aria-keyshortcuts="/"><label class="fleet-finished-toggle" title="Show finished terminals"><input id="show-finished" type="checkbox" aria-label="Show finished terminals"><span>Fin</span><span id="hidden-count"></span></label></div>
+  <div class="fleet-heading"><div><span class="eyebrow" data-i18n="fleet.eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1><span data-i18n="fleet.title">Fleet</span> <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help" data-i18n-aria-label="fleet.helpToggle" data-i18n-title="fleet.help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command" data-i18n-aria-label="fleet.runCommand" data-i18n-title="fleet.runCommand"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6.5 16.5l1.4-1.4L10.3 12.7 7.9 10.3 6.5 11.7l1 1-1 1zm5.5.5h5v-2h-5v2z"/></svg></button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal" data-i18n-aria-label="fleet.newTerminal" data-i18n-title="fleet.newTerminal"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></button><button id="fast-aihead-open" class="icon-button icon-button-accent" aria-label="Fast launch: pick folder, launch with defaults" title="Fast launch: pick folder, launch with defaults" data-i18n-aria-label="fleet.fastLaunch" data-i18n-title="fleet.fastLaunch"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v11h3v9l7-12h-4l4-8z"/></svg></button></div></div>
+  <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label" data-i18n="fleet.connectingEllipsis">Connecting…</span><span class="health-meta"></span></div>
+  <div class="fleet-filter-row"><label class="sr-only" for="fleet-search" data-i18n="fleet.filterLabel">Filter terminals</label><input id="fleet-search" type="search" placeholder="Filter… (/)" data-i18n-placeholder="fleet.filterPlaceholder" aria-keyshortcuts="/"><label class="fleet-finished-toggle" title="Show finished terminals" data-i18n-title="fleet.showFinished"><input id="show-finished" type="checkbox" aria-label="Show finished terminals" data-i18n-aria-label="fleet.showFinished"><span data-i18n="fleet.fin">Fin</span><span id="hidden-count"></span></label></div>
   <div id="fleet-list" class="fleet-list"></div>
   <div class="fleet-footer">
-    <details class="events"><summary>EVENT STREAM <span class="live-dot"></span></summary><div class="event-actions"><button id="events-pause">Pause</button><button id="events-clear">Clear</button></div><ol id="event-list"></ol></details>
+    <details class="events"><summary><span data-i18n="fleet.eventStream">EVENT STREAM</span> <span class="live-dot"></span></summary><div class="event-actions"><button id="events-pause" data-i18n="btn.pause">Pause</button><button id="events-clear" data-i18n="btn.clear">Clear</button></div><ol id="event-list"></ol></details>
     <div class="fleet-settings-wrap">
-      <button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Settings and Connections" title="Settings &amp; Connections">&#9881;</button>
+      <button id="fleet-settings-toggle" type="button" class="icon-button fleet-settings-toggle" aria-expanded="false" aria-controls="fleet-settings-menu" aria-haspopup="menu" aria-label="Settings and Connections" title="Settings &amp; Connections" data-i18n-aria-label="fleet.settingsAndConn" data-i18n-title="fleet.settingsAndConn">&#9881;</button>
       <div id="fleet-settings-menu" class="fleet-settings-menu" role="menu" aria-label="Settings and Connections">
-        <button id="conn-manage-open" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="connections-dialog">Manage Connections</button>
+        <button id="conn-manage-open" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="connections-dialog" data-i18n="nav.manageConnections">Manage Connections</button>
         <div class="fleet-settings-divider" role="separator"></div>
-        <button id="tab-settings" type="button" role="menuitem" aria-controls="view-settings" data-view="settings">Settings</button>
-        <button id="tab-skills" type="button" role="menuitem" aria-controls="view-skills" data-view="skills">Skills</button>
-        <button id="tab-experts" type="button" role="menuitem" aria-controls="view-experts" data-view="experts">Experts</button>
-        <button id="tab-system" type="button" role="menuitem" aria-controls="view-system" data-view="system">System / Tools</button>
-        <button id="tab-persona" type="button" role="menuitem" aria-controls="view-persona" data-view="persona">Persona</button>
-        <button id="tab-vault" type="button" role="menuitem" aria-controls="view-vault" data-view="vault">Vault</button>
+        <button id="tab-settings" type="button" role="menuitem" aria-controls="view-settings" data-view="settings" data-i18n="nav.settings">Settings</button>
+        <button id="tab-skills" type="button" role="menuitem" aria-controls="view-skills" data-view="skills" data-i18n="nav.skills">Skills</button>
+        <button id="tab-experts" type="button" role="menuitem" aria-controls="view-experts" data-view="experts" data-i18n="nav.experts">Experts</button>
+        <button id="tab-system" type="button" role="menuitem" aria-controls="view-system" data-view="system" data-i18n="nav.system">System / Tools</button>
+        <button id="tab-persona" type="button" role="menuitem" aria-controls="view-persona" data-view="persona" data-i18n="nav.persona">Persona</button>
+        <button id="tab-vault" type="button" role="menuitem" aria-controls="view-vault" data-view="vault" data-i18n="nav.vault">Vault</button>
       </div>
     </div>
   </div>
 </aside>
 <div id="fleet-resizer" role="separator" aria-label="Resize fleet sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="560" aria-valuenow="290" tabindex="0"></div>
 <main id="workspace">
-  <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" aria-expanded="false">&#9776;</button>
+  <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" data-i18n-aria-label="fleet.toggle" aria-expanded="false">&#9776;</button>
   <div id="notice" role="status" aria-live="polite"></div>
   <section id="view-terminals" class="view" role="tabpanel" aria-labelledby="tab-terminals" aria-label="Terminal workspace">
     <div id="terminal-skills-warning" hidden>
       <span id="terminal-skills-message" class="warning" role="status"></span>
-      <button id="terminal-skills-install" type="button">Go to skill installation</button>
+      <button id="terminal-skills-install" type="button" data-i18n="terminals.goToSkills">Go to skill installation</button>
     </div>
-    <div class="page-heading"><div class="terminal-title-row"><h2>Terminal workspace</h2><button id="terminal-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="terminal-help-panel" aria-label="Toggle terminal help" title="Terminal help">?</button></div><div class="button-row terminal-header-actions">
+    <div class="page-heading"><div class="terminal-title-row"><h2 data-i18n="terminals.title">Terminal workspace</h2><button id="terminal-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="terminal-help-panel" aria-label="Toggle terminal help" title="Terminal help" data-i18n-aria-label="terminals.helpToggle" data-i18n-title="terminals.help">?</button></div><div class="button-row terminal-header-actions">
       <div class="terminal-font-controls" role="group" aria-label="Terminal font size">
-        <button id="terminal-font-decrease" type="button" aria-label="Decrease terminal font size" title="Decrease terminal font size">&minus;</button>
-        <button id="terminal-font-increase" type="button" aria-label="Increase terminal font size" title="Increase terminal font size">+</button>
+        <button id="terminal-font-decrease" type="button" aria-label="Decrease terminal font size" title="Decrease terminal font size" data-i18n-aria-label="terminals.fontDecrease" data-i18n-title="terminals.fontDecrease">&minus;</button>
+        <button id="terminal-font-increase" type="button" aria-label="Increase terminal font size" title="Increase terminal font size" data-i18n-aria-label="terminals.fontIncrease" data-i18n-title="terminals.fontIncrease">+</button>
       </div>
-      <button id="layout-toggle" type="button">Split view</button>
-      <button id="close-idle-tabs" type="button" disabled aria-label="Close idle tabs (none idle)" title="Close idle tabs (sessions keep running in the fleet)">Close idle tabs</button>
+      <button id="layout-toggle" type="button" data-i18n="terminals.splitView">Split view</button>
+      <button id="close-idle-tabs" type="button" disabled aria-label="Close idle tabs (none idle)" title="Close idle tabs (sessions keep running in the fleet)" data-i18n="terminals.closeIdleTabs">Close idle tabs</button>
     </div></div>
-    <div id="terminal-help-panel" class="help terminal-help-panel" hidden><p>Live terminals stream an interactive PTY: click inside to type directly. Use Quick Controls for Send, Force, Keys, Interrupt and Kill, or Spawn a terminal. Switch between Focus and Split for two panes. Shortcuts: Esc and Alt+1..5.</p></div><div id="terminal-tabs" class="tabs" role="tablist" aria-label="Open terminals"></div><div id="terminal-panes" class="panes"><div class="empty">Select a terminal from the fleet to begin.</div></div>
-    <div id="terminal-controls" class="card" hidden><form id="send-form" class="composer"><label class="sr-only" for="send-text">Message to terminal</label><input id="send-text" placeholder="Send a message to this terminal" required><button id="send-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="send-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><label class="check"><input id="send-force" type="checkbox"> Force</label><button class="primary">Send</button></form><div class="control-row" id="quick-keys"><span class="eyebrow">QUICK KEYS</span><button type="button" data-keys="esc">Esc</button><button type="button" data-keys="ctrl+c">Ctrl+C</button><button id="quick-key-ctrl" type="button" class="quick-key-modifier" data-modifier="ctrl" aria-pressed="false" title="Toggle Ctrl modifier">Ctrl</button><button type="button" class="quick-key-arrow" data-keys="up" aria-label="Arrow Up" title="Up"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3"/><path d="M3.5 7.5 8 3l4.5 4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="down" aria-label="Arrow Down" title="Down"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10"/><path d="M3.5 8.5 8 13l4.5-4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="left" aria-label="Arrow Left" title="Left"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8H3"/><path d="M7.5 3.5 3 8l4.5 4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="right" aria-label="Arrow Right" title="Right"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10"/><path d="M8.5 3.5 13 8l-4.5 4.5"/></svg></button><button id="attach-file" type="button">Attach</button><input id="attachment-input" type="file" hidden><button type="button" data-keys="enter">Enter</button><button type="button" data-keys="tab">Tab</button><button type="button" data-keys="y,enter">y + Enter</button><button id="interrupt" type="button">Interrupt</button><button id="keep" type="button">Keep</button><button id="labels" type="button">Labels</button><button id="kill" type="button" class="danger">Kill</button><button id="remove" type="button">Remove</button></div></div>
+    <div id="terminal-help-panel" class="help terminal-help-panel" hidden><p>Live terminals stream an interactive PTY: click inside to type directly. Use Quick Controls for Send, Force, Keys, Interrupt and Kill, or Spawn a terminal. Switch between Focus and Split for two panes. Shortcuts: Esc and Alt+1..5.</p></div><div id="terminal-tabs" class="tabs" role="tablist" aria-label="Open terminals"></div><div id="terminal-panes" class="panes"><div class="empty" data-i18n="terminals.empty">Select a terminal from the fleet to begin.</div></div>
+    <div id="terminal-controls" class="card" hidden><form id="send-form" class="composer"><label class="sr-only" for="send-text">Message to terminal</label><input id="send-text" placeholder="Send a message to this terminal" data-i18n-placeholder="terminals.sendPlaceholder" required><button id="send-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" data-i18n-aria-label="terminals.voiceInput" data-i18n-title="terminals.voiceInput" hidden></button><span id="stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="send-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" data-i18n-aria-label="terminals.cancelVoice" hidden>&times;</button><label class="check"><input id="send-force" type="checkbox"> <span data-i18n="terminals.force">Force</span></label><button class="primary" data-i18n="btn.send">Send</button></form><div class="control-row" id="quick-keys"><span class="eyebrow" data-i18n="terminals.quickKeys">QUICK KEYS</span><button type="button" data-keys="esc">Esc</button><button type="button" data-keys="ctrl+c">Ctrl+C</button><button id="quick-key-ctrl" type="button" class="quick-key-modifier" data-modifier="ctrl" aria-pressed="false" title="Toggle Ctrl modifier">Ctrl</button><button type="button" class="quick-key-arrow" data-keys="up" aria-label="Arrow Up" title="Up"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3"/><path d="M3.5 7.5 8 3l4.5 4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="down" aria-label="Arrow Down" title="Down"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10"/><path d="M3.5 8.5 8 13l4.5-4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="left" aria-label="Arrow Left" title="Left"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8H3"/><path d="M7.5 3.5 3 8l4.5 4.5"/></svg></button><button type="button" class="quick-key-arrow" data-keys="right" aria-label="Arrow Right" title="Right"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10"/><path d="M8.5 3.5 13 8l-4.5 4.5"/></svg></button><button id="attach-file" type="button" data-i18n="terminals.attach">Attach</button><input id="attachment-input" type="file" hidden><button type="button" data-keys="enter">Enter</button><button type="button" data-keys="tab">Tab</button><button type="button" data-keys="y,enter">y + Enter</button><button id="interrupt" type="button" data-i18n="terminals.interrupt">Interrupt</button><button id="keep" type="button" data-i18n="terminals.keep">Keep</button><button id="labels" type="button" data-i18n="terminals.labels">Labels</button><button id="kill" type="button" class="danger" data-i18n="terminals.kill">Kill</button><button id="remove" type="button" data-i18n="terminals.remove">Remove</button></div></div>
   </section>
   <section id="legacy-aihead" class="view" aria-label="AiHead" hidden><div class="page-heading"><div><span class="eyebrow">PROJECT INTELLIGENCE</span><h2>AiHead</h2><p>Direct the work, keep the context.</p></div></div><details class="help" open><summary>? What is the AiHead?</summary><p>AiHead is your autonomous technical lead for this project: it receives objectives, chooses workflows such as /ergo or /council, reviews plans, and delegates to background workers.</p></details><div class="grid two"><article class="card"><h3>AiHead status</h3><details class="help"><summary>? Launch / attach</summary><p>Launch starts a project AiHead, or attaches to the existing one. Harness, model and effort are optional overrides.</p></details><p>Launch a AiHead or attach to the existing one.</p><div id="aihead-status">Loading...</div><h4>Launch / attach</h4><form id="ensure-form" class="form-grid"><label>Harness<select name="kind" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options" placeholder="Default"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Initial task<input name="task"></label><label class="check"><input type="checkbox" name="automode"> Automode</label><button class="primary">Launch / attach</button></form></article><article class="card"><h3>Objective composer</h3><details class="help"><summary>? Objectives and routing</summary><p>Describe the result you need. Automode controls autonomy; the routing profile selects a speed, cost or quality preference.</p></details><p>Send an objective to the AiHead.</p><form id="objective-form"><label for="objective">Directive</label><textarea id="objective" required placeholder="What should AiHead accomplish?"></textarea><label class="check"><input id="objective-force" type="checkbox"> Force delivery</label><button class="primary">Send directive</button></form><h4>Configuration</h4><p>Choose Automode and a routing profile for delegation.</p><form id="settings-form" class="form-grid"><label>Routing profile<select name="routing_profile"><option>balanced</option><option>quality</option><option>fast</option><option>frugal</option></select></label><label class="check"><input type="checkbox" name="automode"> Automode</label><button>Save settings</button></form><div id="models"></div></article><details class="card advanced"><summary>Proposal &amp; route validator</summary><details class="help"><summary>? Validator help</summary><p>Preview an advisory proposal or check a routing plan before launching work. Override fields are optional; Raw JSON is for advanced use.</p></details><p>Evaluate a proposal or validate a route using an advisory JSON request.</p><div class="form-grid" id="proposal-fields"><label>Workflow<select id="proposal-workflow"><option>ergo</option><option>council</option><option>orchestration</option><option>direct</option></select></label><label>Worker mode<select id="proposal-mode"><option>balanced</option><option>frugal</option><option>quality</option><option>fast</option></select></label><label>Scout binding<input id="proposal-scout" list="model-options" placeholder="harness:model:effort"></label><label>Architect binding<input id="proposal-architect" list="model-options" placeholder="harness:model:effort"></label><label>Reviewer binding<input id="proposal-reviewer" list="model-options" placeholder="harness:model:effort"></label><label>Reason for overrides<input id="proposal-reason"></label></div><details><summary>Advanced JSON override</summary><label for="proposal-input">Request JSON (replaces form)</label><textarea id="proposal-input" class="code" spellcheck="false" placeholder="Leave empty to use form fields"></textarea></details><div class="button-row"><button id="proposal-submit">Evaluate proposal</button><button id="route-submit">Validate route</button></div><div id="proposal-result" aria-live="polite"></div></details><article class="card"><h3>Inspector</h3><details class="help"><summary>? Inspectors</summary><p>Inspectors report questions, plans and updates; use the reply box to answer the parent terminal.</p></details><p>Review plans, questions and updates from active inspectors, then reply or approve.</p><div id="inspectors"></div><div id="inspector-artifacts"></div><form id="reply-form"><label for="reply-target">Parent terminal</label><input id="reply-target" required placeholder="Terminal address"><label for="reply-text">Quick reply / approval</label><input id="reply-text" required placeholder="Reply"><button>Send reply</button></form></article></div></section>
 <section id="view-inbox" class="view" role="tabpanel" aria-labelledby="tab-inbox" hidden>
-  <div class="page-heading"><div><span class="eyebrow">ATTENTION CENTER</span><h2>Inbox</h2><p>Questions, blockers and updates in one place.</p></div><div class="button-row"><button id="inbox-clear">Clear non-pending</button><button id="inbox-refresh">Refresh</button></div></div>
-  <details class="help"><summary>? Inbox help</summary><p>AiHeads and workers send questions, blockers, and completed-work updates here. Reply directly to send your answer back to the waiting session.</p></details>
-  <div id="inbox-filters" class="button-row filters" aria-label="Inbox filters"><button data-filter="pending" aria-pressed="true">Pending</button><button data-filter="questions" aria-pressed="false">Questions</button><button data-filter="updates" aria-pressed="false">Updates</button><button data-filter="all" aria-pressed="false">All</button></div><div id="inbox-list" class="inbox-list" aria-live="polite"></div>
-  <article class="card"><h3>Lifecycle reminders</h3><div id="reminders-list" class="inbox-list" aria-live="polite"></div></article>
+  <div class="page-heading"><div><span class="eyebrow" data-i18n="inbox.eyebrow">ATTENTION CENTER</span><h2 data-i18n="inbox.title">Inbox</h2><p data-i18n="inbox.subtitle">Questions, blockers and updates in one place.</p></div><div class="button-row"><button id="inbox-clear" data-i18n="btn.clearNonPending">Clear non-pending</button><button id="inbox-refresh" data-i18n="btn.refresh">Refresh</button></div></div>
+  <details class="help"><summary data-i18n="inbox.helpSummary">? Inbox help</summary><p>AiHeads and workers send questions, blockers, and completed-work updates here. Reply directly to send your answer back to the waiting session.</p></details>
+  <div id="inbox-filters" class="button-row filters" aria-label="Inbox filters"><button data-filter="pending" aria-pressed="true" data-i18n="inbox.filterPending">Pending</button><button data-filter="questions" aria-pressed="false" data-i18n="inbox.filterQuestions">Questions</button><button data-filter="updates" aria-pressed="false" data-i18n="inbox.filterUpdates">Updates</button><button data-filter="all" aria-pressed="false" data-i18n="inbox.filterAll">All</button></div><div id="inbox-list" class="inbox-list" aria-live="polite"></div>
+  <article class="card"><h3 data-i18n="inbox.reminders">Lifecycle reminders</h3><div id="reminders-list" class="inbox-list" aria-live="polite"></div></article>
 </section>
 <section id="view-agent-chat" class="view" role="tabpanel" aria-labelledby="tab-agent-chat" hidden>
-  <div class="page-heading"><div><h2>AgentChat</h2><p>Completed responses from your sessions.</p></div><button id="agent-chat-refresh" type="button">Refresh</button></div>
+  <div class="page-heading"><div><h2 data-i18n="agentChat.title">AgentChat</h2><p data-i18n="agentChat.subtitle">Completed responses from your sessions.</p></div><button id="agent-chat-refresh" type="button" data-i18n="btn.refresh">Refresh</button></div>
   <div id="agent-chat-filters" class="button-row filters" aria-label="Filter by session"></div>
   <p id="agent-chat-status" class="center-hint" role="status" hidden></p>
   <div id="agent-chat-list" class="agent-chat-list" role="region" aria-label="AgentChat message history" tabindex="0" aria-live="polite"></div>
   <div class="card agent-chat-composer">
-    <label id="agent-chat-target" for="agent-chat-text">Reply to: choose an active session</label>
-    <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" required maxlength="12000" disabled></textarea><button id="agent-chat-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" hidden></button><span id="agent-chat-stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="agent-chat-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" hidden>&times;</button><button id="agent-chat-send" class="primary" type="submit" disabled>Send</button></form>
+    <label id="agent-chat-target" for="agent-chat-text" data-i18n="agentChat.replyTargetDefault">Reply to: choose an active session</label>
+    <form id="agent-chat-form" class="composer"><textarea id="agent-chat-text" rows="2" placeholder="Write a reply…" data-i18n-placeholder="agentChat.placeholder" required maxlength="12000" disabled></textarea><button id="agent-chat-mic" type="button" class="mic-button" aria-label="Voice input (Alt+M)" aria-pressed="false" title="Voice input (Alt+M)" data-i18n-aria-label="terminals.voiceInput" data-i18n-title="terminals.voiceInput" hidden></button><span id="agent-chat-stt-status" class="stt-status" role="status" aria-live="polite" hidden></span><button id="agent-chat-mic-cancel" type="button" class="mic-cancel" aria-label="Cancel voice input" title="Cancel (Esc)" data-i18n-aria-label="terminals.cancelVoice" hidden>&times;</button><button id="agent-chat-send" class="primary" type="submit" disabled data-i18n="btn.send">Send</button></form>
   </div>
 </section>
 <section id="view-plans" class="view" role="tabpanel" aria-labelledby="tab-plans" hidden>
-  <div class="page-heading"><div><span class="eyebrow">DECISION CENTER</span><h2>Plans</h2><p>Review the work and make the next decision.</p></div><div class="button-row"><button id="plans-clear">Clear non-pending</button><button id="plans-refresh">Refresh</button></div></div>
-  <details class="help"><summary>? Plans help</summary><p>Review plans from AiHead, Ergo, and Council. Every plan organizes its Plan, AiHead Summary &amp; Decisions, Spec, and Original Prompt in one place. Send freetext replies directly to the plan's session, or approve, request changes, or archive.</p></details>
-  <div id="plans-filters" class="button-row filters" aria-label="Plan filters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="pending" aria-pressed="false">Pending</button><button type="button" data-filter="approved_by_ai" aria-pressed="false">Approved by AI</button><button type="button" data-filter="approved" aria-pressed="false">Approved</button></div>
-  <div class="plan-layout"><div class="card"><h3>Plan List</h3><div id="plans-list" aria-live="polite"></div></div><div id="plan-detail" class="card" aria-live="polite"><p>Select a plan to review.</p></div></div>
+  <div class="page-heading"><div><span class="eyebrow" data-i18n="plans.eyebrow">DECISION CENTER</span><h2 data-i18n="plans.title">Plans</h2><p data-i18n="plans.subtitle">Review the work and make the next decision.</p></div><div class="button-row"><button id="plans-clear" data-i18n="btn.clearNonPending">Clear non-pending</button><button id="plans-refresh" data-i18n="btn.refresh">Refresh</button></div></div>
+  <details class="help"><summary data-i18n="plans.helpSummary">? Plans help</summary><p>Review plans from AiHead, Ergo, and Council. Every plan organizes its Plan, AiHead Summary &amp; Decisions, Spec, and Original Prompt in one place. Send freetext replies directly to the plan's session, or approve, request changes, or archive.</p></details>
+  <div id="plans-filters" class="button-row filters" aria-label="Plan filters"><button type="button" data-filter="all" aria-pressed="true" data-i18n="plans.filterAll">All</button><button type="button" data-filter="pending" aria-pressed="false" data-i18n="plans.filterPending">Pending</button><button type="button" data-filter="approved_by_ai" aria-pressed="false" data-i18n="plans.filterApprovedAi">Approved by AI</button><button type="button" data-filter="approved" aria-pressed="false" data-i18n="plans.filterApproved">Approved</button></div>
+  <div class="plan-layout"><div class="card"><h3 data-i18n="plans.listTitle">Plan List</h3><div id="plans-list" aria-live="polite"></div></div><div id="plan-detail" class="card" aria-live="polite"><p data-i18n="plans.selectPrompt">Select a plan to review.</p></div></div>
 </section>
 <section id="view-crons" class="view crons-view" role="tabpanel" aria-labelledby="tab-crons" hidden>
-  <div class="page-heading"><div><span class="eyebrow">SCHEDULED JOBS</span><h2>Crons</h2><p>Scheduled prompts and commands, run as terminals on a host.</p></div><div class="button-row"><span id="crons-volatile" class="chip cron-volatile" hidden title="Crons created here are discarded when the Cockpit closes.">Non-persistent (Windows app)</span><button id="crons-refresh" type="button">Refresh</button><button id="cron-new" type="button" class="primary">New Cron</button></div></div>
-  <details class="help"><summary>? Crons help</summary><p>Each cron runs on a 5-field schedule (for example <code>*/30 * * * *</code>) as a new terminal on the chosen host. <strong>Prompt</strong> crons launch an AiHead worker with the prompt; <strong>Command</strong> crons run the command line in a shell. Toggle a cron to enable or disable it, run it immediately, edit it, or delete it. Missed fires while the Cockpit is closed are skipped, not replayed. Crons created by AiHead sessions are marked <em>AI</em>; crons created here are marked <em>User</em>.</p></details>
+  <div class="page-heading"><div><span class="eyebrow" data-i18n="crons.eyebrow">SCHEDULED JOBS</span><h2 data-i18n="crons.title">Crons</h2><p data-i18n="crons.subtitle">Scheduled prompts and commands, run as terminals on a host.</p></div><div class="button-row"><span id="crons-volatile" class="chip cron-volatile" hidden title="Crons created here are discarded when the Cockpit closes." data-i18n="crons.volatile">Non-persistent (Windows app)</span><button id="crons-refresh" type="button" data-i18n="btn.refresh">Refresh</button><button id="cron-new" type="button" class="primary" data-i18n="btn.newCron">New Cron</button></div></div>
+  <details class="help"><summary data-i18n="crons.helpSummary">? Crons help</summary><p>Each cron runs on a 5-field schedule (for example <code>*/30 * * * *</code>) as a new terminal on the chosen host. <strong>Prompt</strong> crons launch an AiHead worker with the prompt; <strong>Command</strong> crons run the command line in a shell. Toggle a cron to enable or disable it, run it immediately, edit it, or delete it. Missed fires while the Cockpit is closed are skipped, not replayed. Crons created by AiHead sessions are marked <em>AI</em>; crons created here are marked <em>User</em>.</p></details>
   <div id="crons-list" class="card cron-list" aria-live="polite"></div>
 </section>
 <section id="view-tasks" class="view tasks-view" role="tabpanel" aria-labelledby="tab-tasks" hidden>
-  <div class="page-heading"><div><span class="eyebrow">JOB TRACKER</span><h2>Tasks</h2><p>Work AiHead has started, with its current status.</p></div><div class="button-row"><button id="tasks-refresh" type="button">Refresh</button><button id="task-add" type="button" class="primary">Add task</button></div></div>
-  <details class="help"><summary>? Tasks help</summary><p>Every job the Cockpit starts is tracked here: sessions launched by AiHead, crons, Experts, or you. Running tasks link to their live terminal; finished, failed, and cancelled tasks stay listed for seven days.</p></details>
+  <div class="page-heading"><div><span class="eyebrow" data-i18n="tasks.eyebrow">JOB TRACKER</span><h2 data-i18n="tasks.title">Tasks</h2><p data-i18n="tasks.subtitle">Work AiHead has started, with its current status.</p></div><div class="button-row"><button id="tasks-refresh" type="button" data-i18n="btn.refresh">Refresh</button><button id="task-add" type="button" class="primary" data-i18n="btn.addTask">Add task</button></div></div>
+  <details class="help"><summary data-i18n="tasks.helpSummary">? Tasks help</summary><p>Every job the Cockpit starts is tracked here: sessions launched by AiHead, crons, Experts, or you. Running tasks link to their live terminal; finished, failed, and cancelled tasks stay listed for seven days.</p></details>
   <form id="task-add-form" class="card form-grid" hidden>
-    <label>Objective <input id="task-objective-input" name="objective" type="text" required placeholder="Describe the task"></label>
-    <label>Info / details <input id="task-info-input" name="info" type="text" placeholder="Optional details about the task"></label>
-    <label>Origin <select id="task-origin-input" name="origin"><option value="manual" selected>Manual</option><option value="user">You</option><option value="ai">AiHead</option><option value="cron">Cron</option><option value="expert">Expert</option></select></label>
-    <label>Status <select id="task-status-input" name="status"><option value="pending" selected>Pending</option><option value="running">Running</option></select></label>
-    <div class="button-row"><button type="submit" class="primary">Save task</button><button id="task-add-cancel" type="button">Cancel</button></div>
+    <label><span data-i18n="tasks.field.objective">Objective</span> <input id="task-objective-input" name="objective" type="text" required placeholder="Describe the task" data-i18n-placeholder="tasks.field.objectivePlaceholder"></label>
+    <label><span data-i18n="tasks.field.info">Info / details</span> <input id="task-info-input" name="info" type="text" placeholder="Optional details about the task" data-i18n-placeholder="tasks.field.infoPlaceholder"></label>
+    <label><span data-i18n="tasks.field.origin">Origin</span> <select id="task-origin-input" name="origin"><option value="manual" selected data-i18n="tasks.origin.manual">Manual</option><option value="user" data-i18n="tasks.origin.user">You</option><option value="ai" data-i18n="tasks.origin.ai">AiHead</option><option value="cron" data-i18n="tasks.origin.cron">Cron</option><option value="expert" data-i18n="tasks.origin.expert">Expert</option></select></label>
+    <label><span data-i18n="tasks.field.status">Status</span> <select id="task-status-input" name="status"><option value="pending" selected data-i18n="status.pending">Pending</option><option value="running" data-i18n="status.running">Running</option></select></label>
+    <div class="button-row"><button type="submit" class="primary" data-i18n="btn.saveTask">Save task</button><button id="task-add-cancel" type="button" data-i18n="btn.cancel">Cancel</button></div>
   </form>
   <div id="tasks-list" class="card task-list" aria-live="polite"></div>
 </section>
-  <section id="view-skills" class="view" role="tabpanel" aria-labelledby="tab-skills" aria-label="Skills Hub" hidden><div class="page-heading"><div><span class="eyebrow">KNOWLEDGE &amp; DELEGATION</span><h2>Skills Hub</h2><p>Inspect the playbook. Launch with intent.</p></div></div><details class="help" open><summary>? Skills Hub help</summary><p>Explore /aihead (AiHead), /ergo (delivery pipeline), /council (collaborative planning), and /orchestration (native agent pipeline). Squad Preview shows the proposed team; launch workflows or individual workers below. The Core Capability Matrix compares eight harnesses.</p></details><div class="grid two"><article class="card wide"><h3>Canonical skills</h3><div id="skill-buttons" class="button-row"></div><p id="skill-description"></p><button id="skill-launch" type="button" class="primary">Launch with /aihead</button><label>Harness overlay <select id="skill-harness"><option value="">None</option></select></label><div class="button-row" id="skill-parts"><button data-part="body">SKILL.md</button><button data-part="core_overlay">Core overlay</button><button data-part="harness_overlay">Harness overlay</button><button data-part="rendered">Rendered</button></div><pre id="skill-content" class="reader">Select a skill.</pre></article><article class="card wide"><h3>Host harnesses &amp; skill sync (via hc)</h3><p>Detect harnesses installed on the connected <code>hc</code> host and install or update all canonical skills directly onto it — works seamlessly when the Cockpit runs in Docker.</p><div id="host-capabilities">Click "Detect host harnesses" to probe the connected <code>hc</code> host.</div><label class="check"><input id="host-sync-all" type="checkbox"> Install for all catalog harnesses (not only detected)</label><div class="button-row"><button id="host-detect" type="button">Detect host harnesses</button><button id="host-sync-skills" type="button" class="primary">Install / Sync Skills to Host</button><button id="skills-manage-harnesses" type="button">Manage / Install Harnesses</button></div><p id="host-sync-status" role="status" aria-live="polite"></p></article><article class="card"><h3>Workflow launcher</h3><details class="help"><summary>? Workflows and squad</summary><p>Launch a named workflow for an objective. Squad Preview shows the configured roles and worker pool.</p></details><form id="workflow-form" class="form-grid"><label>Skill<select name="skill"><option>ergo</option><option>council</option><option>orchestration</option></select></label><label>Intent<textarea name="intent" required></textarea></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Parent<input name="parent"></label><label class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label><button class="primary">Launch workflow</button></form><h4>Core squad preview</h4><div id="squad">Loading...</div></article><article class="card"><h3>Core worker launcher</h3><details class="help"><summary>? Worker launch</summary><p>Start a worker under a selected parent terminal; optional harness and model choices override defaults.</p></details><form id="worker-form" class="form-grid"><label>Objective<textarea name="objective" required></textarea></label><label>Parent terminal<select name="parent" id="worker-parent" required></select></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Name<input name="name"></label><button class="primary">Launch worker</button></form></article><article class="card wide"><h3>Core capability matrix</h3><details class="help"><summary>? Capability matrix</summary><p>Compare which harnesses support head and worker roles, prompt delivery and verified routing.</p></details><div class="table-wrap"><table><thead><tr><th>Harness</th><th>Head</th><th>Worker</th><th>Delivery</th><th>Visibility</th><th>Route verified</th></tr></thead><tbody id="capabilities"></tbody></table></div></article></div></section>
+  <section id="view-skills" class="view" role="tabpanel" aria-labelledby="tab-skills" aria-label="Skills Hub" hidden><div class="page-heading"><div><span class="eyebrow" data-i18n="skills.eyebrow">KNOWLEDGE &amp; DELEGATION</span><h2 data-i18n="skills.title">Skills Hub</h2><p data-i18n="skills.subtitle">Inspect the playbook. Launch with intent.</p></div></div><details class="help" open><summary>? Skills Hub help</summary><p>Explore /aihead (AiHead), /ergo (delivery pipeline), /council (collaborative planning), and /orchestration (native agent pipeline). Squad Preview shows the proposed team; launch workflows or individual workers below. The Core Capability Matrix compares eight harnesses.</p></details><div class="grid two"><article class="card wide"><h3>Canonical skills</h3><div id="skill-buttons" class="button-row"></div><p id="skill-description"></p><button id="skill-launch" type="button" class="primary">Launch with /aihead</button><label>Harness overlay <select id="skill-harness"><option value="">None</option></select></label><div class="button-row" id="skill-parts"><button data-part="body">SKILL.md</button><button data-part="core_overlay">Core overlay</button><button data-part="harness_overlay">Harness overlay</button><button data-part="rendered">Rendered</button></div><pre id="skill-content" class="reader">Select a skill.</pre></article><article class="card wide"><h3>Host harnesses &amp; skill sync (via hc)</h3><p>Detect harnesses installed on the connected <code>hc</code> host and install or update all canonical skills directly onto it — works seamlessly when the Cockpit runs in Docker.</p><div id="host-capabilities">Click "Detect host harnesses" to probe the connected <code>hc</code> host.</div><label class="check"><input id="host-sync-all" type="checkbox"> Install for all catalog harnesses (not only detected)</label><div class="button-row"><button id="host-detect" type="button">Detect host harnesses</button><button id="host-sync-skills" type="button" class="primary">Install / Sync Skills to Host</button><button id="skills-manage-harnesses" type="button">Manage / Install Harnesses</button></div><p id="host-sync-status" role="status" aria-live="polite"></p></article><article class="card"><h3>Workflow launcher</h3><details class="help"><summary>? Workflows and squad</summary><p>Launch a named workflow for an objective. Squad Preview shows the configured roles and worker pool.</p></details><form id="workflow-form" class="form-grid"><label>Skill<select name="skill"><option>ergo</option><option>council</option><option>orchestration</option></select></label><label>Intent<textarea name="intent" required></textarea></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Parent<input name="parent"></label><label class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label><button class="primary">Launch workflow</button></form><h4>Core squad preview</h4><div id="squad">Loading...</div></article><article class="card"><h3>Core worker launcher</h3><details class="help"><summary>? Worker launch</summary><p>Start a worker under a selected parent terminal; optional harness and model choices override defaults.</p></details><form id="worker-form" class="form-grid"><label>Objective<textarea name="objective" required></textarea></label><label>Parent terminal<select name="parent" id="worker-parent" required></select></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Name<input name="name"></label><button class="primary">Launch worker</button></form></article><article class="card wide"><h3>Core capability matrix</h3><details class="help"><summary>? Capability matrix</summary><p>Compare which harnesses support head and worker roles, prompt delivery and verified routing.</p></details><div class="table-wrap"><table><thead><tr><th>Harness</th><th>Head</th><th>Worker</th><th>Delivery</th><th>Visibility</th><th>Route verified</th></tr></thead><tbody id="capabilities"></tbody></table></div></article></div></section>
   <section id="legacy-runs" class="view" aria-label="Runs and artifacts" hidden><div class="page-heading"><div><span class="eyebrow">ORCHESTRATION ARCHIVE</span><h2>Runs &amp; artifacts</h2><p>Trace decisions back to their source.</p></div><button id="runs-refresh">Refresh</button></div><details class="help" open><summary>? Runs &amp; artifacts help</summary><p>The .orchestration/ directory holds durable run artifacts such as scout_report.md, spec.md, plan.md, review_report.md and handoff.md. Select a run and click a file to inspect it safely.</p></details><div class="grid archive"><article class="card"><h3>Runs</h3><details class="help"><summary>? Run archive</summary><p>Select a run to browse its durable orchestration files in the viewer.</p></details><div id="runs-list"></div></article><article class="card"><h3 id="artifact-title">Artifact viewer</h3><pre id="artifact-content" class="reader">Choose an artifact to inspect.</pre></article></div></section>
 <section id="view-settings" class="view" role="tabpanel" aria-labelledby="tab-settings" aria-label="Settings" hidden>
   <div class="page-heading">
     <div>
-      <span class="eyebrow">CONFIGURATION</span>
-      <h2>Settings</h2>
-      <p id="settings-config-path" class="settings-config-path">Loading configuration...</p>
+      <span class="eyebrow" data-i18n="settings.eyebrow">CONFIGURATION</span>
+      <h2 data-i18n="settings.title">Settings</h2>
+      <p id="settings-config-path" class="settings-config-path" data-i18n="settings.loading">Loading configuration...</p>
     </div>
   </div>
   <details class="help"><summary>? Settings help</summary><p>Every field in <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> maps to <code>.herdr-master.toml</code> and shares one revisioned draft (Ctrl+S). Host maintenance, secrets, auth, and diagnostics live under <strong>System / Tools</strong> in the gear menu.</p></details>
   <nav id="settings-tabs" class="settings-nav settings-tabs" aria-label="Settings destinations"></nav>
   <div id="settings-save-bar" class="settings-save-bar" role="region" aria-label="Settings save controls">
     <div class="settings-save-meta">
-      <span id="settings-dirty-chip" class="chip good">Saved</span>
+      <span id="settings-dirty-chip" class="chip good" data-i18n="status.saved">Saved</span>
       <span id="settings-dirty-sections" class="settings-dirty-sections" hidden></span>
       <span id="settings-save-status" class="settings-save-status" role="status" aria-live="polite"></span>
     </div>
     <div class="button-row">
-      <button type="button" id="settings-reload-btn">Reload from disk</button>
-      <button type="button" id="settings-reset-btn" disabled>Discard unsaved edits</button>
-      <button type="button" id="settings-save-btn" class="primary" disabled>Save all settings changes</button>
+      <button type="button" id="settings-reload-btn" data-i18n="btn.reloadDisk">Reload from disk</button>
+      <button type="button" id="settings-reset-btn" disabled data-i18n="btn.discardUnsaved">Discard unsaved edits</button>
+      <button type="button" id="settings-save-btn" class="primary" disabled data-i18n="btn.saveAllSettings">Save all settings changes</button>
     </div>
   </div>
   <div id="settings-error-banner" class="field-error settings-error-banner" role="alert" tabindex="-1" hidden></div>
@@ -173,17 +174,17 @@
 <section id="view-system" class="view" role="tabpanel" aria-labelledby="tab-system" aria-label="System / Tools" hidden>
   <div class="page-heading">
     <div>
-      <span class="eyebrow">TOOLS &amp; MAINTENANCE</span>
-      <h2>System / Tools</h2>
+      <span class="eyebrow" data-i18n="system.eyebrow">TOOLS &amp; MAINTENANCE</span>
+      <h2 data-i18n="system.title">System / Tools</h2>
       <p class="settings-config-path">Immediate host actions, separate credential stores (<code>stt_secrets.json</code>, <code>auth.json</code>), and read-only diagnostics. Changes here do not edit <code>.herdr-master.toml</code> unless explicitly noted.</p>
     </div>
   </div>
   <nav id="system-tabs" class="settings-nav settings-tabs" role="tablist" aria-label="System tools sections">
-    <button type="button" id="system-tab-harnesses" role="tab" aria-controls="system-panel-harnesses" aria-selected="true" data-system-view-tab="harnesses" tabindex="0">Host maintenance</button>
-    <button type="button" id="system-tab-catalog" role="tab" aria-controls="system-panel-catalog" aria-selected="false" data-system-view-tab="catalog" tabindex="-1">Catalog &amp; Ratings</button>
-    <button type="button" id="system-tab-voice" role="tab" aria-controls="system-panel-voice" aria-selected="false" data-system-view-tab="voice" tabindex="-1">Voice secrets &amp; test</button>
-    <button type="button" id="system-tab-devices" role="tab" aria-controls="system-panel-devices" aria-selected="false" data-system-view-tab="devices" tabindex="-1">Devices &amp; auth</button>
-    <button type="button" id="system-tab-diagnostics" role="tab" aria-controls="system-panel-diagnostics" aria-selected="false" data-system-view-tab="diagnostics" tabindex="-1">Diagnostics</button>
+    <button type="button" id="system-tab-harnesses" role="tab" aria-controls="system-panel-harnesses" aria-selected="true" data-system-view-tab="harnesses" tabindex="0" data-i18n="system.tab.harnesses">Host maintenance</button>
+    <button type="button" id="system-tab-catalog" role="tab" aria-controls="system-panel-catalog" aria-selected="false" data-system-view-tab="catalog" tabindex="-1" data-i18n="system.tab.catalog">Catalog &amp; Ratings</button>
+    <button type="button" id="system-tab-voice" role="tab" aria-controls="system-panel-voice" aria-selected="false" data-system-view-tab="voice" tabindex="-1" data-i18n="system.tab.voice">Voice secrets &amp; test</button>
+    <button type="button" id="system-tab-devices" role="tab" aria-controls="system-panel-devices" aria-selected="false" data-system-view-tab="devices" tabindex="-1" data-i18n="system.tab.devices">Devices &amp; auth</button>
+    <button type="button" id="system-tab-diagnostics" role="tab" aria-controls="system-panel-diagnostics" aria-selected="false" data-system-view-tab="diagnostics" tabindex="-1" data-i18n="system.tab.diagnostics">Diagnostics</button>
   </nav>
   <div id="system-panel-harnesses" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-harnesses">
     <article class="card wide" id="host-harnesses-card">
@@ -434,15 +435,15 @@
 <section id="view-vault" class="view vault-view" role="tabpanel" aria-labelledby="tab-vault" aria-label="Vault" hidden>
   <div class="page-heading">
     <div>
-      <span class="eyebrow">SECRETS &amp; CREDENTIALS</span>
+      <span class="eyebrow" data-i18n="vault.eyebrow">SECRETS &amp; CREDENTIALS</span>
       <div class="vault-title-row">
-        <h2>Vault</h2>
+        <h2 data-i18n="vault.title">Vault</h2>
         <span id="vault-count" class="vault-badge" aria-live="polite">0 secrets</span>
       </div>
-      <p>Store encrypted secrets safely. Values are write-only and never returned by the API.</p>
+      <p data-i18n="vault.subtitle">Store encrypted secrets safely. Values are write-only and never returned by the API.</p>
     </div>
     <div class="button-row">
-      <button type="button" id="vault-refresh" aria-label="Refresh vault secrets">Refresh</button>
+      <button type="button" id="vault-refresh" aria-label="Refresh vault secrets" data-i18n="btn.refresh">Refresh</button>
     </div>
   </div>
   <details class="help">
@@ -454,37 +455,37 @@
   <div class="vault-layout">
     <article class="card vault-list-card">
       <div class="vault-toolbar">
-        <h3>Stored secrets</h3>
+        <h3 data-i18n="vault.stored">Stored secrets</h3>
         <form id="vault-filter-form" class="button-row vault-filter-form" role="search" aria-label="Filter secrets by scope">
           <label class="sr-only" for="vault-scope-filter">Filter by scope</label>
-          <input id="vault-scope-filter" type="search" placeholder="Filter by scope..." aria-label="Filter by scope">
-          <button type="submit">Filter</button>
-          <button type="button" id="vault-scope-clear">Clear</button>
+          <input id="vault-scope-filter" type="search" placeholder="Filter by scope..." data-i18n-placeholder="vault.filterPlaceholder" aria-label="Filter by scope">
+          <button type="submit" data-i18n="btn.filter">Filter</button>
+          <button type="button" id="vault-scope-clear" data-i18n="btn.clear">Clear</button>
         </form>
       </div>
       <div class="table-wrap vault-table-wrap">
         <table id="vault-table" class="vault-table">
           <thead>
             <tr>
-              <th scope="col">Key</th>
-              <th scope="col">Label</th>
-              <th scope="col">Scope</th>
-              <th scope="col">Description</th>
-              <th scope="col">Updated</th>
-              <th scope="col" class="vault-actions-col">Actions</th>
+              <th scope="col" data-i18n="vault.col.key">Key</th>
+              <th scope="col" data-i18n="vault.col.label">Label</th>
+              <th scope="col" data-i18n="vault.col.scope">Scope</th>
+              <th scope="col" data-i18n="vault.col.description">Description</th>
+              <th scope="col" data-i18n="vault.col.updated">Updated</th>
+              <th scope="col" class="vault-actions-col" data-i18n="vault.col.actions">Actions</th>
             </tr>
           </thead>
           <tbody id="vault-list"></tbody>
         </table>
       </div>
       <div id="vault-empty" class="vault-empty" hidden>
-        <p id="vault-empty-text" class="empty">No secrets stored in the Vault yet.</p>
-        <button type="button" id="vault-empty-add" class="primary">Add your first secret</button>
+        <p id="vault-empty-text" class="empty" data-i18n="vault.empty">No secrets stored in the Vault yet.</p>
+        <button type="button" id="vault-empty-add" class="primary" data-i18n="vault.addFirst">Add your first secret</button>
       </div>
     </article>
     <article class="card vault-form-card">
       <div class="vault-form-header">
-        <h3 id="vault-form-title">Add / Update secret</h3>
+        <h3 id="vault-form-title" data-i18n="vault.formTitle">Add / Update secret</h3>
         <button type="button" id="vault-form-reset" class="vault-link-btn" hidden>Cancel update</button>
       </div>
       <p class="vault-helper">Submitting an existing key rotates its value. Stored values cannot be viewed after saving.</p>
@@ -518,7 +519,7 @@
         </div>
         <p id="vault-form-feedback" class="vault-form-feedback" role="status" aria-live="polite" hidden></p>
         <div class="button-row vault-form-actions">
-          <button type="submit" id="vault-submit" class="primary">Save secret</button>
+          <button type="submit" id="vault-submit" class="primary" data-i18n="btn.saveSecret">Save secret</button>
         </div>
       </form>
     </article>
@@ -527,22 +528,22 @@
 <section id="view-experts" class="view experts-view" role="tabpanel" aria-labelledby="tab-experts" aria-label="Experts" hidden>
   <div class="page-heading">
     <div>
-      <span class="eyebrow">REUSABLE SPECIALISTS</span>
-      <h2>Experts</h2>
+      <span class="eyebrow" data-i18n="experts.eyebrow">REUSABLE SPECIALISTS</span>
+      <h2 data-i18n="experts.title">Experts</h2>
       <p class="settings-config-path">User-owned Markdown role specialists with optional proposed launch defaults. Stored in Cockpit's config directory (independent of <code>.herdr-master.toml</code> and Persona).</p>
     </div>
     <div class="button-row">
-      <button type="button" id="experts-new" class="primary">+ New Expert</button>
-      <button type="button" id="experts-import-open">Import</button>
-      <button type="button" id="experts-export-all">Export All (.json)</button>
-      <button type="button" id="experts-refresh">Refresh</button>
+      <button type="button" id="experts-new" class="primary" data-i18n="btn.newExpert">+ New Expert</button>
+      <button type="button" id="experts-import-open" data-i18n="btn.import">Import</button>
+      <button type="button" id="experts-export-all" data-i18n="btn.exportAll">Export All (.json)</button>
+      <button type="button" id="experts-refresh" data-i18n="btn.refresh">Refresh</button>
     </div>
   </div>
   <p id="experts-status" class="experts-status" role="status" aria-live="polite" hidden></p>
   <p id="experts-error" class="field-error" role="alert" hidden></p>
   <div class="experts-toolbar">
     <label class="sr-only" for="experts-search">Search experts</label>
-    <input id="experts-search" type="search" placeholder="Search experts by name, slug, description, tag, or harness..." aria-label="Search experts">
+    <input id="experts-search" type="search" placeholder="Search experts by name, slug, description, tag, or harness..." data-i18n-placeholder="experts.searchPlaceholder" aria-label="Search experts">
     <div id="experts-tag-filters" class="button-row filters" role="group" aria-label="Filter experts by tag"></div>
   </div>
   <div class="experts-layout">
@@ -600,8 +601,8 @@
           <textarea id="expert-field-instructions" name="instructions" class="code experts-instructions-input" rows="12" spellcheck="false" required placeholder="# Role&#10;&#10;Describe the specialist role, workflow, and guardrails..."></textarea>
         </label>
         <div class="button-row">
-          <button type="button" id="experts-editor-cancel">Cancel</button>
-          <button type="submit" id="experts-editor-save" class="primary">Save Expert</button>
+          <button type="button" id="experts-editor-cancel" data-i18n="btn.cancel">Cancel</button>
+          <button type="submit" id="experts-editor-save" class="primary" data-i18n="btn.saveExpert">Save Expert</button>
         </div>
       </form>
     </article>
@@ -701,11 +702,11 @@
       </fieldset>
     </div>
     <p id="spawn-error" class="warning" role="alert" hidden></p>
-    <div class="button-row"><button type="button" data-close>Cancel</button><button type="submit" id="spawn-submit" class="primary" disabled>Launch</button></div>
+    <div class="button-row"><button type="button" data-close data-i18n="btn.cancel">Cancel</button><button type="submit" id="spawn-submit" class="primary" disabled data-i18n="btn.launch">Launch</button></div>
   </form>
 </dialog>
 <dialog id="folder-dialog" aria-labelledby="folder-title">
-  <h2 id="folder-title">Browse folders</h2>
+  <h2 id="folder-title" data-i18n="dialog.browseFolders">Browse folders</h2>
   <div class="folder-navigation">
     <button type="button" id="folder-roots" autofocus>Browse roots</button>
     <button type="button" id="folder-parent" disabled>Up to parent</button>
@@ -730,34 +731,34 @@
     </div>
   </div>
   <form method="dialog" class="button-row">
-    <button>Cancel</button>
-    <button type="button" id="folder-use" class="primary" disabled>Use this folder</button>
+    <button data-i18n="btn.cancel">Cancel</button>
+    <button type="button" id="folder-use" class="primary" disabled data-i18n="dialog.useFolder">Use this folder</button>
   </form>
 </dialog>
-<dialog id="kill-dialog" aria-labelledby="kill-title"><h2 id="kill-title">Kill terminal?</h2><p>This interrupts the process. This action cannot be undone.</p><div class="button-row"><button data-close>Cancel</button><button id="kill-confirm" class="danger">Kill terminal</button></div></dialog>
-<dialog id="labels-dialog" aria-labelledby="labels-title"><form id="labels-form"><h2 id="labels-title">Edit labels</h2><div id="label-rows"></div><button type="button" id="label-add">+ Add row</button><div class="button-row"><button type="button" data-close>Cancel</button><button class="primary">Save labels</button></div></form></dialog>
-<dialog id="cron-dialog" aria-labelledby="cron-title"><form id="cron-form" class="form-grid cron-form"><h2 id="cron-title">New Cron</h2><label>Name<input name="name" required maxlength="80" placeholder="e.g. Nightly status report" autocomplete="off"></label><label>Schedule (5-field cron)<input name="schedule" required placeholder="*/30 * * * *" autocomplete="off" spellcheck="false" aria-describedby="cron-schedule-help"></label><div id="cron-schedule-help" class="cron-schedule-help"><p class="cron-fields"><strong>Fields:</strong> <code>minute</code> (0–59) · <code>hour</code> (0–23) · <code>day</code> (1–31) · <code>month</code> (1–12) · <code>weekday</code> (0–6, Sun=0)</p><p class="cron-ops"><strong>Operators:</strong> <code>*</code> any · <code>,</code> list · <code>-</code> range · <code>/</code> step</p><div class="cron-examples" role="group" aria-label="Cron schedule examples"><span class="cron-examples-label">Examples:</span><button type="button" class="cron-example-btn" data-cron-example="*/15 * * * *"><code>*/15 * * * *</code> <span>every 15 min</span></button><button type="button" class="cron-example-btn" data-cron-example="0 9 * * 1-5"><code>0 9 * * 1-5</code> <span>weekdays 09:00</span></button><button type="button" class="cron-example-btn" data-cron-example="30 18 * * *"><code>30 18 * * *</code> <span>daily 18:30</span></button><button type="button" class="cron-example-btn" data-cron-example="0 0 * * 0"><code>0 0 * * 0</code> <span>Sundays 00:00</span></button></div></div><label>Kind<select name="kind"><option value="prompt">Prompt (AiHead worker)</option><option value="command">Command (shell)</option></select></label><label>Host<input name="on" list="cron-host-options" placeholder="Local host" autocomplete="off"><datalist id="cron-host-options"></datalist></label><label>Working folder<input name="cwd" placeholder="Leave empty for the host default" autocomplete="off"></label><label>Harness<select name="harness" class="harness-options" aria-label="Harness"></select></label><label>Model<input name="model" placeholder="Harness default" autocomplete="off"></label><label>Effort<select name="effort"><option value="">Default</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><label>Timeout (seconds)<input name="timeout_s" type="number" min="1" step="1" placeholder="None"></label><label id="cron-prompt-wrap">Prompt<textarea id="cron-prompt" name="prompt" rows="4" required placeholder="Describe the job for the AiHead worker"></textarea></label><label class="check"><input name="enabled" type="checkbox" checked>Enabled</label><div class="button-row"><button type="button" data-close>Cancel</button><button type="submit" class="primary">Save cron</button></div></form></dialog>
-<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><form method="dialog"><h2 id="confirm-title">Confirm deletion</h2><p id="confirm-message"></p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="delete" class="danger">Delete</button></div></form></dialog>
+<dialog id="kill-dialog" aria-labelledby="kill-title"><h2 id="kill-title" data-i18n="dialog.killTitle">Kill terminal?</h2><p data-i18n="dialog.killBody">This interrupts the process. This action cannot be undone.</p><div class="button-row"><button data-close data-i18n="btn.cancel">Cancel</button><button id="kill-confirm" class="danger" data-i18n="dialog.killConfirm">Kill terminal</button></div></dialog>
+<dialog id="labels-dialog" aria-labelledby="labels-title"><form id="labels-form"><h2 id="labels-title" data-i18n="dialog.labelsTitle">Edit labels</h2><div id="label-rows"></div><button type="button" id="label-add" data-i18n="dialog.labelsAdd">+ Add row</button><div class="button-row"><button type="button" data-close data-i18n="btn.cancel">Cancel</button><button class="primary" data-i18n="dialog.labelsSave">Save labels</button></div></form></dialog>
+<dialog id="cron-dialog" aria-labelledby="cron-title"><form id="cron-form" class="form-grid cron-form"><h2 id="cron-title" data-i18n="btn.newCron">New Cron</h2><label><span data-i18n="crons.field.name">Name</span><input name="name" required maxlength="80" placeholder="e.g. Nightly status report" data-i18n-placeholder="crons.field.namePlaceholder" autocomplete="off"></label><label><span data-i18n="crons.field.schedule">Schedule (5-field cron)</span><input name="schedule" required placeholder="*/30 * * * *" autocomplete="off" spellcheck="false" aria-describedby="cron-schedule-help"></label><div id="cron-schedule-help" class="cron-schedule-help"><p class="cron-fields"><strong>Fields:</strong> <code>minute</code> (0–59) · <code>hour</code> (0–23) · <code>day</code> (1–31) · <code>month</code> (1–12) · <code>weekday</code> (0–6, Sun=0)</p><p class="cron-ops"><strong>Operators:</strong> <code>*</code> any · <code>,</code> list · <code>-</code> range · <code>/</code> step</p><div class="cron-examples" role="group" aria-label="Cron schedule examples"><span class="cron-examples-label">Examples:</span><button type="button" class="cron-example-btn" data-cron-example="*/15 * * * *"><code>*/15 * * * *</code> <span>every 15 min</span></button><button type="button" class="cron-example-btn" data-cron-example="0 9 * * 1-5"><code>0 9 * * 1-5</code> <span>weekdays 09:00</span></button><button type="button" class="cron-example-btn" data-cron-example="30 18 * * *"><code>30 18 * * *</code> <span>daily 18:30</span></button><button type="button" class="cron-example-btn" data-cron-example="0 0 * * 0"><code>0 0 * * 0</code> <span>Sundays 00:00</span></button></div></div><label><span data-i18n="crons.field.kind">Kind</span><select name="kind"><option value="prompt">Prompt (AiHead worker)</option><option value="command">Command (shell)</option></select></label><label><span data-i18n="crons.field.host">Host</span><input name="on" list="cron-host-options" placeholder="Local host" data-i18n-placeholder="crons.field.hostPlaceholder" autocomplete="off"><datalist id="cron-host-options"></datalist></label><label><span data-i18n="crons.field.cwd">Working folder</span><input name="cwd" placeholder="Leave empty for the host default" data-i18n-placeholder="crons.field.cwdPlaceholder" autocomplete="off"></label><label><span data-i18n="crons.field.harness">Harness</span><select name="harness" class="harness-options" aria-label="Harness"></select></label><label><span data-i18n="crons.field.model">Model</span><input name="model" placeholder="Harness default" data-i18n-placeholder="crons.field.modelPlaceholder" autocomplete="off"></label><label><span data-i18n="crons.field.effort">Effort</span><select name="effort"><option value="">Default</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><label><span data-i18n="crons.field.timeout">Timeout (seconds)</span><input name="timeout_s" type="number" min="1" step="1" placeholder="None" data-i18n-placeholder="crons.field.timeoutPlaceholder"></label><label id="cron-prompt-wrap">Prompt<textarea id="cron-prompt" name="prompt" rows="4" required placeholder="Describe the job for the AiHead worker" data-i18n-placeholder="crons.field.promptPlaceholder"></textarea></label><label class="check"><input name="enabled" type="checkbox" checked><span data-i18n="crons.field.enabled">Enabled</span></label><div class="button-row"><button type="button" data-close data-i18n="btn.cancel">Cancel</button><button type="submit" class="primary" data-i18n="btn.saveCron">Save cron</button></div></form></dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><form method="dialog"><h2 id="confirm-title" data-i18n="dialog.confirmDeleteTitle">Confirm deletion</h2><p id="confirm-message"></p><div class="button-row"><button value="cancel" autofocus data-i18n="btn.cancel">Cancel</button><button value="delete" class="danger" data-i18n="btn.delete">Delete</button></div></form></dialog>
 <dialog id="persona-reset-dialog" aria-labelledby="persona-reset-title"><form method="dialog"><h2 id="persona-reset-title">Reset persona prompt?</h2><p>This removes the custom override and restores the repository default. Decisions and launch settings are not changed.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="reset" class="danger">Reset to Default</button></div></form></dialog>
 <dialog id="persona-launch-reset-dialog" aria-labelledby="persona-launch-reset-title"><form method="dialog"><h2 id="persona-launch-reset-title">Restore launch defaults?</h2><p>This clears saved launch settings and restores inheriting the parent harness, model, and effort. Prompt and decisions are not changed.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button value="restore" class="danger">Restore launch defaults</button></div></form></dialog>
 <dialog id="harness-op-dialog" aria-labelledby="harness-op-title" aria-describedby="harness-op-desc"><form method="dialog"><h2 id="harness-op-title">Run host harness operation?</h2><p id="harness-op-desc"></p><p class="harness-op-cmd-label">Allowlisted host command:</p><pre id="harness-op-command" class="harness-op-cmd"></pre><p class="harness-op-note">Runs inside a host Herdr Core terminal with a 300s timeout. You can open the live terminal or cancel at any time.</p><div class="button-row"><button value="cancel" autofocus>Cancel</button><button id="harness-op-confirm" value="confirm" class="primary">Confirm</button></div></form></dialog>
 <dialog id="rating-inspector-dialog" aria-labelledby="rating-inspector-title"><form method="dialog"><h2 id="rating-inspector-title">Model Rating Details</h2><div id="rating-inspector-body"></div><div class="button-row"><button value="close" class="primary" autofocus>Close</button></div></form></dialog>
 <dialog id="connections-dialog" aria-modal="true" aria-labelledby="connections-dialog-title">
   <div class="conn-dialog-head">
-    <h2 id="connections-dialog-title">Manage Connections</h2>
+    <h2 id="connections-dialog-title" data-i18n="dialog.connectionsTitle">Manage Connections</h2>
     <button type="button" id="connections-dialog-close" class="icon-button" data-close aria-label="Close manage connections">&times;</button>
   </div>
   <p id="conn-dialog-status" class="conn-dialog-status" role="status" aria-live="polite" hidden></p>
   <div id="conn-dialog-error" class="field-error" role="alert" hidden></div>
   <section class="conn-section" aria-label="Saved connections">
     <div class="conn-section-head">
-      <h3>Saved Connections</h3>
-      <button type="button" id="conn-refresh-list">Refresh</button>
+      <h3 data-i18n="dialog.savedConnections">Saved Connections</h3>
+      <button type="button" id="conn-refresh-list" data-i18n="btn.refresh">Refresh</button>
     </div>
     <div id="conn-list" class="conn-list" aria-live="polite"></div>
   </section>
   <section class="conn-section" aria-label="Add connection">
-    <h3>Add Connection</h3>
+    <h3 data-i18n="dialog.addConnection">Add Connection</h3>
     <p class="settings-hint">Zero-secret profiles: SSH connections authenticate using your OS OpenSSH config and <code>ssh-agent</code>. No passwords or private keys are stored.</p>
     <form id="conn-add-form" novalidate>
       <div class="form-grid">
@@ -845,8 +846,8 @@
       <div class="conn-add-footer">
         <label class="check"><input id="conn-add-test" name="test" type="checkbox" checked> Test after adding</label>
         <div class="button-row">
-          <button type="button" data-close>Close</button>
-          <button type="submit" id="conn-add-submit" class="primary">Add Connection</button>
+          <button type="button" data-close data-i18n="btn.close">Close</button>
+          <button type="submit" id="conn-add-submit" class="primary" data-i18n="btn.addConnection">Add Connection</button>
         </div>
       </div>
     </form>
@@ -854,7 +855,7 @@
 </dialog>
 <dialog id="experts-import-dialog" aria-modal="true" aria-labelledby="experts-import-title">
   <div class="conn-dialog-head">
-    <h2 id="experts-import-title">Import Experts</h2>
+    <h2 id="experts-import-title" data-i18n="dialog.importExperts">Import Experts</h2>
     <button type="button" id="experts-import-close" class="icon-button" data-close aria-label="Close import experts dialog">&times;</button>
   </div>
   <p class="settings-hint">Choose a single <code>.md</code> expert file or an exported <code>.json</code> bundle, pick a conflict strategy, and preview before importing.</p>

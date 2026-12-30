@@ -210,6 +210,36 @@ aside > :not(.fleet-list) {
   margin-left: 0;
   font-size: 0.62rem;
 }
+.fleet-brand-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid #33425a;
+  border-radius: 5px;
+  background: #141e2e;
+  color: var(--text-muted);
+  padding: 0.22rem 0.42rem;
+  font: 600 0.68rem "Trebuchet MS", sans-serif;
+  letter-spacing: 0.03em;
+  line-height: 1.1;
+  cursor: pointer;
+}
+.lang-toggle:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.lang-toggle .lang-opt.is-active {
+  color: var(--accent);
+}
+.lang-toggle .lang-sep {
+  opacity: 0.5;
+}
 .fleet-nav {
   display: flex;
   align-items: center;
