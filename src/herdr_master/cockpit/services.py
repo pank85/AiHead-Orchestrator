@@ -4918,6 +4918,8 @@ class CockpitServices:
         origin: str = "manual",
         host: str | None = None,
         status: str | None = None,
+        info: str | None = None,
+        verdict: str | None = None,
         on: str | None = None,
     ) -> dict[str, Any]:
         import uuid as _uuid
@@ -4931,14 +4933,20 @@ class CockpitServices:
                 origin=origin,
                 host=host,
                 status=status,
+                info=info,
+                verdict=verdict,
             )
         if origin not in ORIGINS:
             origin = "user"
         task_status = status if status in STATUSES else RUNNING
         now = _now_ms()
+        info_text = str(info).strip()[:2000] if info is not None else ""
+        verdict_text = str(verdict).strip()[:1000] if verdict is not None else ""
         task = {
             "id": _uuid.uuid4().hex,
             "objective": str(objective or "")[:500],
+            "info": info_text or None,
+            "verdict": verdict_text or None,
             "status": task_status,
             "session_address": session_address or None,
             "origin": origin,

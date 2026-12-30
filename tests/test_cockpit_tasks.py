@@ -149,7 +149,7 @@ async def test_tasks_route_newest_first(tmp_path):
         assert status == 200
         assert [t["objective"] for t in data["tasks"]] == ["two", "one"]
         assert set(data["tasks"][0]) == {
-            "id", "objective", "status", "session_address", "origin", "host",
+            "id", "objective", "info", "verdict", "status", "session_address", "origin", "host",
             "created_ms", "updated_ms",
         }
     finally:
@@ -357,5 +357,90 @@ async def test_tasks_on_query_uses_remote_host_fs(tmp_path):
         status, deleted = await _request(server, f"/api/tasks/{task['id']}?on=box1", method="DELETE")
         assert status == 200
         assert deleted == {"deleted": task["id"]}
+    finally:
+        await server.stop()
+
+
+def test_task_store_info_and_verdict(tmp_path):
+    store = TaskStore(tmp_path)
+    task = store.record("audit auth", info="Check cookie flags and CSRF", origin="ai")
+    assert task["info"] == "Check cookie flags and CSRF"
+    assert task["verdict"] is None
+
+    finished = store.finish(task["id"], "done", verdict="All checks passed")
+    assert finished["status"] == "done"
+    assert finished["verdict"] == "All checks passed"
+    reloaded = TaskStore(tmp_path).get(task["id"])
+    assert reloaded["info"] == "Check cookie flags and CSRF"
+    assert reloaded["verdict"] == "All checks passed"
+
+    # finish() without verdict preserves existing verdict
+    updated = store.finish(task["id"], "failed")
+    assert updated["status"] == "failed"
+    assert updated["verdict"] == "All checks passed"
+
+
+async def test_tasks_api_info_and_verdict(tmp_path):
+    server = CockpitServer(CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)))
+    await server.start()
+    try:
+        status, err = await _request(
+            server, "/api/tasks", method="POST", body={"objective": "x", "info": 123}
+        )
+        assert status == 400
+        assert "info" in err["error"]["message"]
+
+        status, created = await _request(
+            server,
+            "/api/tasks",
+            method="POST",
+            body={
+                "objective": "ship feature",
+                "info": "Includes API and UI",
+                "verdict": "Approved",
+                "status": "done",
+            },
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["info"] == "Includes API and UI"
+        assert task["verdict"] == "Approved"
+
+        status, listed = await _request(server, "/api/tasks")
+        assert status == 200
+        assert listed["tasks"][0]["info"] == "Includes API and UI"
+        assert listed["tasks"][0]["verdict"] == "Approved"
+    finally:
+        await server.stop()
+
+
+async def test_tasks_remote_host_fs_info_and_verdict(tmp_path):
+    bridge = _FakeRemoteTasksBridge()
+    server = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=Path(tmp_path)),
+        bridge=bridge,
+    )
+    await server.start()
+    try:
+        status, created = await _request(
+            server,
+            "/api/tasks",
+            method="POST",
+            body={
+                "objective": "remote audit",
+                "info": "Check remote logs",
+                "verdict": "Clean",
+                "status": "done",
+            },
+        )
+        assert status == 201
+        task = created["task"]
+        assert task["info"] == "Check remote logs"
+        assert task["verdict"] == "Clean"
+
+        status, listed = await _request(server, "/api/tasks")
+        assert status == 200
+        assert listed["tasks"][0]["info"] == "Check remote logs"
+        assert listed["tasks"][0]["verdict"] == "Clean"
     finally:
         await server.stop()

@@ -1083,6 +1083,12 @@ class CockpitServer:
                     status = "pending"
                 elif not isinstance(status, str):
                     raise HTTPError(400, "status must be a string")
+                info = data.get("info")
+                if info is not None and not isinstance(info, str):
+                    raise HTTPError(400, "info must be a string")
+                verdict = data.get("verdict")
+                if verdict is not None and not isinstance(verdict, str):
+                    raise HTTPError(400, "verdict must be a string")
                 task = await self.services.record_task_async(
                     self.tasks,
                     objective.strip(),
@@ -1090,6 +1096,8 @@ class CockpitServer:
                     origin=origin,
                     host=host.strip() if isinstance(host, str) and host.strip() else None,
                     status=status,
+                    info=info.strip() if isinstance(info, str) and info.strip() else None,
+                    verdict=verdict.strip() if isinstance(verdict, str) and verdict.strip() else None,
                     on=on_query,
                 )
                 return {"task": task}, 201

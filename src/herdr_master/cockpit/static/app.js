@@ -5202,6 +5202,17 @@ function renderTasks() {
     const objective = text('span', task.objective || task.id, 'task-objective');
     objective.title = task.objective || '';
     objectiveCell.append(objective);
+    if (task.info) {
+      const infoEl = text('div', String(task.info), 'task-info cron-rel');
+      infoEl.title = String(task.info);
+      objectiveCell.append(infoEl);
+    }
+    const taskStatus = String(task.status || '').toLowerCase();
+    if (['completed', 'done', 'failed', 'canceled', 'cancelled'].includes(taskStatus) && task.verdict) {
+      const verdictEl = text('div', `Verdict: ${task.verdict}`, 'task-verdict cron-rel');
+      verdictEl.title = String(task.verdict);
+      objectiveCell.append(verdictEl);
+    }
     const originCell = document.createElement('td');
     originCell.append(cronBadge(TASK_ORIGIN_LABELS[task.origin] || nice(task.origin), `task-origin origin-${task.origin || 'unknown'}`));
     const hostCell = document.createElement('td');
@@ -5264,10 +5275,13 @@ $('#task-add-form')?.addEventListener('submit', async (ev) => {
   const form = ev.currentTarget;
   const objective = String($('#task-objective-input')?.value || '').trim();
   if (!objective) { notice('Objective is required.'); return; }
+  const info = String($('#task-info-input')?.value || '').trim();
   const origin = $('#task-origin-input')?.value || 'manual';
   const status = $('#task-status-input')?.value || 'pending';
   try {
-    await api('/api/tasks', {method: 'POST', body: JSON.stringify({objective, origin, status})});
+    const payload = {objective, origin, status};
+    if (info) payload.info = info;
+    await api('/api/tasks', {method: 'POST', body: JSON.stringify(payload)});
     form.reset();
     form.hidden = true;
     await refreshTasks();

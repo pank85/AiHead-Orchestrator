@@ -115,6 +115,7 @@
   <details class="help"><summary>? Tasks help</summary><p>Every job the Cockpit starts is tracked here: sessions launched by AiHead, crons, Experts, or you. Running tasks link to their live terminal; finished, failed, and cancelled tasks stay listed for seven days.</p></details>
   <form id="task-add-form" class="card form-grid" hidden>
     <label>Objective <input id="task-objective-input" name="objective" type="text" required placeholder="Describe the task"></label>
+    <label>Info / details <input id="task-info-input" name="info" type="text" placeholder="Optional details about the task"></label>
     <label>Origin <select id="task-origin-input" name="origin"><option value="manual" selected>Manual</option><option value="user">You</option><option value="ai">AiHead</option><option value="cron">Cron</option><option value="expert">Expert</option></select></label>
     <label>Status <select id="task-status-input" name="status"><option value="pending" selected>Pending</option><option value="running">Running</option></select></label>
     <div class="button-row"><button type="submit" class="primary">Save task</button><button id="task-add-cancel" type="button">Cancel</button></div>

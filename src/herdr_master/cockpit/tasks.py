@@ -172,15 +172,21 @@ class TaskStore:
         origin: str = "manual",
         host: str | None = None,
         status: str | None = None,
+        info: str | None = None,
+        verdict: str | None = None,
     ) -> dict[str, Any]:
         """Record a task in the ledger (``running`` by default for spawned sessions)."""
         if origin not in ORIGINS:
             origin = "user"
         task_status = status if status in STATUSES else RUNNING
         now = _now_ms()
+        info_text = str(info).strip()[:2000] if info is not None else ""
+        verdict_text = str(verdict).strip()[:1000] if verdict is not None else ""
         task = {
             "id": uuid.uuid4().hex,
             "objective": str(objective or "")[:500],
+            "info": info_text or None,
+            "verdict": verdict_text or None,
             "status": task_status,
             "session_address": session_address or None,
             "origin": origin,
@@ -210,7 +216,9 @@ class TaskStore:
         self.mutate(apply)
         return removed
 
-    def finish(self, task_id: str, status: str) -> dict[str, Any] | None:
+    def finish(
+        self, task_id: str, status: str, *, verdict: str | None = None
+    ) -> dict[str, Any] | None:
         if status not in FINISHED:
             raise ValueError(f"status must be one of: {', '.join(FINISHED)}")
         updated: dict[str, Any] | None = None
@@ -220,6 +228,8 @@ class TaskStore:
             for task in doc["tasks"]:
                 if task.get("id") == task_id:
                     task["status"] = status
+                    if verdict is not None:
+                        task["verdict"] = str(verdict).strip()[:1000] or None
                     task["updated_ms"] = _now_ms()
                     updated = dict(task)
 
