@@ -694,6 +694,8 @@ const text = (tag, value, className = '') => {
   if (className) el.className = className;
   return el;
 };
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 
 const state = {
   terminals: [],
@@ -962,6 +964,8 @@ const text = (tag, value, className = '') => {
   if (className) el.className = className;
   return el;
 };
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 
 const state = {
   terminals: [],
@@ -1134,6 +1138,8 @@ const reconcileOpenTabs = () => {};
 const text = (tag, value, className) => ({
   tag, value, className, type: '', disabled: false, textContent: String(value ?? ''),
 });
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const sendText = {value: 'hello'};
 const sendButton = {disabled: false, className: 'primary'};
 const sendForm = {
@@ -1318,6 +1324,8 @@ function element(value='') {
 const dom = {};
 const $ = key => dom[key] ??= element();
 const text = (tag, value) => element(value);
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const document = {createElement: tag => element()};
 const harnessIcon = () => element();
 const renderCenterMarkdown = value => element(value);

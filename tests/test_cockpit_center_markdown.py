@@ -73,6 +73,8 @@ const text = (tag, content, cls='') => {
   return n;
 };
 const pill = v => text('span', v, 'center-pill');
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const sourceName = i => i.source_name || 'AiHead';
 const action = fn => fn;
 const centerButton = (label, handler, cls='') => {
@@ -174,6 +176,8 @@ class Node {
 }
 const document = { createElement: tag => new Node(tag) };
 const text = (tag, content, cls='') => new Node(tag, content);
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const apiTimeoutMs = 30000;
 const notices = [];
 const notice = msg => notices.push(msg);
@@ -314,6 +318,8 @@ const text = (tag, content, cls='') => {
 };
 const nice = v => String(v);
 const pill = v => text('span', String(v), 'center-pill');
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const sourceName = () => 'drop';
 const apiTimeoutMs = 30000;
 const notices = [];

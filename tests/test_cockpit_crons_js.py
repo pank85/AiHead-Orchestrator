@@ -76,6 +76,8 @@ const text = (tag, value, className = '') => {
   if (className) el.className = className;
   return el;
 };
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 const state = {terminals: [{address: 'tLive'}]};
 const opened = [];
 const openTerminal = id => opened.push(id);

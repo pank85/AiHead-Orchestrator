@@ -89,6 +89,8 @@ const status = t => String(t.status?.state || t.state || 'idle').toLowerCase();
 const harnessOf = () => 'shell';
 const harnessIcon = () => makeEl('span');
 const modelEffortOf = () => '';
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 // Stubs for app.js helpers referenced by renderFleet but defined outside the extracted slice.
 const opened = [];
 const openTerminal = id => opened.push(id);
