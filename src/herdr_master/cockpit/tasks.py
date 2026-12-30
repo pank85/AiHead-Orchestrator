@@ -26,8 +26,10 @@ TASKS_FILENAME = "tasks.json"
 LOCK_FILENAME = "tasks.lock"
 PRUNE_MS = 7 * 24 * 3600 * 1000
 RUNNING = "running"
+PENDING = "pending"
 FINISHED = ("done", "failed", "cancelled")
-ORIGINS = ("ai", "cron", "user", "expert")
+STATUSES = (RUNNING, PENDING, *FINISHED)
+ORIGINS = ("ai", "cron", "user", "expert", "manual")
 
 
 def _now_ms() -> int:
@@ -166,18 +168,26 @@ class TaskStore:
         self,
         objective: Any,
         *,
-        session_address: str | None,
-        origin: str,
+        session_address: str | None = None,
+        origin: str = "manual",
         host: str | None = None,
+        status: str | None = None,
+        info: str | None = None,
+        verdict: str | None = None,
     ) -> dict[str, Any]:
-        """Record a ``running`` task for a freshly spawned session."""
+        """Record a task in the ledger (``running`` by default for spawned sessions)."""
         if origin not in ORIGINS:
             origin = "user"
+        task_status = status if status in STATUSES else RUNNING
         now = _now_ms()
+        info_text = str(info).strip()[:2000] if info is not None else ""
+        verdict_text = str(verdict).strip()[:1000] if verdict is not None else ""
         task = {
             "id": uuid.uuid4().hex,
             "objective": str(objective or "")[:500],
-            "status": RUNNING,
+            "info": info_text or None,
+            "verdict": verdict_text or None,
+            "status": task_status,
             "session_address": session_address or None,
             "origin": origin,
             "host": host or "local",
@@ -193,7 +203,22 @@ class TaskStore:
         self.mutate(apply)
         return task
 
-    def finish(self, task_id: str, status: str) -> dict[str, Any] | None:
+    def delete(self, task_id: str) -> bool:
+        """Remove a task by id. Returns True if removed, False if not found."""
+        removed = False
+
+        def apply(doc: dict[str, Any]) -> None:
+            nonlocal removed
+            before = len(doc["tasks"])
+            doc["tasks"] = [t for t in doc["tasks"] if t.get("id") != task_id]
+            removed = len(doc["tasks"]) < before
+
+        self.mutate(apply)
+        return removed
+
+    def finish(
+        self, task_id: str, status: str, *, verdict: str | None = None
+    ) -> dict[str, Any] | None:
         if status not in FINISHED:
             raise ValueError(f"status must be one of: {', '.join(FINISHED)}")
         updated: dict[str, Any] | None = None
@@ -203,6 +228,8 @@ class TaskStore:
             for task in doc["tasks"]:
                 if task.get("id") == task_id:
                     task["status"] = status
+                    if verdict is not None:
+                        task["verdict"] = str(verdict).strip()[:1000] or None
                     task["updated_ms"] = _now_ms()
                     updated = dict(task)
 
