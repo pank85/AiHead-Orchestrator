@@ -2721,6 +2721,56 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
   grid-column: 1/-1;
   margin-bottom: 0.25rem;
 }
+.cron-schedule-help {
+  grid-column: 1/-1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.65rem;
+  margin-top: -0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.cron-schedule-help p {
+  margin: 0;
+}
+.cron-schedule-help code {
+  color: var(--text);
+  font-size: 0.76rem;
+}
+.cron-examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.1rem;
+}
+.cron-examples-label {
+  font-weight: 600;
+  color: var(--muted);
+}
+.cron-example-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.cron-example-btn:hover,
+.cron-example-btn:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+  outline: none;
+}
 .cron-form .check {
   align-self: end;
   margin-bottom: 0.65rem;

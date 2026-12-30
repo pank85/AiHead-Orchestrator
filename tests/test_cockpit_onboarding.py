@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from herdr_master.cockpit import onboarding as onboarding_mod
 from herdr_master.cockpit.onboarding import (
     ONBOARDING_MESSAGE,
     SessionOnboarder,
@@ -272,3 +273,64 @@ async def test_cockpit_server_jobs_loop_onboards_new_root_session(tmp_path):
         assert bridge.sent[0][1] == ONBOARDING_MESSAGE
     finally:
         await server.stop()
+
+
+async def test_transient_send_error_retries_and_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(onboarding_mod, "_SEND_RETRY_DELAYS", (0.0, 0.0))
+    calls = 0
+
+    class FlakyBridge(FakeBridge):
+        async def send_terminal(self, address: str, text: str, *, force: bool = False, timeout=None):
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise RuntimeError("RPC -32000: terminal is still starting: its output has not settled")
+            return await super().send_terminal(address, text, force=force, timeout=timeout)
+
+    bridge = FlakyBridge(
+        {"t_flaky": {"address": "t_flaky", "state": "live", "labels": {"aihead.harness": "claude"}}}
+    )
+    onboarder = SessionOnboarder(tmp_path)
+
+    sent = await onboarder.handle_event({"type": "created", "terminal": "t_flaky"}, bridge=bridge)
+    assert sent is True
+    assert calls == 3
+    assert len(bridge.sent) == 1
+    assert "t_flaky" in onboarder._seen
+
+
+async def test_persistent_transient_error_releases_seen_for_later_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(onboarding_mod, "_SEND_RETRY_DELAYS", (0.0,))
+    calls = 0
+    fail = True
+
+    class TransientBridge(FakeBridge):
+        async def send_terminal(self, address: str, text: str, *, force: bool = False, timeout=None):
+            nonlocal calls
+            calls += 1
+            if fail:
+                raise RuntimeError("RPC -32000: is still starting: its output has not settled")
+            return await super().send_terminal(address, text, force=force, timeout=timeout)
+
+    bridge = TransientBridge(
+        {"t_retry": {"address": "t_retry", "state": "live", "labels": {"aihead.harness": "pi"}}}
+    )
+    onboarder = SessionOnboarder(tmp_path)
+
+    sent_first = await onboarder.handle_event(
+        {"type": "created", "terminal": "t_retry"}, bridge=bridge
+    )
+    assert sent_first is False
+    assert calls == 2
+    assert "t_retry" not in onboarder._seen
+    assert bridge.sent == []
+
+    # A later event retries and succeeds once the terminal has settled.
+    fail = False
+    sent_second = await onboarder.handle_event(
+        {"type": "started", "terminal": "t_retry"}, bridge=bridge
+    )
+    assert sent_second is True
+    assert calls == 3
+    assert len(bridge.sent) == 1
+    assert "t_retry" in onboarder._seen
