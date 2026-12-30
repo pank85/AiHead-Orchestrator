@@ -4,6 +4,8 @@ import {createSTTController} from './stt.js?v=20';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
+const tr = (key, fallback) => (globalThis.CockpitI18n ? globalThis.CockpitI18n.t(key, fallback) : (fallback ?? key));
+const trStatus = (raw, fallback) => (globalThis.CockpitI18n ? globalThis.CockpitI18n.tStatus(raw, fallback) : (fallback ?? raw));
 const state = {terminals:[], selected:null, open:[], openedFinished:new Set(), split:false, panes:{left:[], right:[]}, active:{left:null, right:null}, activePane:'left', views:new Map(), eventsPaused:false, skill:'aihead', part:'body', skillDetail:null, skills:[], experts:[], models:{}, aihead:null, conn:'', machine:'', connections:[], machines:[], connStatus:'connecting', connError:''};
 let connectionGeneration = 0;
 const addr = t => String(t.address ?? t.addr ?? t.id ?? '');
@@ -344,7 +346,7 @@ async function openLauncher({skill='', command=false, expertId=''}={}) {
     form.elements.expert.value = expertId;
   }
   form.elements.use_merge_requests.checked=state.aihead?.use_merge_requests ?? true;
-  $('#spawn-title').textContent=command ? 'Run a command' : 'New terminal';
+  $('#spawn-title').textContent=command ? tr('fleet.runCommand','Run a command') : tr('fleet.newTerminal','New terminal');
   updateLauncher();
   openDialog('#spawn-dialog');
   (command ? form.elements.cwd : (expertId && form.elements.expert ? form.elements.expert : type)).focus();
@@ -426,9 +428,9 @@ function renderFleet() {
   const makeRow=(t,depth)=>{
     const button=document.createElement('button'); button.title=addr(t); button.className=`fleet-row${addr(t)===state.selected?' selected':''}`; button.style.paddingLeft=`${.45+Math.min(depth,5)*.65}rem`;
     const heading=document.createElement('div'); heading.className='fleet-row-heading'; heading.append(harnessIcon(harnessOf(t)), text('strong',label(t)));
-    const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?'Cockpit Server':AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:'Standalone';
+    const p=parentOf(t), parent=byId.get(p), role=t.name==='aihead-web-cockpit'?tr('fleet.cockpitServer','Cockpit Server'):AiHead(t)?'AiHead':p?`Child of ${parent?label(parent):p}`:tr('fleet.standalone','Standalone');
     heading.append(text('span',role,'fleet-badge')); button.append(heading);
-    const detail=document.createElement('small'); detail.append(text('span',status(t),`status ${status(t).replace(/[^a-z]/g,'')}`));
+    const detail=document.createElement('small'); detail.append(text('span',trStatus(status(t),status(t)),`status ${status(t).replace(/[^a-z]/g,'')}`));
     const spec=modelEffortOf(t); if(spec) detail.append(text('span',spec,'fleet-model'));
     const folder=pathBasename(t.cwd);
     const managed=AiHead(t)?`Manages ${(children.get(addr(t))||[]).length} sessions`:'';
@@ -503,15 +505,15 @@ function renderFleet() {
       const finSection=document.createElement('details');
       finSection.className='fleet-finished-group';
       if(query || !liveVisible.length) finSection.open=true;
-      finSection.append(text('summary', `Finished  ${finishedVisible.length}`, 'group-title'));
+      finSection.append(text('summary', `${tr('fleet.finished','Finished')}  ${finishedVisible.length}`, 'group-title'));
       for(const t of finishedVisible) finSection.append(makeRow(t, 0));
       itemsWrap.append(finSection);
     }
     hostSection.append(itemsWrap);
     container.append(hostSection);
   }
-  if(!container.children.length) container.append(text('p','No matching terminals.','fleet-empty'));
-  $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option('Select terminal','')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
+  if(!container.children.length) container.append(text('p',tr('fleet.noMatching','No matching terminals.'),'fleet-empty'));
+  $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option(tr('fleet.selectTerminal','Select terminal'),'')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
 }
 async function refreshFleet() {
   if (refreshFleet.flight) { refreshFleet.again = true; return refreshFleet.flight; }
@@ -591,7 +593,7 @@ async function healthRequest() {
     dot.setAttribute('aria-hidden', 'true');
     el.replaceChildren(
       dot,
-      text('span', 'Core offline', 'health-label'),
+      text('span', tr('fleet.coreOffline', 'Core offline'), 'health-label'),
       text('span', 'err', 'health-meta'),
     );
     setConnectionStatus('error', e.message);
@@ -909,7 +911,7 @@ function renderTerminals() {
   } else if (tabFocusTarget && typeof tabFocusTarget.focus === 'function' && !isExternalTypingTarget(currentActive, null)) {
     tabFocusTarget.focus({preventScroll: true});
   }
-  $('#layout-toggle').textContent=state.split?'Focus view':'Split view'; const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':'Keep';
+  $('#layout-toggle').textContent=state.split?tr('terminals.focusView','Focus view'):tr('terminals.splitView','Split view'); const t=state.terminals.find(x=>addr(x)===state.selected); $('#remove').disabled=!t||!finished(t); $('#keep').textContent=t?.keep?'Unkeep':tr('terminals.keep','Keep');
   const closeIdleBtn = $('#close-idle-tabs');
   if (closeIdleBtn) {
     const idleTabs = state.open.filter(isIdleTab);
@@ -1124,7 +1126,124 @@ $('#folder-browse').onclick=async ()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
-// Fast launch: the shared Browse dialog shows quick Skills & Experts rows and launches with defaults.
+// Fast launch: the shared Browse dialog shows quick Harness, Recent folders, Skills & Experts rows and launches with defaults.
+const QUICK_HARNESS_STORAGE_KEY = 'cockpit.quick.harness';
+const QUICK_RECENT_FOLDERS_KEY = 'cockpit.quick.recentFolders';
+const QUICK_RECENT_FOLDERS_LIMIT = 5;
+const QUICK_DEFAULT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo'];
+
+function readQuickHarness() {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    return (localStorage.getItem(QUICK_HARNESS_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+function saveQuickHarness(value) {
+  const normalized = String(value || '').trim();
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (normalized) localStorage.setItem(QUICK_HARNESS_STORAGE_KEY, normalized);
+    else localStorage.removeItem(QUICK_HARNESS_STORAGE_KEY);
+  } catch {
+    /* Storage may be unavailable. */
+  }
+}
+function normalizeQuickFolderPath(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '/' || /^[A-Za-z]:[\\/]?$/.test(trimmed)) return trimmed;
+  return trimmed.replace(/[\\/]+$/, '');
+}
+function folderBasename(raw) {
+  const normalized = normalizeQuickFolderPath(raw);
+  if (!normalized || normalized === '/' || /^[A-Za-z]:[\\/]?$/.test(normalized)) return normalized;
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : normalized;
+}
+function readQuickRecentFolders() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const parsed = JSON.parse(localStorage.getItem(QUICK_RECENT_FOLDERS_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of parsed) {
+      const normalized = normalizeQuickFolderPath(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= QUICK_RECENT_FOLDERS_LIMIT) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function recordQuickRecentFolder(raw) {
+  const normalized = normalizeQuickFolderPath(raw);
+  if (!normalized) return;
+  const next = [normalized, ...readQuickRecentFolders().filter(p => p !== normalized)].slice(0, QUICK_RECENT_FOLDERS_LIMIT);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(QUICK_RECENT_FOLDERS_KEY, JSON.stringify(next));
+    }
+  } catch {
+    /* Storage may be unavailable. */
+  }
+  renderFolderFastRecentFolders();
+}
+function populateQuickHarnessSelect() {
+  const select = $('#folder-quick-harness');
+  if (!select || typeof select.replaceChildren !== 'function') return;
+  const catalogNames = Object.keys(state.harnesses || {});
+  const names = catalogNames.length ? catalogNames : QUICK_DEFAULT_HARNESSES;
+  const defaultLabel = typeof t === 'function' ? t('quick.harnessDefault', 'Default (Auto)') : 'Default (Auto)';
+  const makeOpt = (val, labelText) => {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = labelText;
+    return opt;
+  };
+  const opts = [makeOpt('', defaultLabel), ...names.map(name => makeOpt(name, name))];
+  select.replaceChildren(...opts);
+  const saved = readQuickHarness();
+  select.value = saved && names.includes(saved) ? saved : '';
+}
+function renderFolderFastRecentFolders() {
+  const wrap = $('#folder-quick-recent');
+  const group = $('#folder-quick-recent-group');
+  if (!wrap) return;
+  if (typeof wrap.replaceChildren === 'function') wrap.replaceChildren();
+  else wrap.innerHTML = '';
+  const recent = readQuickRecentFolders();
+  if (!recent.length) {
+    if (group) group.hidden = true;
+    return;
+  }
+  if (group) group.hidden = false;
+  for (const folder of recent) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip md-chip folder-quick-recent-btn';
+    btn.title = folder;
+    if (btn.dataset) btn.dataset.recentFolder = folder;
+    const label = document.createElement('span');
+    label.textContent = folderBasename(folder);
+    btn.append(label);
+    btn.onclick = () => {
+      selectedFolder = folder;
+      const input = $('#folder-path-input');
+      if (input) {
+        input.value = folder;
+        input.focus();
+      }
+      if (folderUse) folderUse.disabled = !selectedFolder;
+    };
+    wrap.append(btn);
+  }
+}
 function renderFolderFastExperts() {
   const wrap = $('#folder-quick-experts');
   const group = $('#folder-quick-experts-group');
@@ -1159,6 +1278,8 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
     $('#folder-path-input')?.focus();
     return;
   }
+  recordQuickRecentFolder(target);
+  const harness = ($('#folder-quick-harness')?.value || '').trim();
   const button = $('#fast-aihead-open');
   folderFastLaunch = false;
   const panel = $('#folder-fast-launch');
@@ -1169,11 +1290,17 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
   try {
     let result;
     if (expert) {
-      result = await api('/api/terminals', 'POST', { terminal_type: 'expert', cwd: target, expert });
+      const payload = { cwd: target };
+      if (harness) payload.harness = harness;
+      result = await api(`/api/experts/${encodeURIComponent(expert)}/launch`, 'POST', payload);
     } else if (skill && skill !== 'aihead') {
-      result = await api('/api/terminals', 'POST', { terminal_type: 'agent', cwd: target, skill });
+      const payload = { cwd: target, skill, intent: '', allow_standalone: true };
+      if (harness) payload.harness = harness;
+      result = await api('/api/workflows/launch', 'POST', payload);
     } else {
-      result = await api('/api/aihead/ensure', 'POST', { cwd: target });
+      const payload = { cwd: target };
+      if (harness) payload.kind = harness;
+      result = await api('/api/aihead/ensure', 'POST', payload);
     }
     await refreshFleet();
     if (result.address) openTerminal(result.address);
@@ -1184,6 +1311,12 @@ async function runFastLaunch({ skill = null, expert = null } = {}) {
     if (button) button.disabled = false;
   }
 }
+$('#folder-quick-harness')?.addEventListener?.('change', e => {
+  saveQuickHarness(e.target?.value || '');
+});
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cockpit:langchange', () => populateQuickHarnessSelect());
+}
 $('#fast-aihead-open').onclick=action(()=>{
   folderFastLaunch=true;
   const panel=$('#folder-fast-launch');
@@ -1191,7 +1324,12 @@ $('#fast-aihead-open').onclick=action(()=>{
   if(folderUse) folderUse.hidden=true;
   const input=$('#folder-path-input');
   if(input) input.value=selectedFolder||'';
+  populateQuickHarnessSelect();
+  renderFolderFastRecentFolders();
   renderFolderFastExperts();
+  if(typeof populateHarnesses==='function' && !Object.keys(state.harnesses||{}).length) {
+    populateHarnesses().catch(()=>{});
+  }
   if(typeof loadLauncherExperts==='function') {
     loadLauncherExperts().then(()=>{if(folderFastLaunch) renderFolderFastExperts();});
   }
@@ -1917,7 +2055,7 @@ $('#auth-logout').onclick=action(async()=>{if(settingsController.isDirty() && !c
 function display(value) { return value == null ? '—' : typeof value === 'object' ? Object.entries(value).map(([k,v])=>`${k}: ${display(v)}`).join(', ') : String(value); }
 function table(container, headers, rows) { const wrap=document.createElement('div'); wrap.className='table-wrap'; const t=document.createElement('table'), head=document.createElement('thead'), hr=document.createElement('tr'), body=document.createElement('tbody'); for(const h of headers) hr.append(text('th',h)); head.append(hr); for(const values of rows) { const row=document.createElement('tr'); for(const v of values) row.append(text('td',display(v))); body.append(row); } t.append(head,body);wrap.append(t);container.append(wrap); }
 function renderModels(data) { const node=$('#models'); const core=data.harness_models||data.available_models?.core||data.available_models?.herdr||{}; if(node) { node.replaceChildren(text('h4','Models & ratings')); for(const [name, models] of Object.entries(core)) { const count=Array.isArray(models)?models.length:Object.keys(models||{}).length; node.append(text('span',`${name}: ${count} models`,'chip')); } node.append(text('p',`Ratings: ${data.ratings_count ?? 0} · Disabled: ${(data.disabled_harnesses||[]).join(', ') || 'none'}`)); const unrated=data.unrated_models||[]; if(Object.keys(unrated).length) node.append(text('p',`Unrated models: ${display(unrated)}`,'warning')); } const list=$('#model-options'); if(list) { list.replaceChildren(); for(const [h,models] of Object.entries(core)) for(const m of Array.isArray(models)?models:Object.keys(models||{})) { const model=typeof m==='string'?m:m.model||m.id; if(model) { list.append(new Option(model,model),new Option(`${h}:${model}`,`${h}:${model}`)); } } } }
-async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } }
+async function populateHarnesses() { const catalog=await api('/api/catalog'); state.harnesses=catalog.core_capabilities?.harnesses||{}; const names=Object.keys(state.harnesses); for(const select of $$('.harness-options')) { const old=select.value; select.replaceChildren(new Option('Default','')); for(const name of names) select.add(new Option(name,name)); select.value=old; } if(typeof populateQuickHarnessSelect==='function') populateQuickHarnessSelect(); }
 async function loadAihead() { try {const data=await api('/api/aihead');state.aihead=data;state.models=data.harness_models||data.available_models?.core||data.available_models?.herdr||{};const panel=$('#aihead-status');if(panel) { panel.replaceChildren(text('span',data.running?'Running':'Stopped',`chip ${data.running?'good':''}`)); const address=data.terminal ? addr(data.terminal) : ''; if(address) { const b=text('button',`Open terminal ${label(data.terminal)}`); b.title=address;b.type='button';b.onclick=()=>openTerminal(address);panel.append(b); } panel.append(text('p',`Binding: ${display(data.binding)} · Autonomy: ${display(data.autonomy)}`)); } renderModels(data);const settingsForm=$('#settings-form');if(settingsForm?.elements) { if(settingsForm.elements.automode) settingsForm.elements.automode.checked=!!data.automode; if(settingsForm.elements.routing_profile) settingsForm.elements.routing_profile.value=data.routing_profile||'balanced'; } const list=$('#inspectors');if(list) { list.replaceChildren();for(const t of data.inspectors||[]) {const b=text('button',label(t));b.onclick=()=>{ $('#reply-target').value=t.parent?.address||t.parent||addr(t);openTerminal(addr(t));};list.append(b);} if(!(data.inspectors||[]).length) list.append(text('p','No active inspectors.')); } } catch(e){notice(e.message);} }
 $('#ensure-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.automode=e.currentTarget.elements.automode.checked;const result=await api('/api/aihead/ensure','POST',data);notice(`AiHead: ${result.state || 'ready'} (${result.address || 'unknown address'})`);await refreshFleet();await loadAihead();});
 $('#objective-form').onsubmit=action(async e=>{e.preventDefault();await api('/api/aihead/send','POST',{text:$('#objective').value,force:$('#objective-force').checked});$('#objective').value='';notice('Directive sent.');});
@@ -2944,16 +3082,16 @@ const eventStream = (() => {
   };
 })();
 function stream() { eventStream.restart(); }
-$('#events-pause').onclick=e=>{state.eventsPaused=!state.eventsPaused;e.currentTarget.textContent=state.eventsPaused?'Resume':'Pause';};$('#events-clear').onclick=()=>$('#event-list').replaceChildren();
+$('#events-pause').onclick=e=>{state.eventsPaused=!state.eventsPaused;e.currentTarget.textContent=state.eventsPaused?tr('btn.resume','Resume'):tr('btn.pause','Pause');};$('#events-clear').onclick=()=>$('#event-list').replaceChildren();
 const centers={items:[], plans:[], filter:'pending', planFilter:'all', selected:null, detail:null, view:'plan', inboxKey:'', plansKey:''};
 const inboxOpenState=new Map();
 const viewNames={plan:'1. Plan',summary:'2. Persona / AiHead Summary & Decisions',spec:'3. Spec',prompt:'4. Original Prompt'};
 const nice=value=>String(value||'unknown').split('_').map(word=>word.charAt(0).toUpperCase()+word.slice(1)).join(' ');
 const sourceName=item=>`${({aihead:'AiHead','herdr-master':'Herdr-Master'})[item.source_role]||nice(item.source_role)}${item.source_name?` · ${item.source_name}`:''}`;
 function countBadge(selector,count) { const badge=$(selector); badge.hidden=!(count>0); badge.textContent=String(count||0); }
-function pill(value) { const labels={approved_by_ai:'Approved by AI'};const el=text('span',labels[value]||nice(value),'center-pill');if(['pending','approved_by_ai','approved','changes_requested','archived'].includes(value))el.classList.add(`status-${value}`);return el; }
+function pill(value) { const labels={approved_by_ai:'Approved by AI'};const el=text('span',trStatus(value,labels[value]||nice(value)),'center-pill');if(['pending','approved_by_ai','approved','changes_requested','archived'].includes(value))el.classList.add(`status-${value}`);return el; }
 function centerButton(label,handler,cls='') {const button=text('button',label,cls);button.type='button';button.onclick=action(handler);return button;}
-function sessionButton(item) { return centerButton('Open Session',()=>openTerminal(item.source_terminal)); }
+function sessionButton(item) { return centerButton(tr('btn.openSession','Open Session'),()=>openTerminal(item.source_terminal)); }
 function confirmDeletion(message) {const dialog=$('#confirm-dialog');$('#confirm-message').textContent=message;dialog.returnValue='cancel';return new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='delete'),{once:true});dialog.showModal();});}
 async function clearCenter(kind) {if(!await confirmDeletion(`Delete all non-pending ${kind}? Pending items are kept.`))return;await api(`/api/${kind}/clear-non-pending`,'POST',{});if(kind==='inbox')await refreshInbox();else {centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}}
 $('#inbox-clear').onclick=action(()=>clearCenter('inbox'));
@@ -2982,10 +3120,10 @@ async function refreshInbox() {
   })();
   return refreshInbox.flight;
 }
-function buildInboxReplyForm(item, {placeholder='Write a reply... (Enter or Ctrl+Enter to send)', followUp=false}={}) {
+function buildInboxReplyForm(item, {placeholder=tr('inbox.replyPlaceholder','Write a reply... (Enter or Ctrl+Enter to send)'), followUp=false}={}) {
   const form=document.createElement('form'); form.className='composer';
   const input=document.createElement('textarea'); input.rows=2; input.required=true; input.placeholder=placeholder; input.setAttribute('aria-label',`${followUp?'Follow-up reply':'Reply'} to ${item.title||'item'}`);
-  const send=text('button','Send Reply','primary'); send.type='submit';
+  const send=text('button',tr('btn.sendReply','Send Reply'),'primary'); send.type='submit';
   input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(!e.shiftKey||e.ctrlKey||e.metaKey)){e.preventDefault();if(!e.repeat&&!send.disabled)form.requestSubmit();}});
   form.append(input,send);
   form.onsubmit=action(async e=>{
@@ -3037,17 +3175,17 @@ function renderCenterMarkdown(value) {
 function renderInbox() {
   const list=$('#inbox-list'); list.replaceChildren();
   const items=centers.items.filter(item=>centers.filter==='all'||(centers.filter==='pending'?item.status==='pending':centers.filter==='questions'?['question','blocker'].includes(item.kind):item.kind==='update'));
-  if(!items.length) {list.append(text('p','No items in this view.','empty'));return;}
+  if(!items.length) {list.append(text('p',tr('inbox.empty','No items in this view.'),'empty'));return;}
   for(const item of items) {
     const card=document.createElement('details');card.className='card inbox-card';const previous=inboxOpenState.get(item.id);card.open=previous?.status===item.status?previous.open:item.status==='pending';card.addEventListener('toggle',()=>inboxOpenState.set(item.id,{status:item.status,open:card.open}));const summary=document.createElement('summary');summary.className='center-summary'; const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(item.kind),pill(item.status),text('span',sourceName(item),'center-source'));
     if(item.created_ms) {const date=new Date(item.created_ms);if(!Number.isNaN(date.valueOf())) {const time=text('time',date.toLocaleString());time.dateTime=date.toISOString();meta.append(time);}}
-    summary.append(text('strong',item.title||'Untitled'),meta);if(item.status==='pending'&&item.options?.length)summary.append(text('small','Choices available','center-hint'));card.append(summary,renderCenterMarkdown(item.body));
-    if(item.reply) card.append(text('div',`Reply: ${item.reply}`,'center-reply'));
+    summary.append(text('strong',item.title||tr('inbox.untitled','Untitled')),meta);if(item.status==='pending'&&item.options?.length)summary.append(text('small',tr('inbox.choicesAvailable','Choices available'),'center-hint'));card.append(summary,renderCenterMarkdown(item.body));
+    if(item.reply) card.append(text('div',`${tr('inbox.replyPrefix','Reply')}: ${item.reply}`,'center-reply'));
     if(item.delivery_status==='failed'||item.delivery_error) {
       const errBox=document.createElement('div'); errBox.className='center-delivery-error';
-      errBox.append(text('span',`Delivery failed: ${item.delivery_error||'Not delivered to source session.'}`));
+      errBox.append(text('span',`${tr('inbox.deliveryFailed','Delivery failed')}: ${item.delivery_error||'Not delivered to source session.'}`));
       if(item.status==='pending'&&item.reply) {
-        errBox.append(centerButton('Retry',async event=>{
+        errBox.append(centerButton(tr('btn.retry','Retry'),async event=>{
           const button=event?.currentTarget; if(button) button.disabled=true;
           try {
             const result=await inboxReply(item,item.reply);
@@ -3067,13 +3205,13 @@ function renderInbox() {
     if(item.status==='pending') {
       if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async event=>{const button=event?.currentTarget; if(button) button.disabled=true; try {const result=await inboxReply(item,value);if(result.delivery?.skipped){notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');return;}if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}else notice('Reply delivered.');await refreshInbox();} finally {if(button) button.disabled=false; }},recommended?'primary':''));}card.append(choices);}
       card.append(buildInboxReplyForm(item));
-      controls.append(centerButton('Acknowledge / Dismiss',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
+      controls.append(centerButton(tr('btn.ackDismiss','Acknowledge / Dismiss'),async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`,'POST',{});await refreshInbox();}));
     } else if(item.source_terminal) {
       const details=document.createElement('details'); details.className='inbox-followup';
-      details.append(text('summary','Send follow-up'),buildInboxReplyForm(item,{placeholder:'Write a follow-up reply... (Enter or Ctrl+Enter to send)',followUp:true}));
+      details.append(text('summary',tr('btn.sendFollowUp','Send follow-up')),buildInboxReplyForm(item,{placeholder:tr('inbox.followUpPlaceholder','Write a follow-up reply... (Enter or Ctrl+Enter to send)'),followUp:true}));
       card.append(details);
     }
-    controls.append(centerButton('Delete',async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
+    controls.append(centerButton(tr('btn.delete','Delete'),async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
     if(item.source_terminal) controls.append(sessionButton(item)); card.append(controls);list.append(card);
   }
 }
@@ -3104,18 +3242,18 @@ async function refreshPlans() {
   return refreshPlans.flight;
 }
 function renderPlanList() {
-  const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p','No plans found in this view.'));return;}
-  for(const plan of plans) {const button=document.createElement('button');button.type='button';button.className='plan-row';button.setAttribute('aria-expanded',String(plan.id===centers.selected));button.setAttribute('aria-controls','plan-detail');const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(plan.status),text('span',sourceName(plan),'center-source'));const indicators=text('small',Object.keys(viewNames).map(key=>`${plan[`has_${key}`]?'✓':'–'} ${nice(key)}`).join('  ·  '));button.append(text('strong',plan.title||'Untitled plan'),meta,indicators);button.onclick=action(()=>{if(centers.selected===plan.id){centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p','Select a plan to review.'));renderPlanList();return;}return selectPlan(plan.id);});list.append(button);}
+  const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p',tr('plans.empty','No plans found in this view.')));return;}
+  for(const plan of plans) {const button=document.createElement('button');button.type='button';button.className='plan-row';button.setAttribute('aria-expanded',String(plan.id===centers.selected));button.setAttribute('aria-controls','plan-detail');const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(plan.status),text('span',sourceName(plan),'center-source'));const indicators=text('small',Object.keys(viewNames).map(key=>`${plan[`has_${key}`]?'✓':'–'} ${nice(key)}`).join('  ·  '));button.append(text('strong',plan.title||tr('plans.untitled','Untitled plan')),meta,indicators);button.onclick=action(()=>{if(centers.selected===plan.id){centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));renderPlanList();return;}return selectPlan(plan.id);});list.append(button);}
 }
 async function selectPlan(id) {centers.selected=id;renderPlanList();const detail=await api(`/api/plans/${encodeURIComponent(id)}`);if(centers.selected!==id)return;centers.detail=detail;centers.view='plan';renderPlanDetail();}
 function renderPlanDetail() {
   const detail=centers.detail, container=$('#plan-detail');if(!detail)return;container.replaceChildren();
-  const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton('Delete',async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}));container.append(text('h3',detail.title||'Untitled plan'),meta);
-  if(detail.decision_note)container.append(text('p',`Decision note: ${detail.decision_note}`,'center-reply'));
+  const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton(tr('btn.delete','Delete'),async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));await refreshPlans();}));container.append(text('h3',detail.title||tr('plans.untitled','Untitled plan')),meta);
+  if(detail.decision_note)container.append(text('p',`${tr('plans.decisionNote','Decision note')}: ${detail.decision_note}`,'center-reply'));
   const actions=document.createElement('div');actions.className='decision-actions';
-  const note=document.createElement('textarea');note.id='plan-note';note.rows=2;note.placeholder='Write a freetext reply, comment, or revision notes...';note.setAttribute('aria-label','Plan freetext reply or feedback note');
+  const note=document.createElement('textarea');note.id='plan-note';note.rows=2;note.placeholder=tr('plans.notePlaceholder','Write a freetext reply, comment, or revision notes...');note.setAttribute('aria-label','Plan freetext reply or feedback note');
   actions.append(note);
-  const sendReplyBtn=centerButton('Send Reply',async()=>{
+  const sendReplyBtn=centerButton(tr('btn.sendReply','Send Reply'),async()=>{
     const value=note.value.trim();
     if(!value || !detail.source_terminal) return;
     sendReplyBtn.disabled=true;
@@ -3128,14 +3266,14 @@ function renderPlanDetail() {
     }
   });
   sendReplyBtn.disabled=!detail.source_terminal;
-  if(!detail.source_terminal) sendReplyBtn.title='No source terminal attached to this plan';
+  if(!detail.source_terminal) sendReplyBtn.title=tr('plans.noSourceTerminal','No source terminal attached to this plan');
   note.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&detail.source_terminal&&note.value.trim()){e.preventDefault();sendReplyBtn.click();}});
   actions.append(sendReplyBtn);
-  for(const [label,decision] of [['Approve','approve'],['Request Changes','request_changes'],['Archive','archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);
+  for(const [label,decision] of [[tr('btn.approve','Approve'),'approve'],[tr('btn.requestChanges','Request Changes'),'request_changes'],[tr('btn.archive','Archive'),'archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);
   const tabs=document.createElement('div');tabs.className='plan-tabs';tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Plan sections');
-  for(const [key,label] of Object.entries(viewNames)) {const button=text('button',label);button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const keys=Object.keys(viewNames),next=keys[(keys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+keys.length)%keys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}container.append(tabs);
-  const viewer=renderCenterMarkdown(detail.views?.[centers.view]?.content||'This section was not provided for this run.');viewer.classList.add('reader');viewer.id='plan-viewer';viewer.setAttribute('role','tabpanel');viewer.setAttribute('aria-labelledby',`plan-tab-${centers.view}`);viewer.tabIndex=0;container.append(viewer);
-  if(detail.artifacts?.length) {const links=document.createElement('div');links.className='artifact-links';links.append(text('h4','Run artifacts'));for(const artifact of detail.artifacts) {if(!artifact.path)continue;links.append(centerButton(artifact.name||artifact.path,async()=>{const result=await api(`/api/runs/artifact?path=${encodeURIComponent(artifact.path)}`);viewer.classList.add('raw-preview');viewer.textContent=result.content||'This artifact is empty.';}));}container.append(links);}
+  for(const [key,label] of Object.entries(viewNames)) {const button=text('button',tr(`plans.tab.${key}`,label));button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const keys=Object.keys(viewNames),next=keys[(keys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+keys.length)%keys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}container.append(tabs);
+  const viewer=renderCenterMarkdown(detail.views?.[centers.view]?.content||tr('plans.sectionMissing','This section was not provided for this run.'));viewer.classList.add('reader');viewer.id='plan-viewer';viewer.setAttribute('role','tabpanel');viewer.setAttribute('aria-labelledby',`plan-tab-${centers.view}`);viewer.tabIndex=0;container.append(viewer);
+  if(detail.artifacts?.length) {const links=document.createElement('div');links.className='artifact-links';links.append(text('h4',tr('plans.runArtifacts','Run artifacts')));for(const artifact of detail.artifacts) {if(!artifact.path)continue;links.append(centerButton(artifact.name||artifact.path,async()=>{const result=await api(`/api/runs/artifact?path=${encodeURIComponent(artifact.path)}`);viewer.classList.add('raw-preview');viewer.textContent=result.content||'This artifact is empty.';}));}container.append(links);}
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
@@ -3400,7 +3538,7 @@ function renderAgentChat() {
   const tree = agentChatTree(sessions);
   agentChatChildren = tree.children;
   if (agentChat.openMenu && !(agentChatChildren.get(agentChat.openMenu) || []).length) agentChat.openMenu = '';
-  const allButton = text('button', 'All');
+  const allButton = text('button', tr('agentChat.all', 'All'));
   allButton.type = 'button';
   allButton.dataset.sessionId = '';
   allButton.setAttribute('aria-pressed', String(agentChat.selected === ''));
@@ -3432,19 +3570,19 @@ function renderAgentChat() {
     card.append(header);
     if (message.user_text) {
       const prompt = document.createElement('div'); prompt.className = 'agent-chat-prompt';
-      prompt.append(text('strong','You'), renderCenterMarkdown(message.user_text)); card.append(prompt);
+      prompt.append(text('strong',tr('agentChat.you','You')), renderCenterMarkdown(message.user_text)); card.append(prompt);
     }
     card.append(renderCenterMarkdown(message.text)); list.append(card);
   }
   const current = sessions.find(session => session.id === agentChat.selected);
-  if (!messages.length) list.append(text('p', agentChat.error ? agentChat.error : (current?.live && !current.linked ? 'Waiting for a matching local transcript.' : 'No completed responses yet.'), 'empty'));
+  if (!messages.length) list.append(text('p', agentChat.error ? agentChat.error : (current?.live && !current.linked ? tr('agentChat.waitingTranscript','Waiting for a matching local transcript.') : tr('agentChat.empty','No completed responses yet.')), 'empty'));
   // Follow new replies when already at the bottom, or when changing sessions.
   // Readers browsing older messages keep their visible message on refresh.
   const restored = anchor ? [...list.children].find(card => card.dataset.messageId === anchor.dataset.messageId) : null;
   list.scrollTop = followLatest ? list.scrollHeight : restored ? restored.offsetTop - anchorOffset : previousScroll;
   agentChat.renderedSelection = agentChat.selected;
   const target = agentChatTarget();
-  $('#agent-chat-target').textContent = `Reply to: ${target?.name || 'choose an active session'}`;
+  $('#agent-chat-target').textContent = `${tr('agentChat.replyTo','Reply to')}: ${target?.name || tr('agentChat.chooseSession','choose an active session')}`;
   $('#agent-chat-text').disabled = !target || agentChat.sending;
   $('#agent-chat-send').disabled = !target || agentChat.sending;
   const status = $('#agent-chat-status');
@@ -3738,7 +3876,12 @@ function setConnectionStatus(nextStatus, errorText = '') {
   }
   const dot = $('#conn-status-dot');
   const sr = $('#conn-status-sr');
-  const labels = {connected: 'Connected', connecting: 'Connecting', error: 'Connection error', disconnected: 'Disconnected'};
+  const labels = {
+    connected: tr('conn.connected', 'Connected'),
+    connecting: tr('conn.connecting', 'Connecting'),
+    error: tr('conn.error', 'Connection error'),
+    disconnected: tr('conn.disconnected', 'Disconnected'),
+  };
   const titleText = errorText ? `${labels[normalized]}: ${errorText}` : labels[normalized];
   if (dot) {
     dot.className = `conn-dot is-${normalized}`;
@@ -5014,15 +5157,24 @@ function renderCrons() {
   const list = $('#crons-list');
   list.replaceChildren();
   if (!crons.items.length) {
-    list.append(text('p', crons.volatile ? 'No crons. This Cockpit runs in non-persistent mode: crons are discarded when the app closes.' : 'No crons yet. Create one with New Cron, or ask an AiHead session to schedule one.'));
+    list.append(text('p', crons.volatile ? tr('crons.emptyVolatile', 'No crons. This Cockpit runs in non-persistent mode: crons are discarded when the app closes.') : tr('crons.empty', 'No crons yet. Create one with New Cron, or ask an AiHead session to schedule one.')));
     return;
   }
   const table = document.createElement('table');
   table.className = 'cron-table';
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const h of ['Enabled', 'Name', 'Schedule', 'Kind', 'Host', 'Source', 'Last run', 'Actions']) {
-    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  for (const [k, fallback] of [
+    ['crons.col.enabled', 'Enabled'],
+    ['crons.col.name', 'Name'],
+    ['crons.col.schedule', 'Schedule'],
+    ['crons.col.kind', 'Kind'],
+    ['crons.col.host', 'Host'],
+    ['crons.col.source', 'Source'],
+    ['crons.col.lastRun', 'Last run'],
+    ['crons.col.actions', 'Actions'],
+  ]) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = tr(k, fallback); headRow.append(th);
   }
   head.append(headRow);
   const body = document.createElement('tbody');
@@ -5068,17 +5220,17 @@ function renderCrons() {
     const scheduleCell = document.createElement('td');
     scheduleCell.append(text('code', cron.schedule || '', 'cron-schedule'));
     const kindCell = document.createElement('td');
-    kindCell.append(cronBadge(CRON_KIND_LABELS[cron.kind] || nice(cron.kind), `cron-kind kind-${cron.kind}`));
+    kindCell.append(cronBadge(tr(`crons.kind.${cron.kind}`, CRON_KIND_LABELS[cron.kind] || nice(cron.kind)), `cron-kind kind-${cron.kind}`));
     const hostCell = document.createElement('td');
     hostCell.append(text('span', cron.on || 'local', 'cron-host'));
     const sourceCell = document.createElement('td');
-    const source = cron.source === 'ai' ? 'AI' : cron.source === 'user' ? 'User' : nice(cron.source);
+    const source = cron.source === 'ai' ? tr('crons.source.ai', 'AI') : cron.source === 'user' ? tr('crons.source.user', 'User') : nice(cron.source);
     const sourceChip = cronBadge(source, `cron-source source-${cron.source || 'unknown'}`);
-    if (cron.source === 'ai') sourceChip.title = 'Created by an AiHead session';
+    if (cron.source === 'ai') sourceChip.title = tr('crons.createdByAi', 'Created by an AiHead session');
     sourceCell.append(sourceChip);
 
     const lastCell = document.createElement('td');
-    const lastStatus = cron.last_status ? nice(cron.last_status) : 'not run';
+    const lastStatus = cron.last_status ? trStatus(cron.last_status, nice(cron.last_status)) : tr('crons.notRun', 'not run');
     const lastClass = ['running', 'done', 'failed', 'cancelled'].includes(cron.last_status) ? cron.last_status : 'idle';
     const last = text('span', lastStatus, `status ${lastClass}`);
     last.title = absTime(cron.last_run_ms);
@@ -5088,7 +5240,7 @@ function renderCrons() {
     const actionsCell = document.createElement('td');
     const actionRow = document.createElement('div');
     actionRow.className = 'cron-actions';
-    const runBtn = text('button', 'Run now');
+    const runBtn = text('button', tr('btn.runNow', 'Run now'));
     runBtn.type = 'button';
     runBtn.className = 'cron-action';
     runBtn.setAttribute('aria-label', `Run cron ${cron.name} now`);
@@ -5103,7 +5255,7 @@ function renderCrons() {
         runBtn.disabled = false;
       }
     });
-    const editBtn = text('button', 'Edit');
+    const editBtn = text('button', tr('btn.edit', 'Edit'));
     editBtn.type = 'button';
     editBtn.className = 'cron-action';
     editBtn.setAttribute('aria-label', `Edit cron ${cron.name}`);
@@ -5134,7 +5286,7 @@ function openCronDialog(cron) {
   const form = $('#cron-form');
   form.reset();
   crons.editingId = cron?.id || null;
-  $('#cron-title').textContent = cron ? 'Edit Cron' : 'New Cron';
+  $('#cron-title').textContent = cron ? tr('crons.editTitle', 'Edit Cron') : tr('btn.newCron', 'New Cron');
   const hosts = $('#cron-host-options');
   hosts.replaceChildren();
   const seen = new Set();
@@ -5157,8 +5309,8 @@ function syncCronPromptLabel() {
   const form = $('#cron-form');
   const isCommand = form.elements.kind.value === 'command';
   const wrap = $('#cron-prompt-wrap');
-  wrap.firstChild.textContent = isCommand ? 'Command line' : 'Prompt';
-  form.elements.prompt.placeholder = isCommand ? 'Shell command to run on the host' : 'Describe the job for the AiHead worker';
+  wrap.firstChild.textContent = isCommand ? tr('crons.field.commandLine', 'Command line') : tr('crons.field.prompt', 'Prompt');
+  form.elements.prompt.placeholder = isCommand ? tr('crons.field.commandPlaceholder', 'Shell command to run on the host') : tr('crons.field.promptPlaceholder', 'Describe the job for the AiHead worker');
 }
 $('#cron-form').elements.kind.addEventListener('change', syncCronPromptLabel);
 $('#cron-schedule-help')?.addEventListener('click', e => {
@@ -5203,15 +5355,24 @@ function renderTasks() {
   const list = $('#tasks-list');
   list.replaceChildren();
   if (!tasks.items.length) {
-    list.append(text('p', 'No tasks recorded yet.'));
+    list.append(text('p', tr('tasks.empty', 'No tasks recorded yet.')));
     return;
   }
   const table = document.createElement('table');
   table.className = 'task-table';
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const h of ['Status', 'Objective', 'Origin', 'Host', 'Created', 'Updated', 'Session', 'Actions']) {
-    const th = document.createElement('th'); th.scope = 'col'; th.textContent = h; headRow.append(th);
+  for (const [k, fallback] of [
+    ['tasks.col.status', 'Status'],
+    ['tasks.col.objective', 'Objective'],
+    ['tasks.col.origin', 'Origin'],
+    ['tasks.col.host', 'Host'],
+    ['tasks.col.created', 'Created'],
+    ['tasks.col.updated', 'Updated'],
+    ['tasks.col.session', 'Session'],
+    ['tasks.col.actions', 'Actions'],
+  ]) {
+    const th = document.createElement('th'); th.scope = 'col'; th.textContent = tr(k, fallback); headRow.append(th);
   }
   head.append(headRow);
   const body = document.createElement('tbody');
@@ -5222,7 +5383,7 @@ function renderTasks() {
     row.dataset.id = task.id;
     const statusCell = document.createElement('td');
     const statusClass = ['running', 'done', 'failed', 'cancelled'].includes(task.status) ? task.status : 'idle';
-    statusCell.append(text('span', TASK_STATUS_LABELS[task.status] || nice(task.status), `status ${statusClass}`));
+    statusCell.append(text('span', trStatus(task.status, TASK_STATUS_LABELS[task.status] || nice(task.status)), `status ${statusClass}`));
     const objectiveCell = document.createElement('td');
     const objective = text('span', task.objective || task.id, 'task-objective');
     objective.title = task.objective || '';
@@ -5234,12 +5395,12 @@ function renderTasks() {
     }
     const taskStatus = String(task.status || '').toLowerCase();
     if (['completed', 'done', 'failed', 'canceled', 'cancelled'].includes(taskStatus) && task.verdict) {
-      const verdictEl = text('div', `Verdict: ${task.verdict}`, 'task-verdict cron-rel');
+      const verdictEl = text('div', `${tr('tasks.verdict', 'Verdict')}: ${task.verdict}`, 'task-verdict cron-rel');
       verdictEl.title = String(task.verdict);
       objectiveCell.append(verdictEl);
     }
     const originCell = document.createElement('td');
-    originCell.append(cronBadge(TASK_ORIGIN_LABELS[task.origin] || nice(task.origin), `task-origin origin-${task.origin || 'unknown'}`));
+    originCell.append(cronBadge(tr(`tasks.origin.${task.origin}`, TASK_ORIGIN_LABELS[task.origin] || nice(task.origin)), `task-origin origin-${task.origin || 'unknown'}`));
     const hostCell = document.createElement('td');
     hostCell.append(text('span', task.host || 'local', 'cron-host'));
     const createdCell = document.createElement('td');
@@ -5253,7 +5414,7 @@ function renderTasks() {
     const sessionCell = document.createElement('td');
     const session = String(task.session_address || '');
     if (session && live.has(session)) {
-      const open = text('button', 'Open session');
+      const open = text('button', tr('btn.openSession', 'Open session'));
       open.type = 'button';
       open.className = 'cron-action';
       open.title = session;
@@ -5261,17 +5422,17 @@ function renderTasks() {
       open.onclick = action(() => openTerminal(session));
       sessionCell.append(open);
     } else {
-      sessionCell.append(text('span', session ? 'closed' : '—', 'cron-rel'));
+      sessionCell.append(text('span', session ? tr('tasks.sessionClosed', 'closed') : '—', 'cron-rel'));
     }
     const actionsCell = document.createElement('td');
-    const del = text('button', 'Delete');
+    const del = text('button', tr('btn.delete', 'Delete'));
     del.type = 'button';
     del.className = 'cron-action danger';
     del.setAttribute('aria-label', `Delete task ${task.objective || task.id}`);
     del.onclick = action(async () => {
       const status = String(task.status || '').toLowerCase();
       const needsConfirm = ['running', 'pending', 'queued', 'scheduled'].includes(status);
-      if (needsConfirm && !confirm(`Delete task "${task.objective || task.id}"?`)) return;
+      if (needsConfirm && !confirm(`${tr('tasks.deleteConfirm', 'Delete task')} "${task.objective || task.id}"?`)) return;
       await api(`/api/tasks/${encodeURIComponent(task.id)}`, 'DELETE');
       await refreshTasks();
     });
@@ -5299,7 +5460,7 @@ $('#task-add-form')?.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const form = ev.currentTarget;
   const objective = String($('#task-objective-input')?.value || '').trim();
-  if (!objective) { notice('Objective is required.'); return; }
+  if (!objective) { notice(tr('tasks.objectiveRequired', 'Objective is required.')); return; }
   const info = String($('#task-info-input')?.value || '').trim();
   const origin = $('#task-origin-input')?.value || 'manual';
   const status = $('#task-status-input')?.value || 'pending';
@@ -6139,3 +6300,22 @@ function bindVaultView() {
   });
 }
 bindVaultView();
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cockpit:langchange', () => {
+    try {
+      setConnectionStatus(state.connStatus, state.connError);
+      renderFleet();
+      renderInbox();
+      renderPlanList();
+      if (centers.detail) renderPlanDetail();
+      renderAgentChat();
+      renderCrons();
+      renderTasks();
+      const layoutBtn = $('#layout-toggle');
+      if (layoutBtn) layoutBtn.textContent = state.split ? tr('terminals.focusView', 'Focus view') : tr('terminals.splitView', 'Split view');
+      const pauseBtn = $('#events-pause');
+      if (pauseBtn) pauseBtn.textContent = state.eventsPaused ? tr('btn.resume', 'Resume') : tr('btn.pause', 'Pause');
+    } catch { /* Ignore partial DOM states during tests. */ }
+  });
+}

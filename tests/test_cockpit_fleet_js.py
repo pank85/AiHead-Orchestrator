@@ -89,6 +89,8 @@ const status = t => String(t.status?.state || t.state || 'idle').toLowerCase();
 const harnessOf = () => 'shell';
 const harnessIcon = () => makeEl('span');
 const modelEffortOf = () => '';
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
 // Stubs for app.js helpers referenced by renderFleet but defined outside the extracted slice.
 const opened = [];
 const openTerminal = id => opened.push(id);
@@ -632,3 +634,122 @@ assert.deepEqual(cwdField.dispatched, ['input']);
     )
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_cockpit_quick_harness_and_recent_folders():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise Quick harness & recent folders JavaScript")
+
+    root = Path(__file__).resolve().parents[1]
+    app = root / "src/herdr_master/cockpit/static/app.js"
+    i18n = root / "src/herdr_master/cockpit/static/i18n.js"
+    source = app.read_text()
+    folder_js = source[
+        source.index("const folderDialog=$('#folder-dialog')") : source.index(
+            "async function loadLauncherData() {"
+        )
+    ]
+    script = (
+        """
+const assert = require('node:assert/strict');
+const store = new Map();
+global.localStorage = {
+  getItem: k => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => { store.set(k, String(v)); },
+  removeItem: k => { store.delete(k); },
+};
+function makeEl(tag = 'div') {
+  return {
+    tagName: tag.toUpperCase(), className: '', textContent: '', title: '', value: '',
+    open: false, disabled: false, hidden: false, dataset: {}, children: [],
+    contains: () => false, listeners: {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    focus() { this.focused = true; },
+    showModal() { this.open = true; },
+    close() { this.open = false; for (const fn of this.listeners.close || []) fn(); },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+  };
+}
+const dom = {};
+const state = {experts: [], harnesses: {}};
+const $ = sel => dom[sel] ??= makeEl(sel === '#folder-dialog' ? 'dialog' : 'div');
+const document = {activeElement: null, createElement: tag => makeEl(tag)};
+const text = (tag, value, className) => Object.assign(makeEl(tag), {textContent: String(value ?? ''), className});
+const opened = [];
+const notices = [];
+const notice = msg => notices.push(msg);
+const refreshFleet = async () => {};
+const openTerminal = address => opened.push(address);
+const action = fn => async event => { try { await fn(event); } catch (error) { notice(error.message); } };
+const calls = [];
+const api = async (url, method = 'GET', body) => {
+  calls.push({url, method, body});
+  if (url.startsWith('/api/folders/browse')) {
+    return {path: '/home/me/proj', parent: null, directories: []};
+  }
+  return {address: 'term-1', state: 'ready'};
+};
+URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(init || {})); }
+  toString() { return [...this.map].map(([k, v]) => k + '=' + v).join('&'); } };
+"""
+        + folder_js
+        + """
+(async () => {
+  // 1. Opening Quick populates fallback harnesses with Default (Auto) first.
+  await $('#fast-aihead-open').onclick({});
+  const sel = $('#folder-quick-harness');
+  assert.equal(sel.children[0].value, '');
+  assert.equal(sel.children[0].textContent, 'Default (Auto)');
+  assert.deepEqual(sel.children.slice(1).map(o => o.value), ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo']);
+  assert.equal(sel.value, '');
+
+  // 2. Selecting a harness persists to localStorage and passes kind/harness on launch.
+  sel.value = 'codex';
+  for (const fn of sel.listeners.change || []) fn({target: sel});
+  assert.equal(localStorage.getItem('cockpit.quick.harness'), 'codex');
+
+  $('#folder-path-input').value = '/home/me/alpha';
+  await runFastLaunch({skill: 'aihead'});
+  assert.deepEqual(calls.at(-1), {url: '/api/aihead/ensure', method: 'POST', body: {cwd: '/home/me/alpha', kind: 'codex'}});
+
+  $('#folder-path-input').value = '/home/me/beta';
+  await runFastLaunch({skill: 'ergo'});
+  assert.deepEqual(calls.at(-1), {url: '/api/workflows/launch', method: 'POST', body: {cwd: '/home/me/beta', skill: 'ergo', intent: '', allow_standalone: true, harness: 'codex'}});
+
+  $('#folder-path-input').value = '/home/me/gamma';
+  await runFastLaunch({expert: 'sql-guru'});
+  assert.deepEqual(calls.at(-1), {url: '/api/experts/sql-guru/launch', method: 'POST', body: {cwd: '/home/me/gamma', harness: 'codex'}});
+
+  // 3. Recent folders: deduplicated, newest first, capped at 5, basename label + full path title.
+  for (const p of ['/home/me/delta', '/home/me/epsilon', '/home/me/zeta', '/home/me/beta/']) {
+    recordQuickRecentFolder(p);
+  }
+  const savedRecent = JSON.parse(localStorage.getItem('cockpit.quick.recentFolders'));
+  assert.deepEqual(savedRecent, ['/home/me/beta', '/home/me/zeta', '/home/me/epsilon', '/home/me/delta', '/home/me/gamma']);
+
+  // Re-opening Quick restores persisted harness and renders recent folder buttons.
+  state.harnesses = {codex: {}, pi: {}};
+  await $('#fast-aihead-open').onclick({});
+  assert.equal(sel.value, 'codex');
+  assert.deepEqual(sel.children.slice(1).map(o => o.value), ['codex', 'pi']);
+  const recentBtns = $('#folder-quick-recent').children;
+  assert.equal(recentBtns.length, 5);
+  assert.equal(recentBtns[0].title, '/home/me/beta');
+  assert.equal(recentBtns[0].children[0].textContent, 'beta');
+  assert.equal($('#folder-quick-recent-group').hidden, false);
+
+  // Clicking a recent folder button fills the folder input.
+  recentBtns[1].onclick();
+  assert.equal($('#folder-path-input').value, '/home/me/zeta');
+  assert.equal($('#folder-use').disabled, false);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+    i18n_src = i18n.read_text()
+    for key in ("'quick.harness'", "'quick.harnessDefault'", "'quick.recentFolders'"):
+        assert key in i18n_src
