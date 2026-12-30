@@ -100,6 +100,10 @@ class Services:
     async def workspace_summary(self):
         return {"name": "test"}
 
+    async def list_tasks_async(self, task_store, *, on=None):
+        self.calls.append(("list_tasks_async", (task_store,), {"on": on}))
+        return task_store.list()
+
     def __getattr__(self, name):
         def call(*args, **kwargs):
             self.calls.append((name, args, kwargs))
