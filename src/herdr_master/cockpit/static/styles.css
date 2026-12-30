@@ -1477,6 +1477,12 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
   outline: 2px solid var(--accent, #6ea8ff);
   outline-offset: 2px;
 }
+.folder-quick-harness-btn {
+  min-height: 36px;
+  min-width: 36px;
+  margin: 0;
+  padding: 6px 11px;
+}
 .folder-entry-btn {
   display: flex;
   align-items: center;
