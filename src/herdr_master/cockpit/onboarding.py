@@ -14,6 +14,7 @@ Skips:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -42,6 +43,12 @@ NEW_SESSION_EVENT_TYPES = frozenset(
 )
 
 _HARNESS_ROLE_SIGNALS = frozenset({"head", "worker", "expert"})
+_SEND_RETRY_DELAYS = (0.25, 0.5, 1.0)
+
+
+def _is_transient_send_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "still starting" in msg or "not settled" in msg
 
 ONBOARDING_MESSAGE = (
     "[Cockpit Onboarding — one-time reference]\n"
@@ -348,11 +355,26 @@ class SessionOnboarder:
 
         if bridge is None or not hasattr(bridge, "send_terminal"):
             return False
-        try:
-            await bridge.send_terminal(address, self.message, force=False)
-        except Exception as exc:
-            logger.warning("cockpit onboarding: failed to send to %s: %s", address, exc)
-            return False
+        for attempt in range(len(_SEND_RETRY_DELAYS) + 1):
+            try:
+                await bridge.send_terminal(address, self.message, force=False)
+                break
+            except Exception as exc:
+                if _is_transient_send_error(exc):
+                    if attempt < len(_SEND_RETRY_DELAYS):
+                        await asyncio.sleep(_SEND_RETRY_DELAYS[attempt])
+                        continue
+                    self._seen.discard(address)
+                    logger.warning(
+                        "cockpit onboarding: transient send failure to %s after %d attempts; "
+                        "releasing for retry: %s",
+                        address,
+                        attempt + 1,
+                        exc,
+                    )
+                    return False
+                logger.warning("cockpit onboarding: failed to send to %s: %s", address, exc)
+                return False
 
         self._persist_onboarded(address)
         logger.info("cockpit onboarding: sent one-time onboarding to %s", address)
