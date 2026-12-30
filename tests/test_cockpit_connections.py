@@ -1530,4 +1530,153 @@ async def test_bridge_prefers_bare_harness_name_unless_same_host_os_confirmed(
     assert same_os_bridge.rpc_calls[-1][1]["argv"][0] == str(fake_local_agy.resolve())
 
 
+# ---------------------------------------------------------------------------
+# Active machine persistence (server-side across ephemeral WebView2 restarts)
+# ---------------------------------------------------------------------------
+
+
+def test_connection_store_active_machine_persistence_and_backwards_compat(tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True)
+    # Legacy connections.json lacking active_machine
+    legacy = {
+        "version": 1,
+        "active_id": "local",
+        "connections": [ConnectionProfile.default_local().to_dict()],
+    }
+    (cfg_dir / "connections.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    store = ConnectionStore(cfg_dir)
+    profiles, active_id, active_machine = store.load_state()
+    assert [p.id for p in profiles] == [DEFAULT_LOCAL_ID]
+    assert active_id == DEFAULT_LOCAL_ID
+    assert active_machine == ""
+    # Legacy 2-tuple load() still works
+    assert store.load()[1] == DEFAULT_LOCAL_ID
+
+    # Persist active_machine and verify reload
+    assert store.set_active_machine("linux-dev") == "linux-dev"
+    reloaded = ConnectionStore(cfg_dir)
+    _, active_id2, active_machine2 = reloaded.load_state()
+    assert active_id2 == DEFAULT_LOCAL_ID
+    assert active_machine2 == "linux-dev"
+
+    # Adding a new connection preserves active_machine
+    ssh = ConnectionProfile(id="gpu", name="GPU", kind="ssh", host="gpu.lan")
+    reloaded.add(ssh)
+    assert reloaded.load_state()[2] == "linux-dev"
+
+    # Switching active connection to another profile clears active_machine
+    reloaded.set_active("gpu")
+    assert reloaded.load_state()[1:] == ("gpu", "")
+
+    # Setting active_machine on gpu then removing gpu resets both
+    reloaded.set_active_machine("gpu-peer")
+    assert reloaded.load_state()[1:] == ("gpu", "gpu-peer")
+    reloaded.remove("gpu")
+    assert reloaded.load_state()[1:] == (DEFAULT_LOCAL_ID, "")
+
+    # Clearing active_machine with empty string or None persists ""
+    reloaded.set_active_machine("linux-dev")
+    assert reloaded.set_active_machine("") == ""
+    assert reloaded.load_state()[2] == ""
+    assert reloaded.set_active_machine(None) == ""
+
+    # Validation rejects invalid active_machine values
+    for bad in ("-bad", "bad\nline", 123):
+        with pytest.raises(CockpitError) as exc:
+            reloaded.set_active_machine(bad)
+        assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_server_active_machine_endpoint_persists_across_restarts(tmp_path):
+    def make_bridge(profile: ConnectionProfile) -> FakeBridge:
+        return FakeBridge(
+            profile.id,
+            is_remote=profile.kind != "local",
+            machines=[{"name": "linux-peer", "os": "linux"}],
+        )
+
+    def make_services(profile: ConnectionProfile, _b: FakeBridge) -> FakeServices:
+        return FakeServices(profile.id)
+
+    mgr1 = ConnectionManager(
+        config_dir=tmp_path,
+        project_root=tmp_path,
+        bridge_factory=make_bridge,
+        services_factory=make_services,
+    )
+    server1 = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=tmp_path),
+        connections=mgr1,
+    )
+    await server1.start()
+    try:
+        status, data = await _http(server1, "/api/connections")
+        assert status == 200
+        assert data["active_id"] == "local"
+        assert data["active_machine"] == ""
+
+        # Persist active_machine via PUT /api/connections/machine
+        status, updated = await _http(
+            server1,
+            "/api/connections/machine",
+            method="PUT",
+            body={"machine": "linux-peer"},
+        )
+        assert status == 200
+        assert updated == {"active_id": "local", "active_machine": "linux-peer"}
+
+        status, after = await _http(server1, "/api/connections")
+        assert status == 200
+        assert after["active_machine"] == "linux-peer"
+
+        # Invalid machine rejected with 400
+        status, _ = await _http(
+            server1,
+            "/api/connections/machine",
+            method="PUT",
+            body={"machine": "-oBad"},
+        )
+        assert status == 400
+    finally:
+        await server1.stop()
+
+    # Simulate desktop restart on a brand new ephemeral port
+    mgr2 = ConnectionManager(
+        config_dir=tmp_path,
+        project_root=tmp_path,
+        bridge_factory=make_bridge,
+        services_factory=make_services,
+    )
+    server2 = CockpitServer(
+        CockpitConfig(port=0, token="secret", auth_dir=tmp_path),
+        connections=mgr2,
+    )
+    await server2.start()
+    try:
+        status, restored = await _http(server2, "/api/connections")
+        assert status == 200
+        assert restored["active_id"] == "local"
+        assert restored["active_machine"] == "linux-peer"
+
+        # POST /api/connections/machine also clears active_machine
+        status, cleared = await _http(
+            server2,
+            "/api/connections/machine",
+            method="POST",
+            body={"active_machine": ""},
+        )
+        assert status == 200
+        assert cleared == {"active_id": "local", "active_machine": ""}
+
+        status, final = await _http(server2, "/api/connections")
+        assert status == 200
+        assert final["active_machine"] == ""
+    finally:
+        await server2.stop()
+
+
+
 

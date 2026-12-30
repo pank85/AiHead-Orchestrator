@@ -4171,6 +4171,7 @@ async function switchMachine(machineName) {
   notice(state.machine ? `Target host peer: ${state.machine}` : `Target host: ${active?.name || state.conn || 'Local'}`);
   terminalSkillCheck = null;
   await Promise.allSettled([
+    api('/api/connections/machine', 'PUT', {machine: state.machine}).catch(() => {}),
     refreshCenters(),
     refreshAgentChat(true),
     refreshTasks(),
@@ -4295,7 +4296,13 @@ async function bootstrapCockpit() {
   loadSavedConnectionTarget();
   syncConnKindFields();
   try {
-    await refreshConnections();
+    const connData = await refreshConnections();
+    const serverMachine = typeof connData?.active_machine === 'string' ? connData.active_machine.trim() : '';
+    if (!state.machine && serverMachine && (!connData?.active_id || state.conn === connData.active_id)) {
+      state.machine = serverMachine;
+      persistConnectionTarget();
+      renderConnectionSwitcher();
+    }
   } catch {
     state.conn = state.conn || 'local';
     renderConnectionSwitcher();

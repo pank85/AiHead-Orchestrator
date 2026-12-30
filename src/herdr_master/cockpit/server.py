@@ -1020,6 +1020,9 @@ class CockpitServer:
                 return self.connections.list_connections(), 200
             if method == "POST":
                 return await self.connections.add_connection(data), 201
+        if path == "/api/connections/machine" and method in {"PUT", "POST"}:
+            machine = data.get("machine") if "machine" in data else data.get("active_machine", "")
+            return self.connections.set_active_machine(machine), 200
         if (
             len(raw_segments) >= 4
             and raw_segments[0] == ""
