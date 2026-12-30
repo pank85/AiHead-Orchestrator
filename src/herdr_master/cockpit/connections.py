@@ -71,6 +71,19 @@ def _clean_optional_str(value: Any, *, field_name: str) -> str | None:
     return cleaned or None
 
 
+def _normalize_active_machine(value: Any) -> str:
+    cleaned = _clean_optional_str(value, field_name="active_machine")
+    if cleaned is None:
+        return ""
+    if cleaned.startswith("-"):
+        raise CockpitError(
+            "active_machine must not start with '-'",
+            status_code=400,
+            code="invalid_connection",
+        )
+    return cleaned
+
+
 def _slugify(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")
     if not slug:
@@ -418,9 +431,10 @@ class ConnectionStore:
         self.path = self.config_dir / "connections.json"
         self.lock_path = self.config_dir / ".connections.lock"
 
-    def _read_unlocked(self) -> tuple[list[ConnectionProfile], str]:
+    def _read_state_unlocked(self) -> tuple[list[ConnectionProfile], str, str]:
         profiles: list[ConnectionProfile] = []
         active_id = DEFAULT_LOCAL_ID
+        active_machine = ""
         if self.path.is_file():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -430,6 +444,12 @@ class ConnectionStore:
                 raw_active = raw.get("active_id")
                 if isinstance(raw_active, str) and raw_active.strip():
                     active_id = raw_active.strip()
+                raw_machine = raw.get("active_machine")
+                if isinstance(raw_machine, str):
+                    try:
+                        active_machine = _normalize_active_machine(raw_machine)
+                    except CockpitError:
+                        active_machine = ""
                 raw_items = raw.get("connections")
                 if isinstance(raw_items, list):
                     seen: set[str] = set()
@@ -445,10 +465,19 @@ class ConnectionStore:
             profiles.insert(0, ConnectionProfile.default_local())
         if not any(p.id == active_id for p in profiles):
             active_id = DEFAULT_LOCAL_ID
+            active_machine = ""
+        return profiles, active_id, active_machine
+
+    def _read_unlocked(self) -> tuple[list[ConnectionProfile], str]:
+        profiles, active_id, _ = self._read_state_unlocked()
         return profiles, active_id
 
     def _write_unlocked(
-        self, profiles: Sequence[ConnectionProfile], *, active_id: str
+        self,
+        profiles: Sequence[ConnectionProfile],
+        *,
+        active_id: str,
+        active_machine: str = "",
     ) -> None:
         ordered = list(profiles)
         if not any(p.id == DEFAULT_LOCAL_ID for p in ordered):
@@ -456,12 +485,14 @@ class ConnectionStore:
         effective_active = (
             active_id if any(p.id == active_id for p in ordered) else DEFAULT_LOCAL_ID
         )
+        effective_machine = _normalize_active_machine(active_machine)
         self.config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name != "nt":
             os.chmod(self.config_dir, 0o700)
         payload = {
             "version": 1,
             "active_id": effective_active,
+            "active_machine": effective_machine,
             "connections": [profile.to_dict() for profile in ordered],
         }
         fd_tmp, tmp_name = tempfile.mkstemp(dir=self.config_dir, prefix=".connections-")
@@ -477,21 +508,29 @@ class ConnectionStore:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
 
-    def load(self) -> tuple[list[ConnectionProfile], str]:
+    def load_state(self) -> tuple[list[ConnectionProfile], str, str]:
         if not self.path.exists():
-            return [ConnectionProfile.default_local()], DEFAULT_LOCAL_ID
+            return [ConnectionProfile.default_local()], DEFAULT_LOCAL_ID, ""
         with file_lock(self.lock_path, shared=True):
-            return self._read_unlocked()
+            return self._read_state_unlocked()
+
+    def load(self) -> tuple[list[ConnectionProfile], str]:
+        profiles, active_id, _ = self.load_state()
+        return profiles, active_id
 
     def save(
-        self, profiles: Sequence[ConnectionProfile], *, active_id: str = DEFAULT_LOCAL_ID
+        self,
+        profiles: Sequence[ConnectionProfile],
+        *,
+        active_id: str = DEFAULT_LOCAL_ID,
+        active_machine: str = "",
     ) -> None:
         with file_lock(self.lock_path):
-            self._write_unlocked(profiles, active_id=active_id)
+            self._write_unlocked(profiles, active_id=active_id, active_machine=active_machine)
 
     def add(self, profile: ConnectionProfile) -> ConnectionProfile:
         with file_lock(self.lock_path):
-            profiles, active_id = self._read_unlocked()
+            profiles, active_id, active_machine = self._read_state_unlocked()
             if any(existing.id == profile.id for existing in profiles):
                 raise CockpitError(
                     f"Connection '{profile.id}' already exists",
@@ -499,7 +538,7 @@ class ConnectionStore:
                     code="conflict",
                 )
             profiles.append(profile)
-            self._write_unlocked(profiles, active_id=active_id)
+            self._write_unlocked(profiles, active_id=active_id, active_machine=active_machine)
             return profile
 
     def remove(self, conn_id: str) -> ConnectionProfile:
@@ -510,7 +549,7 @@ class ConnectionStore:
                 code="bad_request",
             )
         with file_lock(self.lock_path):
-            profiles, active_id = self._read_unlocked()
+            profiles, active_id, active_machine = self._read_state_unlocked()
             removed: ConnectionProfile | None = None
             remaining: list[ConnectionProfile] = []
             for profile in profiles:
@@ -525,20 +564,29 @@ class ConnectionStore:
                     code="not_found",
                 )
             next_active = DEFAULT_LOCAL_ID if active_id == conn_id else active_id
-            self._write_unlocked(remaining, active_id=next_active)
+            next_machine = "" if active_id == conn_id else active_machine
+            self._write_unlocked(remaining, active_id=next_active, active_machine=next_machine)
             return removed
 
     def set_active(self, conn_id: str) -> str:
         with file_lock(self.lock_path):
-            profiles, _ = self._read_unlocked()
+            profiles, prev_active, active_machine = self._read_state_unlocked()
             if not any(profile.id == conn_id for profile in profiles):
                 raise CockpitError(
                     f"Connection '{conn_id}' not found",
                     status_code=404,
                     code="not_found",
                 )
-            self._write_unlocked(profiles, active_id=conn_id)
+            next_machine = active_machine if conn_id == prev_active else ""
+            self._write_unlocked(profiles, active_id=conn_id, active_machine=next_machine)
             return conn_id
+
+    def set_active_machine(self, machine: Any) -> str:
+        normalized = _normalize_active_machine(machine)
+        with file_lock(self.lock_path):
+            profiles, active_id, _ = self._read_state_unlocked()
+            self._write_unlocked(profiles, active_id=active_id, active_machine=normalized)
+            return normalized
 
 
 @dataclass
@@ -602,7 +650,7 @@ class ConnectionManager:
         self._services_factory = services_factory
         self._lock = asyncio.Lock()
 
-        profiles, saved_active_id = self.store.load()
+        profiles, saved_active_id, saved_active_machine = self.store.load_state()
         self._entries: dict[str, ManagedConnection] = {
             profile.id: ManagedConnection(id=profile.id, profile=profile)
             for profile in profiles
@@ -627,15 +675,18 @@ class ConnectionManager:
                 ephemeral=True,
             )
             self.active_id = cli_id
+            self.active_machine = ""
         elif default_bridge is not None or default_services is not None:
             local_entry = self._entries[DEFAULT_LOCAL_ID]
             local_entry.bridge = default_bridge
             local_entry.services = default_services
             self.active_id = DEFAULT_LOCAL_ID
+            self.active_machine = saved_active_machine if saved_active_id == DEFAULT_LOCAL_ID else ""
         else:
             self.active_id = (
                 saved_active_id if saved_active_id in self._entries else DEFAULT_LOCAL_ID
             )
+            self.active_machine = saved_active_machine if self.active_id == saved_active_id else ""
 
     @property
     def active_entry(self) -> ManagedConnection:
@@ -706,9 +757,20 @@ class ConnectionManager:
     def list_connections(self) -> dict[str, Any]:
         return {
             "active_id": self.active_id,
+            "active_machine": self.active_machine,
             "connections": [
                 entry.to_dict(active_id=self.active_id) for entry in self._entries.values()
             ],
+        }
+
+    def set_active_machine(self, machine: Any) -> dict[str, Any]:
+        normalized = _normalize_active_machine(machine)
+        self.active_machine = normalized
+        if not self.active_entry.ephemeral:
+            self.store.set_active_machine(normalized)
+        return {
+            "active_id": self.active_id,
+            "active_machine": self.active_machine,
         }
 
     async def test_connection(self, conn_id: str) -> dict[str, Any]:
@@ -794,11 +856,15 @@ class ConnectionManager:
 
     async def select_active(self, conn_id: str) -> dict[str, Any]:
         entry = await self.ensure_ready(conn_id, start_stream=True)
+        changed = entry.id != self.active_id
         self.active_id = entry.id
+        if changed:
+            self.active_machine = ""
         if not entry.ephemeral:
             self.store.set_active(entry.id)
         return {
             "active_id": self.active_id,
+            "active_machine": self.active_machine,
             "connection": entry.to_dict(active_id=self.active_id),
         }
 
@@ -835,6 +901,7 @@ class ConnectionManager:
         self._entries.pop(conn_id, None)
         if self.active_id == conn_id:
             self.active_id = DEFAULT_LOCAL_ID
+            self.active_machine = ""
             await self.ensure_ready(DEFAULT_LOCAL_ID, start_stream=True)
         return {"removed": conn_id, "active_id": self.active_id}
 
