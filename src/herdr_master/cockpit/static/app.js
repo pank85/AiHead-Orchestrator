@@ -3122,9 +3122,10 @@ const centers={items:[], plans:[], filter:'pending', planFilter:'all', selected:
 const inboxOpenState=new Map();
 const viewNames={plan:'1. Plan',summary:'2. Persona / AiHead Summary & Decisions',spec:'3. Spec',prompt:'4. Original Prompt'};
 const nice=value=>String(value||'unknown').split('_').map(word=>word.charAt(0).toUpperCase()+word.slice(1)).join(' ');
-const sourceName=item=>`${({aihead:'AiHead','herdr-master':'Herdr-Master'})[item.source_role]||nice(item.source_role)}${item.source_name?` · ${item.source_name}`:''}`;
+const isRawDropStem=value=>/^\d{10,}-[a-f0-9]{6,}$/i.test(String(value||'').trim());
+const sourceName=item=>{const role=({aihead:'AiHead','herdr-master':'Herdr-Master'})[item.source_role]||nice(item.source_role);const name=String(item.source_name||'').trim();return name&&!isRawDropStem(name)?`${role} · ${name}`:role;};
 function countBadge(selector,count) { const badge=$(selector); badge.hidden=!(count>0); badge.textContent=String(count||0); }
-function pill(value) { const labels={approved_by_ai:'Approved by AI'};const el=text('span',trStatus(value,labels[value]||nice(value)),'center-pill');if(['pending','approved_by_ai','approved','changes_requested','archived'].includes(value))el.classList.add(`status-${value}`);return el; }
+function pill(value) { const labels={approved_by_ai:'Approved by AI'};const el=text('span',trStatus(value,labels[value]||nice(value)),'center-pill');if(['pending','approved_by_ai','approved','changes_requested','archived','answered','dismissed'].includes(value))el.classList.add(`status-${value}`);if(['question','blocker','update'].includes(value))el.classList.add(`kind-${value}`);return el; }
 function centerButton(label,handler,cls='') {const button=text('button',label,cls);button.type='button';button.onclick=action(handler);return button;}
 function sessionButton(item) { return centerButton(tr('btn.openSession','Open Session'),()=>openTerminal(item.source_terminal)); }
 function confirmDeletion(message) {const dialog=$('#confirm-dialog');$('#confirm-message').textContent=message;dialog.returnValue='cancel';return new Promise(resolve=>{dialog.addEventListener('close',()=>resolve(dialog.returnValue==='delete'),{once:true});dialog.showModal();});}
@@ -3212,7 +3213,8 @@ function renderInbox() {
   const items=centers.items.filter(item=>centers.filter==='all'||(centers.filter==='pending'?item.status==='pending':centers.filter==='questions'?['question','blocker'].includes(item.kind):item.kind==='update'));
   if(!items.length) {list.append(text('p',tr('inbox.empty','No items in this view.'),'empty'));return;}
   for(const item of items) {
-    const card=document.createElement('details');card.className='card inbox-card';const previous=inboxOpenState.get(item.id);card.open=previous?.status===item.status?previous.open:item.status==='pending';card.addEventListener('toggle',()=>inboxOpenState.set(item.id,{status:item.status,open:card.open}));const summary=document.createElement('summary');summary.className='center-summary'; const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(item.kind),pill(item.status),text('span',sourceName(item),'center-source'));
+    const card=document.createElement('details');card.className='card inbox-card';card.setAttribute('data-kind',item.kind||'update');card.setAttribute('data-status',item.status||'pending');const previous=inboxOpenState.get(item.id);card.open=previous?.status===item.status?previous.open:item.status==='pending';card.addEventListener('toggle',()=>inboxOpenState.set(item.id,{status:item.status,open:card.open}));const summary=document.createElement('summary');summary.className='center-summary'; const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(item.kind),pill(item.status),text('span',sourceName(item),'center-source'));
+    if(item.source_terminal) meta.append(text('span',item.source_terminal,'meta-chip meta-chip-terminal'));
     if(item.created_ms) {const date=new Date(item.created_ms);if(!Number.isNaN(date.valueOf())) {const time=text('time',date.toLocaleString());time.dateTime=date.toISOString();meta.append(time);}}
     summary.append(text('strong',item.title||tr('inbox.untitled','Untitled')),meta);if(item.status==='pending'&&item.options?.length)summary.append(text('small',tr('inbox.choicesAvailable','Choices available'),'center-hint'));card.append(summary,renderCenterMarkdown(item.body));
     if(item.reply) card.append(text('div',`${tr('inbox.replyPrefix','Reply')}: ${item.reply}`,'center-reply'));
@@ -3236,7 +3238,7 @@ function renderInbox() {
       }
       card.append(errBox);
     }
-    const controls=document.createElement('div'); controls.className='button-row';
+    const controls=document.createElement('div'); controls.className='button-row inbox-card-actions';
     if(item.status==='pending') {
       if(Array.isArray(item.options)&&item.options.length) {const choices=document.createElement('div');choices.className='button-row center-choices';for(const choice of item.options) {const label=typeof choice==='string'?choice:choice?.label,value=typeof choice==='string'?choice:choice?.value;if(typeof label!=='string'||typeof value!=='string')continue;const recommended=item.recommended&&(item.recommended===value||item.recommended===label);choices.append(centerButton(`${label}${recommended?' · Recommended':''}`,async event=>{const button=event?.currentTarget; if(button) button.disabled=true; try {const result=await inboxReply(item,value);if(result.delivery?.skipped){notice('Item already answered - reply not delivered. Use Send follow-up to force delivery.');return;}if(result.delivered===false){const err=result.delivery?.error;notice(err?`Delivery failed: ${err}`:'Reply recorded, but not delivered to the source session.');}else notice('Reply delivered.');await refreshInbox();} finally {if(button) button.disabled=false; }},recommended?'primary':''));}card.append(choices);}
       card.append(buildInboxReplyForm(item));
@@ -3246,7 +3248,7 @@ function renderInbox() {
       details.append(text('summary',tr('btn.sendFollowUp','Send follow-up')),buildInboxReplyForm(item,{placeholder:tr('inbox.followUpPlaceholder','Write a follow-up reply... (Enter or Ctrl+Enter to send)'),followUp:true}));
       card.append(details);
     }
-    controls.append(centerButton(tr('btn.delete','Delete'),async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();}));
+    controls.append(centerButton(tr('btn.delete','Delete'),async()=>{await api(`/api/inbox/${encodeURIComponent(item.id)}`,'DELETE');await refreshInbox();},'danger'));
     if(item.source_terminal) controls.append(sessionButton(item)); card.append(controls);list.append(card);
   }
 }
@@ -3276,18 +3278,82 @@ async function refreshPlans() {
   })();
   return refreshPlans.flight;
 }
+function appendPlanMetaChips(container, plan, {includeTime = true} = {}) {
+  let count = 0;
+  const addChip = (label, value, cls = '') => {
+    const cleaned = String(value || '').trim();
+    if (!cleaned) return;
+    const chip = document.createElement('span');
+    chip.className = `meta-chip${cls ? ` ${cls}` : ''}`;
+    if (label) {
+      chip.append(text('span', label, 'meta-chip-label'), document.createTextNode(cleaned));
+    } else {
+      chip.textContent = cleaned;
+    }
+    container.append(chip);
+    count += 1;
+  };
+  addChip('', plan.source_terminal, 'meta-chip-terminal');
+  addChip('Persona', plan.persona, 'meta-chip-persona');
+  addChip('Harness', plan.harness, 'meta-chip-harness');
+  const modelText = [String(plan.model || '').trim(), String(plan.effort || '').trim()].filter(Boolean).join(' · ');
+  addChip(plan.model ? 'Model' : 'Effort', modelText, 'meta-chip-model');
+  if (includeTime && plan.created_ms) {
+    const date = new Date(plan.created_ms);
+    if (!Number.isNaN(date.valueOf())) {
+      const time = text('time', date.toLocaleString());
+      time.dateTime = date.toISOString();
+      container.append(time);
+      count += 1;
+    }
+  }
+  return count;
+}
 function renderPlanList() {
-  const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p',tr('plans.empty','No plans found in this view.')));return;}
-  for(const plan of plans) {const button=document.createElement('button');button.type='button';button.className='plan-row';button.setAttribute('aria-expanded',String(plan.id===centers.selected));button.setAttribute('aria-controls','plan-detail');const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(plan.status),text('span',sourceName(plan),'center-source'));const indicators=text('small',Object.keys(viewNames).map(key=>`${plan[`has_${key}`]?'✓':'–'} ${nice(key)}`).join('  ·  '));button.append(text('strong',plan.title||tr('plans.untitled','Untitled plan')),meta,indicators);button.onclick=action(()=>{if(centers.selected===plan.id){centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));renderPlanList();return;}return selectPlan(plan.id);});list.append(button);}
+  const list=$('#plans-list');list.replaceChildren();const plans=centers.plans.filter(plan=>centers.planFilter==='all'||plan.status===centers.planFilter);if(!plans.length) {list.append(text('p',tr('plans.empty','No plans found in this view.'),'empty'));return;}
+  for(const plan of plans) {
+    const button=document.createElement('button');button.type='button';button.className='plan-row';button.setAttribute('data-status',plan.status||'pending');button.setAttribute('aria-expanded',String(plan.id===centers.selected));button.setAttribute('aria-controls','plan-detail');
+    const title=text('strong',plan.title||tr('plans.untitled','Untitled plan'),'plan-row-title');
+    const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(plan.status),text('span',sourceName(plan),'center-source'));
+    if(plan.created_ms) {const date=new Date(plan.created_ms);if(!Number.isNaN(date.valueOf())) {const time=text('time',date.toLocaleDateString());time.dateTime=date.toISOString();time.title=date.toLocaleString();meta.append(time);}}
+    button.append(title,meta);
+    const chips=document.createElement('div');chips.className='plan-row-chips';
+    if(appendPlanMetaChips(chips,plan,{includeTime:false})>0) button.append(chips);
+    const availableSections=Object.keys(viewNames).filter(key=>plan[`has_${key}`]);
+    if(availableSections.length) {
+      const sections=document.createElement('div');sections.className='plan-row-sections';
+      for(const key of availableSections) sections.append(text('span',nice(key),'plan-section-badge'));
+      button.append(sections);
+    }
+    button.onclick=action(()=>{if(centers.selected===plan.id){centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));renderPlanList();return;}return selectPlan(plan.id);});
+    list.append(button);
+  }
 }
 async function selectPlan(id) {centers.selected=id;renderPlanList();const detail=await api(`/api/plans/${encodeURIComponent(id)}`);if(centers.selected!==id)return;centers.detail=detail;centers.view='plan';renderPlanDetail();}
 function renderPlanDetail() {
   const detail=centers.detail, container=$('#plan-detail');if(!detail)return;container.replaceChildren();
-  const meta=document.createElement('div');meta.className='center-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));if(detail.source_terminal)meta.append(sessionButton(detail));meta.append(centerButton(tr('btn.delete','Delete'),async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));await refreshPlans();}));container.append(text('h3',detail.title||tr('plans.untitled','Untitled plan')),meta);
+  const header=document.createElement('div');header.className='plan-detail-header';
+  header.append(text('h3',detail.title||tr('plans.untitled','Untitled plan'),'plan-detail-title'));
+  const headerActions=document.createElement('div');headerActions.className='button-row plan-detail-header-actions';
+  if(detail.source_terminal)headerActions.append(sessionButton(detail));
+  headerActions.append(centerButton(tr('btn.delete','Delete'),async()=>{if(!await confirmDeletion(`Delete ${detail.title||'this plan'}? This cannot be undone.`))return;await api(`/api/plans/${encodeURIComponent(detail.id)}`,'DELETE');centers.selected=null;centers.detail=null;container.replaceChildren(text('p',tr('plans.selectPrompt','Select a plan to review.')));await refreshPlans();},'danger'));
+  header.append(headerActions);
+  container.append(header);
+  const meta=document.createElement('div');meta.className='center-meta plan-detail-meta';meta.append(pill(detail.status),text('span',sourceName(detail),'center-source'));
+  appendPlanMetaChips(meta,detail,{includeTime:true});
+  container.append(meta);
   if(detail.decision_note)container.append(text('p',`${tr('plans.decisionNote','Decision note')}: ${detail.decision_note}`,'center-reply'));
-  const actions=document.createElement('div');actions.className='decision-actions';
+  const visibleKeys=Object.keys(viewNames).filter(key=>key==='plan'||Boolean(String(detail.views?.[key]?.content||'').trim()));
+  if(!visibleKeys.includes(centers.view)) centers.view='plan';
+  const tabs=document.createElement('div');tabs.className='plan-tabs';tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Plan sections');
+  for(const key of visibleKeys) {const label=viewNames[key];const button=text('button',tr(`plans.tab.${key}`,label));button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const next=visibleKeys[(visibleKeys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+visibleKeys.length)%visibleKeys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}
+  container.append(tabs);
+  const viewer=renderCenterMarkdown(detail.views?.[centers.view]?.content||tr('plans.sectionMissing','This section was not provided for this run.'));viewer.classList.add('reader');viewer.classList.add('plan-viewer-body');viewer.id='plan-viewer';viewer.setAttribute('role','tabpanel');viewer.setAttribute('aria-labelledby',`plan-tab-${centers.view}`);viewer.tabIndex=0;container.append(viewer);
+  if(detail.artifacts?.length) {const links=document.createElement('div');links.className='artifact-links';links.append(text('h4',tr('plans.runArtifacts','Run artifacts')));for(const artifact of detail.artifacts) {if(!artifact.path)continue;links.append(centerButton(artifact.name||artifact.path,async()=>{const result=await api(`/api/runs/artifact?path=${encodeURIComponent(artifact.path)}`);viewer.classList.add('raw-preview');viewer.textContent=result.content||'This artifact is empty.';}));}container.append(links);}
+  const actions=document.createElement('div');actions.className='decision-actions plan-action-footer';
   const note=document.createElement('textarea');note.id='plan-note';note.rows=2;note.placeholder=tr('plans.notePlaceholder','Write a freetext reply, comment, or revision notes...');note.setAttribute('aria-label','Plan freetext reply or feedback note');
   actions.append(note);
+  const actionButtons=document.createElement('div');actionButtons.className='button-row plan-action-buttons';
   const sendReplyBtn=centerButton(tr('btn.sendReply','Send Reply'),async()=>{
     const value=note.value.trim();
     if(!value || !detail.source_terminal) return;
@@ -3303,12 +3369,10 @@ function renderPlanDetail() {
   sendReplyBtn.disabled=!detail.source_terminal;
   if(!detail.source_terminal) sendReplyBtn.title=tr('plans.noSourceTerminal','No source terminal attached to this plan');
   note.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&detail.source_terminal&&note.value.trim()){e.preventDefault();sendReplyBtn.click();}});
-  actions.append(sendReplyBtn);
-  for(const [label,decision] of [[tr('btn.approve','Approve'),'approve'],[tr('btn.requestChanges','Request Changes'),'request_changes'],[tr('btn.archive','Archive'),'archive']]) actions.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));container.append(actions);
-  const tabs=document.createElement('div');tabs.className='plan-tabs';tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Plan sections');
-  for(const [key,label] of Object.entries(viewNames)) {const button=text('button',tr(`plans.tab.${key}`,label));button.type='button';button.id=`plan-tab-${key}`;button.setAttribute('role','tab');button.setAttribute('aria-controls','plan-viewer');button.setAttribute('aria-selected',String(key===centers.view));button.tabIndex=key===centers.view?0:-1;if(key==='prompt')button.title='User Request / Απαίτηση Χρήστη';button.onclick=()=>{centers.view=key;renderPlanDetail();$(`#plan-tab-${key}`).focus();};button.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const keys=Object.keys(viewNames),next=keys[(keys.indexOf(key)+(e.key==='ArrowRight'?1:-1)+keys.length)%keys.length];centers.view=next;renderPlanDetail();$(`#plan-tab-${next}`).focus();};tabs.append(button);}container.append(tabs);
-  const viewer=renderCenterMarkdown(detail.views?.[centers.view]?.content||tr('plans.sectionMissing','This section was not provided for this run.'));viewer.classList.add('reader');viewer.id='plan-viewer';viewer.setAttribute('role','tabpanel');viewer.setAttribute('aria-labelledby',`plan-tab-${centers.view}`);viewer.tabIndex=0;container.append(viewer);
-  if(detail.artifacts?.length) {const links=document.createElement('div');links.className='artifact-links';links.append(text('h4',tr('plans.runArtifacts','Run artifacts')));for(const artifact of detail.artifacts) {if(!artifact.path)continue;links.append(centerButton(artifact.name||artifact.path,async()=>{const result=await api(`/api/runs/artifact?path=${encodeURIComponent(artifact.path)}`);viewer.classList.add('raw-preview');viewer.textContent=result.content||'This artifact is empty.';}));}container.append(links);}
+  actionButtons.append(sendReplyBtn);
+  for(const [label,decision] of [[tr('btn.approve','Approve'),'approve'],[tr('btn.requestChanges','Request Changes'),'request_changes'],[tr('btn.archive','Archive'),'archive']]) actionButtons.append(centerButton(label,async()=>{const result=await api(`/api/plans/${encodeURIComponent(detail.id)}/decide`,'POST',{decision,note:note.value});if(result.delivered===false && detail.source_terminal && decision!=='archive')notice('Decision recorded, but not delivered to the source session.');await refreshPlans();await selectPlan(detail.id);},decision==='approve'?'primary':''));
+  actions.append(actionButtons);
+  container.append(actions);
 }
 $('#plans-filters').onclick=e=>{const button=e.target.closest('[data-filter]');if(!button)return;centers.planFilter=button.dataset.filter;$$('#plans-filters [data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));renderPlanList();};
 $('#plans-refresh').onclick=action(async()=>{await refreshPlans();if(centers.selected)await selectPlan(centers.selected);});
