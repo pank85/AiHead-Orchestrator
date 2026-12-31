@@ -579,3 +579,210 @@ def test_o_nofollow_guard_and_no_orchestration_local_fallback(tmp_path, monkeypa
     assert svc._dropbox_dirs("inbox") == []
     assert svc._store() == {}
     assert svc.list_runs() == {"runs": []}
+
+
+# --- TaskNotifier ------------------------------------------------------------
+
+
+class _FakeNotifierBridge:
+    def __init__(self, terminals: list[dict], *, fail_addresses: set[str] | None = None):
+        self.terminals = terminals
+        self.fail_addresses = set(fail_addresses or ())
+        self.sent: list[tuple[str, str, bool]] = []
+
+    async def list_terminals(self, *, all_terminals=True, labels=None):
+        return {"terminals": list(self.terminals)}
+
+    async def send_terminal(self, address: str, text: str, *, force: bool = False):
+        if address in self.fail_addresses:
+            raise RuntimeError(f"terminal {address} still starting")
+        self.sent.append((address, text, force))
+        return {"ok": True}
+
+
+def _aihead_terminal(
+    address: str = "t1head",
+    *,
+    state: str = "live",
+    status: str | dict | None = "idle",
+    role: str = "head",
+    name: str = "aihead-proj",
+    parent: str | None = None,
+) -> dict:
+    term: dict = {
+        "address": address,
+        "state": state,
+        "name": name,
+        "labels": {"aihead.role": role, "aihead.name": name},
+    }
+    if status is not None:
+        term["status"] = {"state": status} if isinstance(status, str) else status
+    if parent is not None:
+        term["parent"] = parent
+    return term
+
+
+async def test_task_notifier_notifies_live_idle_aihead_only(tmp_path):
+    from herdr_master.cockpit.tasks import TaskNotifier
+
+    store = TaskStore(tmp_path)
+    pending = store.record("Investigate webhook latency", origin="manual", status="pending")
+    unassigned_running = store.record("Triage backlog", origin="user", status="running")
+    assigned_running = store.record(
+        "Active worker job", session_address="t9worker", origin="ai", status="running"
+    )
+    # Also inject queued & scheduled tasks directly to verify OPEN_TASK_STATUSES handling.
+    store.mutate(
+        lambda doc: doc["tasks"].extend(
+            [
+                {"id": "queued0001", "objective": "Queued job", "status": "queued"},
+                {"id": "sched0001", "objective": "Scheduled job", "status": "scheduled"},
+            ]
+        )
+    )
+
+    bridge = _FakeNotifierBridge(
+        [
+            _aihead_terminal("t1head", state="live", status="idle"),
+            _aihead_terminal("t2busy", state="live", status="working"),
+            _aihead_terminal("t3dead", state="finished", status="idle"),
+            _aihead_terminal("t4worker", state="live", status="idle", role="worker", name="worker-1"),
+            _aihead_terminal("t5child", state="live", status="idle", parent="t1head"),
+        ]
+    )
+
+    notifier = TaskNotifier(store, bridge_getter=lambda: bridge, interval_s=60.0)
+    count = await notifier.scan_once()
+
+    assert count == 1
+    assert len(bridge.sent) == 1
+    addr, message, force = bridge.sent[0]
+    assert addr == "t1head"
+    assert force is False
+    assert pending["id"][:8] in message
+    assert unassigned_running["id"][:8] in message
+    assert "queued00" in message
+    assert "sched000" in message
+    assert assigned_running["id"][:8] not in message
+
+
+async def test_task_notifier_dedup_and_cooldown_prevents_spam(tmp_path):
+    from herdr_master.cockpit.tasks import TaskNotifier
+
+    now = [1000.0]
+    store = TaskStore(tmp_path)
+    task = store.record("Review PR #42", origin="manual", status="pending")
+    bridge = _FakeNotifierBridge([_aihead_terminal("t1head")])
+
+    notifier = TaskNotifier(
+        store,
+        bridge_getter=lambda: bridge,
+        cooldown_s=1800.0,
+        clock=lambda: now[0],
+    )
+
+    assert await notifier.scan_once() == 1
+    assert len(bridge.sent) == 1
+
+    # Second scan inside cooldown window must not spam
+    now[0] += 600.0
+    assert await notifier.scan_once() == 0
+    assert len(bridge.sent) == 1
+
+    # New task triggers notification only for the new task while old task stays on cooldown
+    task2 = store.record("Fix flaky test", origin="manual", status="pending")
+    now[0] += 60.0
+    assert await notifier.scan_once() == 1
+    assert len(bridge.sent) == 2
+    assert task2["id"][:8] in bridge.sent[1][1]
+    assert task["id"][:8] not in bridge.sent[1][1]
+
+    # Once cooldown expires, open tasks can be notified again
+    now[0] += 1800.0
+    assert await notifier.scan_once() == 1
+    assert len(bridge.sent) == 3
+    assert task["id"][:8] in bridge.sent[2][1]
+
+
+async def test_task_notifier_ignores_completed_cancelled_and_failed_tasks(tmp_path):
+    from herdr_master.cockpit.tasks import TaskNotifier
+
+    store = TaskStore(tmp_path)
+    t_done = store.record("Done job", origin="manual", status="pending")
+    t_failed = store.record("Failed job", origin="manual", status="pending")
+    t_cancelled = store.record("Cancelled job", origin="manual", status="pending")
+    store.finish(t_done["id"], "done")
+    store.finish(t_failed["id"], "failed")
+    store.finish(t_cancelled["id"], "cancelled")
+    store.mutate(
+        lambda doc: doc["tasks"].extend(
+            [
+                {"id": "comp0001", "objective": "Completed", "status": "completed"},
+                {"id": "canc0001", "objective": "Canceled", "status": "canceled"},
+            ]
+        )
+    )
+
+    bridge = _FakeNotifierBridge([_aihead_terminal("t1head")])
+    notifier = TaskNotifier(store, bridge_getter=lambda: bridge)
+
+    assert await notifier.scan_once() == 0
+    assert bridge.sent == []
+
+
+async def test_task_notifier_handles_send_errors_gracefully(tmp_path):
+    from herdr_master.cockpit.tasks import TaskNotifier
+
+    store = TaskStore(tmp_path)
+    task = store.record("Deploy hotfix", origin="manual", status="pending")
+    bridge = _FakeNotifierBridge(
+        [_aihead_terminal("t1flaky"), _aihead_terminal("t2healthy")],
+        fail_addresses={"t1flaky"},
+    )
+    notifier = TaskNotifier(store, bridge_getter=lambda: bridge)
+
+    # First pass: t1flaky fails safely, t2healthy still receives notification
+    assert await notifier.scan_once() == 1
+    assert [addr for addr, _, _ in bridge.sent] == ["t2healthy"]
+    assert task["id"][:8] in bridge.sent[0][1]
+
+    # Once t1flaky recovers, it is retried (failed delivery was not cached in cooldown)
+    bridge.fail_addresses.clear()
+    assert await notifier.scan_once() == 1
+    assert [addr for addr, _, _ in bridge.sent] == ["t2healthy", "t1flaky"]
+
+
+async def test_task_notifier_interval_env_and_disable(tmp_path):
+    from herdr_master.cockpit.tasks import (
+        DEFAULT_NOTIFY_INTERVAL_S,
+        NOTIFY_INTERVAL_ENV,
+        TaskNotifier,
+        resolve_notify_interval,
+    )
+
+    assert resolve_notify_interval(environ={}) == DEFAULT_NOTIFY_INTERVAL_S
+    assert resolve_notify_interval(environ={NOTIFY_INTERVAL_ENV: "15"}) == 15.0
+    assert resolve_notify_interval(environ={NOTIFY_INTERVAL_ENV: "0"}) == 0.0
+    assert resolve_notify_interval(environ={NOTIFY_INTERVAL_ENV: "bad"}) == DEFAULT_NOTIFY_INTERVAL_S
+
+    store = TaskStore(tmp_path)
+    disabled = TaskNotifier(
+        store,
+        bridge_getter=lambda: None,
+        environ={NOTIFY_INTERVAL_ENV: "0"},
+    )
+    disabled.start()
+    assert disabled.running is False
+    await disabled.aclose()
+
+    enabled = TaskNotifier(
+        store,
+        bridge_getter=lambda: None,
+        environ={NOTIFY_INTERVAL_ENV: "60"},
+    )
+    enabled.start()
+    try:
+        assert enabled.running is True
+    finally:
+        await enabled.aclose()
+    assert enabled.running is False
