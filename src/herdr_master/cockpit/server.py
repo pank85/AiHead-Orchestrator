@@ -27,6 +27,7 @@ from .crons import CRON_LABEL, CronError, CronScheduler, CronStore, terminal_sta
 from .experts import ExpertStore
 from .onboarding import SessionOnboarder
 from .tasks import TaskNotifier, TaskStore
+from .watchdog import SessionWatchdog
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,12 @@ class CockpitServer:
             bridge_getter=lambda: self.bridge,
             services_getter=lambda: self.services,
         )
+        self.watchdog = SessionWatchdog(
+            self.auth_store.auth_dir,
+            bridge_getter=lambda: self.bridge,
+            services_getter=lambda: self.services,
+            task_store=self.tasks,
+        )
         self._jobs_task: asyncio.Task | None = None
         self._onboarding_tasks: set[asyncio.Task] = set()
         # ``finished`` events seen for an address no run is registered under yet
@@ -197,11 +204,13 @@ class CockpitServer:
             raise
         self.scheduler.start()
         self.task_notifier.start()
+        self.watchdog.start()
         if self._jobs_task is None:
             self._jobs_task = asyncio.create_task(self._jobs_loop())
         return self
 
     async def stop(self):
+        await self.watchdog.aclose()
         await self.task_notifier.aclose()
         await self.scheduler.aclose()
         if self._jobs_task is not None:
@@ -472,6 +481,9 @@ class CockpitServer:
                     event_type = event.get("type")
                     if event_type == "finished":
                         self._park_early_finish(event)
+                        self.watchdog.handle_event(event)
+                    elif event_type in {"status", "terminal.status"}:
+                        self.watchdog.handle_event(event)
                     elif event_type == "snapshot":
                         self.onboarder.record_snapshot(event)
                     elif self.onboarder.is_new_session_event(event):
