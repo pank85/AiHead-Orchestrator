@@ -372,3 +372,124 @@ const action = fn => async event => {
 })().catch(err => { console.error(err); process.exit(1); });
 '''
     subprocess.run(['node', '-e', script], check=True)
+
+
+def test_plan_detail_shows_populated_metadata_and_hides_missing_fields():
+    source = (Path(__file__).parents[1] / 'src/herdr_master/cockpit/static/app.js').read_text()
+    helpers = source[source.index('const viewNames='):source.index('function countBadge(')]
+    md_fn = source[source.index('function renderCenterMarkdown('):source.index('function renderInbox()')]
+    plan_fn = source[source.index('function appendPlanMetaChips('):source.index("$('#plans-filters').onclick=")]
+    script = r'''
+const assert = require('assert');
+class Node {
+  constructor(tag, value='') {
+    this.tag = tag;
+    this.value = value;
+    this.textContent = value;
+    this.className = '';
+    this.id = '';
+    this.children = [];
+    this.attrs = {};
+    this.classList = { add: c => { this.className = `${this.className} ${c}`.trim(); } };
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener() {}
+  focus() {}
+}
+const planList = new Node('div');
+const planDetail = new Node('div');
+const document = {
+  createElement: tag => new Node(tag),
+  createTextNode: value => new Node('#text', value),
+};
+const $ = sel => (sel === '#plans-list' ? planList : sel === '#plan-detail' ? planDetail : new Node('div'));
+const text = (tag, content, cls='') => {
+  const n = new Node(tag, content);
+  n.className = cls;
+  return n;
+};
+const tr = (key, fallback) => fallback ?? key;
+const trStatus = (raw, fallback) => fallback ?? raw;
+const pill = v => text('span', v, 'center-pill');
+const centerButton = (label, handler, cls='') => { const b = text('button', label, cls); b.onclick = handler; return b; };
+const sessionButton = () => text('button', 'Open Session');
+const action = fn => fn;
+const confirmDeletion = async () => true;
+const api = async () => ({});
+const path = t => `/api/terminals/${t}`;
+const notice = () => {};
+const refreshPlans = async () => {};
+const centers = { plans: [], planFilter: 'all', selected: 'drop:1', detail: null, view: 'plan' };
+''' + helpers + md_fn + plan_fn + r'''
+function collect(root) {
+  const out = [];
+  (function visit(n) { out.push(n); (n.children || []).forEach(visit); })(root);
+  return out;
+}
+function textOf(node) {
+  return (node.children && node.children.length)
+    ? node.children.map(textOf).join('')
+    : String(node.textContent || node.value || '');
+}
+
+// 1. Plan with missing optional fields: no empty chips, only Plan tab, raw stem suppressed.
+centers.detail = {
+  id: 'drop:1',
+  title: 'Minimal Plan',
+  status: 'pending',
+  source_role: 'aihead',
+  source_name: '1798713526097-e65291c3',
+  source_terminal: null,
+  persona: null,
+  harness: null,
+  model: null,
+  effort: null,
+  views: {
+    plan: { content: '# Hello' },
+    summary: { content: '' },
+    spec: { content: '' },
+    prompt: { content: '' },
+  },
+  artifacts: [],
+};
+renderPlanDetail();
+let nodes = collect(planDetail);
+assert.equal(nodes.filter(n => n.className.includes('meta-chip')).length, 0, 'No empty metadata chips');
+assert.equal(nodes.filter(n => n.attrs.role === 'tab').length, 1, 'Only populated Plan tab shown');
+const sourceNode = nodes.find(n => n.className === 'center-source');
+assert.equal(sourceNode.textContent, 'AiHead', 'Raw drop stem suppressed from sourceName');
+
+// 2. Plan with populated metadata + prompt view: chips & tabs rendered.
+centers.detail = {
+  id: 'drop:2',
+  title: 'Rich Plan',
+  status: 'pending',
+  source_role: 'aihead',
+  source_name: 'Lead',
+  source_terminal: 't2r3',
+  persona: 'human-architect',
+  harness: 'agy',
+  model: 'gemini-3-pro',
+  effort: 'high',
+  created_ms: 1798713526097,
+  views: {
+    plan: { content: '# Plan' },
+    summary: { content: '' },
+    spec: { content: '' },
+    prompt: { content: 'Original user prompt' },
+  },
+  artifacts: [],
+};
+renderPlanDetail();
+nodes = collect(planDetail);
+const chipTexts = nodes.filter(n => n.className.includes('meta-chip')).map(textOf);
+assert(chipTexts.some(t => t.includes('t2r3')), 'Terminal chip shown');
+assert(chipTexts.some(t => t.includes('human-architect')), 'Persona chip shown');
+assert(chipTexts.some(t => t.includes('agy')), 'Harness chip shown');
+assert(chipTexts.some(t => t.includes('gemini-3-pro · high')), 'Model + effort chip shown');
+const tabIds = nodes.filter(n => n.attrs.role === 'tab').map(n => n.id);
+assert.deepStrictEqual(tabIds, ['plan-tab-plan', 'plan-tab-prompt'], 'Only populated tabs shown');
+'''
+    subprocess.run(['node', '-e', script], check=True)

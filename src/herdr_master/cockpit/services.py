@@ -5296,6 +5296,91 @@ class CockpitServices:
         _, entries = await self._remote_iter_drop_files("inbox", on=on)
         return self._build_drop_inbox_items(entries, store)
 
+    @staticmethod
+    def _clean_plan_meta_value(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    async def _enrich_plans_from_terminals(self, plans: list[dict[str, Any]]) -> None:
+        if self.bridge is None or not plans:
+            return
+        needs_enrichment = [
+            p
+            for p in plans
+            if p.get("source_terminal")
+            and not (
+                p.get("source_name")
+                and p.get("harness")
+                and p.get("model")
+                and p.get("effort")
+                and p.get("persona")
+            )
+        ]
+        if not needs_enrichment:
+            return
+        try:
+            listing = await self.bridge.list_terminals(all_terminals=True)
+        except Exception:
+            return
+        terminals = listing.get("terminals") if isinstance(listing, Mapping) else None
+        if not isinstance(terminals, list):
+            return
+        by_addr: dict[str, Mapping[str, Any]] = {}
+        for term in terminals:
+            if not isinstance(term, Mapping):
+                continue
+            addr = str(term.get("address") or "").strip()
+            if not addr:
+                continue
+            by_addr[addr] = term
+            if "/" in addr:
+                short_addr = addr.rsplit("/", 1)[-1]
+                by_addr.setdefault(short_addr, term)
+        for plan in needs_enrichment:
+            raw_term = str(plan.get("source_terminal") or "").strip()
+            term = by_addr.get(raw_term)
+            if term is None and "/" in raw_term:
+                term = by_addr.get(raw_term.rsplit("/", 1)[-1])
+            if term is None:
+                continue
+            labels = term.get("labels") if isinstance(term.get("labels"), Mapping) else {}
+            status = term.get("status") if isinstance(term.get("status"), Mapping) else {}
+            if not plan.get("source_name"):
+                name = (
+                    self._clean_plan_meta_value(labels.get("aihead.name"))
+                    or self._clean_plan_meta_value(term.get("name"))
+                )
+                if name:
+                    plan["source_name"] = name
+            if not plan.get("harness"):
+                harness = (
+                    self._clean_plan_meta_value(labels.get("aihead.binding.harness"))
+                    or self._clean_plan_meta_value(labels.get("aihead.harness"))
+                    or self._clean_plan_meta_value(status.get("app"))
+                )
+                if harness:
+                    plan["harness"] = harness
+            if not plan.get("model"):
+                model = (
+                    self._clean_plan_meta_value(labels.get("aihead.binding.model"))
+                    or self._clean_plan_meta_value(labels.get("aihead.model"))
+                )
+                if model:
+                    plan["model"] = model
+            if not plan.get("effort"):
+                effort = (
+                    self._clean_plan_meta_value(labels.get("aihead.binding.effort"))
+                    or self._clean_plan_meta_value(labels.get("aihead.effort"))
+                )
+                if effort:
+                    plan["effort"] = effort
+            if not plan.get("persona"):
+                persona = self._clean_plan_meta_value(labels.get("aihead.persona"))
+                if persona:
+                    plan["persona"] = persona
+
     async def _build_drop_plan_async(
         self,
         stem: str,
@@ -5319,6 +5404,9 @@ class CockpitServices:
             self._read_referenced_file_async(meta.get("spec_path"), on=on),
             self._read_referenced_file_async(meta.get("prompt_path"), on=on),
         )
+        summary_text = summary_text or meta.get("summary") or ""
+        spec_text = spec_text or meta.get("spec") or ""
+        prompt_text = prompt_text or meta.get("prompt") or meta.get("original_prompt") or ""
         pp = str(path)
 
         def _basename(p: str) -> str:
@@ -5334,7 +5422,11 @@ class CockpitServices:
             "status": decision.get("status", meta_status),
             "source_role": meta.get("source_role") or "aihead",
             "source_terminal": meta.get("source_terminal") or None,
-            "source_name": meta.get("source_name") or stem,
+            "source_name": meta.get("source_name") or "",
+            "persona": self._clean_plan_meta_value(meta.get("persona")),
+            "harness": self._clean_plan_meta_value(meta.get("harness")),
+            "model": self._clean_plan_meta_value(meta.get("model")),
+            "effort": self._clean_plan_meta_value(meta.get("effort")),
             "created_ms": self._parse_created_ms(meta, mtime_ms),
             "decision_note": decision.get("decision_note"),
             "views": self._views(body, summary_text, spec_text, prompt_text, [pp, sp, xp, up]),
@@ -5357,6 +5449,9 @@ class CockpitServices:
         summary_text, sp = self._read_referenced_file(meta.get("summary_path"))
         spec_text, xp = self._read_referenced_file(meta.get("spec_path"))
         prompt_text, up = self._read_referenced_file(meta.get("prompt_path"))
+        summary_text = summary_text or meta.get("summary") or ""
+        spec_text = spec_text or meta.get("spec") or ""
+        prompt_text = prompt_text or meta.get("prompt") or meta.get("original_prompt") or ""
         pp = str(path)
         return {
             "id": plan_id,
@@ -5364,7 +5459,11 @@ class CockpitServices:
             "status": decision.get("status", meta_status),
             "source_role": meta.get("source_role") or "aihead",
             "source_terminal": meta.get("source_terminal") or None,
-            "source_name": meta.get("source_name") or stem,
+            "source_name": meta.get("source_name") or "",
+            "persona": self._clean_plan_meta_value(meta.get("persona")),
+            "harness": self._clean_plan_meta_value(meta.get("harness")),
+            "model": self._clean_plan_meta_value(meta.get("model")),
+            "effort": self._clean_plan_meta_value(meta.get("effort")),
             "created_ms": self._parse_created_ms(meta, mtime_ms),
             "decision_note": decision.get("decision_note"),
             "views": self._views(body, summary_text, spec_text, prompt_text, [pp, sp, xp, up]),
@@ -5791,6 +5890,18 @@ class CockpitServices:
             "source_role": "aihead",
             "source_terminal": None,
             "source_name": run_id,
+            "persona": self._clean_plan_meta_value(approval.get("persona"))
+            if isinstance(approval, dict)
+            else None,
+            "harness": self._clean_plan_meta_value(approval.get("harness"))
+            if isinstance(approval, dict)
+            else None,
+            "model": self._clean_plan_meta_value(approval.get("model"))
+            if isinstance(approval, dict)
+            else None,
+            "effort": self._clean_plan_meta_value(approval.get("effort"))
+            if isinstance(approval, dict)
+            else None,
             "created_ms": int(root.stat().st_mtime * 1000),
             "decision_note": decision.get("decision_note"),
             "views": self._views(plan, summary, spec, prompt, [pp, sp, xp, up]),
@@ -5802,13 +5913,14 @@ class CockpitServices:
 
     async def list_plans(self, *, on: str | None = None):
         store = await self._load_store(on=on)
-        plans = list(store.get("plans", []))
+        plans = [dict(p) for p in store.get("plans", [])]
         plans.extend(await self._list_drop_plans_async(store, on=on))
         if not self._uses_core_host_fs(on=on):
             for run in self.list_runs()["runs"]:
                 plan = self._run_plan(run["run_id"])
                 if plan:
                     plans.append(plan)
+        await self._enrich_plans_from_terminals(plans)
         plans.sort(key=lambda p: p.get("created_ms") or 0, reverse=True)
         rows = []
         for plan in plans:
@@ -5818,19 +5930,20 @@ class CockpitServices:
         return {"pending_count": sum(p["status"] == "pending" for p in plans), "plans": rows}
 
     async def get_plan(self, plan_id, *, on: str | None = None):
+        plan: dict[str, Any] | None = None
         if plan_id.startswith("run:"):
             if not self._uses_core_host_fs(on=on):
                 plan = self._run_plan(plan_id[4:])
-                if plan:
-                    return plan
         elif plan_id.startswith("drop:"):
             plan = await self._drop_plan_async(plan_id[5:], on=on)
-            if plan:
-                return plan
         else:
-            for plan in (await self._load_store(on=on)).get("plans", []):
-                if plan["id"] == plan_id:
-                    return plan
+            for saved in (await self._load_store(on=on)).get("plans", []):
+                if saved["id"] == plan_id:
+                    plan = dict(saved)
+                    break
+        if plan is not None:
+            await self._enrich_plans_from_terminals([plan])
+            return plan
         raise CockpitError("Plan not found", status_code=404, code="not_found")
 
     async def delete_plan(self, plan_id, *, on: str | None = None):
@@ -5890,6 +6003,10 @@ class CockpitServices:
             "source_role": data.get("source_role", "aihead"),
             "source_terminal": data.get("source_terminal"),
             "source_name": data.get("source_name", ""),
+            "persona": self._clean_plan_meta_value(data.get("persona")),
+            "harness": self._clean_plan_meta_value(data.get("harness")),
+            "model": self._clean_plan_meta_value(data.get("model")),
+            "effort": self._clean_plan_meta_value(data.get("effort")),
             "created_ms": self._now(),
             "decision_note": None,
             "views": self._views(

@@ -230,10 +230,117 @@ def test_plan_post_cli_writes_mode_0600_dropin(tmp_path):
     detail = asyncio.run(service.get_plan(plan_id))
     assert detail["title"] == "Auth Refactor"
     assert detail["source_terminal"] == "t78"
+    assert detail["source_name"] == ""
     assert detail["views"]["plan"]["content"].strip() == "# Implementation Plan"
     assert detail["views"]["summary"]["content"].strip() == "# Summary"
     assert detail["views"]["spec"]["content"].strip() == "# Spec"
     assert detail["views"]["prompt"]["content"].strip() == "Original user request"
+
+
+def test_plan_post_cli_metadata_and_terminal_enrichment(tmp_path):
+    import asyncio
+    from pathlib import Path
+
+    from herdr_master.cockpit.services import CockpitServices
+
+    dropbox = tmp_path / "dropbox"
+    plan_file = tmp_path / "plan.md"
+    plan_file.write_text("# Plan Body\n", encoding="utf-8")
+
+    runner = CliRunner()
+    # 1. Explicit metadata + inline prompt/summary text via CLI options
+    res_explicit = runner.invoke(
+        aihead_app,
+        [
+            "cockpit",
+            "plan-post",
+            "--title",
+            "Explicit Metadata Plan",
+            "--plan",
+            str(plan_file),
+            "--name",
+            "AiHead Lead",
+            "--persona",
+            "human-architect",
+            "--harness",
+            "agy",
+            "--model",
+            "gemini-3-pro",
+            "--effort",
+            "high",
+            "--prompt-text",
+            "Polish Cockpit UX",
+            "--summary-text",
+            "Approved architecture choices",
+            "--dropbox-dir",
+            str(dropbox),
+        ],
+        env={"HC_TERMINAL_ID": "t90"},
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    explicit_path = Path(res_explicit.output.strip())
+
+    # 2. Minimal plan-post with only --terminal; metadata should be enriched from live terminal
+    res_minimal = runner.invoke(
+        aihead_app,
+        [
+            "cockpit",
+            "plan-post",
+            "--title",
+            "Enriched Plan",
+            "--plan",
+            str(plan_file),
+            "--dropbox-dir",
+            str(dropbox),
+        ],
+        env={"HC_TERMINAL_ID": "t2r3"},
+    )
+    assert res_minimal.exit_code == 0, res_minimal.output
+    minimal_path = Path(res_minimal.output.strip())
+
+    class _FakeBridge:
+        async def list_terminals(self, *, all_terminals: bool = False):
+            return {
+                "terminals": [
+                    {
+                        "address": "t2r3",
+                        "name": "aihead-orch",
+                        "labels": {
+                            "aihead.name": "Orchestrator Head",
+                            "aihead.binding.harness": "pi",
+                            "aihead.binding.model": "gpt-6.1-sol",
+                            "aihead.binding.effort": "medium",
+                            "aihead.persona": "human-architect",
+                        },
+                    }
+                ]
+            }
+
+    service = CockpitServices(project_root=tmp_path, bridge=_FakeBridge(), dropbox_dir=dropbox)
+
+    explicit_detail = asyncio.run(service.get_plan(f"drop:{explicit_path.stem}"))
+    assert explicit_detail["source_name"] == "AiHead Lead"
+    assert explicit_detail["persona"] == "human-architect"
+    assert explicit_detail["harness"] == "agy"
+    assert explicit_detail["model"] == "gemini-3-pro"
+    assert explicit_detail["effort"] == "high"
+    assert explicit_detail["views"]["prompt"]["content"] == "Polish Cockpit UX"
+    assert explicit_detail["views"]["summary"]["content"] == "Approved architecture choices"
+
+    minimal_detail = asyncio.run(service.get_plan(f"drop:{minimal_path.stem}"))
+    assert minimal_detail["source_name"] == "Orchestrator Head"
+    assert minimal_detail["harness"] == "pi"
+    assert minimal_detail["model"] == "gpt-6.1-sol"
+    assert minimal_detail["effort"] == "medium"
+    assert minimal_detail["persona"] == "human-architect"
+
+    listing = asyncio.run(service.list_plans())
+    by_title = {p["title"]: p for p in listing["plans"]}
+    assert by_title["Enriched Plan"]["harness"] == "pi"
+    assert by_title["Enriched Plan"]["model"] == "gpt-6.1-sol"
+    assert by_title["Explicit Metadata Plan"]["has_prompt"] is True
+    assert by_title["Explicit Metadata Plan"]["has_summary"] is True
+    assert by_title["Enriched Plan"]["has_prompt"] is False
 
 
 @pytest.mark.parametrize(
