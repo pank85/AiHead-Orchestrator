@@ -58,6 +58,8 @@ ONBOARDING_MESSAGE = (
     "on demand), experts (`experts_list`, `experts_get`), inbox (`inbox_list`, `inbox_post`), "
     "plans (`plans_list`, `plan_post`), and tasks (`tasks_list`, `tasks_add`, `tasks_delete`).\n"
     "- CLI/HTTP fallback (if MCP is unavailable or for Crons/Vault):\n"
+    "  - Skills: list with `aihead cockpit skill-list` and read with "
+    "`aihead cockpit skill-read <name>`.\n"
     "  - Plans: publish saved plans with "
     "`aihead cockpit plan-post --terminal $HC_TERMINAL_ID --title <title> --plan <path>`.\n"
     "  - Inbox: post decisions, questions, or updates with "

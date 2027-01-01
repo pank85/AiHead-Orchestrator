@@ -48,7 +48,7 @@ Schedule recurring prompts or maintenance checks directly from Cockpit. Crons ru
 
 ## Experts
 
-**Experts** are reusable Markdown specialist definitions that can be launched via **New → Expert**, exported/imported, or discovered automatically by AiHead. See [Cockpit Experts](experts.md) for the full guide.
+**Experts** are reusable Markdown specialist definitions that can be launched via **New → Expert**, exported/imported, or discovered automatically by AiHead. See [Cockpit Experts](experts.md) for the full guide and [Experts vs. Skills](centralized-skills.md#experts-vs-skills) for when to use a Skill versus an Expert.
 
 ## Vault
 

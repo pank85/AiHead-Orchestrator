@@ -487,3 +487,94 @@ def test_copy_bounded_enforces_total_byte_cap() -> None:
     copied = skills_store._copy_bounded(src_ok, dst_ok, max_file_bytes=2048, remaining_total_bytes=512)
     assert copied == 512
     assert dst_ok.getvalue() == b"b" * 512
+
+
+def test_parse_github_blob_and_tree_urls() -> None:
+    assert skills_store._parse_github_url(
+        "https://github.com/owner/repo/blob/main/skills/ponytail/SKILL.md"
+    ) == ("https://github.com/owner/repo.git", "main", "skills/ponytail")
+    assert skills_store._parse_github_url(
+        "https://github.com/owner/repo/blob/v1.2.3/SKILL.md"
+    ) == ("https://github.com/owner/repo.git", "v1.2.3", None)
+    assert skills_store._parse_github_url(
+        "https://github.com/owner/repo/tree/dev/skills/demo/"
+    ) == ("https://github.com/owner/repo.git", "dev", "skills/demo")
+    assert skills_store._parse_github_url(
+        "https://github.com/owner/repo.git"
+    ) == ("https://github.com/owner/repo.git", None, None)
+
+
+def test_git_auto_detects_single_nested_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    state_dir = tmp_path / "state"
+    repo_dir = tmp_path / "single-nested"
+    _init_git_repo(
+        repo_dir,
+        {
+            "README.md": "repo readme",
+            "skills/solo/SKILL.md": "---\ndescription: Solo nested skill\n---\n\nSolo body",
+        },
+    )
+
+    def _fake_clone(url: str, dest: Path, ref: str | None = None) -> str:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", str(repo_dir), str(dest)],
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=dest, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    monkeypatch.setattr(skills_store, "_clone_git_repo", _fake_clone)
+
+    installed = skills_store.install_git(state_dir, url="https://example.com/single-nested.git")
+    assert installed["name"] == "solo"
+    assert installed["origin_subdir"] == "skills/solo"
+    assert installed["description"] == "Solo nested skill"
+
+
+def test_git_multiple_skills_matches_name_or_lists_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    state_dir = tmp_path / "state"
+    repo_dir = tmp_path / "multi-repo"
+    _init_git_repo(
+        repo_dir,
+        {
+            "skills/alpha/SKILL.md": "---\ndescription: Alpha skill\n---\n\nAlpha",
+            "skills/beta/SKILL.md": "---\ndescription: Beta skill\n---\n\nBeta",
+        },
+    )
+
+    def _fake_clone(url: str, dest: Path, ref: str | None = None) -> str:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", str(repo_dir), str(dest)],
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=dest, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    monkeypatch.setattr(skills_store, "_clone_git_repo", _fake_clone)
+
+    # Matching name auto-selects the candidate
+    matched = skills_store.install_git(
+        state_dir, url="https://example.com/multi-repo.git", name="beta"
+    )
+    assert matched["name"] == "beta"
+    assert matched["origin_subdir"] == "skills/beta"
+    assert matched["description"] == "Beta skill"
+
+    # Non-matching name raises a clear error listing all candidates
+    with pytest.raises(skills_store.SkillStoreError) as exc:
+        skills_store.install_git(
+            state_dir, url="https://example.com/multi-repo.git", name="gamma"
+        )
+    assert exc.value.code == "multiple_skills"
+    assert "skills/alpha" in str(exc.value)
+    assert "skills/beta" in str(exc.value)

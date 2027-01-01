@@ -1051,6 +1051,24 @@ def test_server_mcp_wire_route_and_token_redaction(tmp_path, monkeypatch):
                 body=json.dumps({"harness": "nonexistent"}).encode(),
             )
             assert status == 400
+
+            # Batch wiring when harness is omitted returns 200 with {url, wired, skipped, errors}.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps({}).encode(),
+            )
+            assert status == 200
+            batch = json.loads(body.decode("utf-8"))
+            assert "url" in batch
+            assert isinstance(batch["wired"], list)
+            assert isinstance(batch["skipped"], list)
+            assert isinstance(batch["errors"], dict)
         finally:
             await server.stop()
 
@@ -1081,10 +1099,11 @@ def test_phase_c_default_skill_roots_discovers_bundled_skills_with_empty_home(
         assert skill in by_name
         assert by_name[skill]["source"] == "bundled"
 
-    # skills_read with backend="core" composes SKILL.md + backends/core.md.
+    # skills_read defaults to backend="core" and composes SKILL.md + backends/core.md.
     base = discovery.read_skill("ergo")
     composed = discovery.read_skill("ergo", backend="core")
-    assert len(composed["content"]) > len(base["content"])
+    assert base["content"] == composed["content"]
+    assert "backends/core.md" in composed["content"] or "herdr core" in composed["content"].lower()
     assert composed["source"] == "bundled"
 
     # Also verify via MCP tools/call.
@@ -1104,6 +1123,13 @@ def test_phase_c_default_skill_roots_discovers_bundled_skills_with_empty_home(
     )
     assert resp["result"]["isError"] is False
     assert resp["result"]["structuredContent"]["content"] == composed["content"]
+
+
+def test_onboarding_message_includes_cli_skill_fallback():
+    from herdr_master.cockpit.onboarding import ONBOARDING_MESSAGE
+
+    assert "aihead cockpit skill-list" in ONBOARDING_MESSAGE
+    assert "aihead cockpit skill-read <name>" in ONBOARDING_MESSAGE
 
 
 def test_phase_c_remote_expert_display_name_fallback():

@@ -767,6 +767,39 @@ def skill_read(
     typer.echo(content)
 
 
+@cockpit_app.command("mcp-wire")
+def mcp_wire(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Wire installed harnesses to the Cockpit MCP endpoint (requires AIHEAD_COCKPIT_URL + AIHEAD_COCKPIT_TOKEN)."""
+    try:
+        http_cfg = _resolve_cockpit_http_config(None)
+        if http_cfg is None:
+            typer.echo("AIHEAD_COCKPIT_URL and AIHEAD_COCKPIT_TOKEN are not set.", err=True)
+            raise typer.Exit(1)
+        base_url, token = http_cfg
+        payload = _cockpit_http_json(base_url, token, "POST", "/api/mcp/wire", payload={})
+    except (_CockpitClientError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    wired = payload.get("wired") or []
+    skipped = payload.get("skipped") or []
+    errors = payload.get("errors") or []
+    if payload.get("url"):
+        typer.echo(f"MCP URL: {payload['url']}")
+    if wired:
+        typer.echo(f"Wired: {len(wired)}")
+    if skipped:
+        typer.echo(f"Skipped: {len(skipped)}")
+    if errors:
+        typer.echo(f"Errors: {len(errors)}", err=True)
+        raise typer.Exit(1)
+
+
 @cockpit_app.command("expert-show")
 def expert_show(
     expert_id: str = typer.Argument(..., help="Expert slug id."),

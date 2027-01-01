@@ -29,6 +29,9 @@ _MAX_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MiB total archive extraction cap
 _MAX_SKILL_FILES = 200
 _GIT_TIMEOUT_SECONDS = 60
 _ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://", "git://", "git@")
+_GITHUB_BLOB_TREE_RE = re.compile(
+    r"^https://github\.com/([^/]+)/([^/]+)/(blob|tree)/([^/]+)(?:/(.*))?$"
+)
 
 
 class SkillStoreError(ValueError):
@@ -628,6 +631,59 @@ def _validate_subdir(subdir: str | None) -> str | None:
     return "/".join(parts)
 
 
+def _parse_github_url(url: str) -> tuple[str, str | None, str | None]:
+    """Parse a GitHub blob/tree URL into ``(clone_url, ref, subdir)``."""
+    stripped = url.strip().split("?", 1)[0].split("#", 1)[0]
+    match = _GITHUB_BLOB_TREE_RE.match(stripped)
+    if not match:
+        return url, None, None
+    owner, repo, kind, ref, rest = match.groups()
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    clone_url = f"https://github.com/{owner}/{repo}.git"
+    subdir: str | None = None
+    if rest:
+        cleaned = rest.strip("/")
+        if kind == "blob":
+            if cleaned == "SKILL.md":
+                cleaned = ""
+            elif cleaned.endswith("/SKILL.md"):
+                cleaned = cleaned[: -len("/SKILL.md")].strip("/")
+        subdir = cleaned or None
+    return clone_url, ref or None, subdir
+
+
+def _discover_skill_subdirs(clone_dir: Path, max_depth: int = 4) -> list[str]:
+    """Safely scan ``clone_dir`` for nested directories containing a regular SKILL.md."""
+    root = clone_dir.resolve()
+    found: list[str] = []
+    for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        rel_dir = current_path.relative_to(root)
+        depth = len(rel_dir.parts)
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d != ".git" and not (current_path / d).is_symlink()
+            )
+        if depth == 0:
+            continue
+        if "SKILL.md" in filenames:
+            skill_md = current_path / "SKILL.md"
+            if skill_md.is_symlink() or not skill_md.is_file():
+                continue
+            try:
+                if not skill_md.resolve().is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            found.append(rel_dir.as_posix())
+    return sorted(found)
+
+
 def _derive_name_from_git_url(url: str, subdir: str | None = None) -> str:
     if subdir:
         return Path(subdir).name
@@ -738,18 +794,61 @@ def install_git(
     enabled: bool = True,
 ) -> dict[str, Any]:
     clean_url = _validate_git_url(url)
+    parsed_url, parsed_ref, parsed_subdir = _parse_github_url(clean_url)
+    clean_url = parsed_url
     clean_subdir = _validate_subdir(subdir)
     clean_ref = (ref or "").strip() or None
-    raw_name = (name or "").strip() or _derive_name_from_git_url(clean_url, clean_subdir)
-    safe_name = _validate_name(raw_name)
-    _reject_canonical(safe_name)
+    if clean_ref is None and parsed_ref is not None:
+        clean_ref = parsed_ref
+    if clean_subdir is None and parsed_subdir is not None:
+        clean_subdir = _validate_subdir(parsed_subdir)
+    explicit_name = (name or "").strip()
+    if explicit_name:
+        safe_name = _validate_name(explicit_name)
+        _reject_canonical(safe_name)
     norm_tags = _normalize_tags(tags)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="aihead-skill-git-"))
     try:
         clone_dir = tmp_dir / "repo"
         commit_sha = _clone_git_repo(clean_url, clone_dir, ref=clean_ref)
-        src_dir = _resolve_git_source_dir(clone_dir, clean_subdir)
+        if clean_subdir is None:
+            root = clone_dir.resolve()
+            root_skill = root / "SKILL.md"
+            has_root_skill = (
+                root_skill.is_file()
+                and not root_skill.is_symlink()
+                and root_skill.resolve().is_relative_to(root)
+            )
+            if has_root_skill:
+                src_dir = root
+            else:
+                candidates = _discover_skill_subdirs(clone_dir, max_depth=4)
+                if len(candidates) == 1:
+                    clean_subdir = candidates[0]
+                    src_dir = _resolve_git_source_dir(clone_dir, clean_subdir)
+                elif len(candidates) > 1:
+                    matches = (
+                        [c for c in candidates if Path(c).name == explicit_name]
+                        if explicit_name
+                        else []
+                    )
+                    if len(matches) == 1:
+                        clean_subdir = matches[0]
+                        src_dir = _resolve_git_source_dir(clone_dir, clean_subdir)
+                    else:
+                        raise SkillStoreError(
+                            f"Multiple skills found; specify subdir: {', '.join(candidates)}",
+                            status_code=400,
+                            code="multiple_skills",
+                        )
+                else:
+                    src_dir = _resolve_git_source_dir(clone_dir, None)
+        else:
+            src_dir = _resolve_git_source_dir(clone_dir, clean_subdir)
+        if not explicit_name:
+            safe_name = _validate_name(_derive_name_from_git_url(clean_url, clean_subdir))
+            _reject_canonical(safe_name)
         now = _now_iso()
 
         with file_lock(_lock_path(state_dir), shared=False):

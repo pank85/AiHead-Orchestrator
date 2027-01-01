@@ -3452,7 +3452,127 @@ button.danger-subtle:hover {
 .hc-banner[hidden]{display:none}
 .hc-banner span{flex:1}
 
+/* Help & Docs view */
+.help-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.help-quick-card h3 {
+  margin-top: 0;
+  margin-bottom: 8px;
+  font-size: 0.98rem;
+}
+.help-quick-card p {
+  margin: 0 0 8px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.help-quick-card p:last-child {
+  margin-bottom: 0;
+}
+.help-workflow-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+.docs-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.docs-sidebar h3 {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+.docs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.docs-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.docs-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.docs-item.is-active {
+  background: var(--accent-tint);
+  border-color: var(--accent-solid-border);
+  color: var(--text-primary);
+}
+.docs-item-title {
+  font-weight: 600;
+  font-size: 0.88rem;
+}
+.docs-item-file {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.docs-reader-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+.docs-reader-head h3 {
+  margin: 0;
+}
+.docs-content {
+  color: var(--text-secondary);
+  line-height: 1.6;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+.docs-content h1,
+.docs-content h2,
+.docs-content h3,
+.docs-content h4 {
+  color: var(--text-primary);
+  margin: 1.1em 0 0.45em;
+}
+.docs-content h1:first-child,
+.docs-content h2:first-child {
+  margin-top: 0;
+}
+.docs-content pre {
+  background: var(--bg-field);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+.docs-content code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+}
+@media (max-width: 800px) {
+  .docs-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Vault view */
+
 .vault-title-row {
   display: flex;
   align-items: center;

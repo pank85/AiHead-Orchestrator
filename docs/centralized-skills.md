@@ -1,6 +1,15 @@
 # Centralized Skills
 
-AiHead Cockpit keeps **one central skill library** that every connected harness can read over MCP (with REST and CLI fallbacks). You no longer need to manually copy third-party skills into every harness directory on every machine.
+**Tired of reinstalling skills and MCPs on every harness? Be harness-free.** AiHead Cockpit keeps **one central skill library** so you can switch harnesses and find all your skills and experts already there. Wire each harness once to Cockpit's `/mcp` endpoint (with REST and CLI fallbacks for tools without MCP), and stop manually copying third-party skills into every harness directory on every machine.
+
+## Experts vs. Skills
+
+| Concept | What it defines | Portability | Examples |
+| :--- | :--- | :--- | :--- |
+| **Skill** | **How** to do something (runbooks, procedures, domain knowledge, scripts) | Portable via MCP (`skills_list` / `skills_read`), REST, and CLI across connected harnesses | `ergo`, `council`, custom deployment runbook |
+| **Expert** | **Who** you launch (reusable persona with default harness, model, and effort) | Launched via Cockpit (`New → Expert`), shared/exported as Markdown | "Backend Reviewer", "Fast Scout" |
+
+**Best combo:** keep heavy runbooks, checklists, and reference files inside a **Skill** (using progressive disclosure in `references/`), and create a slim **Expert** that sets the preferred harness/model/effort and points to that skill.
 
 ## Canonical vs. Third-Party Skills
 
