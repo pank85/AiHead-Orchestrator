@@ -1,0 +1,576 @@
+"""Unit tests for Cockpit Phase 1 MCP server and Docker-first endpoint resolution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from herdr_master.cockpit.experts import ExpertStore
+from herdr_master.cockpit.mcp import (
+    JSONRPC_INVALID_PARAMS,
+    JSONRPC_PARSE_ERROR,
+    MCP_PROTOCOL_VERSION,
+    MCP_URL_ENV,
+    CockpitMCPDispatcher,
+    SkillDiscovery,
+    resolve_mcp_endpoint,
+)
+from herdr_master.cockpit.server import CockpitConfig, CockpitServer
+from herdr_master.cockpit.tasks import TaskStore
+
+
+async def _raw_request(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        hdrs = {
+            "Host": f"127.0.0.1:{port}",
+            "Content-Length": str(len(body)),
+            **(headers or {}),
+        }
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+            + "\r\n"
+        ).encode() + body
+        writer.write(req)
+        await writer.drain()
+        raw_head = await reader.readuntil(b"\r\n\r\n")
+        head_lines = raw_head.decode("iso-8859-1").split("\r\n")
+        status = int(head_lines[0].split(" ", 2)[1])
+        resp_headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.lower().strip()] = v.strip()
+        length = int(resp_headers.get("content-length", "0"))
+        resp_body = await reader.readexactly(length) if length else b""
+        return status, resp_headers, resp_body
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+class _FakeBridge:
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+    async def status(self):
+        return {"connected": True}
+
+    async def subscribe_events(self):
+        if False:
+            yield {}
+
+
+class _FakeServices:
+    def __init__(self):
+        self.inbox: list[dict] = []
+        self.plans: list[dict] = []
+
+    async def workspace_summary(self):
+        return {"name": "test"}
+
+    async def list_inbox(self):
+        return {"unread_count": len(self.inbox), "items": list(self.inbox)}
+
+    async def create_inbox(self, data):
+        item = {"id": f"inb-{len(self.inbox) + 1}", **data}
+        self.inbox.append(item)
+        return item
+
+    async def list_plans(self):
+        return {"pending_count": len(self.plans), "plans": list(self.plans)}
+
+    async def create_plan(self, data):
+        plan = {"id": f"pln-{len(self.plans) + 1}", **data}
+        self.plans.append(plan)
+        return plan
+
+    async def list_tasks_async(self, task_store, *, on=None):
+        return task_store.list()
+
+    async def record_task_async(self, task_store, objective, *, on=None, **kwargs):
+        return task_store.record(objective, **kwargs)
+
+    async def delete_task_async(self, task_store, task_id, *, on=None):
+        return task_store.delete(task_id)
+
+
+def _make_skill(root: Path, name: str, description: str, body: str = "## Steps\nDo work.") -> Path:
+    skill_dir = root / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    content = f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n{body}\n"
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text(content, encoding="utf-8")
+    return skill_file
+
+
+# --- resolve_mcp_endpoint tests --------------------------------------------
+
+
+def test_resolve_mcp_endpoint_precedence(monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+
+    # 1. Explicit override wins over docker_central and local_sidecar.
+    res = resolve_mcp_endpoint(
+        override_url="https://cockpit.tail.ts.net/mcp/",
+        remote_cockpit_url="http://172.16.0.50:7421",
+        local_port=7420,
+    )
+    assert res == {"url": "https://cockpit.tail.ts.net/mcp", "mode": "override"}
+
+    # 2. Env var AIHEAD_COCKPIT_MCP_URL wins when override_url is None.
+    monkeypatch.setenv(MCP_URL_ENV, "http://10.0.0.5:9000")
+    res_env = resolve_mcp_endpoint(
+        remote_cockpit_url="http://172.16.0.50:7421",
+        local_port=7420,
+    )
+    assert res_env == {"url": "http://10.0.0.5:9000/mcp", "mode": "override"}
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+
+    # 3. Docker / Central Cockpit wins over local_sidecar.
+    res_docker = resolve_mcp_endpoint(
+        remote_cockpit_url="http://172.16.0.50:7421/",
+        local_port=7420,
+    )
+    assert res_docker == {"url": "http://172.16.0.50:7421/mcp", "mode": "docker_central"}
+
+    # 4. Local bundled sidecar fallback.
+    res_local = resolve_mcp_endpoint(local_port=7425)
+    assert res_local == {"url": "http://127.0.0.1:7425/mcp", "mode": "local_sidecar"}
+
+
+# --- Dispatcher protocol, discovery, and tools tests -----------------------
+
+
+def test_mcp_initialize_tools_and_resources(tmp_path):
+    skills_root = tmp_path / "skills"
+    _make_skill(skills_root, "deploy-helper", "Safe deployment checklist")
+    experts_store = ExpertStore(tmp_path / "experts")
+    experts_store.create_expert(
+        {
+            "name": "DB Reviewer",
+            "description": "Reviews SQL migrations",
+            "instructions": "Check indexes and locks.",
+        }
+    )
+    task_store = TaskStore(tmp_path / "auth")
+    dispatcher = CockpitMCPDispatcher(
+        skills=SkillDiscovery([skills_root]),
+        experts_store=experts_store,
+        task_store=task_store,
+        services_getter=_FakeServices,
+    )
+
+    init_resp = asyncio.run(
+        dispatcher.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    )
+    assert init_resp["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+    assert init_resp["result"]["serverInfo"]["name"] == "aihead-cockpit"
+
+    ping_resp = asyncio.run(
+        dispatcher.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+    )
+    assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+    notif_resp = asyncio.run(
+        dispatcher.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    assert notif_resp is None
+
+    tools_resp = asyncio.run(
+        dispatcher.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    )
+    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+    expected_tools = {
+        "skills_list",
+        "skills_read",
+        "experts_list",
+        "experts_get",
+        "inbox_list",
+        "inbox_post",
+        "plans_list",
+        "plan_post",
+        "tasks_list",
+        "tasks_add",
+        "tasks_delete",
+    }
+    assert expected_tools.issubset(tool_names)
+
+    res_list = asyncio.run(
+        dispatcher.handle_message({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+    )
+    uris = {r["uri"] for r in res_list["result"]["resources"]}
+    assert "cockpit://skills/deploy-helper/SKILL.md" in uris
+    assert "cockpit://experts/db-reviewer" in uris
+
+    read_skill = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "cockpit://skills/deploy-helper/SKILL.md"},
+            }
+        )
+    )
+    assert "Safe deployment checklist" in read_skill["result"]["contents"][0]["text"]
+
+    read_expert = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "resources/read",
+                "params": {"uri": "cockpit://experts/db-reviewer"},
+            }
+        )
+    )
+    expert_payload = json.loads(read_expert["result"]["contents"][0]["text"])
+    assert expert_payload["id"] == "db-reviewer"
+    assert "Check indexes and locks." in expert_payload["instructions"]
+
+
+def test_skills_list_read_and_path_traversal_rejection(tmp_path):
+    skills_root = tmp_path / "skills"
+    _make_skill(skills_root, "alpha-skill", "Alpha description", "## Alpha body")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "SKILL.md").write_text("SECRET", encoding="utf-8")
+    escape_link = skills_root / "escape-skill"
+    escape_link.symlink_to(outside_dir)
+
+    discovery = SkillDiscovery([skills_root])
+    listed = discovery.list_skills()
+    assert [s["name"] for s in listed] == ["alpha-skill"]
+    assert listed[0]["description"] == "Alpha description"
+    assert "content" not in listed[0]  # progressive disclosure
+
+    read = discovery.read_skill("alpha-skill")
+    assert "## Alpha body" in read["content"]
+
+    # Path traversal and symlink escape must be rejected.
+    for bad_name in ("../outside", "..", "alpha/../../etc/passwd", "a\\b", "foo\x00bar", ""):
+        with pytest.raises(ValueError):
+            discovery.read_skill(bad_name)
+
+    with pytest.raises(FileNotFoundError):
+        discovery.read_skill("escape-skill")
+
+    # Verify via MCP tools/call and resources/read too.
+    dispatcher = CockpitMCPDispatcher(skills=discovery)
+    bad_call = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "skills_read", "arguments": {"name": "../outside"}},
+            }
+        )
+    )
+    assert bad_call["result"]["isError"] is True
+
+    bad_res = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": {"uri": "cockpit://skills/../outside/SKILL.md"},
+            }
+        )
+    )
+    assert bad_res["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+
+def test_tasks_inbox_and_plans_round_trip(tmp_path):
+    task_store = TaskStore(tmp_path / "auth")
+    services = _FakeServices()
+    dispatcher = CockpitMCPDispatcher(
+        skills=SkillDiscovery([]),
+        task_store=task_store,
+        services_getter=lambda: services,
+    )
+
+    # tasks_add -> tasks_list -> tasks_delete round-trip
+    add_resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "tasks_add",
+                    "arguments": {
+                        "objective": "Ship MCP Phase 1",
+                        "info": "Zero external deps",
+                        "origin": "ai",
+                        "status": "pending",
+                    },
+                },
+            }
+        )
+    )
+    assert add_resp["result"]["isError"] is False
+    task = add_resp["result"]["structuredContent"]["task"]
+    task_id = task["id"]
+    assert task["objective"] == "Ship MCP Phase 1"
+
+    list_resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "tasks_list", "arguments": {}},
+            }
+        )
+    )
+    tasks = list_resp["result"]["structuredContent"]["tasks"]
+    assert [t["id"] for t in tasks] == [task_id]
+
+    del_resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "tasks_delete", "arguments": {"task_id": task_id}},
+            }
+        )
+    )
+    assert del_resp["result"]["isError"] is False
+    assert del_resp["result"]["structuredContent"]["deleted"] == task_id
+
+    list_after = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "tasks_list", "arguments": {}},
+            }
+        )
+    )
+    assert list_after["result"]["structuredContent"]["tasks"] == []
+
+    # inbox_post -> inbox_list
+    inb_post = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "inbox_post",
+                    "arguments": {
+                        "title": "Need approval",
+                        "body": "Proceed?",
+                        "kind": "question",
+                        "options": ["Yes", "No"],
+                        "recommended": "Yes",
+                        "terminal": "t2r3",
+                    },
+                },
+            }
+        )
+    )
+    assert inb_post["result"]["isError"] is False
+    assert inb_post["result"]["structuredContent"]["item"]["source_terminal"] == "t2r3"
+
+    inb_list = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "inbox_list", "arguments": {}},
+            }
+        )
+    )
+    assert inb_list["result"]["structuredContent"]["unread_count"] == 1
+
+    # plan_post -> plans_list
+    pln_post = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_post",
+                    "arguments": {
+                        "title": "MCP Rollout",
+                        "content": "# Plan\nPhase 1",
+                        "terminal": "t2r3",
+                        "persona": "architect",
+                    },
+                },
+            }
+        )
+    )
+    assert pln_post["result"]["isError"] is False
+    assert pln_post["result"]["structuredContent"]["plan"]["persona"] == "architect"
+
+    pln_list = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "plans_list", "arguments": {}},
+            }
+        )
+    )
+    assert pln_list["result"]["structuredContent"]["pending_count"] == 1
+
+
+# --- Server HTTP route tests (POST /mcp & GET /api/mcp/info) ---------------
+
+
+def test_server_mcp_routes_auth_and_dispatch(tmp_path, monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    skills_root = tmp_path / "skills"
+    _make_skill(skills_root, "server-skill", "Served over HTTP")
+
+    async def _run():
+        token = "test-cockpit-mcp-secret-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        server.mcp.skills = SkillDiscovery([skills_root])
+        await server.start()
+        try:
+            # 1. Unauthenticated POST /mcp must be rejected with 401.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(),
+            )
+            assert status == 401
+
+            # 2. Authenticated POST /mcp with Bearer token -> initialize succeeds.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode(),
+            )
+            assert status == 200
+            data = json.loads(body)
+            assert data["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+
+            # 3. Authenticated POST /mcp with X-Cockpit-Token -> skills_list succeeds.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "skills_list", "arguments": {}},
+                    }
+                ).encode(),
+            )
+            assert status == 200
+            tool_res = json.loads(body)["result"]
+            assert tool_res["structuredContent"]["skills"][0]["name"] == "server-skill"
+
+            # 4. Notification returns 202 Accepted with empty body.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps(
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                ).encode(),
+            )
+            assert status == 202
+            assert body == b""
+
+            # 5. Malformed JSON returns 400 with JSON-RPC parse error.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=b"{not-json",
+            )
+            assert status == 400
+            assert json.loads(body)["error"]["code"] == JSONRPC_PARSE_ERROR
+
+            # 6. Cross-origin POST /mcp is rejected by existing Origin/CSRF guard.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                    "Origin": "https://evil.example",
+                },
+                body=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}).encode(),
+            )
+            assert status == 403
+
+            # 7. GET /api/mcp/info returns endpoint resolution + tool catalog.
+            status, _, body = await _raw_request(
+                server.port,
+                "GET",
+                "/api/mcp/info",
+                headers={"X-Cockpit-Token": token},
+            )
+            assert status == 200
+            info = json.loads(body)
+            assert info["mode"] == "local_sidecar"
+            assert info["url"] == f"http://127.0.0.1:{server.port}/mcp"
+            assert "skills_list" in info["tools"]
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
