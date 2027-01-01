@@ -2257,9 +2257,39 @@ async function loadSkills() {
 const thirdPartyFilter = { query: '', tag: '' };
 let thirdPartyCache = [];
 
+function setSkillsTab(tab) {
+  const target = tab === 'third-party' ? 'third-party' : 'builtin';
+  $$('[data-skills-tab]').forEach(btn => {
+    const active = btn.dataset.skillsTab === target;
+    btn.setAttribute('aria-selected', String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+  const builtinPanel = $('#skills-panel-builtin');
+  const thirdPartyPanel = $('#skills-panel-third-party');
+  if (builtinPanel) builtinPanel.hidden = target !== 'builtin';
+  if (thirdPartyPanel) thirdPartyPanel.hidden = target !== 'third-party';
+}
+
+(function wireSkillsTabs() {
+  const tabs = $$('[data-skills-tab]');
+  if (!tabs.length) return;
+  tabs.forEach((btn, idx) => {
+    btn.onclick = () => setSkillsTab(btn.dataset.skillsTab);
+    btn.onkeydown = e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+      next.focus();
+      setSkillsTab(next.dataset.skillsTab);
+    };
+  });
+})();
+
 function renderThirdPartySkills(items) {
   if (Array.isArray(items)) thirdPartyCache = items;
   const sourceItems = thirdPartyCache;
+  const countBadge = $('#third-party-skills-count');
+  if (countBadge) countBadge.textContent = String(sourceItems.length);
   const host = $('#third-party-skills-list');
   const tagsHost = $('#third-party-skills-tags');
   if (!host) return;
@@ -2321,7 +2351,7 @@ function renderThirdPartySkills(items) {
     actions.className = 'button-row';
     const previewBtn = text('button', 'Preview');
     previewBtn.type = 'button';
-    previewBtn.onclick = () => { state.skill = item.name; loadSkillDetail(); };
+    previewBtn.onclick = () => { state.skill = item.name; setSkillsTab('builtin'); loadSkillDetail(); };
     const canSync = item.origin === 'git' || item.origin === 'local' || (item.origin === 'archive' && Boolean(item.origin_path));
     if (canSync) {
       const syncBtn = text('button', 'Sync');
