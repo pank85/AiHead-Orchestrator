@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from herdr_master.herdr import core_client
 
@@ -448,6 +449,57 @@ def _reference_dict(frozen_run: dict[str, Any] | None) -> dict[str, Any] | None:
     return parse_frozen_run_reference(frozen_run).to_dict()
 
 
+_COCKPIT_PROPAGATED_ENV_KEYS: tuple[str, ...] = (
+    "AIHEAD_COCKPIT_MCP_URL",
+    "AIHEAD_COCKPIT_MCP_TOKEN",
+    "AIHEAD_COCKPIT_URL",
+    "AIHEAD_COCKPIT_TOKEN",
+    "X-Cockpit-Token",
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::"})
+
+
+def _is_propagatable_cockpit_url(raw_url: str | None, *, is_remote: bool) -> bool:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or not host:
+        return False
+    if host in _WILDCARD_HOSTS:
+        return False
+    if is_remote and host in _LOOPBACK_HOSTS:
+        return False
+    return True
+
+
+def _inherited_cockpit_env(*, is_remote: bool) -> dict[str, str]:
+    """Inherit safe Cockpit/MCP env vars from os.environ for child sessions.
+
+    Never leaks loopback/wildcard URLs or orphan bearer tokens to remote targets
+    (or from a Cockpit server process that only holds a token in os.environ).
+    """
+    inherited: dict[str, str] = {}
+    cockpit_url = (os.environ.get("AIHEAD_COCKPIT_URL") or "").strip()
+    if _is_propagatable_cockpit_url(cockpit_url, is_remote=is_remote):
+        inherited["AIHEAD_COCKPIT_URL"] = cockpit_url
+        for token_key in ("AIHEAD_COCKPIT_TOKEN", "X-Cockpit-Token"):
+            token_val = (os.environ.get(token_key) or "").strip()
+            if token_val:
+                inherited[token_key] = token_val
+    mcp_url = (os.environ.get("AIHEAD_COCKPIT_MCP_URL") or "").strip()
+    if _is_propagatable_cockpit_url(mcp_url, is_remote=is_remote):
+        inherited["AIHEAD_COCKPIT_MCP_URL"] = mcp_url
+        mcp_token = (os.environ.get("AIHEAD_COCKPIT_MCP_TOKEN") or "").strip()
+        if mcp_token:
+            inherited["AIHEAD_COCKPIT_MCP_TOKEN"] = mcp_token
+    return inherited
+
+
 async def delegate_core_task(
     objective: str,
     *,
@@ -638,9 +690,13 @@ async def delegate_core_task(
         on=on,
         verify_cwd=verify_cwd,
     )
-    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    is_remote_target = on is not None or getattr(bridge, "is_remote", False) is True
+    child_env_map: dict[str, str] = _inherited_cockpit_env(is_remote=is_remote_target)
+    if active_run is not None:
+        child_env_map[RUN_CONFIG_ENV] = active_run.to_env_json()
     if env:
-        child_env = {**(child_env or {}), **dict(env)}
+        child_env_map.update(dict(env))
+    child_env: dict[str, str] | None = child_env_map or None
     labels: dict[str, str] = {"aihead.role": "worker", "aihead.harness": spec.kind}
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent
@@ -680,6 +736,7 @@ def _build_core_workflow_prompt(
     The embedded reference is an identifier. It is not pin evidence and must
     not be passed to ``establish_verified_authority_evidence``.
     """
+    from herdr_master.core import skill_resources
     from herdr_master.pipeline.bootstrap import downstream_handoff_contract
 
     lines = [
@@ -697,6 +754,20 @@ def _build_core_workflow_prompt(
         "- ordinary_cli_is_operator: false",
         "- pin_exception_granted: false",
     ]
+    skill_refs = [
+        f"- Preferred: If Cockpit MCP (`aihead-cockpit`) is available, call "
+        f"`skills_read('{skill}', backend='core', harness='{harness}')` "
+        f"(and `experts_list()` as needed) for the full protocol."
+    ]
+    try:
+        skill_md_path = skill_resources.get_skill_source(skill)
+        skill_refs.append(f"- Fallback SKILL.md (no local skill required): {skill_md_path}")
+        core_overlay_path = skill_md_path.parent / "backends" / "core.md"
+        if core_overlay_path.is_file():
+            skill_refs.append(f"- Core backend overlay: {core_overlay_path}")
+    except skill_resources.SkillResourceError:
+        pass
+    lines.append("COCKPIT MCP & SKILL INSTRUCTIONS:\n" + "\n".join(skill_refs))
     if skill == "ergo":
         lines.append(
             "WORKFLOW PROTOCOL: Follow the Core Ergo protocol using "
@@ -720,6 +791,10 @@ def _build_core_workflow_prompt(
         )
     if intent.strip():
         lines.append(f"OBJECTIVE:\n{intent.strip()}")
+    else:
+        lines.append(
+            f"OBJECTIVE:\nAsk the user for the objective before starting the /{skill} workflow."
+        )
     import json
 
     contract = {
@@ -885,6 +960,7 @@ async def launch_core_workflow(
     frozen_run: dict[str, Any] | None = None,
     bridge: Any = None,
     on: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CoreDelegationResult:
     """Launch a Core workflow coordinator. Does not resolve a second squad."""
     from hashlib import sha256
@@ -913,7 +989,7 @@ async def launch_core_workflow(
             f"Unsupported Core workflow {skill!r}. Expected one of: "
             + ", ".join(_CORE_WORKFLOW_SKILLS)
         )
-    if not isinstance(intent, str) or not intent.strip():
+    if not isinstance(intent, str) or (not allow_standalone and not intent.strip()):
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
     project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)
@@ -1153,14 +1229,19 @@ async def launch_core_workflow(
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent
 
-    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    is_remote_target = on is not None or getattr(bridge, "is_remote", False) is True
+    child_env_map: dict[str, str] = _inherited_cockpit_env(is_remote=is_remote_target)
+    if env:
+        child_env_map.update(dict(env))
+    if active_run is not None:
+        child_env_map[RUN_CONFIG_ENV] = active_run.to_env_json()
     if startup_snapshot is not None:
         from herdr_master.pipeline.startup_binding import STARTUP_BINDING_ENV
 
         binding_path = os.environ.get(STARTUP_BINDING_ENV)
         if binding_path:
-            child_env = dict(child_env or {})
-            child_env[STARTUP_BINDING_ENV] = binding_path
+            child_env_map[STARTUP_BINDING_ENV] = binding_path
+    child_env: dict[str, str] | None = child_env_map or None
     return await delegate_core_child(
         argv,
         cwd=project,

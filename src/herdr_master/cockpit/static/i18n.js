@@ -341,8 +341,6 @@
     'dialog.uninstallLocalSkillsRemoving': 'Απεγκατάσταση…',
 
     // Quick launch
-    'quick.harness': 'Πλαίσιο (Harness)',
-    'quick.harnessDefault': 'Προεπιλογή (Αυτόματο)',
     'quick.launchHarness': 'Εκκίνηση πλαισίου',
     'quick.recentFolders': 'Πρόσφατοι φάκελοι',
     'quick.skills': 'Δεξιότητες',

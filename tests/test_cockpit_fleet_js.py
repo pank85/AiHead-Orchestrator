@@ -697,30 +697,25 @@ URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(
         + folder_js
         + """
 (async () => {
-  // 1. Opening Quick populates fallback harnesses with Default (Auto) first.
+  // 1. Opening Quick populates fallback plain harness buttons.
   await $('#fast-aihead-open').onclick({});
-  const sel = $('#folder-quick-harness');
-  assert.equal(sel.children[0].value, '');
-  assert.equal(sel.children[0].textContent, 'Default (Auto)');
-  assert.deepEqual(sel.children.slice(1).map(o => o.value), ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo']);
-  assert.equal(sel.value, '');
+  assert.deepEqual(
+    $('#folder-quick-harnesses').children.map(b => b.dataset.fastHarness),
+    ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo'],
+  );
 
-  // 2. Selecting a harness persists to localStorage and passes kind/harness on launch.
-  sel.value = 'codex';
-  for (const fn of sel.listeners.change || []) fn({target: sel});
-  assert.equal(localStorage.getItem('cockpit.quick.harness'), 'codex');
-
+  // 2. Skill & Expert fast-launch always use their default harness (no kind/harness override).
   $('#folder-path-input').value = '/home/me/alpha';
   await runFastLaunch({skill: 'aihead'});
-  assert.deepEqual(calls.at(-1), {url: '/api/aihead/ensure', method: 'POST', body: {cwd: '/home/me/alpha', kind: 'codex'}});
+  assert.deepEqual(calls.at(-1), {url: '/api/aihead/ensure', method: 'POST', body: {cwd: '/home/me/alpha'}});
 
   $('#folder-path-input').value = '/home/me/beta';
   await runFastLaunch({skill: 'ergo'});
-  assert.deepEqual(calls.at(-1), {url: '/api/workflows/launch', method: 'POST', body: {cwd: '/home/me/beta', skill: 'ergo', intent: '', allow_standalone: true, harness: 'codex'}});
+  assert.deepEqual(calls.at(-1), {url: '/api/workflows/launch', method: 'POST', body: {cwd: '/home/me/beta', skill: 'ergo', intent: '', allow_standalone: true}});
 
   $('#folder-path-input').value = '/home/me/gamma';
   await runFastLaunch({expert: 'sql-guru'});
-  assert.deepEqual(calls.at(-1), {url: '/api/experts/sql-guru/launch', method: 'POST', body: {cwd: '/home/me/gamma', harness: 'codex'}});
+  assert.deepEqual(calls.at(-1), {url: '/api/experts/sql-guru/launch', method: 'POST', body: {cwd: '/home/me/gamma'}});
 
   // 3. Recent folders: deduplicated, newest first, capped at 5, basename label + full path title.
   for (const p of ['/home/me/delta', '/home/me/epsilon', '/home/me/zeta', '/home/me/beta/']) {
@@ -729,11 +724,9 @@ URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(
   const savedRecent = JSON.parse(localStorage.getItem('cockpit.quick.recentFolders'));
   assert.deepEqual(savedRecent, ['/home/me/beta', '/home/me/zeta', '/home/me/epsilon', '/home/me/delta', '/home/me/gamma']);
 
-  // Re-opening Quick restores persisted harness and renders recent folder buttons.
+  // Re-opening Quick renders catalog harnesses and recent folder buttons.
   state.harnesses = {codex: {}, pi: {}};
   await $('#fast-aihead-open').onclick({});
-  assert.equal(sel.value, 'codex');
-  assert.deepEqual(sel.children.slice(1).map(o => o.value), ['codex', 'pi']);
   const recentBtns = $('#folder-quick-recent').children;
   assert.equal(recentBtns.length, 5);
   assert.equal(recentBtns[0].title, '/home/me/beta');
@@ -758,5 +751,5 @@ URLSearchParams = class { constructor(init) { this.map = new Map(Object.entries(
     assert result.returncode == 0, result.stderr
 
     i18n_src = i18n.read_text()
-    for key in ("'quick.harness'", "'quick.harnessDefault'", "'quick.launchHarness'", "'quick.recentFolders'"):
+    for key in ("'quick.launchHarness'", "'quick.recentFolders'"):
         assert key in i18n_src

@@ -3551,6 +3551,7 @@ class CockpitServices:
         cwd: str | None = None,
         name: str | None = None,
         on: str | None = None,
+        env: Mapping[str, str] | None = None,
     ):
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
@@ -3572,6 +3573,8 @@ class CockpitServices:
             extra["bridge"] = launch_bridge
         if on is not None:
             extra["on"] = on
+        if env:
+            extra["env"] = dict(env)
         result = await launch_core_workflow(
             skill,
             intent,
@@ -3592,7 +3595,15 @@ class CockpitServices:
         return payload
 
     async def launch_agent(
-        self, *, cwd=None, name=None, harness=None, model=None, effort=None, on: str | None = None
+        self,
+        *,
+        cwd=None,
+        name=None,
+        harness=None,
+        model=None,
+        effort=None,
+        on: str | None = None,
+        env: Mapping[str, str] | None = None,
     ):
         """Start an interactive harness without a skill, worker parent, or task."""
         fields = {"harness": harness, "model": model, "effort": effort, "cwd": cwd, "name": name}
@@ -3621,6 +3632,8 @@ class CockpitServices:
         run_kwargs: dict[str, Any] = {"argv": argv, "cwd": cwd, "name": name}
         if on is not None:
             run_kwargs["on"] = on
+        if env:
+            run_kwargs["env"] = dict(env)
         return await self.bridge.run_terminal(**run_kwargs)
 
     async def launch_expert(

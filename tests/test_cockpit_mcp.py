@@ -830,3 +830,805 @@ def test_server_local_skills_routes(tmp_path):
             await server.stop()
 
     asyncio.run(_run())
+
+
+# --- Phase 2: Harness auto-wiring & non-destructive registration tests -----
+
+
+def test_phase2_build_launch_mcp_wiring_docker_first_and_redaction(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import (
+        MCP_TOKEN_ENV,
+        SUPPORTED_MCP_HARNESSES,
+        build_launch_mcp_wiring,
+    )
+
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    secret = "super-secret-bearer-token-123"
+
+    # Docker/central wins over local_sidecar.
+    wiring = build_launch_mcp_wiring(
+        harness="claude",
+        remote_cockpit_url="http://172.16.0.50:7421",
+        local_port=7420,
+        token=secret,
+        auto_register=True,
+        home=fake_home,
+    )
+    assert wiring["mode"] == "docker_central"
+    assert wiring["url"] == "http://172.16.0.50:7421/mcp"
+    assert wiring["registered"] is True
+    assert wiring["env"][MCP_URL_ENV] == "http://172.16.0.50:7421/mcp"
+    assert wiring["env"][MCP_TOKEN_ENV] == secret
+    assert wiring["token_configured"] is True
+
+    # Config file MUST NOT contain the raw bearer token.
+    cfg_text = Path(wiring["config_path"]).read_text(encoding="utf-8")
+    assert secret not in cfg_text
+    assert MCP_TOKEN_ENV in cfg_text
+
+    # Redacted mode strips raw token from env.
+    redacted = build_launch_mcp_wiring(
+        harness="opencode",
+        remote_cockpit_url="http://172.16.0.50:7421",
+        token=secret,
+        redact_token=True,
+        home=fake_home,
+        project_root=tmp_path,
+    )
+    assert MCP_TOKEN_ENV not in redacted["env"]
+    assert secret not in json.dumps(redacted)
+    assert redacted["token_configured"] is True
+
+    # All supported harnesses can generate entries without error.
+    for h in SUPPORTED_MCP_HARNESSES:
+        res = build_launch_mcp_wiring(
+            harness=h,
+            local_port=7420,
+            home=fake_home,
+            project_root=tmp_path,
+        )
+        assert res["harness"] == h
+        assert res["mode"] == "local_sidecar"
+
+
+def test_phase2_non_destructive_json_and_toml_registration(tmp_path):
+    from herdr_master.cockpit.mcp import register_harness_mcp_config
+
+    fake_home = tmp_path / "home"
+    claude_cfg = fake_home / ".claude.json"
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    claude_cfg.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "otherSetting": True,
+                "mcpServers": {
+                    "existing-tool": {"type": "stdio", "command": "npx", "args": ["foo"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = register_harness_mcp_config(
+        "claude", "http://172.16.0.50:7421/mcp", home=fake_home
+    )
+    assert reg["registered"] is True
+    data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    # Unrelated keys and existing servers are preserved intact.
+    assert data["theme"] == "dark"
+    assert data["otherSetting"] is True
+    assert data["mcpServers"]["existing-tool"] == {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["foo"],
+    }
+    assert data["mcpServers"]["aihead-cockpit"]["url"] == "http://172.16.0.50:7421/mcp"
+
+    # Codex TOML non-destructive upsert preserves existing sections.
+    codex_cfg = fake_home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        'model = "o3"\n\n[mcp_servers.other]\nurl = "http://localhost:9999/mcp"\n',
+        encoding="utf-8",
+    )
+    register_harness_mcp_config(
+        "codex", "http://172.16.0.50:7421/mcp", home=fake_home
+    )
+    toml_text = codex_cfg.read_text(encoding="utf-8")
+    assert 'model = "o3"' in toml_text
+    assert "[mcp_servers.other]" in toml_text
+    assert "[mcp_servers.aihead-cockpit]" in toml_text
+    assert 'url = "http://172.16.0.50:7421/mcp"' in toml_text
+
+    # Re-registering updates in place without duplicating the section.
+    register_harness_mcp_config(
+        "codex", "http://10.0.0.9:7421/mcp", home=fake_home
+    )
+    toml_updated = codex_cfg.read_text(encoding="utf-8")
+    assert toml_updated.count("[mcp_servers.aihead-cockpit]") == 1
+    assert 'url = "http://10.0.0.9:7421/mcp"' in toml_updated
+
+
+def test_server_mcp_wire_route_and_token_redaction(tmp_path, monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    async def _run():
+        token = "test-wire-secret-token-xyz"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        await server.start()
+        try:
+            # Unauthenticated POST /api/mcp/wire is rejected with 401.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"harness": "claude"}).encode(),
+            )
+            assert status == 401
+
+            # Authenticated POST /api/mcp/wire resolves endpoint and redacts raw token.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps({"harness": "claude", "auto_register": False}).encode(),
+            )
+            assert status == 200
+            raw_text = body.decode("utf-8")
+            assert token not in raw_text
+            payload = json.loads(raw_text)
+            assert payload["harness"] == "claude"
+            assert payload["mode"] == "local_sidecar"
+            assert payload["token_configured"] is True
+            assert payload["registered"] is False
+
+            # Unsupported harness returns 400.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps({"harness": "nonexistent"}).encode(),
+            )
+            assert status == 400
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+# --- Phase B & C: launch-time MCP wiring & zero-local-skills tests ----------
+
+
+def test_phase_c_default_skill_roots_discovers_bundled_skills_with_empty_home(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.mcp import MCP_SKILL_ROOTS_ENV, default_skill_roots
+    from herdr_master.core.catalog import CANONICAL_SKILLS
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.delenv(MCP_SKILL_ROOTS_ENV, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+    roots = default_skill_roots(project_root=tmp_path)
+    assert roots, "Expected bundled canonical skills root even with empty HOME"
+
+    discovery = SkillDiscovery(project_root=tmp_path)
+    listed = discovery.list_skills()
+    by_name = {s["name"]: s for s in listed}
+    for skill in CANONICAL_SKILLS:
+        assert skill in by_name
+        assert by_name[skill]["source"] == "bundled"
+
+    # skills_read with backend="core" composes SKILL.md + backends/core.md.
+    base = discovery.read_skill("ergo")
+    composed = discovery.read_skill("ergo", backend="core")
+    assert len(composed["content"]) > len(base["content"])
+    assert composed["source"] == "bundled"
+
+    # Also verify via MCP tools/call.
+    dispatcher = CockpitMCPDispatcher(skills=discovery)
+    resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "skills_read",
+                    "arguments": {"name": "ergo", "backend": "core"},
+                },
+            }
+        )
+    )
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"]["content"] == composed["content"]
+
+
+def test_phase_c_remote_expert_display_name_fallback():
+    class _RemoteExpertsSvc:
+        async def list_experts(self, *, q=None, tag=None):
+            return [
+                {
+                    "id": "db-reviewer",
+                    "name": "DB Reviewer",
+                    "description": "SQL expert",
+                    "instructions": "Check indexes.",
+                }
+            ]
+
+        async def get_expert(self, name):
+            if name == "db-reviewer":
+                return (await self.list_experts())[0]
+            raise FileNotFoundError(name)
+
+    async def _get_svc():
+        return _RemoteExpertsSvc()
+
+    dispatcher = CockpitMCPDispatcher(
+        skills=SkillDiscovery([]),
+        experts_service_resolver=_get_svc,
+    )
+    resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "experts_get", "arguments": {"name": "db reviewer"}},
+            }
+        )
+    )
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"]["expert"]["id"] == "db-reviewer"
+
+
+def test_phase_b_register_harness_mcp_config_thread_safe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from herdr_master.cockpit.mcp import register_harness_mcp_config
+
+    fake_home = tmp_path / "home"
+    claude_cfg = fake_home / ".claude.json"
+    claude_cfg.parent.mkdir(parents=True)
+    claude_cfg.write_text(
+        json.dumps({"keep": True, "mcpServers": {"other": {"url": "http://other"}}}),
+        encoding="utf-8",
+    )
+
+    def _register(idx: int):
+        return register_harness_mcp_config(
+            "claude",
+            f"http://127.0.0.1:{7400 + idx}/mcp",
+            home=fake_home,
+            server_name=f"srv-{idx}",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_register, range(12)))
+
+    assert all(r["registered"] for r in results)
+    data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert data["keep"] is True
+    assert "other" in data["mcpServers"]
+    for idx in range(12):
+        assert data["mcpServers"][f"srv-{idx}"]["url"] == f"http://127.0.0.1:{7400 + idx}/mcp"
+
+
+def test_phase_c_workflow_prompt_and_empty_intent_standalone(tmp_path, monkeypatch):
+    from herdr_master.herdr import core_delegation
+    from herdr_master.herdr.core_delegation import (
+        CoreDelegationError,
+        _build_core_workflow_prompt,
+        launch_core_workflow,
+    )
+
+    # Prompt references MCP skills_read, bundled SKILL.md, core overlay, and empty intent fallback.
+    prompt = _build_core_workflow_prompt(
+        skill="ergo",
+        intent="",
+        project=tmp_path,
+        harness="claude",
+        parent=None,
+    )
+    assert "skills_read('ergo', backend='core', harness='claude')" in prompt
+    assert "SKILL.md" in prompt
+    assert "backends" in prompt and "core.md" in prompt
+    assert "Ask the user for the objective before starting the /ergo workflow." in prompt
+
+    # Non-standalone empty intent must still fail closed.
+    with pytest.raises(CoreDelegationError, match="non-empty objective"):
+        asyncio.run(
+            launch_core_workflow(
+                "ergo",
+                "   ",
+                cwd=tmp_path,
+                harness="claude",
+                model="claude-sonnet-4",
+                allow_standalone=False,
+            )
+        )
+
+    # Standalone empty intent succeeds and forwards env into delegate_core_child.
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(
+            state="live", address="t-wf", reason="ok"
+        )
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    res = asyncio.run(
+        launch_core_workflow(
+            "ergo",
+            "",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            allow_standalone=True,
+            env={"AIHEAD_COCKPIT_MCP_URL": "http://127.0.0.1:7420/mcp", "AIHEAD_COCKPIT_MCP_TOKEN": "tok"},
+        )
+    )
+    assert res.address == "t-wf"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_TOKEN"] == "tok"
+
+
+def test_phase_b_server_launch_routes_inject_mcp_env(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    calls: dict[str, dict] = {}
+
+    class _RecordingServices(_FakeServices):
+        async def launch_agent(self, **kwargs):
+            calls["agent"] = kwargs
+            return {"address": "t-agent"}
+
+        async def ensure_aihead(self, **kwargs):
+            calls["aihead"] = kwargs
+            return {"address": "t-head", "state": "started"}
+
+        async def launch_workflow(self, **kwargs):
+            calls["workflow"] = kwargs
+            return {"address": "t-wf", "state": "live"}
+
+        async def launch_expert(self, expert, **kwargs):
+            calls["expert"] = kwargs
+            return {"address": "t-exp", "state": "live"}
+
+        async def launch_worker(self, **kwargs):
+            calls["worker"] = kwargs
+            return {"address": "t-wrk", "state": "live"}
+
+        async def record_task_async(self, task_store, objective, *, on=None, **kwargs):
+            return task_store.record(objective, **kwargs)
+
+    async def _run():
+        token = "test-phase-b-launch-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_RecordingServices(),
+        )
+        server.experts.create_expert(
+            {"name": "Ops Helper", "description": "ops", "instructions": "Be safe."}
+        )
+        await server.start()
+        try:
+            expected_url = f"http://127.0.0.1:{server.port}/mcp"
+            headers = {"Content-Type": "application/json", "X-Cockpit-Token": token}
+
+            for path, payload in (
+                ("/api/agents/launch", {"harness": "claude", "cwd": str(tmp_path)}),
+                ("/api/aihead/ensure", {"kind": "claude", "cwd": str(tmp_path)}),
+                (
+                    "/api/workflows/launch",
+                    {"skill": "ergo", "intent": "", "harness": "claude", "allow_standalone": True},
+                ),
+                ("/api/experts/ops-helper/launch", {"harness": "claude", "cwd": str(tmp_path)}),
+                ("/api/workers/launch", {"objective": "do work", "harness": "claude", "parent": "t1"}),
+            ):
+                status, _, _ = await _raw_request(
+                    server.port, "POST", path, headers=headers, body=json.dumps(payload).encode()
+                )
+                assert status in (200, 201), f"{path} failed with {status}"
+
+            for key in ("agent", "aihead", "workflow", "expert", "worker"):
+                env = calls[key].get("env") or {}
+                assert env.get(MCP_URL_ENV) == expected_url, f"{key} missing {MCP_URL_ENV}: {env}"
+                assert env.get(MCP_TOKEN_ENV) == token, f"{key} missing {MCP_TOKEN_ENV}: {env}"
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+# --- Phases D, E, F: Docker-first, worker env propagation, uninstall safety ---
+
+
+def test_phase_d_cockpit_env_docker_wildcard_and_mcp_vars(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: True if str(self) == "/.dockerenv" else orig_is_file(self),
+    )
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    token = "docker-phase-d-secret-token"
+    cfg_base = dict(
+        host="0.0.0.0",
+        port=7420,
+        allow_remote=True,
+        token=token,
+        project_root=tmp_path,
+        auth_dir=tmp_path / "auth",
+        connections_dir=tmp_path / "conns",
+        experts_dir=tmp_path / "experts",
+    )
+    local_bridge = _FakeBridge()
+
+    # 1. No public_origin / advertise URL in Docker with 0.0.0.0 -> None (no bogus loopback).
+    srv_none = CockpitServer(CockpitConfig(**cfg_base), bridge=local_bridge, services=_FakeServices())
+    assert srv_none._cockpit_env_for_target(local_bridge) is None
+
+    # 2. Same-host Docker with loopback AIHEAD_COCKPIT_ADVERTISE_URL -> usable URL + MCP vars.
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://127.0.0.1:7421")
+    env_local_docker = srv_none._cockpit_env_for_target(local_bridge)
+    assert env_local_docker == {
+        "AIHEAD_COCKPIT_URL": "http://127.0.0.1:7421",
+        "AIHEAD_COCKPIT_TOKEN": token,
+        "X-Cockpit-Token": token,
+        MCP_URL_ENV: "http://127.0.0.1:7421/mcp",
+        MCP_TOKEN_ENV: token,
+    }
+    # Loopback advertise URL must STILL never leak to a truly remote SSH host (on=...).
+    assert srv_none._cockpit_env_for_target(local_bridge, on="devbox") is None
+
+    # 3. Non-loopback advertise URL works for both local and remote hosts.
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://172.16.0.50:7421")
+    env_lan = srv_none._cockpit_env_for_target(local_bridge, on="devbox")
+    assert env_lan is not None
+    assert env_lan["AIHEAD_COCKPIT_URL"] == "http://172.16.0.50:7421"
+    assert env_lan[MCP_URL_ENV] == "http://172.16.0.50:7421/mcp"
+    assert env_lan[MCP_TOKEN_ENV] == token
+
+    # 4. public_origin takes precedence over AIHEAD_COCKPIT_ADVERTISE_URL.
+    srv_pub = CockpitServer(
+        CockpitConfig(**{**cfg_base, "public_origin": "https://cockpit.lan.example"}),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    env_pub = srv_pub._cockpit_env_for_target(local_bridge, on="devbox")
+    assert env_pub is not None
+    assert env_pub["AIHEAD_COCKPIT_URL"] == "https://cockpit.lan.example"
+    assert env_pub[MCP_URL_ENV] == "https://cockpit.lan.example/mcp"
+
+
+def test_phase_d_check_host_origin_accepts_configured_mcp_hosts_only(tmp_path, monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://172.16.0.50:7421")
+
+    async def _run():
+        token = "phase-d-host-check-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+                public_origin="http://cockpit.internal:7422",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        await server.start()
+        try:
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+            for allowed_host in ("172.16.0.50:7421", "cockpit.internal:7422"):
+                status, _, _ = await _raw_request(
+                    server.port,
+                    "POST",
+                    "/mcp",
+                    headers={
+                        "Host": allowed_host,
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    body=body,
+                )
+                assert status == 200, f"expected 200 for {allowed_host}, got {status}"
+
+            # Arbitrary Host and wrong port must remain rejected with 403.
+            for bad_host in ("evil.example", "172.16.0.50:9999"):
+                status, _, _ = await _raw_request(
+                    server.port,
+                    "POST",
+                    "/mcp",
+                    headers={
+                        "Host": bad_host,
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    body=body,
+                )
+                assert status == 403, f"expected 403 for {bad_host}, got {status}"
+
+            # Evil Origin must remain rejected even when Host is allowed.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Host": "172.16.0.50:7421",
+                    "Origin": "https://evil.example",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                body=body,
+            )
+            assert status == 403
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_phase_e_delegate_core_task_propagates_cockpit_mcp_env(tmp_path, monkeypatch):
+    from herdr_master.herdr import core_delegation
+
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "http://127.0.0.1:7420/mcp")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_TOKEN", "parent-mcp-tok")
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "http://127.0.0.1:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_TOKEN", "parent-tok")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(
+            state="live", address="t-worker", reason="ok"
+        )
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+
+    # 1. Inherits all four vars from parent environment when env is omitted.
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "check status",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+        )
+    )
+    env_out = captured["kwargs"]["env"]
+    assert env_out["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+    assert env_out["AIHEAD_COCKPIT_MCP_TOKEN"] == "parent-mcp-tok"
+    assert env_out["AIHEAD_COCKPIT_URL"] == "http://127.0.0.1:7420"
+    assert env_out["AIHEAD_COCKPIT_TOKEN"] == "parent-tok"
+
+    # 2. Explicit env overrides inherited values.
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "check status",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+            env={"AIHEAD_COCKPIT_MCP_TOKEN": "override-tok"},
+        )
+    )
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_TOKEN"] == "override-tok"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+
+
+def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path, monkeypatch):
+    import os as _os
+    import shutil as _shutil
+
+    from herdr_master.cockpit.mcp import LOCAL_SKILL_ROOT_RELATIVES
+
+    expected_roots = {
+        (".gemini", "antigravity-cli", "skills"),
+        (".config", "opencode", "skills"),
+        (".config", "kilo", "skills"),
+        (".claude", "skills"),
+    }
+    assert expected_roots.issubset(set(LOCAL_SKILL_ROOT_RELATIVES))
+
+    fake_home = tmp_path / "home"
+    for parts in expected_roots:
+        _make_skill(fake_home.joinpath(*parts), f"skill-{parts[-2]}", "local")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    discovered_roots = {item["root"] for item in list_local_skills()}
+    for parts in expected_roots:
+        assert str(fake_home.joinpath(*parts).resolve()) in discovered_roots
+
+    # Simulate a Windows directory junction pointing to a real non-empty target dir.
+    target_dir = tmp_path / "real-target"
+    _make_skill(tmp_path, "real-target", "must survive")
+    junction_root = fake_home / ".claude" / "skills"
+    junction_path = junction_root / "win-junction"
+    junction_path.mkdir()
+
+    monkeypatch.setattr(
+        _os.path,
+        "isjunction",
+        lambda p: Path(p) == junction_path,
+        raising=False,
+    )
+    rmdir_calls: list[Path] = []
+    rmtree_calls: list[Path] = []
+    monkeypatch.setattr(_os, "rmdir", lambda p: rmdir_calls.append(Path(p)))
+    monkeypatch.setattr(_shutil, "rmtree", lambda p, *a, **kw: rmtree_calls.append(Path(p)))
+
+    listed = list_local_skills(roots=[junction_root])
+    by_name = {item["name"]: item for item in listed}
+    assert by_name["win-junction"]["is_symlink"] is True
+
+    res = uninstall_local_skills([str(junction_path)], confirm=True, roots=[junction_root])
+    assert res["errors"] == []
+    assert len(res["removed"]) == 1
+    assert res["removed"][0]["action"] == "unlinked"
+    assert res["removed"][0]["is_symlink"] is True
+    assert rmdir_calls == [junction_path]
+    assert rmtree_calls == []
+    assert (target_dir / "SKILL.md").is_file()
+
+
+def test_review_remote_target_does_not_leak_loopback_mcp_override_or_orphan_tokens(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+    from herdr_master.herdr import core_delegation
+
+    token = "review-secret-token-xyz"
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+    monkeypatch.setenv(MCP_URL_ENV, "http://127.0.0.1:7420/mcp")
+
+    local_bridge = _FakeBridge()
+    srv_loopback = CockpitServer(
+        CockpitConfig(
+            host="127.0.0.1",
+            port=7420,
+            token=token,
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth1",
+            connections_dir=tmp_path / "conns1",
+            experts_dir=tmp_path / "experts1",
+        ),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    # Remote peer must NOT receive loopback AIHEAD_COCKPIT_MCP_URL or token.
+    assert srv_loopback._prepare_launch_mcp_env(local_bridge, harness="claude", on="devbox") is None
+
+    # With public_origin set, remote peer must use public_origin/mcp, not loopback env override.
+    srv_pub = CockpitServer(
+        CockpitConfig(
+            host="127.0.0.1",
+            port=7420,
+            token=token,
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth2",
+            connections_dir=tmp_path / "conns2",
+            experts_dir=tmp_path / "experts2",
+            public_origin="https://cockpit.internal:7420",
+        ),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    remote_env = srv_pub._prepare_launch_mcp_env(local_bridge, harness="claude", on="devbox")
+    assert remote_env is not None
+    assert remote_env[MCP_URL_ENV] == "https://cockpit.internal:7420/mcp"
+    assert remote_env[MCP_TOKEN_ENV] == token
+
+    # Core delegation must NOT leak loopback URLs or orphan tokens to remote targets.
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "http://127.0.0.1:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_TOKEN", "loopback-tok")
+    monkeypatch.setenv("X-Cockpit-Token", "loopback-tok")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "http://127.0.0.1:7420/mcp")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_TOKEN", "loopback-mcp-tok")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(state="live", address="t-rem", reason="ok")
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "remote check",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+            on="devbox",
+        )
+    )
+    assert captured["kwargs"]["env"] is None
+
+    # Orphan token without URL must NOT leak even locally.
+    monkeypatch.delenv("AIHEAD_COCKPIT_URL", raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_MCP_URL", raising=False)
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "local check",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+        )
+    )
+    assert captured["kwargs"]["env"] is None
+
+    # Non-loopback URLs propagate cleanly to both remote workers and workflows.
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "https://cockpit.internal:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "https://cockpit.internal:7420/mcp")
+    asyncio.run(
+        core_delegation.launch_core_workflow(
+            "ergo",
+            "",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            allow_standalone=True,
+            on="devbox",
+        )
+    )
+    wf_env = captured["kwargs"]["env"]
+    assert wf_env is not None
+    assert wf_env["AIHEAD_COCKPIT_URL"] == "https://cockpit.internal:7420"
+    assert wf_env["AIHEAD_COCKPIT_MCP_URL"] == "https://cockpit.internal:7420/mcp"
+    assert wf_env["AIHEAD_COCKPIT_MCP_TOKEN"] == "loopback-mcp-tok"

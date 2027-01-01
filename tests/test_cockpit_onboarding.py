@@ -334,3 +334,33 @@ async def test_persistent_transient_error_releases_seen_for_later_event(tmp_path
     assert calls == 3
     assert len(bridge.sent) == 1
     assert "t_retry" in onboarder._seen
+
+
+def test_onboarding_message_includes_mcp_pointer_and_inline_fallback():
+    """Fresh sessions without local skills get MCP tool pointers + compact inline fallback."""
+    for required in (
+        "no local skills required",
+        "aihead-cockpit",
+        "skills_list",
+        "skills_read",
+        'skills_read("aihead")',
+        "experts_list",
+        "experts_get",
+        "inbox_post",
+        "plan_post",
+        "tasks_list",
+        "tasks_add",
+        "tasks_delete",
+        "aihead cockpit plan-post",
+        "aihead cockpit inbox-post",
+        "aihead cockpit expert-list --json",
+        "aihead cockpit cron-list",
+        "/api/tasks",
+        "aihead cockpit vault list",
+        "Inline fallback",
+        "aihead core work",
+        "$HC_TERMINAL_ID",
+        "hc kill <child-address>",
+    ):
+        assert required in ONBOARDING_MESSAGE
+

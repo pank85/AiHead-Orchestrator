@@ -1119,6 +1119,35 @@ def test_build_core_aihead_prompt_documents_cockpit_inbox_and_plans() -> None:
         assert required in prompt
 
 
+def test_build_core_aihead_prompt_includes_mcp_pointer_and_no_local_skills_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_master.pipeline import core_prompt
+
+    # Even with no local harness overlay present, the prompt must remain self-contained.
+    monkeypatch.setattr(core_prompt, "get_harness_overlay", lambda _skill, _h: None)
+    prompt = build_core_aihead_prompt(origin_cwd="/tmp/repo", harness="pi")
+    for required in (
+        "COCKPIT MCP & NO-LOCAL-SKILLS FALLBACK:",
+        "NO local skills are installed",
+        "aihead-cockpit",
+        "skills_list()",
+        "skills_read(name)",
+        'skills_read("aihead")',
+        "experts_list(q?, tag?)",
+        "experts_get(name)",
+        "inbox_post",
+        "plan_post",
+        "tasks_list",
+        "Compact inline fallback",
+        "aihead core work",
+        "aihead cockpit expert-list --json",
+        "aihead cockpit expert-show <id> --json",
+        "GET $AIHEAD_COCKPIT_URL/api/tasks",
+    ):
+        assert required in prompt
+
+
 def test_aihead_prompts_delegate_every_task_including_read_only_work() -> None:
     prompts = {
         "core": build_core_aihead_prompt(origin_cwd="/tmp/repo"),

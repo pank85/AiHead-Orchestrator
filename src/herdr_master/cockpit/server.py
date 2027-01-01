@@ -31,7 +31,11 @@ from .mcp import (
     MCP_PROTOCOL_VERSION,
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
+    MCP_URL_ENV,
+    SUPPORTED_MCP_HARNESSES,
     SkillDiscovery,
+    build_launch_mcp_wiring,
+    build_mcp_env,
     default_local_skill_roots,
     list_local_skills,
     resolve_mcp_endpoint,
@@ -272,20 +276,37 @@ class CockpitServer:
         cleaned = raw.strip()
         return cleaned or None
 
+    def _safe_mcp_override_url(self, *, is_remote_host: bool) -> str | None:
+        """Return a validated AIHEAD_COCKPIT_MCP_URL override safe for the target host."""
+        raw = os.environ.get(MCP_URL_ENV, "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return None
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"http", "https"} or not host:
+            return None
+        if host in {"0.0.0.0", "::"}:
+            return None
+        if is_remote_host and host in {"127.0.0.1", "localhost", "::1"}:
+            return None
+        return raw
+
     def _cockpit_env_for_target(
         self, bridge, *, on: str | None = None
     ) -> dict[str, str] | None:
-        """Return safe AIHEAD_COCKPIT_URL/TOKEN env vars for a spawned terminal, or None."""
+        """Return safe AIHEAD_COCKPIT_URL/TOKEN and MCP env vars for a spawned terminal."""
         token = self.config.token.strip()
         if not token:
             return None
         loopback_hosts = {"127.0.0.1", "localhost", "::1"}
         wildcard_hosts = {"0.0.0.0", "::"}
-        is_remote_target = (
-            on is not None
-            or getattr(bridge, "is_remote", False) is True
-            or Path("/.dockerenv").is_file()
+        is_remote_host = (
+            on is not None or getattr(bridge, "is_remote", False) is True
         )
+        in_docker = Path("/.dockerenv").is_file()
         advertised = (
             self.config.public_origin
             or os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "")
@@ -295,12 +316,12 @@ class CockpitServer:
         if advertised:
             parsed = urlsplit(advertised)
             host = (parsed.hostname or "").lower()
-            if parsed.scheme in {"http", "https"} and host:
-                if not is_remote_target or host not in (loopback_hosts | wildcard_hosts):
+            if parsed.scheme in {"http", "https"} and host and host not in wildcard_hosts:
+                if not is_remote_host or host not in loopback_hosts:
                     url = advertised.rstrip("/")
         if url is None:
             bind_host = self.config.host.strip().lower()
-            if not is_remote_target:
+            if not is_remote_host and not in_docker:
                 effective_host = (
                     "127.0.0.1" if bind_host in (loopback_hosts | wildcard_hosts) else bind_host
                 )
@@ -309,13 +330,67 @@ class CockpitServer:
                 url = f"http://{bind_host}:{self.port}"
         if not url:
             return None
-        token_env = self.config.token.strip()
-        return {
+        safe_mcp_override = self._safe_mcp_override_url(is_remote_host=is_remote_host)
+        endpoint = resolve_mcp_endpoint(
+            override_url=safe_mcp_override or "",
+            remote_cockpit_url=url,
+            local_port=self.port,
+            local_host=self.config.host,
+        )
+        env = {
             "AIHEAD_COCKPIT_URL": url,
-            "AIHEAD_COCKPIT_TOKEN": token_env,
+            "AIHEAD_COCKPIT_TOKEN": token,
             # Header-style alias so spawned AI sessions can call /api/crons, /api/tasks.
-            "X-Cockpit-Token": token_env,
+            "X-Cockpit-Token": token,
         }
+        env.update(build_mcp_env(endpoint["url"], token=token))
+        return env
+
+    def _prepare_launch_mcp_env(
+        self,
+        bridge,
+        *,
+        harness: str | None = None,
+        on: str | None = None,
+    ) -> dict[str, str] | None:
+        """Build Cockpit + MCP env vars for a launched terminal without mutating disk."""
+        is_remote_host = (
+            on is not None or getattr(bridge, "is_remote", False) is True
+        )
+        base_env = self._cockpit_env_for_target(bridge, on=on)
+        token = self.config.token.strip()
+        safe_mcp_override = self._safe_mcp_override_url(is_remote_host=is_remote_host)
+        if base_env is None and not safe_mcp_override:
+            return None
+        env: dict[str, str] = dict(base_env) if base_env is not None else {}
+        remote_url = (
+            base_env.get("AIHEAD_COCKPIT_URL") if base_env is not None else None
+        )
+        harness_key = (
+            str(harness).strip().lower()
+            if isinstance(harness, str) and harness.strip()
+            else None
+        )
+        if harness_key in SUPPORTED_MCP_HARNESSES:
+            wiring = build_launch_mcp_wiring(
+                harness=harness_key,
+                override_url=safe_mcp_override or "",
+                remote_cockpit_url=remote_url,
+                local_port=self.port,
+                local_host=self.config.host,
+                token=token or None,
+                auto_register=False,
+            )
+            env.update(wiring["env"])
+        else:
+            endpoint = resolve_mcp_endpoint(
+                override_url=safe_mcp_override or "",
+                remote_cockpit_url=remote_url,
+                local_port=self.port,
+                local_host=self.config.host,
+            )
+            env.update(build_mcp_env(endpoint["url"], token=token or None))
+        return env
 
     # --- crons + tasks -----------------------------------------------------
 
@@ -357,7 +432,9 @@ class CockpitServer:
                 keep=False,
                 labels=labels,
                 cwd=cron.get("cwd"),
-                env=self._cockpit_env_for_target(b, on=on),
+                env=self._prepare_launch_mcp_env(
+                    b, harness=cron.get("harness") or "pi", on=on
+                ),
                 standalone=True,
             )
         address = result.get("address") if isinstance(result, dict) else None
@@ -545,10 +622,28 @@ class CockpitServer:
             self.auth_store.validate_device_token(token)
         )
 
+    def _configured_origin_urls(self) -> list:
+        """Return parsed http(s) URLs from public_origin, advertise URL, and MCP URL override."""
+        parsed_origins = []
+        for raw in (
+            self.config.public_origin,
+            os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL"),
+            os.environ.get(MCP_URL_ENV),
+        ):
+            if not raw or not str(raw).strip():
+                continue
+            try:
+                parsed = urlsplit(str(raw).strip())
+            except ValueError:
+                continue
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                parsed_origins.append(parsed)
+        return parsed_origins
+
     def _check_host_origin(self, headers, method, websocket):
         https = self.config.behind_proxy or headers.get("x-forwarded-proto", "").lower() == "https"
         scheme = "https" if https else "http"
-        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
+        configured = self._configured_origin_urls()
         allowed = {self.config.host.lower()}
         if self.config.host in {"127.0.0.1", "localhost", "::1"}:
             allowed = {"127.0.0.1", "localhost", "::1"}
@@ -565,8 +660,8 @@ class CockpitServer:
                 raise ValueError
             host_key = _norm_origin(scheme, host.hostname, host.port)
             valid = {_norm_origin(scheme, h, self.port) for h in allowed}
-            if public and public.scheme in {"http", "https"} and public.hostname:
-                valid.add(_norm_origin(scheme, public.hostname, public.port))
+            for pub in configured:
+                valid.add(_norm_origin(scheme, pub.hostname, pub.port))
             if host_key not in valid:
                 raise ValueError
         except ValueError:
@@ -588,8 +683,8 @@ class CockpitServer:
                 valid_origins = {_norm_origin("http", host.hostname, host.port)}
                 if https:
                     valid_origins.add(_norm_origin("https", host.hostname, host.port))
-                if public and public.scheme in {"http", "https"} and public.hostname:
-                    valid_origins.add(_norm_origin(public.scheme, public.hostname, public.port))
+                for pub in configured:
+                    valid_origins.add(_norm_origin(pub.scheme, pub.hostname, pub.port))
                 if _norm_origin(parsed.scheme, parsed.hostname, parsed.port) not in valid_origins:
                     raise ValueError
             except ValueError:
@@ -1414,6 +1509,7 @@ class CockpitServer:
                     "protocol_version": MCP_PROTOCOL_VERSION,
                     "server": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
                     "tools": self.mcp.tool_names(),
+                    "supported_harnesses": list(SUPPORTED_MCP_HARNESSES),
                 }, 200
             if path == "/api/mcp/local-skills":
                 local_roots = getattr(self, "local_skill_roots", None)
@@ -1521,6 +1617,36 @@ class CockpitServer:
                     return await b.label_terminal(addr, required("labels", dict)), 200
         try:
             if method == "POST":
+                if path == "/api/mcp/wire":
+                    if not isinstance(data, dict):
+                        raise HTTPError(400, "Payload must be an object")
+                    harness = data.get("harness")
+                    if not isinstance(harness, str) or not harness.strip():
+                        raise HTTPError(400, "harness must be a non-empty string")
+                    override_url = data.get("override_url")
+                    if override_url is not None and not isinstance(override_url, str):
+                        raise HTTPError(400, "override_url must be a string")
+                    auto_register = bool(data.get("auto_register", False))
+                    remote_url = self.config.public_origin
+                    if not remote_url:
+                        advertised = os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
+                        if advertised:
+                            remote_url = advertised
+                    try:
+                        wiring = build_launch_mcp_wiring(
+                            harness=harness,
+                            override_url=override_url,
+                            remote_cockpit_url=remote_url,
+                            local_port=self.port,
+                            local_host=self.config.host,
+                            token=self.config.token,
+                            auto_register=auto_register,
+                            project_root=self.config.project_root,
+                            redact_token=True,
+                        )
+                    except ValueError as exc:
+                        raise HTTPError(400, str(exc)) from exc
+                    return wiring, 200
                 if path == "/api/mcp/local-skills/uninstall":
                     if not isinstance(data, dict):
                         raise HTTPError(400, "Payload must be an object")
@@ -1568,6 +1694,16 @@ class CockpitServer:
                         launch_kwargs["on"] = on_target
                     elif "on" in launch_kwargs and launch_kwargs["on"] is None:
                         launch_kwargs.pop("on")
+                    mcp_env = self._prepare_launch_mcp_env(
+                        b, harness=launch_kwargs.get("harness"), on=on_target
+                    )
+                    if mcp_env:
+                        existing_env = launch_kwargs.get("env")
+                        launch_kwargs["env"] = (
+                            {**mcp_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else mcp_env
+                        )
                     return await s.launch_agent(**launch_kwargs), 201
                 if (
                     len(raw_segments) == 5
@@ -1612,7 +1748,9 @@ class CockpitServer:
                             expert_kwargs[key] = data[key]
                     if on_target is not None:
                         expert_kwargs["on"] = on_target
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=expert_kwargs.get("harness") or getattr(expert, "harness", None), on=on_target
+                    )
                     if cockpit_env:
                         expert_kwargs["env"] = cockpit_env
                     result = await s.launch_expert(expert, **expert_kwargs)
@@ -1635,9 +1773,16 @@ class CockpitServer:
                         ensure_kwargs["on"] = on_target
                     elif "on" in ensure_kwargs and ensure_kwargs["on"] is None:
                         ensure_kwargs.pop("on")
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=ensure_kwargs.get("kind"), on=on_target
+                    )
                     if cockpit_env:
-                        ensure_kwargs.setdefault("env", cockpit_env)
+                        existing_env = ensure_kwargs.get("env")
+                        ensure_kwargs["env"] = (
+                            {**cockpit_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else cockpit_env
+                        )
                     result = await s.ensure_aihead(**ensure_kwargs)
                     await self._record_launch(
                         result,
@@ -1659,6 +1804,16 @@ class CockpitServer:
                         wf_kwargs["on"] = on_target
                     elif "on" in wf_kwargs and wf_kwargs["on"] is None:
                         wf_kwargs.pop("on")
+                    mcp_env = self._prepare_launch_mcp_env(
+                        b, harness=wf_kwargs.get("harness"), on=on_target
+                    )
+                    if mcp_env:
+                        existing_env = wf_kwargs.get("env")
+                        wf_kwargs["env"] = (
+                            {**mcp_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else mcp_env
+                        )
                     return await s.launch_workflow(**wf_kwargs), 201
                 if path == "/api/workers/launch":
                     wk_kwargs = dict(data)
@@ -1667,9 +1822,16 @@ class CockpitServer:
                         wk_kwargs["on"] = on_target
                     elif "on" in wk_kwargs and wk_kwargs["on"] is None:
                         wk_kwargs.pop("on")
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
-                    if cockpit_env and not isinstance(wk_kwargs.get("env"), dict):
-                        wk_kwargs["env"] = cockpit_env
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=wk_kwargs.get("harness"), on=on_target
+                    )
+                    if cockpit_env:
+                        existing_env = wk_kwargs.get("env")
+                        wk_kwargs["env"] = (
+                            {**cockpit_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else cockpit_env
+                        )
                     result = await s.launch_worker(**wk_kwargs)
                     await self._record_launch(
                         result, wk_kwargs.get("objective"), origin="user", on=on_target, services=s
