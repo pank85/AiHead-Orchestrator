@@ -49,6 +49,7 @@ from .mcp import (
     resolve_mcp_endpoint,
     uninstall_local_skills,
 )
+from .memory import MemoryError as CockpitMemoryError, SqliteMemoryStore
 from .onboarding import SessionOnboarder
 from .tasks import TaskNotifier, TaskStore
 from .watchdog import SessionWatchdog
@@ -162,6 +163,7 @@ class CockpitServer:
         # Crons + tasks live cockpit-side, next to the auth ledger (never on hc hosts).
         self.crons = CronStore(self.auth_store.auth_dir)
         self.tasks = TaskStore(self.auth_store.auth_dir)
+        self.memory = SqliteMemoryStore(self.auth_store.auth_dir / "memory")
         self.onboarder = SessionOnboarder(self.auth_store.auth_dir)
         self.scheduler = CronScheduler(self.crons, self._run_cron)
         self.task_notifier = TaskNotifier(
@@ -182,6 +184,7 @@ class CockpitServer:
             ),
             experts_store=self.experts,
             task_store=self.tasks,
+            memory_store=self.memory,
             services_getter=lambda: self.services,
             experts_service_resolver=lambda: self._resolve_experts_service({}),
         )
@@ -1396,6 +1399,63 @@ class CockpitServer:
 
         b, s = await self._resolve_target(query)
         on_query = self._parse_on(query)
+
+        if path == "/api/memory":
+            if method == "GET":
+                status = await asyncio.to_thread(self.memory.status)
+                rooms = await asyncio.to_thread(self.memory.list_rooms)
+                recent = await asyncio.to_thread(self.memory.search_drawers, "", limit=50)
+                return {"status": status, "rooms": rooms, "drawers": recent}, 200
+            if method == "POST":
+                content = data.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise HTTPError(400, "content must be a non-empty string")
+                title = data.get("title") or ""
+                wing = data.get("wing") or "general"
+                room = data.get("room") or "notes"
+                source = data.get("source") or "rest"
+                tags = data.get("tags")
+                if tags is not None and not isinstance(tags, list):
+                    raise HTTPError(400, "tags must be a list of strings")
+                try:
+                    drawer = await asyncio.to_thread(
+                        self.memory.add_drawer,
+                        content=content,
+                        title=str(title),
+                        wing=str(wing),
+                        room=str(room),
+                        source=str(source),
+                        tags=tags,
+                    )
+                except CockpitMemoryError as exc:
+                    raise HTTPError(400, str(exc), "invalid_memory") from exc
+                return {"drawer": drawer}, 201
+            raise HTTPError(404, "Not found", "not_found")
+        if path == "/api/memory/search" and method == "GET":
+            q = (query.get("q", [""])[0] or "").strip()
+            wing = (query.get("wing", [None])[0] or "").strip() or None
+            room = (query.get("room", [None])[0] or "").strip() or None
+            raw_limit = query.get("limit", ["20"])[0]
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError) as exc:
+                raise HTTPError(400, "limit must be an integer") from exc
+            drawers = await asyncio.to_thread(
+                self.memory.search_drawers, q, wing=wing, room=room, limit=limit
+            )
+            return {"drawers": drawers}, 200
+        if (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "memory"]
+            and raw_segments[3]
+            and method == "DELETE"
+        ):
+            drawer_id = unquote(raw_segments[3])
+            deleted = await asyncio.to_thread(self.memory.delete_drawer, drawer_id)
+            if not deleted:
+                raise HTTPError(404, "Memory drawer not found", "not_found")
+            return {"deleted": drawer_id}, 200
 
         if path == "/api/tasks":
             on_target = self._parse_on(query, data if method != "GET" else None)

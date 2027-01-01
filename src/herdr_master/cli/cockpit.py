@@ -36,9 +36,11 @@ cockpit_app = typer.Typer(
 auth_app = typer.Typer(help="Manage authenticator settings.")
 service_app = typer.Typer(help="Manage the user service.")
 vault_app = typer.Typer(help="Manage Cockpit secrets vault.")
+memory_app = typer.Typer(help="Manage cross-harness Cockpit memory.")
 cockpit_app.add_typer(auth_app, name="auth")
 cockpit_app.add_typer(service_app, name="service")
 cockpit_app.add_typer(vault_app, name="vault")
+cockpit_app.add_typer(memory_app, name="memory")
 
 
 def build_connect_command(
@@ -1037,3 +1039,112 @@ def vault_delete(
         typer.echo(f"Secret not found: {key}", err=True)
         raise typer.Exit(1)
     typer.echo(f"Deleted secret '{key}'")
+
+
+def _require_memory_http(auth_dir: Optional[Path]) -> tuple[str, str]:
+    cfg = _resolve_cockpit_http_config(auth_dir)
+    if cfg is None:
+        typer.echo(
+            "Cockpit HTTP endpoint not configured (set AIHEAD_COCKPIT_URL and AIHEAD_COCKPIT_TOKEN).",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return cfg
+
+
+@memory_app.command("add")
+def memory_add(
+    content: str = typer.Argument(..., help="Memory content to store."),
+    title: str = typer.Option("", "--title", help="Optional drawer title."),
+    wing: str = typer.Option("general", "--wing", help="Memory wing."),
+    room: str = typer.Option("notes", "--room", help="Memory room."),
+    tag: Optional[list[str]] = typer.Option(None, "--tag", help="Optional tag (repeatable)."),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Add a drawer to Cockpit cross-harness memory."""
+    base_url, token = _require_memory_http(auth_dir)
+    payload = {
+        "content": content,
+        "title": title,
+        "wing": wing,
+        "room": room,
+        "source": "cli",
+        "tags": tag or [],
+    }
+    res = _cockpit_http_json(base_url, token, "POST", "/api/memory", payload)
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    drawer = res.get("drawer", {})
+    typer.echo(f"Stored drawer {drawer.get('id')} [{drawer.get('wing')}/{drawer.get('room')}]")
+
+
+@memory_app.command("search")
+def memory_search(
+    query: str = typer.Argument("", help="FTS5 search query (empty for recent drawers)."),
+    wing: Optional[str] = typer.Option(None, "--wing", help="Optional wing filter."),
+    room: Optional[str] = typer.Option(None, "--room", help="Optional room filter."),
+    limit: int = typer.Option(20, "--limit", help="Max drawers to return."),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Search Cockpit cross-harness memory."""
+    base_url, token = _require_memory_http(auth_dir)
+    params = {"q": query, "limit": str(limit)}
+    if wing:
+        params["wing"] = wing
+    if room:
+        params["room"] = room
+    path = f"/api/memory/search?{urllib.parse.urlencode(params)}"
+    res = _cockpit_http_json(base_url, token, "GET", path)
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    drawers = res.get("drawers", [])
+    if not drawers:
+        typer.echo("No memory drawers found.")
+        return
+    for d in drawers:
+        title = d.get("title") or d.get("content", "").splitlines()[0][:60]
+        typer.echo(f"{d['id']}  [{d['wing']}/{d['room']}]  {title}")
+
+
+@memory_app.command("rooms")
+def memory_rooms(
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """List Cockpit memory wings and rooms."""
+    base_url, token = _require_memory_http(auth_dir)
+    res = _cockpit_http_json(base_url, token, "GET", "/api/memory")
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    rooms = res.get("rooms", [])
+    if not rooms:
+        typer.echo("No memory rooms yet.")
+        return
+    for r in rooms:
+        typer.echo(f"{r['wing']}/{r['room']}  ({r['count']})")
+
+
+@memory_app.command("delete")
+def memory_delete(
+    drawer_id: str = typer.Argument(..., help="Memory drawer id to delete."),
+    auth_dir: Optional[Path] = typer.Option(
+        None, "--auth-dir", envvar="AIHEAD_COCKPIT_AUTH_DIR"
+    ),
+):
+    """Delete a drawer from Cockpit cross-harness memory."""
+    base_url, token = _require_memory_http(auth_dir)
+    res = _cockpit_http_json(
+        base_url, token, "DELETE", f"/api/memory/{urllib.parse.quote(drawer_id, safe='')}"
+    )
+    typer.echo(f"Deleted drawer {res.get('deleted', drawer_id)}")
