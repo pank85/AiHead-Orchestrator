@@ -32,7 +32,10 @@ from .mcp import (
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
     SkillDiscovery,
+    default_local_skill_roots,
+    list_local_skills,
     resolve_mcp_endpoint,
+    uninstall_local_skills,
 )
 from .onboarding import SessionOnboarder
 from .tasks import TaskNotifier, TaskStore
@@ -1412,6 +1415,15 @@ class CockpitServer:
                     "server": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
                     "tools": self.mcp.tool_names(),
                 }, 200
+            if path == "/api/mcp/local-skills":
+                local_roots = getattr(self, "local_skill_roots", None)
+                skills = list_local_skills(roots=local_roots)
+                resolved_roots = (
+                    [str(Path(r).expanduser().resolve()) for r in local_roots if Path(r).expanduser().is_dir()]
+                    if local_roots is not None
+                    else [str(r) for r in default_local_skill_roots()]
+                )
+                return {"skills": skills, "roots": resolved_roots}, 200
             if path == "/api/stt/status":
                 return s.get_stt_status(), 200
             if path == "/api/terminals":
@@ -1509,6 +1521,28 @@ class CockpitServer:
                     return await b.label_terminal(addr, required("labels", dict)), 200
         try:
             if method == "POST":
+                if path == "/api/mcp/local-skills/uninstall":
+                    if not isinstance(data, dict):
+                        raise HTTPError(400, "Payload must be an object")
+                    if data.get("confirm", False) is not True:
+                        raise HTTPError(
+                            400,
+                            "Confirmation required (confirm=true) to uninstall local skills",
+                        )
+                    raw_targets = data.get("paths")
+                    if raw_targets is None:
+                        raw_targets = data.get("paths_or_names")
+                    if raw_targets is None:
+                        raw_targets = data.get("names")
+                    if not isinstance(raw_targets, list):
+                        raise HTTPError(400, "paths must be a list of strings")
+                    local_roots = getattr(self, "local_skill_roots", None)
+                    return (
+                        uninstall_local_skills(
+                            raw_targets, confirm=True, roots=local_roots
+                        ),
+                        200,
+                    )
                 if path == "/api/terminals":
                     argv = data.get("argv")
                     line = data.get("line")

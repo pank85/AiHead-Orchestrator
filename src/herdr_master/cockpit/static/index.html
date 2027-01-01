@@ -132,6 +132,9 @@
       <h2 data-i18n="settings.title">Settings</h2>
       <p id="settings-config-path" class="settings-config-path" data-i18n="settings.loading">Loading configuration...</p>
     </div>
+    <div class="button-row">
+      <button type="button" id="settings-uninstall-local-skills-btn" class="danger-subtle" data-i18n="settings.uninstallLocalSkills">Uninstall local skills</button>
+    </div>
   </div>
   <details class="help"><summary>? Settings help</summary><p>Every field in <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> maps to <code>.herdr-master.toml</code> and shares one revisioned draft (Ctrl+S). Host maintenance, secrets, auth, and diagnostics live under <strong>System / Tools</strong> in the gear menu.</p></details>
   <nav id="settings-tabs" class="settings-nav settings-tabs" aria-label="Settings destinations"></nav>
@@ -911,6 +914,20 @@
     <button type="button" data-close>Cancel</button>
     <button type="button" id="experts-import-preview-btn">Preview Import</button>
     <button type="button" id="experts-import-commit-btn" class="primary" disabled>Confirm Import</button>
+  </div>
+</dialog>
+<dialog id="uninstall-local-skills-dialog" aria-modal="true" aria-labelledby="uninstall-local-skills-title">
+  <div class="conn-dialog-head">
+    <h2 id="uninstall-local-skills-title" data-i18n="dialog.uninstallLocalSkillsTitle">Uninstall local skills</h2>
+    <button type="button" id="uninstall-local-skills-close" class="icon-button" data-close aria-label="Close uninstall local skills dialog">&times;</button>
+  </div>
+  <p class="settings-hint" data-i18n="dialog.uninstallLocalSkillsNote">Removes only user skills from local roots (~/.pi/agent/skills, ~/.agents/skills, ~/.hermes/skills, ~/.gemini/config/skills). Built-in system skills are never touched. Symlinks are unlinked only — target repositories remain untouched.</p>
+  <p id="uninstall-local-skills-status" class="settings-hint" role="status" aria-live="polite" hidden></p>
+  <p id="uninstall-local-skills-error" class="field-error" role="alert" hidden></p>
+  <ul id="uninstall-local-skills-list" class="local-skills-preview-list" aria-label="Discovered local skills" hidden></ul>
+  <div class="button-row">
+    <button type="button" data-close data-i18n="btn.cancel">Cancel</button>
+    <button type="button" id="uninstall-local-skills-confirm" class="danger" disabled data-i18n="dialog.uninstallLocalSkillsConfirm">Uninstall</button>
   </div>
 </dialog>
 <datalist id="model-options"></datalist>

@@ -289,6 +289,7 @@
     'settings.eyebrow': 'ΔΙΑΜΟΡΦΩΣΗ',
     'settings.title': 'Ρυθμίσεις',
     'settings.loading': 'Φόρτωση ρυθμίσεων...',
+    'settings.uninstallLocalSkills': 'Απεγκατάσταση τοπικών δεξιοτήτων',
     'system.eyebrow': 'ΕΡΓΑΛΕΙΑ & ΣΥΝΤΗΡΗΣΗ',
     'system.title': 'Σύστημα / Εργαλεία',
     'system.tab.harnesses': 'Συντήρηση κόμβου',
@@ -330,6 +331,14 @@
     'dialog.savedConnections': 'Αποθηκευμένες συνδέσεις',
     'dialog.addConnection': 'Προσθήκη σύνδεσης',
     'dialog.importExperts': 'Εισαγωγή Ειδικών',
+    'dialog.uninstallLocalSkillsTitle': 'Απεγκατάσταση τοπικών δεξιοτήτων',
+    'dialog.uninstallLocalSkillsNote': 'Αφαιρεί μόνο δεξιότητες χρήστη από τους τοπικούς φακέλους (~/.pi/agent/skills, ~/.agents/skills, ~/.hermes/skills, ~/.gemini/config/skills). Οι ενσωματωμένες δεξιότητες συστήματος δεν αγγίζονται. Οι συμβολικοί σύνδεσμοι (symlinks) απλώς αποσυνδέονται — τα αποθετήρια προορισμού παραμένουν ανέπαφα.',
+    'dialog.uninstallLocalSkillsConfirm': 'Απεγκατάσταση',
+    'dialog.uninstallLocalSkillsLoading': 'Σάρωση τοπικών φακέλων δεξιοτήτων…',
+    'dialog.uninstallLocalSkillsEmpty': 'Δεν βρέθηκαν τοπικές δεξιότητες στους επιτρεπόμενους φακέλους χρήστη.',
+    'dialog.uninstallLocalSkillsSymlinkBadge': 'Symlink (στόχος ανέπαφος)',
+    'dialog.uninstallLocalSkillsDirBadge': 'Φάκελος',
+    'dialog.uninstallLocalSkillsRemoving': 'Απεγκατάσταση…',
 
     // Quick launch
     'quick.harness': 'Πλαίσιο (Harness)',

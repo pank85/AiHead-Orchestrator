@@ -16,7 +16,9 @@ from herdr_master.cockpit.mcp import (
     MCP_URL_ENV,
     CockpitMCPDispatcher,
     SkillDiscovery,
+    list_local_skills,
     resolve_mcp_endpoint,
+    uninstall_local_skills,
 )
 from herdr_master.cockpit.server import CockpitConfig, CockpitServer
 from herdr_master.cockpit.tasks import TaskStore
@@ -570,6 +572,210 @@ def test_server_mcp_routes_auth_and_dispatch(tmp_path, monkeypatch):
             assert info["mode"] == "local_sidecar"
             assert info["url"] == f"http://127.0.0.1:{server.port}/mcp"
             assert "skills_list" in info["tools"]
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+# --- Local skills discovery and safe uninstall tests -----------------------
+
+
+def test_list_and_uninstall_local_skills_guardrails(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    agents_root = fake_home / ".agents" / "skills"
+    pi_root = fake_home / ".pi" / "agent" / "skills"
+    hermes_root = fake_home / ".hermes" / "skills"
+    gemini_root = fake_home / ".gemini" / "config" / "skills"
+    # Built-in/system skill directory that must NEVER be discovered or touched.
+    builtin_root = fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills"
+
+    for root in (agents_root, pi_root, hermes_root, gemini_root, builtin_root):
+        root.mkdir(parents=True)
+
+    # Regular local skill directory
+    _make_skill(agents_root, "regular-skill", "Regular installed skill")
+    # Symlinked local skill pointing to an external repository directory
+    target_repo = tmp_path / "my-skill-repo"
+    target_repo.mkdir()
+    target_marker = target_repo / "SKILL.md"
+    target_marker.write_text("# Important Repo Skill\n", encoding="utf-8")
+    symlink_skill = pi_root / "linked-skill"
+    symlink_skill.symlink_to(target_repo)
+    # Built-in skill that must be excluded
+    _make_skill(builtin_root, "system-builtin", "Should never appear")
+    # Outside directory to test path traversal rejection
+    outside_dir = tmp_path / "outside-secret"
+    outside_dir.mkdir()
+    (outside_dir / "keep.txt").write_text("do not delete", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    discovered = list_local_skills()
+    by_name = {item["name"]: item for item in discovered}
+    assert set(by_name.keys()) == {"regular-skill", "linked-skill"}
+    assert by_name["regular-skill"]["is_symlink"] is False
+    assert by_name["regular-skill"]["root"] == str(agents_root.resolve())
+    assert by_name["regular-skill"]["path"] == str(agents_root.resolve() / "regular-skill")
+    assert by_name["linked-skill"]["is_symlink"] is True
+    assert by_name["linked-skill"]["root"] == str(pi_root.resolve())
+    assert by_name["linked-skill"]["path"] == str(pi_root.resolve() / "linked-skill")
+
+    # 1. confirm=False must be rejected without touching anything.
+    with pytest.raises(ValueError, match="confirm=True"):
+        uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=False)
+    assert (agents_root / "regular-skill").is_dir()
+
+    # 2. Path traversal, outside roots, and symlink-parent escapes must be rejected.
+    nested_link = agents_root / "escape-parent"
+    nested_link.symlink_to(outside_dir)
+    traversal_inputs = [
+        "../outside-secret",
+        str(agents_root / ".." / ".." / ".." / "outside-secret"),
+        str(outside_dir),
+        str(builtin_root / "system-builtin"),
+        str(nested_link / "keep.txt"),
+        str(agents_root),
+    ]
+    res_bad = uninstall_local_skills(traversal_inputs, confirm=True)
+    assert res_bad["removed"] == []
+    assert len(res_bad["errors"]) == len(traversal_inputs)
+    assert outside_dir.is_dir()
+    assert (outside_dir / "keep.txt").is_file()
+    assert (builtin_root / "system-builtin").is_dir()
+    # Clean up helper symlink
+    nested_link.unlink()
+
+    # 3. Symlink must be unlinked ONLY — target repository MUST remain untouched!
+    res_sym = uninstall_local_skills([by_name["linked-skill"]["path"]], confirm=True)
+    assert len(res_sym["removed"]) == 1
+    assert res_sym["removed"][0]["name"] == "linked-skill"
+    assert res_sym["removed"][0]["is_symlink"] is True
+    assert res_sym["removed"][0]["action"] == "unlinked"
+    assert not symlink_skill.is_symlink() and not symlink_skill.exists()
+    assert target_repo.is_dir()
+    assert target_marker.read_text(encoding="utf-8") == "# Important Repo Skill\n"
+
+    # 4. Regular skill directory is removed safely inside the allowed root.
+    res_dir = uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=True)
+    assert len(res_dir["removed"]) == 1
+    assert res_dir["removed"][0]["name"] == "regular-skill"
+    assert res_dir["removed"][0]["is_symlink"] is False
+    assert res_dir["removed"][0]["action"] == "removed"
+    assert not (agents_root / "regular-skill").exists()
+    assert agents_root.is_dir()
+
+    # 5. Re-uninstalling an already removed skill is skipped cleanly.
+    res_again = uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=True)
+    assert res_again["removed"] == []
+    assert res_again["errors"] == []
+    assert len(res_again["skipped"]) == 1
+
+
+def test_server_local_skills_routes(tmp_path):
+    skills_root = tmp_path / "user-skills"
+    skills_root.mkdir()
+    _make_skill(skills_root, "local-dir-skill", "Local directory skill")
+    repo_target = tmp_path / "repo-target"
+    repo_target.mkdir()
+    (repo_target / "SKILL.md").write_text("# Target Repo\n", encoding="utf-8")
+    link_path = skills_root / "local-link-skill"
+    link_path.symlink_to(repo_target)
+
+    async def _run():
+        token = "test-local-skills-route-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        server.local_skill_roots = [skills_root]
+        await server.start()
+        try:
+            # Unauthenticated GET is rejected with 401.
+            status, _, _ = await _raw_request(server.port, "GET", "/api/mcp/local-skills")
+            assert status == 401
+
+            # Authenticated GET returns both discovered local skills.
+            status, _, body = await _raw_request(
+                server.port,
+                "GET",
+                "/api/mcp/local-skills",
+                headers={"X-Cockpit-Token": token},
+            )
+            assert status == 200
+            payload = json.loads(body)
+            by_name = {s["name"]: s for s in payload["skills"]}
+            assert set(by_name.keys()) == {"local-dir-skill", "local-link-skill"}
+            assert by_name["local-link-skill"]["is_symlink"] is True
+            assert by_name["local-dir-skill"]["is_symlink"] is False
+
+            # POST without confirm=true is rejected with 400.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/local-skills/uninstall",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps(
+                    {"confirm": False, "paths": [by_name["local-dir-skill"]["path"]]}
+                ).encode(),
+            )
+            assert status == 400
+            assert (skills_root / "local-dir-skill").is_dir()
+
+            # Cross-origin POST is rejected by CSRF/Origin guard (403).
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/local-skills/uninstall",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                    "Origin": "https://evil.example",
+                },
+                body=json.dumps(
+                    {"confirm": True, "paths": [by_name["local-dir-skill"]["path"]]}
+                ).encode(),
+            )
+            assert status == 403
+
+            # Valid POST with confirm=true unlinks symlink (preserving repo_target) & removes regular dir.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/local-skills/uninstall",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps(
+                    {
+                        "confirm": True,
+                        "paths": [
+                            by_name["local-link-skill"]["path"],
+                            by_name["local-dir-skill"]["path"],
+                        ],
+                    }
+                ).encode(),
+            )
+            assert status == 200
+            result = json.loads(body)
+            assert len(result["removed"]) == 2
+            assert result["errors"] == []
+            assert not link_path.is_symlink() and not link_path.exists()
+            assert repo_target.is_dir() and (repo_target / "SKILL.md").is_file()
+            assert not (skills_root / "local-dir-skill").exists()
         finally:
             await server.stop()
 
