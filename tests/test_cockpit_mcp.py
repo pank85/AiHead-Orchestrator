@@ -1019,3 +1019,264 @@ def test_server_mcp_wire_route_and_token_redaction(tmp_path, monkeypatch):
             await server.stop()
 
     asyncio.run(_run())
+
+
+# --- Phase B & C: launch-time MCP wiring & zero-local-skills tests ----------
+
+
+def test_phase_c_default_skill_roots_discovers_bundled_skills_with_empty_home(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.mcp import MCP_SKILL_ROOTS_ENV, default_skill_roots
+    from herdr_master.core.catalog import CANONICAL_SKILLS
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.delenv(MCP_SKILL_ROOTS_ENV, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+    roots = default_skill_roots(project_root=tmp_path)
+    assert roots, "Expected bundled canonical skills root even with empty HOME"
+
+    discovery = SkillDiscovery(project_root=tmp_path)
+    listed = discovery.list_skills()
+    by_name = {s["name"]: s for s in listed}
+    for skill in CANONICAL_SKILLS:
+        assert skill in by_name
+        assert by_name[skill]["source"] == "bundled"
+
+    # skills_read with backend="core" composes SKILL.md + backends/core.md.
+    base = discovery.read_skill("ergo")
+    composed = discovery.read_skill("ergo", backend="core")
+    assert len(composed["content"]) > len(base["content"])
+    assert composed["source"] == "bundled"
+
+    # Also verify via MCP tools/call.
+    dispatcher = CockpitMCPDispatcher(skills=discovery)
+    resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "skills_read",
+                    "arguments": {"name": "ergo", "backend": "core"},
+                },
+            }
+        )
+    )
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"]["content"] == composed["content"]
+
+
+def test_phase_c_remote_expert_display_name_fallback():
+    class _RemoteExpertsSvc:
+        async def list_experts(self, *, q=None, tag=None):
+            return [
+                {
+                    "id": "db-reviewer",
+                    "name": "DB Reviewer",
+                    "description": "SQL expert",
+                    "instructions": "Check indexes.",
+                }
+            ]
+
+        async def get_expert(self, name):
+            if name == "db-reviewer":
+                return (await self.list_experts())[0]
+            raise FileNotFoundError(name)
+
+    async def _get_svc():
+        return _RemoteExpertsSvc()
+
+    dispatcher = CockpitMCPDispatcher(
+        skills=SkillDiscovery([]),
+        experts_service_resolver=_get_svc,
+    )
+    resp = asyncio.run(
+        dispatcher.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "experts_get", "arguments": {"name": "db reviewer"}},
+            }
+        )
+    )
+    assert resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"]["expert"]["id"] == "db-reviewer"
+
+
+def test_phase_b_register_harness_mcp_config_thread_safe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from herdr_master.cockpit.mcp import register_harness_mcp_config
+
+    fake_home = tmp_path / "home"
+    claude_cfg = fake_home / ".claude.json"
+    claude_cfg.parent.mkdir(parents=True)
+    claude_cfg.write_text(
+        json.dumps({"keep": True, "mcpServers": {"other": {"url": "http://other"}}}),
+        encoding="utf-8",
+    )
+
+    def _register(idx: int):
+        return register_harness_mcp_config(
+            "claude",
+            f"http://127.0.0.1:{7400 + idx}/mcp",
+            home=fake_home,
+            server_name=f"srv-{idx}",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_register, range(12)))
+
+    assert all(r["registered"] for r in results)
+    data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert data["keep"] is True
+    assert "other" in data["mcpServers"]
+    for idx in range(12):
+        assert data["mcpServers"][f"srv-{idx}"]["url"] == f"http://127.0.0.1:{7400 + idx}/mcp"
+
+
+def test_phase_c_workflow_prompt_and_empty_intent_standalone(tmp_path, monkeypatch):
+    from herdr_master.herdr import core_delegation
+    from herdr_master.herdr.core_delegation import (
+        CoreDelegationError,
+        _build_core_workflow_prompt,
+        launch_core_workflow,
+    )
+
+    # Prompt references MCP skills_read, bundled SKILL.md, core overlay, and empty intent fallback.
+    prompt = _build_core_workflow_prompt(
+        skill="ergo",
+        intent="",
+        project=tmp_path,
+        harness="claude",
+        parent=None,
+    )
+    assert "skills_read('ergo', backend='core', harness='claude')" in prompt
+    assert "SKILL.md" in prompt
+    assert "backends" in prompt and "core.md" in prompt
+    assert "Ask the user for the objective before starting the /ergo workflow." in prompt
+
+    # Non-standalone empty intent must still fail closed.
+    with pytest.raises(CoreDelegationError, match="non-empty objective"):
+        asyncio.run(
+            launch_core_workflow(
+                "ergo",
+                "   ",
+                cwd=tmp_path,
+                harness="claude",
+                model="claude-sonnet-4",
+                allow_standalone=False,
+            )
+        )
+
+    # Standalone empty intent succeeds and forwards env into delegate_core_child.
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(
+            state="live", address="t-wf", reason="ok"
+        )
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    res = asyncio.run(
+        launch_core_workflow(
+            "ergo",
+            "",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            allow_standalone=True,
+            env={"AIHEAD_COCKPIT_MCP_URL": "http://127.0.0.1:7420/mcp", "AIHEAD_COCKPIT_MCP_TOKEN": "tok"},
+        )
+    )
+    assert res.address == "t-wf"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_TOKEN"] == "tok"
+
+
+def test_phase_b_server_launch_routes_inject_mcp_env(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    calls: dict[str, dict] = {}
+
+    class _RecordingServices(_FakeServices):
+        async def launch_agent(self, **kwargs):
+            calls["agent"] = kwargs
+            return {"address": "t-agent"}
+
+        async def ensure_aihead(self, **kwargs):
+            calls["aihead"] = kwargs
+            return {"address": "t-head", "state": "started"}
+
+        async def launch_workflow(self, **kwargs):
+            calls["workflow"] = kwargs
+            return {"address": "t-wf", "state": "live"}
+
+        async def launch_expert(self, expert, **kwargs):
+            calls["expert"] = kwargs
+            return {"address": "t-exp", "state": "live"}
+
+        async def launch_worker(self, **kwargs):
+            calls["worker"] = kwargs
+            return {"address": "t-wrk", "state": "live"}
+
+        async def record_task_async(self, task_store, objective, *, on=None, **kwargs):
+            return task_store.record(objective, **kwargs)
+
+    async def _run():
+        token = "test-phase-b-launch-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_RecordingServices(),
+        )
+        server.experts.create_expert(
+            {"name": "Ops Helper", "description": "ops", "instructions": "Be safe."}
+        )
+        await server.start()
+        try:
+            expected_url = f"http://127.0.0.1:{server.port}/mcp"
+            headers = {"Content-Type": "application/json", "X-Cockpit-Token": token}
+
+            for path, payload in (
+                ("/api/agents/launch", {"harness": "claude", "cwd": str(tmp_path)}),
+                ("/api/aihead/ensure", {"kind": "claude", "cwd": str(tmp_path)}),
+                (
+                    "/api/workflows/launch",
+                    {"skill": "ergo", "intent": "", "harness": "claude", "allow_standalone": True},
+                ),
+                ("/api/experts/ops-helper/launch", {"harness": "claude", "cwd": str(tmp_path)}),
+                ("/api/workers/launch", {"objective": "do work", "harness": "claude", "parent": "t1"}),
+            ):
+                status, _, _ = await _raw_request(
+                    server.port, "POST", path, headers=headers, body=json.dumps(payload).encode()
+                )
+                assert status in (200, 201), f"{path} failed with {status}"
+
+            for key in ("agent", "aihead", "workflow", "expert", "worker"):
+                env = calls[key].get("env") or {}
+                assert env.get(MCP_URL_ENV) == expected_url, f"{key} missing {MCP_URL_ENV}: {env}"
+                assert env.get(MCP_TOKEN_ENV) == token, f"{key} missing {MCP_TOKEN_ENV}: {env}"
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())

@@ -31,9 +31,11 @@ from .mcp import (
     MCP_PROTOCOL_VERSION,
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
+    MCP_URL_ENV,
     SUPPORTED_MCP_HARNESSES,
     SkillDiscovery,
     build_launch_mcp_wiring,
+    build_mcp_env,
     default_local_skill_roots,
     list_local_skills,
     resolve_mcp_endpoint,
@@ -319,6 +321,50 @@ class CockpitServer:
             "X-Cockpit-Token": token_env,
         }
 
+    def _prepare_launch_mcp_env(
+        self,
+        bridge,
+        *,
+        harness: str | None = None,
+        on: str | None = None,
+    ) -> dict[str, str] | None:
+        """Build Cockpit + MCP env vars for a launched terminal without mutating disk."""
+        base_env = self._cockpit_env_for_target(bridge, on=on)
+        token = self.config.token.strip()
+        env_override = os.environ.get(MCP_URL_ENV, "").strip()
+        if base_env is None and not env_override:
+            return None
+        env: dict[str, str] = dict(base_env) if base_env is not None else {}
+        remote_url = (
+            (base_env.get("AIHEAD_COCKPIT_URL") if base_env is not None else None)
+            or self.config.public_origin
+            or os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
+            or None
+        )
+        harness_key = (
+            str(harness).strip().lower()
+            if isinstance(harness, str) and harness.strip()
+            else None
+        )
+        if harness_key in SUPPORTED_MCP_HARNESSES:
+            wiring = build_launch_mcp_wiring(
+                harness=harness_key,
+                remote_cockpit_url=remote_url,
+                local_port=self.port,
+                local_host=self.config.host,
+                token=token or None,
+                auto_register=False,
+            )
+            env.update(wiring["env"])
+        else:
+            endpoint = resolve_mcp_endpoint(
+                remote_cockpit_url=remote_url,
+                local_port=self.port,
+                local_host=self.config.host,
+            )
+            env.update(build_mcp_env(endpoint["url"], token=token or None))
+        return env
+
     # --- crons + tasks -----------------------------------------------------
 
     async def _run_cron(self, cron: dict) -> str | None:
@@ -359,7 +405,9 @@ class CockpitServer:
                 keep=False,
                 labels=labels,
                 cwd=cron.get("cwd"),
-                env=self._cockpit_env_for_target(b, on=on),
+                env=self._prepare_launch_mcp_env(
+                    b, harness=cron.get("harness") or "pi", on=on
+                ),
                 standalone=True,
             )
         address = result.get("address") if isinstance(result, dict) else None
@@ -1601,6 +1649,16 @@ class CockpitServer:
                         launch_kwargs["on"] = on_target
                     elif "on" in launch_kwargs and launch_kwargs["on"] is None:
                         launch_kwargs.pop("on")
+                    mcp_env = self._prepare_launch_mcp_env(
+                        b, harness=launch_kwargs.get("harness"), on=on_target
+                    )
+                    if mcp_env:
+                        existing_env = launch_kwargs.get("env")
+                        launch_kwargs["env"] = (
+                            {**mcp_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else mcp_env
+                        )
                     return await s.launch_agent(**launch_kwargs), 201
                 if (
                     len(raw_segments) == 5
@@ -1645,7 +1703,9 @@ class CockpitServer:
                             expert_kwargs[key] = data[key]
                     if on_target is not None:
                         expert_kwargs["on"] = on_target
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=expert_kwargs.get("harness") or getattr(expert, "harness", None), on=on_target
+                    )
                     if cockpit_env:
                         expert_kwargs["env"] = cockpit_env
                     result = await s.launch_expert(expert, **expert_kwargs)
@@ -1668,9 +1728,16 @@ class CockpitServer:
                         ensure_kwargs["on"] = on_target
                     elif "on" in ensure_kwargs and ensure_kwargs["on"] is None:
                         ensure_kwargs.pop("on")
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=ensure_kwargs.get("kind"), on=on_target
+                    )
                     if cockpit_env:
-                        ensure_kwargs.setdefault("env", cockpit_env)
+                        existing_env = ensure_kwargs.get("env")
+                        ensure_kwargs["env"] = (
+                            {**cockpit_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else cockpit_env
+                        )
                     result = await s.ensure_aihead(**ensure_kwargs)
                     await self._record_launch(
                         result,
@@ -1692,6 +1759,16 @@ class CockpitServer:
                         wf_kwargs["on"] = on_target
                     elif "on" in wf_kwargs and wf_kwargs["on"] is None:
                         wf_kwargs.pop("on")
+                    mcp_env = self._prepare_launch_mcp_env(
+                        b, harness=wf_kwargs.get("harness"), on=on_target
+                    )
+                    if mcp_env:
+                        existing_env = wf_kwargs.get("env")
+                        wf_kwargs["env"] = (
+                            {**mcp_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else mcp_env
+                        )
                     return await s.launch_workflow(**wf_kwargs), 201
                 if path == "/api/workers/launch":
                     wk_kwargs = dict(data)
@@ -1700,9 +1777,16 @@ class CockpitServer:
                         wk_kwargs["on"] = on_target
                     elif "on" in wk_kwargs and wk_kwargs["on"] is None:
                         wk_kwargs.pop("on")
-                    cockpit_env = self._cockpit_env_for_target(b, on=on_target)
-                    if cockpit_env and not isinstance(wk_kwargs.get("env"), dict):
-                        wk_kwargs["env"] = cockpit_env
+                    cockpit_env = self._prepare_launch_mcp_env(
+                        b, harness=wk_kwargs.get("harness"), on=on_target
+                    )
+                    if cockpit_env:
+                        existing_env = wk_kwargs.get("env")
+                        wk_kwargs["env"] = (
+                            {**cockpit_env, **existing_env}
+                            if isinstance(existing_env, dict)
+                            else cockpit_env
+                        )
                     result = await s.launch_worker(**wk_kwargs)
                     await self._record_launch(
                         result, wk_kwargs.get("objective"), origin="user", on=on_target, services=s

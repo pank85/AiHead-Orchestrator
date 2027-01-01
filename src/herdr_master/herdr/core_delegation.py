@@ -680,6 +680,7 @@ def _build_core_workflow_prompt(
     The embedded reference is an identifier. It is not pin evidence and must
     not be passed to ``establish_verified_authority_evidence``.
     """
+    from herdr_master.core import skill_resources
     from herdr_master.pipeline.bootstrap import downstream_handoff_contract
 
     lines = [
@@ -697,6 +698,20 @@ def _build_core_workflow_prompt(
         "- ordinary_cli_is_operator: false",
         "- pin_exception_granted: false",
     ]
+    skill_refs = [
+        f"- Preferred: If Cockpit MCP (`aihead-cockpit`) is available, call "
+        f"`skills_read('{skill}', backend='core', harness='{harness}')` "
+        f"(and `experts_list()` as needed) for the full protocol."
+    ]
+    try:
+        skill_md_path = skill_resources.get_skill_source(skill)
+        skill_refs.append(f"- Fallback SKILL.md (no local skill required): {skill_md_path}")
+        core_overlay_path = skill_md_path.parent / "backends" / "core.md"
+        if core_overlay_path.is_file():
+            skill_refs.append(f"- Core backend overlay: {core_overlay_path}")
+    except skill_resources.SkillResourceError:
+        pass
+    lines.append("COCKPIT MCP & SKILL INSTRUCTIONS:\n" + "\n".join(skill_refs))
     if skill == "ergo":
         lines.append(
             "WORKFLOW PROTOCOL: Follow the Core Ergo protocol using "
@@ -720,6 +735,10 @@ def _build_core_workflow_prompt(
         )
     if intent.strip():
         lines.append(f"OBJECTIVE:\n{intent.strip()}")
+    else:
+        lines.append(
+            f"OBJECTIVE:\nAsk the user for the objective before starting the /{skill} workflow."
+        )
     import json
 
     contract = {
@@ -885,6 +904,7 @@ async def launch_core_workflow(
     frozen_run: dict[str, Any] | None = None,
     bridge: Any = None,
     on: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CoreDelegationResult:
     """Launch a Core workflow coordinator. Does not resolve a second squad."""
     from hashlib import sha256
@@ -913,7 +933,7 @@ async def launch_core_workflow(
             f"Unsupported Core workflow {skill!r}. Expected one of: "
             + ", ".join(_CORE_WORKFLOW_SKILLS)
         )
-    if not isinstance(intent, str) or not intent.strip():
+    if not isinstance(intent, str) or (not allow_standalone and not intent.strip()):
         raise CoreDelegationError(f"Core {skill_key} workflow requires a non-empty objective")
 
     project = _resolve_core_workflow_project_dir(cwd, verify_cwd=verify_cwd)
@@ -1153,7 +1173,10 @@ async def launch_core_workflow(
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent
 
-    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    child_env: dict[str, str] | None = dict(env) if env else None
+    if active_run is not None:
+        child_env = dict(child_env or {})
+        child_env[RUN_CONFIG_ENV] = active_run.to_env_json()
     if startup_snapshot is not None:
         from herdr_master.pipeline.startup_binding import STARTUP_BINDING_ENV
 

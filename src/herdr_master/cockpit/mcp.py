@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from .fs_lock import file_lock
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "aihead-cockpit"
 MCP_SERVER_VERSION = "1.0.0"
@@ -153,38 +155,42 @@ def _extract_skill_description(content: str) -> str:
     return ""
 
 
-def default_skill_roots(project_root: Path | None = None) -> list[Path]:
-    """Return existing default skill root directories in discovery priority order."""
-    candidates: list[Path] = []
+def _default_skill_root_entries(project_root: Path | None = None) -> list[tuple[Path, str]]:
+    """Return existing default ``(root, source)`` pairs in discovery priority order."""
+    candidates: list[tuple[Path, str]] = []
     env_roots = os.environ.get(MCP_SKILL_ROOTS_ENV, "").strip()
     if env_roots:
         for raw in env_roots.split(os.pathsep):
             if raw.strip():
-                candidates.append(Path(raw.strip()).expanduser())
+                candidates.append((Path(raw.strip()).expanduser(), "custom"))
     if project_root is not None:
         candidates.extend(
             [
-                project_root / ".agents" / "skills",
-                project_root / ".claude" / "skills",
-                project_root / ".gemini" / "skills",
+                (project_root / ".agents" / "skills", "project"),
+                (project_root / ".claude" / "skills", "project"),
+                (project_root / ".gemini" / "skills", "project"),
             ]
         )
     home = Path.home()
     candidates.extend(
         [
-            home / ".agents" / "skills",
-            home / ".gemini" / "antigravity-cli" / "skills",
-            home / ".gemini" / "config" / "skills",
-            home / ".claude" / "skills",
+            (home / ".agents" / "skills", "user"),
+            (home / ".gemini" / "antigravity-cli" / "skills", "user"),
+            (home / ".gemini" / "config" / "skills", "user"),
+            (home / ".claude" / "skills", "user"),
         ]
     )
-    # Package built-in skills directory if present.
-    pkg_skills = Path(__file__).resolve().parent.parent / "skills"
-    candidates.append(pkg_skills)
+    # Canonical bundled skills root (source checkout skills/ or wheel herdr_master/_skills).
+    try:
+        from herdr_master.core import skill_resources
+
+        candidates.append((skill_resources._skills_root(), "bundled"))
+    except Exception:
+        pass
 
     seen: set[Path] = set()
-    existing: list[Path] = []
-    for root in candidates:
+    existing: list[tuple[Path, str]] = []
+    for root, source in candidates:
         try:
             resolved = root.resolve()
         except OSError:
@@ -192,8 +198,13 @@ def default_skill_roots(project_root: Path | None = None) -> list[Path]:
         if resolved in seen or not resolved.is_dir():
             continue
         seen.add(resolved)
-        existing.append(resolved)
+        existing.append((resolved, source))
     return existing
+
+
+def default_skill_roots(project_root: Path | None = None) -> list[Path]:
+    """Return existing default skill root directories in discovery priority order."""
+    return [root for root, _ in _default_skill_root_entries(project_root)]
 
 
 def default_local_skill_roots(home: Path | None = None) -> list[Path]:
@@ -470,6 +481,7 @@ class DiscoveredSkill:
     path: Path
     root: Path
     line_count: int
+    source: str = "user"
 
     @property
     def uri(self) -> str:
@@ -481,6 +493,7 @@ class DiscoveredSkill:
             "description": self.description,
             "uri": self.uri,
             "line_count": self.line_count,
+            "source": self.source,
         }
 
 
@@ -498,9 +511,9 @@ class SkillDiscovery:
         )
         self._project_root = project_root
 
-    def roots(self) -> list[Path]:
+    def _root_entries(self) -> list[tuple[Path, str]]:
         if self._explicit_roots is not None:
-            out: list[Path] = []
+            out: list[tuple[Path, str]] = []
             seen: set[Path] = set()
             for root in self._explicit_roots:
                 try:
@@ -510,9 +523,12 @@ class SkillDiscovery:
                 if resolved in seen or not resolved.is_dir():
                     continue
                 seen.add(resolved)
-                out.append(resolved)
+                out.append((resolved, "custom"))
             return out
-        return default_skill_roots(self._project_root)
+        return _default_skill_root_entries(self._project_root)
+
+    def roots(self) -> list[Path]:
+        return [root for root, _ in self._root_entries()]
 
     @staticmethod
     def _safe_skill_file(root: Path, name: str) -> Path | None:
@@ -548,7 +564,7 @@ class SkillDiscovery:
 
     def discover(self) -> list[DiscoveredSkill]:
         found: dict[str, DiscoveredSkill] = {}
-        for root in self.roots():
+        for root, source in self._root_entries():
             try:
                 entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
             except OSError:
@@ -573,25 +589,94 @@ class SkillDiscovery:
                     path=skill_file,
                     root=root,
                     line_count=len(text.splitlines()),
+                    source=source,
                 )
         return sorted(found.values(), key=lambda item: item.name.lower())
 
     def list_skills(self) -> list[dict[str, Any]]:
         return [item.to_metadata() for item in self.discover()]
 
-    def read_skill(self, name: str) -> dict[str, Any]:
+    @staticmethod
+    def _safe_overlay_file(root: Path, skill_dir: Path, subdir: str, name: str) -> Path | None:
+        safe_key = validate_skill_name(name)
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            return None
+        candidate = skill_dir / subdir / f"{safe_key}.md"
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+            return None
+        return resolved
+
+    def read_skill(
+        self,
+        name: str,
+        *,
+        harness: str | None = None,
+        backend: str | None = None,
+    ) -> dict[str, Any]:
         safe_name = validate_skill_name(name)
-        for root in self.roots():
+        safe_backend = (
+            validate_skill_name(backend.strip().lower())
+            if isinstance(backend, str) and backend.strip()
+            else None
+        )
+        safe_harness = (
+            validate_skill_name(harness.strip().lower())
+            if isinstance(harness, str) and harness.strip()
+            else None
+        )
+        for root, source in self._root_entries():
             skill_file = self._safe_skill_file(root, safe_name)
             if skill_file is None:
                 continue
             text = skill_file.read_text(encoding="utf-8")
+            description = _extract_skill_description(text)
+            parts = [text.rstrip()]
+            if safe_backend is not None:
+                overlay = self._safe_overlay_file(root, skill_file.parent, "backends", safe_backend)
+                overlay_text = overlay.read_text(encoding="utf-8").strip() if overlay else ""
+                if not overlay_text and safe_backend == "core":
+                    try:
+                        from herdr_master.core import skill_resources
+
+                        if safe_name in skill_resources.CANONICAL_SKILLS:
+                            overlay_text = skill_resources.load_core_backend_overlay(safe_name).strip()
+                    except Exception:
+                        pass
+                if overlay_text:
+                    parts.append(overlay_text)
+            if safe_harness is not None:
+                overlay = self._safe_overlay_file(root, skill_file.parent, "harnesses", safe_harness)
+                overlay_text = overlay.read_text(encoding="utf-8").strip() if overlay else ""
+                if not overlay_text:
+                    try:
+                        from herdr_master.core import skill_resources
+
+                        if safe_name in skill_resources.CANONICAL_SKILLS:
+                            ov_path = skill_resources.get_harness_overlay(safe_name, safe_harness)
+                            if ov_path is not None:
+                                overlay_text = ov_path.read_text(encoding="utf-8").strip()
+                    except Exception:
+                        pass
+                if overlay_text:
+                    parts.append(overlay_text)
+            composed = "\n\n".join(p for p in parts if p)
+            if len(parts) > 1:
+                composed += "\n"
+            else:
+                composed = text
             return {
                 "name": safe_name,
-                "description": _extract_skill_description(text),
+                "description": description,
                 "uri": f"{_SKILL_URI_PREFIX}{safe_name}{_SKILL_URI_SUFFIX}",
-                "content": text,
-                "line_count": len(text.splitlines()),
+                "content": composed,
+                "line_count": len(composed.splitlines()),
+                "source": source,
             }
         raise FileNotFoundError(f"Skill {safe_name!r} not found")
 
@@ -604,11 +689,13 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "skills_read",
-        "description": "Read the full SKILL.md content of a named skill.",
+        "description": "Read the full SKILL.md content of a named skill (optionally composed with backend/harness overlays).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Skill directory name."},
+                "backend": {"type": "string", "description": "Optional backend overlay (e.g. 'core')."},
+                "harness": {"type": "string", "description": "Optional harness overlay (e.g. 'claude')."},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -856,8 +943,16 @@ class CockpitMCPDispatcher:
         cleaned = name.strip()
         svc = await self._experts_service()
         if svc is not None:
-            expert = await svc.get_expert(cleaned)
-            return expert.to_dict(include_instructions=True) if hasattr(expert, "to_dict") else dict(expert)
+            try:
+                expert = await svc.get_expert(cleaned)
+                return expert.to_dict(include_instructions=True) if hasattr(expert, "to_dict") else dict(expert)
+            except Exception:
+                # Fallback: allow lookup by display name (case-insensitive) if slug lookup failed.
+                for item in await svc.list_experts():
+                    item_dict = item.to_dict(include_instructions=True) if hasattr(item, "to_dict") else dict(item)
+                    if str(item_dict.get("name", "")).lower() == cleaned.lower():
+                        return item_dict
+                raise
         if self.experts_store is not None:
             try:
                 expert = self.experts_store.get_expert(cleaned)
@@ -972,7 +1067,13 @@ class CockpitMCPDispatcher:
             skill_name = args.get("name")
             if not isinstance(skill_name, str):
                 raise ValueError("name must be a string")
-            return self.skills.read_skill(skill_name)
+            backend = args.get("backend")
+            harness = args.get("harness")
+            if backend is not None and not isinstance(backend, str):
+                raise ValueError("backend must be a string")
+            if harness is not None and not isinstance(harness, str):
+                raise ValueError("harness must be a string")
+            return self.skills.read_skill(skill_name, harness=harness, backend=backend)
 
         if name == "experts_list":
             q = args.get("q")
@@ -1294,31 +1395,33 @@ def register_harness_mcp_config(
     )
     entry = build_mcp_server_entry(h, normalized_url, token_env_var=token_env_var)
 
-    if fmt == "json":
-        existing: dict[str, Any] = {}
-        if config_path.exists():
-            raw = config_path.read_text(encoding="utf-8")
-            if raw.strip():
-                loaded = json.loads(raw)
-                if not isinstance(loaded, dict):
-                    raise ValueError(f"Expected JSON object in {config_path}")
-                existing = loaded
-        merged = merge_mcp_config_dict(
-            existing,
-            servers_key=servers_key,
-            server_name=server_name,
-            entry=entry,
-        )
-        _atomic_write_text(config_path, json.dumps(merged, indent=2) + "\n")
-    else:
-        existing_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-        updated = _upsert_codex_toml_section(
-            existing_text,
-            server_name=server_name,
-            endpoint_url=normalized_url,
-            token_env_var=token_env_var,
-        )
-        _atomic_write_text(config_path, updated)
+    lock_path = config_path.with_name(f"{config_path.name}.mcp.lock")
+    with file_lock(lock_path):
+        if fmt == "json":
+            existing: dict[str, Any] = {}
+            if config_path.exists():
+                raw = config_path.read_text(encoding="utf-8")
+                if raw.strip():
+                    loaded = json.loads(raw)
+                    if not isinstance(loaded, dict):
+                        raise ValueError(f"Expected JSON object in {config_path}")
+                    existing = loaded
+            merged = merge_mcp_config_dict(
+                existing,
+                servers_key=servers_key,
+                server_name=server_name,
+                entry=entry,
+            )
+            _atomic_write_text(config_path, json.dumps(merged, indent=2) + "\n")
+        else:
+            existing_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+            updated = _upsert_codex_toml_section(
+                existing_text,
+                server_name=server_name,
+                endpoint_url=normalized_url,
+                token_env_var=token_env_var,
+            )
+            _atomic_write_text(config_path, updated)
 
     return {
         "harness": h,
