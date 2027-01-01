@@ -25,6 +25,15 @@ from .auth import AuthError, CockpitAuthStore, RateLimitError
 from .connections import ConnectionManager
 from .crons import CRON_LABEL, CronError, CronScheduler, CronStore, terminal_status
 from .experts import ExpertStore
+from .mcp import (
+    CockpitMCPDispatcher,
+    JSONRPC_PARSE_ERROR,
+    MCP_PROTOCOL_VERSION,
+    MCP_SERVER_NAME,
+    MCP_SERVER_VERSION,
+    SkillDiscovery,
+    resolve_mcp_endpoint,
+)
 from .onboarding import SessionOnboarder
 from .tasks import TaskNotifier, TaskStore
 from .watchdog import SessionWatchdog
@@ -142,6 +151,13 @@ class CockpitServer:
             bridge_getter=lambda: self.bridge,
             services_getter=lambda: self.services,
             task_store=self.tasks,
+        )
+        self.mcp = CockpitMCPDispatcher(
+            skills=SkillDiscovery(project_root=self.config.project_root),
+            experts_store=self.experts,
+            task_store=self.tasks,
+            services_getter=lambda: self.services,
+            experts_service_resolver=lambda: self._resolve_experts_service({}),
         )
         self._jobs_task: asyncio.Task | None = None
         self._onboarding_tasks: set[asyncio.Task] = set()
@@ -512,6 +528,10 @@ class CockpitServer:
 
     def _auth(self, headers):
         header = self._valid_token(headers.get("x-cockpit-token", ""))
+        if not header:
+            authz = headers.get("authorization", "")
+            if authz.lower().startswith("bearer "):
+                header = self._valid_token(authz[7:].strip())
         cookies = {}
         for part in headers.get("cookie", "").split(";"):
             if "=" in part:
@@ -800,6 +820,10 @@ class CockpitServer:
                 await self._sse(writer, query)
             elif ws and method == "GET":
                 await self._websocket(reader, writer, path, query, headers, raw_path=raw_path)
+            elif method == "POST" and path == "/mcp":
+                await self._handle_mcp(writer, body)
+            elif path == "/mcp":
+                raise HTTPError(405, "Method Not Allowed", "method_not_allowed")
             elif method == "GET" and path == "/api/experts/export":
                 await self._handle_experts_export(writer, query)
             elif method == "POST" and path == "/api/experts/import":
@@ -911,6 +935,26 @@ class CockpitServer:
             if uses_remote:
                 return s
         return None
+
+    async def _handle_mcp(self, writer, body: bytes):
+        try:
+            payload = json.loads(body) if body else None
+        except (ValueError, UnicodeDecodeError):
+            await self._json(
+                writer,
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": JSONRPC_PARSE_ERROR, "message": "Parse error"},
+                },
+            )
+            return
+        response = await self.mcp.handle_message(payload)
+        if response is None:
+            await self._reply(writer, 202, b"")
+            return
+        await self._json(writer, 200, response)
 
     async def _handle_experts_export(self, writer, query):
         raw_ids_values = query.get("ids", [])
@@ -1348,6 +1392,25 @@ class CockpitServer:
                     "core": await b.status(),
                     "workspace": await s.workspace_summary(),
                     "stt": s.get_stt_status(),
+                }, 200
+            if path == "/api/mcp/info":
+                remote_url = self.config.public_origin
+                if not remote_url:
+                    advertised = os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
+                    if advertised:
+                        remote_url = advertised
+                endpoint = resolve_mcp_endpoint(
+                    remote_cockpit_url=remote_url,
+                    local_port=self.port,
+                    local_host=self.config.host,
+                )
+                return {
+                    "endpoint": endpoint,
+                    "url": endpoint["url"],
+                    "mode": endpoint["mode"],
+                    "protocol_version": MCP_PROTOCOL_VERSION,
+                    "server": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+                    "tools": self.mcp.tool_names(),
                 }, 200
             if path == "/api/stt/status":
                 return s.get_stt_status(), 200

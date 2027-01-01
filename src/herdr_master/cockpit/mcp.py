@@ -1,0 +1,826 @@
+"""Cockpit MCP (Model Context Protocol) JSON-RPC 2.0 over HTTP server module.
+
+Zero external dependencies: pure stdlib implementation of MCP Streamable HTTP
+dispatch, Docker-first endpoint resolution, and path-traversal-safe skill
+discovery for CockpitServer.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+MCP_SERVER_NAME = "aihead-cockpit"
+MCP_SERVER_VERSION = "1.0.0"
+MCP_URL_ENV = "AIHEAD_COCKPIT_MCP_URL"
+MCP_SKILL_ROOTS_ENV = "AIHEAD_COCKPIT_SKILL_ROOTS"
+
+# JSON-RPC 2.0 standard error codes
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+JSONRPC_METHOD_NOT_FOUND = -32601
+JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SKILL_URI_PREFIX = "cockpit://skills/"
+_SKILL_URI_SUFFIX = "/SKILL.md"
+_EXPERT_URI_PREFIX = "cockpit://experts/"
+
+
+def _normalize_mcp_url(raw_url: str, *, preserve_explicit_path: bool = False) -> str:
+    """Validate and normalize an HTTP(S) URL to a clean MCP endpoint URL."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("MCP URL must be a non-empty string")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Invalid MCP URL: {raw_url!r}")
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/mcp"
+    elif not preserve_explicit_path and not path.endswith("/mcp"):
+        path = f"{path}/mcp"
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc, path, "", ""))
+
+
+def resolve_mcp_endpoint(
+    *,
+    override_url: str | None = None,
+    remote_cockpit_url: str | None = None,
+    local_port: int = 7420,
+    local_host: str = "127.0.0.1",
+) -> dict[str, str]:
+    """Resolve the active MCP endpoint using Docker-first precedence.
+
+    Precedence:
+      1. Explicit override (`override_url`, or `AIHEAD_COCKPIT_MCP_URL` when `override_url` is None)
+      2. Docker / Central Cockpit (`remote_cockpit_url`)
+      3. Local bundled sidecar fallback (`http://<local_host>:<local_port>/mcp`)
+    """
+    effective_override = (
+        override_url if override_url is not None else os.environ.get(MCP_URL_ENV)
+    )
+    if isinstance(effective_override, str) and effective_override.strip():
+        return {
+            "url": _normalize_mcp_url(effective_override, preserve_explicit_path=True),
+            "mode": "override",
+        }
+
+    if isinstance(remote_cockpit_url, str) and remote_cockpit_url.strip():
+        return {
+            "url": _normalize_mcp_url(remote_cockpit_url, preserve_explicit_path=False),
+            "mode": "docker_central",
+        }
+
+    port = int(local_port)
+    if port <= 0 or port > 65535:
+        raise ValueError(f"Invalid local_port: {local_port!r}")
+    host = (local_host or "127.0.0.1").strip()
+    if host in {"0.0.0.0", "::", ""}:
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return {
+        "url": f"http://{host}:{port}/mcp",
+        "mode": "local_sidecar",
+    }
+
+
+def validate_skill_name(name: str) -> str:
+    """Validate a skill directory name, rejecting traversal or control chars."""
+    if not isinstance(name, str):
+        raise ValueError("Skill name must be a string")
+    cleaned = name.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or ".." in cleaned
+        or not _SAFE_NAME_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid skill name: {name!r}")
+    return cleaned
+
+
+def _extract_skill_description(content: str) -> str:
+    """Extract a short description from SKILL.md YAML frontmatter or first line."""
+    lines = content.splitlines()
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:80]:
+            stripped = line.strip()
+            if stripped == "---":
+                break
+            if stripped.lower().startswith("description:"):
+                value = stripped.split(":", 1)[1].strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                    value = value[1:-1]
+                return value
+    for line in lines:
+        stripped = line.strip().lstrip("#").strip()
+        if stripped:
+            return stripped[:200]
+    return ""
+
+
+def default_skill_roots(project_root: Path | None = None) -> list[Path]:
+    """Return existing default skill root directories in discovery priority order."""
+    candidates: list[Path] = []
+    env_roots = os.environ.get(MCP_SKILL_ROOTS_ENV, "").strip()
+    if env_roots:
+        for raw in env_roots.split(os.pathsep):
+            if raw.strip():
+                candidates.append(Path(raw.strip()).expanduser())
+    if project_root is not None:
+        candidates.extend(
+            [
+                project_root / ".agents" / "skills",
+                project_root / ".claude" / "skills",
+                project_root / ".gemini" / "skills",
+            ]
+        )
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".agents" / "skills",
+            home / ".gemini" / "antigravity-cli" / "skills",
+            home / ".gemini" / "config" / "skills",
+            home / ".claude" / "skills",
+        ]
+    )
+    # Package built-in skills directory if present.
+    pkg_skills = Path(__file__).resolve().parent.parent / "skills"
+    candidates.append(pkg_skills)
+
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        existing.append(resolved)
+    return existing
+
+
+@dataclass(frozen=True)
+class DiscoveredSkill:
+    name: str
+    description: str
+    path: Path
+    root: Path
+    line_count: int
+
+    @property
+    def uri(self) -> str:
+        return f"{_SKILL_URI_PREFIX}{self.name}{_SKILL_URI_SUFFIX}"
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "uri": self.uri,
+            "line_count": self.line_count,
+        }
+
+
+class SkillDiscovery:
+    """Read-only, path-traversal-safe scanner for SKILL.md directories."""
+
+    def __init__(
+        self,
+        roots: Iterable[Path | str] | None = None,
+        *,
+        project_root: Path | None = None,
+    ) -> None:
+        self._explicit_roots = (
+            [Path(r).expanduser() for r in roots] if roots is not None else None
+        )
+        self._project_root = project_root
+
+    def roots(self) -> list[Path]:
+        if self._explicit_roots is not None:
+            out: list[Path] = []
+            seen: set[Path] = set()
+            for root in self._explicit_roots:
+                try:
+                    resolved = root.resolve()
+                except OSError:
+                    continue
+                if resolved in seen or not resolved.is_dir():
+                    continue
+                seen.add(resolved)
+                out.append(resolved)
+            return out
+        return default_skill_roots(self._project_root)
+
+    @staticmethod
+    def _safe_skill_file(root: Path, name: str) -> Path | None:
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            return None
+        skill_dir = root_resolved / name
+        if skill_dir.is_symlink():
+            try:
+                if not skill_dir.resolve().is_relative_to(root_resolved):
+                    return None
+            except OSError:
+                return None
+        if not skill_dir.is_dir():
+            return None
+        skill_file = skill_dir / "SKILL.md"
+        if skill_file.is_symlink():
+            try:
+                if not skill_file.resolve().is_relative_to(root_resolved):
+                    return None
+            except OSError:
+                return None
+        try:
+            resolved_file = skill_file.resolve()
+        except OSError:
+            return None
+        if not resolved_file.is_relative_to(root_resolved):
+            return None
+        if not resolved_file.is_file():
+            return None
+        return resolved_file
+
+    def discover(self) -> list[DiscoveredSkill]:
+        found: dict[str, DiscoveredSkill] = {}
+        for root in self.roots():
+            try:
+                entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    name = validate_skill_name(entry.name)
+                except ValueError:
+                    continue
+                if name in found:
+                    continue
+                skill_file = self._safe_skill_file(root, name)
+                if skill_file is None:
+                    continue
+                try:
+                    text = skill_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                found[name] = DiscoveredSkill(
+                    name=name,
+                    description=_extract_skill_description(text),
+                    path=skill_file,
+                    root=root,
+                    line_count=len(text.splitlines()),
+                )
+        return sorted(found.values(), key=lambda item: item.name.lower())
+
+    def list_skills(self) -> list[dict[str, Any]]:
+        return [item.to_metadata() for item in self.discover()]
+
+    def read_skill(self, name: str) -> dict[str, Any]:
+        safe_name = validate_skill_name(name)
+        for root in self.roots():
+            skill_file = self._safe_skill_file(root, safe_name)
+            if skill_file is None:
+                continue
+            text = skill_file.read_text(encoding="utf-8")
+            return {
+                "name": safe_name,
+                "description": _extract_skill_description(text),
+                "uri": f"{_SKILL_URI_PREFIX}{safe_name}{_SKILL_URI_SUFFIX}",
+                "content": text,
+                "line_count": len(text.splitlines()),
+            }
+        raise FileNotFoundError(f"Skill {safe_name!r} not found")
+
+
+_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "skills_list",
+        "description": "List available Cockpit skills (metadata only for progressive disclosure).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "skills_read",
+        "description": "Read the full SKILL.md content of a named skill.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Skill directory name."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "experts_list",
+        "description": "List saved Cockpit experts (metadata only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "description": "Optional search query."},
+                "tag": {"type": "string", "description": "Optional tag filter."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "experts_get",
+        "description": "Get full details and instructions for a named Cockpit expert.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Expert slug/id or name."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "inbox_list",
+        "description": "List Cockpit inbox items.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "inbox_post",
+        "description": "Post a question, update, or blocker to the Cockpit inbox.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["question", "update", "blocker"],
+                    "default": "update",
+                },
+                "options": {
+                    "type": "array",
+                    "description": "Optional choices for question items.",
+                },
+                "recommended": {"type": "string"},
+                "terminal": {"type": "string", "description": "Source terminal address."},
+            },
+            "required": ["title", "body"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "plans_list",
+        "description": "List Cockpit plans.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "plan_post",
+        "description": "Post a plan to Cockpit for review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "content": {"type": "string", "description": "Markdown plan body."},
+                "terminal": {"type": "string", "description": "Source terminal address."},
+                "persona": {"type": "string"},
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "tasks_list",
+        "description": "List tasks from the Cockpit task ledger.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "tasks_add",
+        "description": "Add a task to the Cockpit task ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "objective": {"type": "string"},
+                "info": {"type": "string"},
+                "origin": {"type": "string", "default": "manual"},
+                "status": {"type": "string", "default": "pending"},
+            },
+            "required": ["objective"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "tasks_delete",
+        "description": "Delete a task from the Cockpit task ledger by task_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(
+    req_id: Any, code: int, message: str, *, data: Any = None
+) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": error}
+
+
+class CockpitMCPDispatcher:
+    """MCP JSON-RPC 2.0 dispatcher backed by Cockpit stores and services."""
+
+    def __init__(
+        self,
+        *,
+        skills: SkillDiscovery | None = None,
+        experts_store: Any = None,
+        task_store: Any = None,
+        services_getter: Callable[[], Any] | None = None,
+        experts_service_resolver: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
+        self.skills = skills if skills is not None else SkillDiscovery()
+        self.experts_store = experts_store
+        self.task_store = task_store
+        self._services_getter = services_getter
+        self._experts_service_resolver = experts_service_resolver
+
+    def _services(self) -> Any:
+        return self._services_getter() if self._services_getter is not None else None
+
+    async def _experts_service(self) -> Any:
+        if self._experts_service_resolver is not None:
+            return await self._experts_service_resolver()
+        return None
+
+    @staticmethod
+    def tool_names() -> list[str]:
+        return [tool["name"] for tool in _TOOL_DEFINITIONS]
+
+    async def handle_message(self, payload: Any) -> dict[str, Any] | None:
+        """Dispatch a single JSON-RPC 2.0 message.
+
+        Returns a JSON-RPC response dict, or None for notifications (no id).
+        """
+        if not isinstance(payload, Mapping):
+            return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Request must be a JSON object")
+
+        has_id = "id" in payload
+        req_id = payload.get("id")
+        if payload.get("jsonrpc") != "2.0":
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_REQUEST, "jsonrpc must be '2.0'")
+
+        method = payload.get("method")
+        if not isinstance(method, str) or not method:
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_REQUEST, "method must be a non-empty string")
+
+        params = payload.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, Mapping):
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "params must be an object")
+
+        # Notifications do not receive a JSON-RPC response body.
+        if method == "notifications/initialized" or (
+            method.startswith("notifications/") and not has_id
+        ):
+            return None
+
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION,
+                    },
+                }
+                return _jsonrpc_result(req_id, result)
+
+            if method == "ping":
+                return _jsonrpc_result(req_id, {})
+
+            if method == "tools/list":
+                return _jsonrpc_result(req_id, {"tools": list(_TOOL_DEFINITIONS)})
+
+            if method == "tools/call":
+                result = await self._handle_tool_call(params)
+                return _jsonrpc_result(req_id, result)
+
+            if method == "resources/list":
+                result = await self._handle_resources_list()
+                return _jsonrpc_result(req_id, result)
+
+            if method == "resources/read":
+                result = await self._handle_resources_read(params)
+                return _jsonrpc_result(req_id, result)
+
+            return _jsonrpc_error(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
+        except _RPCError as exc:
+            return _jsonrpc_error(req_id, exc.code, str(exc))
+        except Exception as exc:
+            return _jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
+
+    async def _list_experts_dicts(
+        self, *, q: str | None = None, tag: str | None = None, include_instructions: bool = False
+    ) -> list[dict[str, Any]]:
+        svc = await self._experts_service()
+        if svc is not None:
+            experts = await svc.list_experts(q=q, tag=tag)
+        elif self.experts_store is not None:
+            experts = self.experts_store.list_experts(q=q, tag=tag)
+        else:
+            return []
+        return [
+            item.to_dict(include_instructions=include_instructions)
+            if hasattr(item, "to_dict")
+            else dict(item)
+            for item in experts
+        ]
+
+    async def _get_expert_dict(self, name: str) -> dict[str, Any]:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty string")
+        cleaned = name.strip()
+        svc = await self._experts_service()
+        if svc is not None:
+            expert = await svc.get_expert(cleaned)
+            return expert.to_dict(include_instructions=True) if hasattr(expert, "to_dict") else dict(expert)
+        if self.experts_store is not None:
+            try:
+                expert = self.experts_store.get_expert(cleaned)
+                return expert.to_dict(include_instructions=True)
+            except Exception:
+                # Fallback: allow lookup by display name (case-insensitive) if slug lookup failed.
+                for item in self.experts_store.list_experts():
+                    if getattr(item, "name", "").lower() == cleaned.lower():
+                        return item.to_dict(include_instructions=True)
+                raise
+        raise FileNotFoundError(f"Expert {cleaned!r} not found")
+
+    async def _handle_resources_list(self) -> dict[str, Any]:
+        resources: list[dict[str, Any]] = []
+        for skill in self.skills.discover():
+            resources.append(
+                {
+                    "uri": skill.uri,
+                    "name": f"skill:{skill.name}",
+                    "description": skill.description,
+                    "mimeType": "text/markdown",
+                }
+            )
+        for expert in await self._list_experts_dicts(include_instructions=False):
+            expert_id = str(expert.get("id") or expert.get("name") or "").strip()
+            if not expert_id:
+                continue
+            resources.append(
+                {
+                    "uri": f"{_EXPERT_URI_PREFIX}{expert_id}",
+                    "name": f"expert:{expert_id}",
+                    "description": str(expert.get("description") or expert.get("name") or ""),
+                    "mimeType": "application/json",
+                }
+            )
+        return {"resources": resources}
+
+    async def _handle_resources_read(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            raise _RPCError(JSONRPC_INVALID_PARAMS, "uri must be a non-empty string")
+        uri = uri.strip()
+
+        if uri.startswith(_SKILL_URI_PREFIX) and uri.endswith(_SKILL_URI_SUFFIX):
+            raw_name = uri[len(_SKILL_URI_PREFIX) : -len(_SKILL_URI_SUFFIX)]
+            try:
+                skill = self.skills.read_skill(raw_name)
+            except (ValueError, FileNotFoundError) as exc:
+                raise _RPCError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+            return {
+                "contents": [
+                    {
+                        "uri": skill["uri"],
+                        "mimeType": "text/markdown",
+                        "text": skill["content"],
+                    }
+                ]
+            }
+
+        if uri.startswith(_EXPERT_URI_PREFIX):
+            raw_name = uri[len(_EXPERT_URI_PREFIX) :]
+            if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+                raise _RPCError(JSONRPC_INVALID_PARAMS, f"Invalid expert URI: {uri!r}")
+            try:
+                expert = await self._get_expert_dict(raw_name)
+            except Exception as exc:
+                raise _RPCError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(expert, ensure_ascii=False, indent=2),
+                    }
+                ]
+            }
+
+        raise _RPCError(JSONRPC_INVALID_PARAMS, f"Unsupported resource URI: {uri!r}")
+
+    async def _handle_tool_call(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise _RPCError(JSONRPC_INVALID_PARAMS, "Tool name must be a non-empty string")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        elif not isinstance(args, Mapping):
+            raise _RPCError(JSONRPC_INVALID_PARAMS, "Tool arguments must be an object")
+
+        if name not in self.tool_names():
+            raise _RPCError(JSONRPC_INVALID_PARAMS, f"Unknown tool: {name}")
+
+        try:
+            data = await self._call_tool(name, args)
+        except Exception as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+
+        return {
+            "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+            "structuredContent": data,
+            "isError": False,
+        }
+
+    async def _call_tool(self, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        if name == "skills_list":
+            return {"skills": self.skills.list_skills()}
+
+        if name == "skills_read":
+            skill_name = args.get("name")
+            if not isinstance(skill_name, str):
+                raise ValueError("name must be a string")
+            return self.skills.read_skill(skill_name)
+
+        if name == "experts_list":
+            q = args.get("q")
+            tag = args.get("tag")
+            if q is not None and not isinstance(q, str):
+                raise ValueError("q must be a string")
+            if tag is not None and not isinstance(tag, str):
+                raise ValueError("tag must be a string")
+            return {"experts": await self._list_experts_dicts(q=q, tag=tag)}
+
+        if name == "experts_get":
+            expert_name = args.get("name")
+            if not isinstance(expert_name, str):
+                raise ValueError("name must be a string")
+            return {"expert": await self._get_expert_dict(expert_name)}
+
+        if name == "inbox_list":
+            svc = self._require_services()
+            return await svc.list_inbox()
+
+        if name == "inbox_post":
+            svc = self._require_services()
+            title = args.get("title")
+            body = args.get("body")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("title must be a non-empty string")
+            if not isinstance(body, str) or not body.strip():
+                raise ValueError("body must be a non-empty string")
+            kind = args.get("kind") or "update"
+            payload: dict[str, Any] = {
+                "title": title.strip(),
+                "body": body.strip(),
+                "kind": kind,
+            }
+            if args.get("options") is not None:
+                payload["options"] = args["options"]
+            if args.get("recommended") is not None:
+                payload["recommended"] = args["recommended"]
+            if args.get("terminal") is not None:
+                payload["source_terminal"] = args["terminal"]
+            item = await svc.create_inbox(payload)
+            return {"item": item}
+
+        if name == "plans_list":
+            svc = self._require_services()
+            return await svc.list_plans()
+
+        if name == "plan_post":
+            svc = self._require_services()
+            title = args.get("title")
+            content = args.get("content")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("title must be a non-empty string")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("content must be a non-empty string")
+            payload = {
+                "title": title.strip(),
+                "plan": content,
+            }
+            if args.get("terminal") is not None:
+                payload["source_terminal"] = args["terminal"]
+            if args.get("persona") is not None:
+                payload["persona"] = args["persona"]
+            plan = await svc.create_plan(payload)
+            return {"plan": plan}
+
+        if name == "tasks_list":
+            if self.task_store is None:
+                raise RuntimeError("Task store unavailable")
+            svc = self._services()
+            if svc is not None and hasattr(svc, "list_tasks_async"):
+                tasks = await svc.list_tasks_async(self.task_store)
+            else:
+                tasks = self.task_store.list()
+            return {"tasks": tasks}
+
+        if name == "tasks_add":
+            if self.task_store is None:
+                raise RuntimeError("Task store unavailable")
+            objective = args.get("objective")
+            if not isinstance(objective, str) or not objective.strip():
+                raise ValueError("objective must be a non-empty string")
+            info = args.get("info")
+            if info is not None and not isinstance(info, str):
+                raise ValueError("info must be a string")
+            origin = args.get("origin") or "manual"
+            if not isinstance(origin, str):
+                raise ValueError("origin must be a string")
+            status = args.get("status") or "pending"
+            if not isinstance(status, str):
+                raise ValueError("status must be a string")
+            svc = self._services()
+            if svc is not None and hasattr(svc, "record_task_async"):
+                task = await svc.record_task_async(
+                    self.task_store,
+                    objective.strip(),
+                    session_address=None,
+                    origin=origin,
+                    status=status,
+                    info=info.strip() if isinstance(info, str) and info.strip() else None,
+                )
+            else:
+                task = self.task_store.record(
+                    objective.strip(),
+                    session_address=None,
+                    origin=origin,
+                    status=status,
+                    info=info.strip() if isinstance(info, str) and info.strip() else None,
+                )
+            return {"task": task}
+
+        if name == "tasks_delete":
+            if self.task_store is None:
+                raise RuntimeError("Task store unavailable")
+            task_id = args.get("task_id")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("task_id must be a non-empty string")
+            svc = self._services()
+            if svc is not None and hasattr(svc, "delete_task_async"):
+                deleted = await svc.delete_task_async(self.task_store, task_id.strip())
+            else:
+                deleted = self.task_store.delete(task_id.strip())
+            if not deleted:
+                raise FileNotFoundError(f"Task {task_id.strip()!r} not found")
+            return {"deleted": task_id.strip()}
+
+        raise ValueError(f"Unknown tool: {name}")
+
+    def _require_services(self) -> Any:
+        svc = self._services()
+        if svc is None:
+            raise RuntimeError("Cockpit services unavailable")
+        return svc
+
+
+class _RPCError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
