@@ -1176,6 +1176,38 @@ dialog .button-row {
 .chip { display: inline-block; padding: .25rem .55rem; margin: .25rem; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); font-size: 0.8125rem; }
 .chip.good { color: #86efac; border-color: #278459; }
 .warning { color: #fbbf24; }
+.terminal-skills-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem .75rem;
+  padding: .55rem .8rem;
+  margin-bottom: .75rem;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-left: 3px solid #fbbf24;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 0.875rem;
+}
+.terminal-skills-warning[hidden] { display: none; }
+.terminal-skills-warning .warning { flex: 1 1 240px; }
+.terminal-skills-actions {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-shrink: 0;
+}
+.terminal-skills-dismiss {
+  background: transparent;
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--text-muted);
+}
+.terminal-skills-dismiss:hover {
+  color: var(--text-primary);
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(251, 191, 36, 0.12);
+}
 .label-row { display: flex; gap: .5rem; margin: .5rem 0; }
 .label-row input { flex: 1; }
 .fleet-row-heading { display: flex; align-items: center; gap: .35rem; min-width: 0; }

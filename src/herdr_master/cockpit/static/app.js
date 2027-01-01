@@ -2054,6 +2054,11 @@ async function loadSkills() { try {const [skills,catalog,squad]=await Promise.al
 function renderTerminalSkillWarning(data) {
   const missingByHarness = data?.missing_skills || {};
   const harnesses = Object.keys(missingByHarness);
+  let dismissed = false;
+  try {
+    dismissed = typeof localStorage !== 'undefined'
+      && localStorage.getItem('cockpit.terminalSkillsWarningDismissed') === 'true';
+  } catch { /* Storage may be unavailable. */ }
   const missingSkills = [...new Set(
     Object.values(missingByHarness)
       .flatMap(list => Array.isArray(list) ? list : [])
@@ -2062,9 +2067,10 @@ function renderTerminalSkillWarning(data) {
   )];
   const skillList = missingSkills.length ? ` (${missingSkills.join(', ')})` : '';
   const verb = missingSkills.length === 1 ? 'skill is' : 'skills are';
-  $('#terminal-skills-message').textContent = harnesses.length
+  const shouldShow = harnesses.length > 0 && !dismissed;
+  $('#terminal-skills-message').textContent = shouldShow
     ? `AiHead ${verb} missing on the host${skillList} for ${harnesses.join(', ')}.` : '';
-  $('#terminal-skills-warning').hidden = !harnesses.length;
+  $('#terminal-skills-warning').hidden = !shouldShow;
   requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));
 }
 let terminalSkillCheck;
@@ -2080,6 +2086,18 @@ $('#terminal-skills-install').onclick = () => {
   button.scrollIntoView({block: 'center'});
   button.focus({preventScroll: true});
 };
+$('#terminal-skills-dismiss')?.addEventListener('click', () => {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('cockpit.terminalSkillsWarningDismissed', 'true');
+    }
+  } catch { /* Storage may be unavailable. */ }
+  const warn = $('#terminal-skills-warning');
+  if (warn) warn.hidden = true;
+  const msg = $('#terminal-skills-message');
+  if (msg) msg.textContent = '';
+  requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));
+});
 function renderHostCapabilities(data) {
   const box = $('#host-capabilities'); if (!box) return;
   box.replaceChildren();
@@ -6373,7 +6391,7 @@ function bindUninstallLocalSkillsDialog() {
       listEl.hidden = true;
       statusEl.textContent = tr(
         'dialog.uninstallLocalSkillsEmpty',
-        'No local skills found in allowed user skill roots.',
+        'No AiHead-installed local skills found in allowed user skill roots.',
       );
       statusEl.hidden = false;
       confirmBtn.disabled = true;

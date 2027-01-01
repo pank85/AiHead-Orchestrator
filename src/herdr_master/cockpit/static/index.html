@@ -68,9 +68,12 @@
   <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" data-i18n-aria-label="fleet.toggle" aria-expanded="false"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
   <div id="notice" role="status" aria-live="polite"></div>
   <section id="view-terminals" class="view" role="tabpanel" aria-labelledby="tab-terminals" aria-label="Terminal workspace">
-    <div id="terminal-skills-warning" hidden>
+    <div id="terminal-skills-warning" class="terminal-skills-warning" hidden>
       <span id="terminal-skills-message" class="warning" role="status"></span>
-      <button id="terminal-skills-install" type="button" data-i18n="terminals.goToSkills">Go to skill installation</button>
+      <div class="terminal-skills-actions">
+        <button id="terminal-skills-install" type="button" data-i18n="terminals.goToSkills">Go to skill installation</button>
+        <button id="terminal-skills-dismiss" type="button" class="terminal-skills-dismiss" aria-label="Dismiss" title="Dismiss" data-i18n="btn.dismiss" data-i18n-aria-label="btn.dismiss" data-i18n-title="btn.dismiss">Dismiss</button>
+      </div>
     </div>
     <div class="page-heading"><div class="terminal-title-row"><h2 data-i18n="terminals.title">Terminal workspace</h2><button id="terminal-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="terminal-help-panel" aria-label="Toggle terminal help" title="Terminal help" data-i18n-aria-label="terminals.helpToggle" data-i18n-title="terminals.help">?</button></div><div class="button-row terminal-header-actions">
       <div class="terminal-font-controls" role="group" aria-label="Terminal font size">
@@ -915,10 +918,10 @@
     <h2 id="uninstall-local-skills-title" data-i18n="dialog.uninstallLocalSkillsTitle">Uninstall local skills</h2>
     <button type="button" id="uninstall-local-skills-close" class="icon-button" data-close aria-label="Close uninstall local skills dialog">&times;</button>
   </div>
-  <p class="settings-hint" data-i18n="dialog.uninstallLocalSkillsNote">Removes only user skills from local roots (~/.pi/agent/skills, ~/.agents/skills, ~/.hermes/skills, ~/.gemini/config/skills). Built-in system skills are never touched. Symlinks are unlinked only — target repositories remain untouched.</p>
+  <p class="settings-hint" data-i18n="dialog.uninstallLocalSkillsNote">Removes only AiHead-installed skills (aihead, council, crons, ergo, expertcreator, orchestration, and legacy herdr-master) from local harness roots. Other user skills and built-in system skills are never touched. Symlinks are unlinked only — target repositories remain untouched.</p>
   <p id="uninstall-local-skills-status" class="settings-hint" role="status" aria-live="polite" hidden></p>
   <p id="uninstall-local-skills-error" class="field-error" role="alert" hidden></p>
-  <ul id="uninstall-local-skills-list" class="local-skills-preview-list" aria-label="Discovered local skills" hidden></ul>
+  <ul id="uninstall-local-skills-list" class="local-skills-preview-list" aria-label="Discovered AiHead local skills" hidden></ul>
   <div class="button-row">
     <button type="button" data-close data-i18n="btn.cancel">Cancel</button>
     <button type="button" id="uninstall-local-skills-confirm" class="danger" disabled data-i18n="dialog.uninstallLocalSkillsConfirm">Uninstall</button>

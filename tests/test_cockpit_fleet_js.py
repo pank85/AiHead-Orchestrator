@@ -391,24 +391,47 @@ def test_cockpit_missing_skills_banner_lists_unique_skills():
         pytest.skip("Node.js is required to exercise missing-skills banner JavaScript")
 
     app = Path(__file__).resolve().parents[1] / "src/herdr_master/cockpit/static/app.js"
+    html = (
+        Path(__file__).resolve().parents[1]
+        / "src/herdr_master/cockpit/static/index.html"
+    ).read_text()
+    assert 'id="terminal-skills-dismiss"' in html
+    assert 'data-i18n="btn.dismiss"' in html
+
     source = app.read_text()
     fn_js = source[
         source.index("function renderTerminalSkillWarning(") : source.index(
             "let terminalSkillCheck;"
         )
     ]
+    dismiss_js = source[
+        source.index("$('#terminal-skills-dismiss')?.addEventListener(") : source.index(
+            "function renderHostCapabilities("
+        )
+    ]
     script = (
         """
 const assert = require('node:assert/strict');
+const store = new Map();
+const localStorage = {
+  getItem: k => store.has(k) ? store.get(k) : null,
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+};
+const listeners = {};
 const dom = {
   '#terminal-skills-message': {textContent: ''},
   '#terminal-skills-warning': {hidden: true},
+  '#terminal-skills-dismiss': {
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+  },
 };
 const $ = sel => dom[sel];
 const state = {views: new Map()};
 const requestAnimationFrame = fn => fn();
 """
         + fn_js
+        + dismiss_js
         + """
 renderTerminalSkillWarning({
   missing_skills: {claude: ['herdr-master'], codex: ['herdr-master']},
@@ -429,6 +452,20 @@ assert.equal(
 );
 
 renderTerminalSkillWarning({missing_skills: {}});
+assert.equal(dom['#terminal-skills-warning'].hidden, true);
+assert.equal(dom['#terminal-skills-message'].textContent, '');
+
+// Show again, then dismiss and verify persistence in localStorage.
+renderTerminalSkillWarning({missing_skills: {claude: ['aihead']}});
+assert.equal(dom['#terminal-skills-warning'].hidden, false);
+assert.equal(typeof listeners.click, 'function');
+listeners.click();
+assert.equal(dom['#terminal-skills-warning'].hidden, true);
+assert.equal(dom['#terminal-skills-message'].textContent, '');
+assert.equal(store.get('cockpit.terminalSkillsWarningDismissed'), 'true');
+
+// Subsequent refreshes stay hidden while dismissed.
+renderTerminalSkillWarning({missing_skills: {claude: ['aihead', 'ergo']}});
 assert.equal(dom['#terminal-skills-warning'].hidden, true);
 assert.equal(dom['#terminal-skills-message'].textContent, '');
 """
