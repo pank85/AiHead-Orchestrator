@@ -1415,9 +1415,12 @@ function syncCustomModelInput() {
 function updateLauncherModels({preferredModel='', preserveSelection=false}={}) {
   const form=$('#spawn-form'), skill=form.elements.skill.value;
   const harness=effectiveLauncherHarness(form, skill);
-  let raw=state.models[harness]||[];
+  const showAll=Boolean($('#spawn-model-show-all')?.checked);
+  let raw=showAll && harness && typeof knownModelsForHarness==='function'
+    ? knownModelsForHarness(harness)
+    : (state.models[harness]||[]);
   let restrictedSet=null;
-  if (skill === 'aihead' && runConfigState && harness && runConfigState.models?.[harness]) {
+  if (!showAll && skill === 'aihead' && runConfigState && harness && runConfigState.models?.[harness]) {
     const entry=runConfigState.models[harness];
     if (entry.unrestricted) {
       raw=typeof knownModelsForHarness==='function' ? knownModelsForHarness(harness) : raw;
@@ -1879,6 +1882,52 @@ $('#spawn-expert-manage')?.addEventListener('click', () => {
   switchView('experts');
 });
 $('#spawn-form').elements.model_select.onchange=()=>{setSpawnError('');syncCustomModelInput();syncHostBindingMirror();};
+$('#spawn-model-show-all')?.addEventListener('change', ()=>{setSpawnError('');updateLauncherModels({preserveSelection:true});});
+$('#spawn-model-refresh')?.addEventListener('click', async ()=>{
+  const form=$('#spawn-form');
+  const activeSkill=form.elements.terminal_type?.value === 'expert' ? '' : form.elements.skill.value;
+  const harness=effectiveLauncherHarness(form, activeSkill);
+  const statusEl=$('#spawn-model-status');
+  const btn=$('#spawn-model-refresh');
+  if (!harness) {
+    if (statusEl) { statusEl.textContent='Select a harness first.'; statusEl.hidden=false; }
+    return;
+  }
+  if (btn) btn.disabled=true;
+  if (statusEl) { statusEl.textContent=`Refreshing ${harness} models…`; statusEl.hidden=false; }
+  try {
+    const res=await api('/api/settings/discover-models', 'POST', {harness});
+    const entry=res?.results?.[harness] || res || {};
+    const discovered=[
+      ...(Array.isArray(entry.herdr_models) ? entry.herdr_models : []),
+      ...(Array.isArray(entry.native_models) ? entry.native_models : []),
+    ];
+    if (!state.aihead) state.aihead={};
+    if (!state.aihead.known_harness_models) state.aihead.known_harness_models={};
+    if (discovered.length) {
+      const merged=[];
+      const seen=new Set();
+      for (const m of [...normalizeModelList(state.aihead.known_harness_models[harness]), ...normalizeModelList(discovered)]) {
+        if (!seen.has(m)) { seen.add(m); merged.push(m); }
+      }
+      state.aihead.known_harness_models[harness]=merged;
+    }
+    const liveCount=entry.live_count ?? 0;
+    const st=entry.status || (liveCount > 0 ? 'ok' : 'catalog_fallback');
+    if (statusEl) {
+      if (st === 'error') statusEl.textContent=`Refresh failed for ${harness}: ${entry.error || 'probe error'}.`;
+      else if (st === 'catalog_fallback') statusEl.textContent=`Refreshed ${harness}: catalog fallback (0 live models).`;
+      else statusEl.textContent=`Refreshed ${harness}: ${liveCount} live model(s).`;
+      statusEl.hidden=false;
+    }
+    updateLauncherModels({preserveSelection:true});
+    if (activeSkill === 'aihead' && typeof renderRunConfigModels === 'function') renderRunConfigModels();
+  } catch (err) {
+    if (statusEl) { statusEl.textContent=`Refresh failed: ${err?.message || 'error'}`; statusEl.hidden=false; }
+  } finally {
+    if (btn) btn.disabled=false;
+  }
+});
 $('#spawn-form').elements.model_custom.addEventListener('input', syncHostBindingMirror);
 $('#spawn-form').elements.effort.addEventListener('change', syncHostBindingMirror);
 $('#spawn-tab-launch')?.addEventListener('click', () => switchSpawnTab('launch'));
