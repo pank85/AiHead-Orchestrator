@@ -6400,6 +6400,140 @@ function bindVaultView() {
 }
 bindVaultView();
 
+function bindUninstallLocalSkillsDialog() {
+  const triggerBtn = $('#settings-uninstall-local-skills-btn');
+  const dialog = $('#uninstall-local-skills-dialog');
+  const listEl = $('#uninstall-local-skills-list');
+  const statusEl = $('#uninstall-local-skills-status');
+  const errorEl = $('#uninstall-local-skills-error');
+  const confirmBtn = $('#uninstall-local-skills-confirm');
+  if (!triggerBtn || !dialog || !listEl || !statusEl || !errorEl || !confirmBtn) return;
+
+  let discoveredSkills = [];
+
+  const updateConfirmState = () => {
+    const checked = listEl.querySelectorAll('input[type="checkbox"]:checked').length;
+    confirmBtn.disabled = checked === 0;
+  };
+
+  const renderPreview = (skills) => {
+    discoveredSkills = Array.isArray(skills) ? skills : [];
+    listEl.innerHTML = '';
+    if (!discoveredSkills.length) {
+      listEl.hidden = true;
+      statusEl.textContent = tr(
+        'dialog.uninstallLocalSkillsEmpty',
+        'No local skills found in allowed user skill roots.',
+      );
+      statusEl.hidden = false;
+      confirmBtn.disabled = true;
+      return;
+    }
+    statusEl.hidden = true;
+    listEl.hidden = false;
+    const symlinkLabel = tr('dialog.uninstallLocalSkillsSymlinkBadge', 'Symlink (target untouched)');
+    const dirLabel = tr('dialog.uninstallLocalSkillsDirBadge', 'Directory');
+    for (const item of discoveredSkills) {
+      const li = document.createElement('li');
+      li.className = 'local-skill-preview-item';
+
+      const label = document.createElement('label');
+      label.className = 'local-skill-preview-label';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      cb.value = item.path || '';
+      cb.addEventListener('change', updateConfirmState);
+
+      const meta = document.createElement('div');
+      meta.className = 'local-skill-preview-meta';
+
+      const head = document.createElement('div');
+      head.className = 'local-skill-preview-head';
+
+      const nameSpan = document.createElement('strong');
+      nameSpan.textContent = item.name || '';
+
+      const badge = document.createElement('span');
+      badge.className = item.is_symlink ? 'chip local-skill-badge-symlink' : 'chip muted local-skill-badge-dir';
+      badge.textContent = item.is_symlink ? symlinkLabel : dirLabel;
+
+      head.append(nameSpan, badge);
+
+      const pathCode = document.createElement('code');
+      pathCode.className = 'local-skill-preview-path';
+      pathCode.textContent = item.path || '';
+
+      meta.append(head, pathCode);
+      label.append(cb, meta);
+      li.append(label);
+      listEl.append(li);
+    }
+    updateConfirmState();
+  };
+
+  triggerBtn.addEventListener('click', async () => {
+    discoveredSkills = [];
+    listEl.innerHTML = '';
+    listEl.hidden = true;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    statusEl.textContent = tr('dialog.uninstallLocalSkillsLoading', 'Scanning local skill roots…');
+    statusEl.hidden = false;
+    confirmBtn.disabled = true;
+    dialog.showModal();
+    try {
+      const res = await api('/api/mcp/local-skills', 'GET');
+      renderPreview(res?.skills || []);
+    } catch (err) {
+      statusEl.hidden = true;
+      errorEl.textContent = err?.message || 'Failed to scan local skills.';
+      errorEl.hidden = false;
+    }
+  });
+
+  confirmBtn.addEventListener('click', async () => {
+    const selectedPaths = Array.from(listEl.querySelectorAll('input[type="checkbox"]:checked'))
+      .map(cb => cb.value)
+      .filter(Boolean);
+    if (!selectedPaths.length) return;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    confirmBtn.disabled = true;
+    statusEl.textContent = tr('dialog.uninstallLocalSkillsRemoving', 'Uninstalling…');
+    statusEl.hidden = false;
+    try {
+      const res = await api('/api/mcp/local-skills/uninstall', 'POST', {
+        confirm: true,
+        paths: selectedPaths,
+      });
+      const removedCount = Array.isArray(res?.removed) ? res.removed.length : 0;
+      const skippedCount = Array.isArray(res?.skipped) ? res.skipped.length : 0;
+      const errList = Array.isArray(res?.errors) ? res.errors : [];
+      if (errList.length) {
+        errorEl.textContent = errList.map(e => `${e.input || e.path || ''}: ${e.error || 'error'}`).join('; ');
+        errorEl.hidden = false;
+        const refreshed = await api('/api/mcp/local-skills', 'GET');
+        renderPreview(refreshed?.skills || []);
+      } else {
+        dialog.close();
+        notice(
+          `Removed ${removedCount} local skill${removedCount === 1 ? '' : 's'}` +
+          (skippedCount ? ` (${skippedCount} skipped)` : '') +
+          '.',
+        );
+      }
+    } catch (err) {
+      statusEl.hidden = true;
+      errorEl.textContent = err?.message || 'Failed to uninstall local skills.';
+      errorEl.hidden = false;
+      updateConfirmState();
+    }
+  });
+}
+bindUninstallLocalSkillsDialog();
+
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('cockpit:langchange', () => {
     try {

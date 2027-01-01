@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,15 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SKILL_URI_PREFIX = "cockpit://skills/"
 _SKILL_URI_SUFFIX = "/SKILL.md"
 _EXPERT_URI_PREFIX = "cockpit://experts/"
+
+# Strictly user-owned local skill roots eligible for local skill listing/uninstallation.
+# Built-in/package/system skill directories are intentionally excluded.
+LOCAL_SKILL_ROOT_RELATIVES: tuple[tuple[str, ...], ...] = (
+    (".pi", "agent", "skills"),
+    (".agents", "skills"),
+    (".hermes", "skills"),
+    (".gemini", "config", "skills"),
+)
 
 
 def _normalize_mcp_url(raw_url: str, *, preserve_explicit_path: bool = False) -> str:
@@ -173,6 +183,259 @@ def default_skill_roots(project_root: Path | None = None) -> list[Path]:
         seen.add(resolved)
         existing.append(resolved)
     return existing
+
+
+def default_local_skill_roots(home: Path | None = None) -> list[Path]:
+    """Return existing user-owned local skill roots (excluding built-in/system dirs)."""
+    base = home if home is not None else Path.home()
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for parts in LOCAL_SKILL_ROOT_RELATIVES:
+        candidate = base.joinpath(*parts)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        existing.append(resolved)
+    return existing
+
+
+def _resolve_local_skill_roots(
+    roots: Iterable[Path | str] | None = None,
+) -> list[Path]:
+    """Resolve allowed local skill roots to canonical existing directories."""
+    if roots is None:
+        return default_local_skill_roots()
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for raw in roots:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        existing.append(resolved)
+    return existing
+
+
+def list_local_skills(
+    roots: Iterable[Path | str] | None = None,
+) -> list[dict[str, Any]]:
+    """List discovered user skill entries across allowed local skill roots.
+
+    Returns entries of the form ``{name, root, path, is_symlink}``.
+    Built-in and system skill directories are strictly excluded.
+    """
+    discovered: list[dict[str, Any]] = []
+    for root in _resolve_local_skill_roots(roots):
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                name = validate_skill_name(entry.name)
+            except ValueError:
+                continue
+            is_symlink = entry.is_symlink()
+            if is_symlink:
+                # Include symlinks pointing to directories (or broken symlinks),
+                # skip symlinks to plain regular files.
+                if entry.exists() and not entry.is_dir():
+                    continue
+            elif not entry.is_dir():
+                continue
+            entry_path = root / name
+            discovered.append(
+                {
+                    "name": name,
+                    "root": str(root),
+                    "path": str(entry_path),
+                    "is_symlink": is_symlink,
+                }
+            )
+    return discovered
+
+
+def uninstall_local_skills(
+    paths_or_names: Iterable[str | Path],
+    confirm: bool = False,
+    *,
+    roots: Iterable[Path | str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Safely uninstall discovered local skills from allowed user skill roots.
+
+    Guardrails:
+      * Requires ``confirm=True`` (raises ``ValueError`` otherwise).
+      * Every target must resolve to a direct child inside an allowed user skill root
+        (rejects path traversal, relative paths, non-direct children, and symlinks
+        escaping the root via parent traversal).
+      * For symlinks: calls ``unlink()`` ONLY — never deletes the target directory.
+      * For regular directories: removes only that directory inside the allowed root.
+    """
+    if confirm is not True:
+        raise ValueError("Confirmation required (confirm=True) to uninstall local skills")
+    if isinstance(paths_or_names, (str, bytes, Path)):
+        raise ValueError("paths_or_names must be an iterable of skill paths or names")
+
+    allowed_roots = _resolve_local_skill_roots(roots)
+    allowed_roots_set = set(allowed_roots)
+
+    removed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_targets: set[Path] = set()
+
+    def _remove_direct_child(raw_input: str, root: Path, name: str) -> None:
+        target = root / name
+        if target in seen_targets:
+            skipped.append(
+                {"input": raw_input, "path": str(target), "reason": "duplicate"}
+            )
+            return
+        seen_targets.add(target)
+
+        is_symlink = target.is_symlink()
+        if not is_symlink and not target.exists():
+            skipped.append(
+                {"input": raw_input, "path": str(target), "reason": "not_found"}
+            )
+            return
+
+        if is_symlink:
+            try:
+                target.unlink()
+            except OSError as exc:
+                errors.append({"input": raw_input, "path": str(target), "error": str(exc)})
+                return
+            removed.append(
+                {
+                    "name": name,
+                    "root": str(root),
+                    "path": str(target),
+                    "is_symlink": True,
+                    "action": "unlinked",
+                }
+            )
+            return
+
+        if not target.is_dir():
+            skipped.append(
+                {"input": raw_input, "path": str(target), "reason": "not_a_skill_directory"}
+            )
+            return
+
+        # Re-verify that the regular directory's resolved path stays a direct child of root.
+        try:
+            resolved_target = target.resolve(strict=True)
+        except OSError as exc:
+            errors.append({"input": raw_input, "path": str(target), "error": str(exc)})
+            return
+        if resolved_target.parent != root or resolved_target.name != name:
+            errors.append(
+                {
+                    "input": raw_input,
+                    "path": str(target),
+                    "error": "Resolved target escapes allowed user skill root",
+                }
+            )
+            return
+
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            errors.append({"input": raw_input, "path": str(target), "error": str(exc)})
+            return
+        removed.append(
+            {
+                "name": name,
+                "root": str(root),
+                "path": str(target),
+                "is_symlink": False,
+                "action": "removed",
+            }
+        )
+
+    for item in paths_or_names:
+        if not isinstance(item, (str, Path)):
+            errors.append({"input": repr(item), "error": "Invalid skill identifier"})
+            continue
+        raw_str = str(item).strip()
+        if not raw_str or "\x00" in raw_str:
+            errors.append({"input": raw_str, "error": "Invalid empty or null-byte path"})
+            continue
+
+        is_path_like = (
+            "/" in raw_str
+            or "\\" in raw_str
+            or raw_str.startswith("~")
+            or raw_str in {".", ".."}
+            or ".." in raw_str
+        )
+
+        if not is_path_like:
+            try:
+                safe_name = validate_skill_name(raw_str)
+            except ValueError as exc:
+                errors.append({"input": raw_str, "error": str(exc)})
+                continue
+            matched_any = False
+            for root in allowed_roots:
+                candidate = root / safe_name
+                if candidate.is_symlink() or candidate.exists():
+                    matched_any = True
+                    _remove_direct_child(raw_str, root, safe_name)
+            if not matched_any:
+                skipped.append({"input": raw_str, "reason": "not_found"})
+            continue
+
+        # Path-like input: strictly validate no traversal and direct child of an allowed root.
+        candidate_raw = Path(raw_str)
+        if ".." in candidate_raw.parts or "\\" in raw_str:
+            errors.append(
+                {"input": raw_str, "error": "Path traversal is not allowed"}
+            )
+            continue
+
+        expanded = candidate_raw.expanduser()
+        if not expanded.is_absolute():
+            errors.append(
+                {"input": raw_str, "error": "Relative skill paths are not allowed"}
+            )
+            continue
+
+        try:
+            safe_name = validate_skill_name(expanded.name)
+        except ValueError:
+            errors.append(
+                {"input": raw_str, "error": "Invalid skill directory name"}
+            )
+            continue
+
+        # Check that no parent component itself is a symlink escaping into/out of root,
+        # and that the canonical parent is strictly one of the allowed user skill roots.
+        try:
+            parent_resolved = expanded.parent.resolve(strict=True)
+        except OSError:
+            errors.append(
+                {"input": raw_str, "error": "Skill parent directory is not an allowed user skill root"}
+            )
+            continue
+
+        if parent_resolved not in allowed_roots_set:
+            errors.append(
+                {"input": raw_str, "error": "Path is outside allowed user skill roots"}
+            )
+            continue
+
+        _remove_direct_child(raw_str, parent_resolved, safe_name)
+
+    return {"removed": removed, "skipped": skipped, "errors": errors}
 
 
 @dataclass(frozen=True)
