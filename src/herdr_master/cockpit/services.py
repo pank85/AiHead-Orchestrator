@@ -3499,17 +3499,66 @@ class CockpitServices:
                     "default_binding": default_binding,
                     "title": name,
                     "description": description,
+                    "source": "canonical",
+                    "enabled": True,
+                    "tags": [],
                     "has_core_overlay": bool(detail["core_overlay"]),
                     "harness_overlays": detail["harness_overlays"],
                     "launchable_workflow": name != "aihead",
                     "line_count": len(detail["body"].splitlines()),
                 }
             )
+        from herdr_master.cockpit import skills_store
+
+        try:
+            third_party = skills_store.list_installed(self.dropbox_dir)
+        except skills_store.SkillStoreError:
+            third_party = []
+        skills.extend(third_party)
         return {"skills": skills}
 
-    def get_skill_detail(self, name, *, harness=None):
+    def get_skill_detail(self, name, *, harness=None, path=None):
+        if path is not None and str(path).strip():
+            from herdr_master.cockpit.mcp import SkillDiscovery
+
+            subpath = str(path).strip()
+            if name in CANONICAL_SKILLS:
+                skill_dir = skill_resources.get_skill_source(name).parent
+                root_dir = skill_dir.parent
+            else:
+                from herdr_master.cockpit import skills_store
+
+                try:
+                    skill_dir = skills_store._safe_installed_dir(self.dropbox_dir, name)
+                except skills_store.SkillStoreError as exc:
+                    raise CockpitError(
+                        str(exc), status_code=exc.status_code, code=exc.code
+                    ) from exc
+                root_dir = skill_dir.parent
+            try:
+                target = SkillDiscovery._safe_subpath_file(root_dir, skill_dir, subpath)
+            except ValueError as exc:
+                raise CockpitError(str(exc), status_code=400, code="bad_request") from exc
+            except FileNotFoundError as exc:
+                raise CockpitError(str(exc), status_code=404, code="not_found") from exc
+            rel_path = target.resolve().relative_to(skill_dir.resolve()).as_posix()
+            content = target.read_text(encoding="utf-8")
+            return {
+                "name": name,
+                "path": rel_path,
+                "content": content,
+                "line_count": len(content.splitlines()),
+                "source": "canonical" if name in CANONICAL_SKILLS else "third_party",
+            }
         if name not in CANONICAL_SKILLS:
-            raise CockpitError("Unknown skill", status_code=404, code="not_found")
+            from herdr_master.cockpit import skills_store
+
+            try:
+                return skills_store.get_installed(self.dropbox_dir, name)
+            except skills_store.SkillStoreError as exc:
+                raise CockpitError(
+                    str(exc), status_code=exc.status_code, code=exc.code
+                ) from exc
         body = skill_resources.load_skill_body(name)
         try:
             core = skill_resources.load_core_backend_overlay(name)
@@ -3530,6 +3579,9 @@ class CockpitServices:
         )
         return {
             "name": name,
+            "source": "canonical",
+            "enabled": True,
+            "tags": [],
             "body": body,
             "core_overlay": core,
             "harness_overlay": overlay,
@@ -3537,6 +3589,102 @@ class CockpitServices:
             "harness_overlays": overlays,
             "references": references,
         }
+
+    def install_skill(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from herdr_master.cockpit import skills_store
+
+        mode = str(payload.get("mode") or "").strip().lower()
+        source_path = payload.get("path") or payload.get("source_path")
+        git_url = payload.get("url") or payload.get("git_url")
+        archive_path = payload.get("archive_path")
+        archive_base64 = payload.get("archive_base64")
+        tags = payload.get("tags")
+        if tags is not None and not isinstance(tags, list):
+            raise CockpitError("tags must be a list of strings", code="bad_request")
+        enabled = payload.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise CockpitError("enabled must be a boolean", code="bad_request")
+        try:
+            if mode == "git" or (not mode and git_url):
+                return skills_store.install_git(
+                    self.dropbox_dir,
+                    url=str(git_url or ""),
+                    ref=payload.get("ref"),
+                    subdir=payload.get("subdir"),
+                    name=payload.get("name"),
+                    tags=tags,
+                    enabled=enabled,
+                )
+            if mode == "archive" or (not mode and (archive_path or archive_base64)):
+                return skills_store.install_archive(
+                    self.dropbox_dir,
+                    archive_path=archive_path or (source_path if mode == "archive" else None),
+                    archive_base64=archive_base64,
+                    filename=payload.get("filename"),
+                    name=payload.get("name"),
+                    tags=tags,
+                    enabled=enabled,
+                )
+            if mode == "local" or (not mode and source_path):
+                return skills_store.install_local(
+                    self.dropbox_dir,
+                    source_path=str(source_path or ""),
+                    name=payload.get("name"),
+                    tags=tags,
+                    enabled=enabled,
+                )
+            return skills_store.install_inline(
+                self.dropbox_dir,
+                name=str(payload.get("name") or ""),
+                content=str(payload.get("content") or ""),
+                description=str(payload.get("description") or ""),
+                tags=tags,
+                enabled=enabled,
+            )
+        except skills_store.SkillStoreError as exc:
+            raise CockpitError(
+                str(exc), status_code=exc.status_code, code=exc.code
+            ) from exc
+
+    def sync_skill(self, name: str) -> dict[str, Any]:
+        from herdr_master.cockpit import skills_store
+
+        try:
+            return skills_store.sync_skill(self.dropbox_dir, name)
+        except skills_store.SkillStoreError as exc:
+            raise CockpitError(
+                str(exc), status_code=exc.status_code, code=exc.code
+            ) from exc
+
+    def update_skill(self, name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from herdr_master.cockpit import skills_store
+
+        tags = payload.get("tags")
+        if tags is not None and not isinstance(tags, list):
+            raise CockpitError("tags must be a list of strings", code="bad_request")
+        try:
+            return skills_store.update_skill(
+                self.dropbox_dir,
+                name,
+                enabled=payload.get("enabled"),
+                tags=tags,
+                description=payload.get("description"),
+                content=payload.get("content"),
+            )
+        except skills_store.SkillStoreError as exc:
+            raise CockpitError(
+                str(exc), status_code=exc.status_code, code=exc.code
+            ) from exc
+
+    def delete_skill(self, name: str) -> dict[str, Any]:
+        from herdr_master.cockpit import skills_store
+
+        try:
+            return skills_store.delete_skill(self.dropbox_dir, name)
+        except skills_store.SkillStoreError as exc:
+            raise CockpitError(
+                str(exc), status_code=exc.status_code, code=exc.code
+            ) from exc
 
     async def launch_workflow(
         self,
