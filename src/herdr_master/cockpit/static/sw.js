@@ -35,3 +35,19 @@ self.addEventListener('fetch', (event) => {
     }
   })());
 });
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification?.close();
+  event.waitUntil((async () => {
+    const targetUrl = new URL('/#inbox', self.location.origin).href;
+    const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windowClients) {
+      if (new URL(client.url).origin === self.location.origin) {
+        if (typeof client.focus === 'function') await client.focus();
+        if (typeof client.postMessage === 'function') client.postMessage({ type: 'inbox-notification-click' });
+        return;
+      }
+    }
+    if (typeof self.clients.openWindow === 'function') await self.clients.openWindow(targetUrl);
+  })());
+});
