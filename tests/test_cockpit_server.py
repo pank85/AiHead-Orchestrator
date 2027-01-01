@@ -480,9 +480,9 @@ async def test_terminal_launcher_markup_is_served(server):
     kinds = kinds.split(b"</select>")[0]
     assert kinds.count(b"<option ") == 4
     assert b'<option value="" disabled selected>' in kinds
-    assert b'<option value="shell">Shell</option>' in kinds
-    assert b'<option value="agent">Harness</option>' in kinds
-    assert b'<option value="expert">Expert</option>' in kinds
+    assert b'<option value="shell">Shell (terminal)</option>' in kinds
+    assert b'<option value="agent">AI Agent (harness)</option>' in kinds
+    assert b'<option value="expert">Saved Expert</option>' in kinds
     assert b'<fieldset id="spawn-agent" hidden disabled>' in dialog
     assert b'<legend>Harness options</legend>' in dialog
     assert b'id="spawn-merge-requests" class="check" hidden' in dialog
@@ -490,7 +490,7 @@ async def test_terminal_launcher_markup_is_served(server):
     assert b'<option value="">No skill</option>' in dialog
     assert b'name="cwd" list="folder-options"' in dialog
     assert b'aria-label="Favorite and recent folders"' in dialog
-    assert b'aria-label="Run a command"' in page
+    assert b'aria-label="Run a command \xe2\x80\x94 open a shell or custom command terminal"' in page
 
 
 async def test_static_containment(server, tmp_path, monkeypatch):

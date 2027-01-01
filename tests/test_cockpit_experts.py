@@ -1504,7 +1504,7 @@ async def test_cockpit_ui_experts_markup_and_js_behavior(tmp_path):
             b"pwa.js?v=29",
             b"styles.css?v=29",
             b"app.js?v=29",
-            b'<option value="expert">Expert</option>',
+            b'<option value="expert">Saved Expert</option>',
             b'id="spawn-expert-section"',
             b'id="spawn-expert-select"',
             b'id="spawn-expert-preview"',
