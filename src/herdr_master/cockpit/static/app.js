@@ -3362,6 +3362,138 @@ function confirmDeletion(message) {const dialog=$('#confirm-dialog');$('#confirm
 async function clearCenter(kind) {if(!await confirmDeletion(`Delete all non-pending ${kind}? Pending items are kept.`))return;await api(`/api/${kind}/clear-non-pending`,'POST',{});if(kind==='inbox')await refreshInbox();else {centers.selected=null;centers.detail=null;$('#plan-detail').replaceChildren(text('p','Select a plan to review.'));await refreshPlans();}}
 $('#inbox-clear').onclick=action(()=>clearCenter('inbox'));
 $('#plans-clear').onclick=action(()=>clearCenter('plans'));
+const INBOX_NOTIFY_PREF_KEY = 'aihead.inbox.notifications';
+const INBOX_SEEN_IDS_KEY = 'aihead.inbox.seenIds';
+const INBOX_NOTIFY_KINDS = new Set(['question', 'blocker']);
+const INBOX_SEEN_MAX = 500;
+let inboxInitialLoadDone = false;
+function loadSeenInboxIds() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(INBOX_SEEN_IDS_KEY) || '[]');
+    return new Set(Array.isArray(raw) ? raw.filter(id => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+const seenInboxIds = loadSeenInboxIds();
+function saveSeenInboxIds() {
+  try {
+    const arr = [...seenInboxIds];
+    localStorage.setItem(INBOX_SEEN_IDS_KEY, JSON.stringify(arr.slice(-INBOX_SEEN_MAX)));
+  } catch {}
+}
+function inboxNotificationsSupported() {
+  return typeof Notification !== 'undefined' && typeof Notification.requestPermission === 'function';
+}
+function inboxNotificationsEnabled() {
+  try { return localStorage.getItem(INBOX_NOTIFY_PREF_KEY) === '1'; } catch { return false; }
+}
+function setInboxNotificationsEnabled(on) {
+  try { localStorage.setItem(INBOX_NOTIFY_PREF_KEY, on ? '1' : '0'); } catch {}
+}
+function updateInboxNotifyButton() {
+  const btn = $('#inbox-notify-toggle');
+  if (!btn) return;
+  if (!inboxNotificationsSupported()) {
+    btn.disabled = true;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.textContent = tr('inbox.notificationsUnavailable', 'Notifications unavailable');
+    btn.title = 'Browser notifications require HTTPS and a supported browser.';
+    return;
+  }
+  const perm = Notification.permission;
+  const enabled = inboxNotificationsEnabled() && perm === 'granted';
+  btn.disabled = perm === 'denied';
+  btn.setAttribute('aria-pressed', String(enabled));
+  if (perm === 'denied') {
+    btn.textContent = tr('inbox.notificationsBlocked', 'Notifications blocked');
+    btn.title = 'Allow notifications in browser site settings to enable Inbox alerts.';
+  } else {
+    btn.textContent = enabled ? tr('inbox.notificationsOn', 'Notifications: On') : tr('inbox.notificationsOff', 'Notifications: Off');
+    btn.title = enabled ? 'Disable browser notifications for new Inbox questions and blockers.' : 'Enable browser notifications for new Inbox questions and blockers.';
+  }
+}
+function showInboxNotification(item) {
+  if (!inboxNotificationsSupported() || Notification.permission !== 'granted') return;
+  const kindLabel = nice(item.kind || 'question');
+  const title = `${kindLabel}: ${item.title || tr('inbox.untitled', 'Untitled')}`;
+  const rawBody = String(item.body || '').replace(/\s+/g, ' ').trim();
+  const body = rawBody.length > 160 ? `${rawBody.slice(0, 157)}...` : rawBody;
+  const options = { body, tag: `inbox-${item.id}`, icon: '/static/icon-192.png', data: { view: 'inbox', id: item.id } };
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker && window.isSecureContext) {
+    navigator.serviceWorker.ready
+      .then(reg => (typeof reg?.showNotification === 'function' ? reg.showNotification(title, options) : null))
+      .catch(() => {});
+    return;
+  }
+  try {
+    const n = new Notification(title, options);
+    n.onclick = () => {
+      if (typeof window.focus === 'function') window.focus();
+      switchView('inbox');
+      if (typeof n.close === 'function') n.close();
+    };
+  } catch {}
+}
+function notifyNewInboxItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  let changed = false;
+  if (!inboxInitialLoadDone) {
+    inboxInitialLoadDone = true;
+    for (const item of list) {
+      if (item && item.id && !seenInboxIds.has(item.id)) {
+        seenInboxIds.add(item.id);
+        changed = true;
+      }
+    }
+    if (changed) saveSeenInboxIds();
+    return;
+  }
+  const canNotify = inboxNotificationsEnabled() && inboxNotificationsSupported() && Notification.permission === 'granted';
+  for (const item of list) {
+    if (!item || !item.id || seenInboxIds.has(item.id)) continue;
+    seenInboxIds.add(item.id);
+    changed = true;
+    if (canNotify && item.status === 'pending' && INBOX_NOTIFY_KINDS.has(item.kind)) {
+      showInboxNotification(item);
+    }
+  }
+  if (changed) saveSeenInboxIds();
+}
+async function toggleInboxNotifications() {
+  if (!inboxNotificationsSupported()) {
+    notice('Browser notifications are unavailable in this context (requires HTTPS and a supported browser).');
+    updateInboxNotifyButton();
+    return;
+  }
+  if (inboxNotificationsEnabled() && Notification.permission === 'granted') {
+    setInboxNotificationsEnabled(false);
+    updateInboxNotifyButton();
+    return;
+  }
+  let perm = Notification.permission;
+  if (perm === 'default') perm = await Notification.requestPermission();
+  if (perm === 'granted') {
+    setInboxNotificationsEnabled(true);
+    for (const item of centers.items) { if (item?.id) seenInboxIds.add(item.id); }
+    saveSeenInboxIds();
+    notice('Inbox notifications enabled.');
+  } else {
+    setInboxNotificationsEnabled(false);
+    if (perm === 'denied') notice('Notification permission denied in browser settings.');
+  }
+  updateInboxNotifyButton();
+}
+const inboxNotifyBtn = $('#inbox-notify-toggle');
+if (inboxNotifyBtn) {
+  inboxNotifyBtn.onclick = action(toggleInboxNotifications);
+  updateInboxNotifyButton();
+}
+if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === 'function') {
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.data?.type === 'inbox-notification-click') switchView('inbox');
+  });
+}
 async function refreshInbox() {
   if (refreshInbox.flight) { refreshInbox.again = true; return refreshInbox.flight; }
   refreshInbox.flight = (async () => {
@@ -3373,6 +3505,7 @@ async function refreshInbox() {
           const data=await api('/api/inbox');
           if (typeof connectionGeneration === 'number' && gen !== connectionGeneration) continue;
           centers.items=data.items||[];
+          notifyNewInboxItems(centers.items);
           countBadge('#inbox-badge',data.unread_count ?? centers.items.filter(i=>i.status==='pending').length);
           const key=JSON.stringify(centers.items);
           if(key!==centers.inboxKey) {centers.inboxKey=key;renderInbox();}
@@ -5931,11 +6064,61 @@ function renderTasks() {
       const harness = liveTerm.harness || liveTerm.agent || '';
       const model = liveTerm.model || '';
       const hm = [harness, model].filter(Boolean).join(' / ') || '—';
-      const cwd = liveTerm.cwd || liveTerm.repo || '—';
+      const termCwd = liveTerm.cwd || liveTerm.repo || '';
+      const cwd = termCwd || '—';
       const tState = liveTerm.status || liveTerm.state || 'running';
       addField(tr('tasks.live.harness', 'Harness / Model'), hm);
       addField(tr('tasks.live.cwd', 'CWD / Repo'), cwd);
       addField(tr('tasks.live.state', 'Terminal state'), String(tState));
+
+      if (termCwd) {
+        const gitRow = document.createElement('div');
+        gitRow.className = 'task-detail-field task-detail-full task-git-section';
+        const gitControls = document.createElement('div');
+        gitControls.className = 'task-git-controls';
+        const gitStatus = text('span', '', 'task-git-status');
+        const gitOutput = document.createElement('pre');
+        gitOutput.className = 'task-git-diff';
+        gitOutput.hidden = true;
+
+        const diffBtn = text('button', tr('tasks.git.diff', 'Diff'));
+        diffBtn.type = 'button';
+        diffBtn.className = 'cron-action';
+        diffBtn.onclick = action(async () => {
+          gitStatus.textContent = tr('tasks.git.loading', 'Loading diff…');
+          const res = await api(`/api/git/diff?cwd=${encodeURIComponent(termCwd)}`);
+          const files = Array.isArray(res.files) ? res.files : [];
+          const header = files.length
+            ? files.map((f) => `${f.status}\t${f.path}`).join('\n')
+            : tr('tasks.git.clean', 'No uncommitted changes.');
+          const body = res.diff ? `\n\n${res.diff}` : '';
+          const trunc = res.truncated ? '\n\n[diff truncated at 50KB]' : '';
+          gitOutput.textContent = `${header}${body}${trunc}`;
+          gitOutput.hidden = false;
+          gitStatus.textContent = files.length
+            ? `${files.length} file${files.length === 1 ? '' : 's'} changed${res.truncated ? ' (truncated)' : ''}`
+            : tr('tasks.git.clean', 'No uncommitted changes.');
+        });
+
+        const cpBtn = text('button', tr('tasks.git.checkpoint', 'Checkpoint'));
+        cpBtn.type = 'button';
+        cpBtn.className = 'cron-action';
+        cpBtn.onclick = action(async () => {
+          gitStatus.textContent = tr('tasks.git.saving', 'Creating checkpoint…');
+          const res = await api('/api/git/checkpoints', 'POST', {
+            cwd: termCwd,
+            label: String(task.id || '').slice(0, 16),
+          });
+          const cp = res.checkpoint || {};
+          gitStatus.textContent = cp.ref
+            ? `Saved ${cp.ref}`
+            : tr('tasks.git.saved', 'Checkpoint saved');
+        });
+
+        gitControls.append(diffBtn, cpBtn, gitStatus);
+        gitRow.append(gitControls, gitOutput);
+        detailGrid.append(gitRow);
+      }
     }
 
     detail.append(detailGrid);

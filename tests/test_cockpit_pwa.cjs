@@ -154,3 +154,44 @@ test('pwa.js syncs --app-height on cold launch, lifecycle events, and visualView
   roCallback();
   assert.deepEqual(setProps.at(-1), ['--app-height', '820px']);
 });
+
+test('worker notificationclick focuses existing cockpit window or opens /#inbox', async () => {
+  const handlers = {};
+  let focused = false;
+  let posted = null;
+  let openedUrl = null;
+  let closed = false;
+  const clientsList = [
+    { url: 'https://cockpit.example/', focus: async () => { focused = true; }, postMessage: (msg) => { posted = msg; } },
+  ];
+  const context = {
+    URL,
+    self: {
+      location: { origin: 'https://cockpit.example' },
+      clients: {
+        matchAll: async () => clientsList,
+        openWindow: async (url) => { openedUrl = url; },
+      },
+      addEventListener: (name, fn) => { handlers[name] = fn; },
+    },
+  };
+  vm.runInNewContext(source, context);
+  let promise;
+  handlers.notificationclick({
+    notification: { close: () => { closed = true; } },
+    waitUntil: (p) => { promise = p; },
+  });
+  await promise;
+  assert.equal(closed, true);
+  assert.equal(focused, true);
+  assert.equal(posted?.type, 'inbox-notification-click');
+  assert.equal(openedUrl, null);
+
+  clientsList.length = 0;
+  handlers.notificationclick({
+    notification: { close: () => {} },
+    waitUntil: (p) => { promise = p; },
+  });
+  await promise;
+  assert.equal(openedUrl, 'https://cockpit.example/#inbox');
+});

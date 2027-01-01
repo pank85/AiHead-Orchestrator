@@ -122,6 +122,7 @@ from herdr_master.pipeline.squad import resolve_squad
 from herdr_master.pipeline.triage import RoutingPlan, validate_route
 
 from .agent_chat import AgentChat
+from .effect_queue import EffectQueue
 from .core_bridge import CockpitError, CoreBridge, probe_host_profile_via_exec
 from .experts import (
     _SLUG_RE,
@@ -450,6 +451,7 @@ class CockpitServices:
         self.stt_secrets = STTSecretsStore(auth_dir)
         self.vault = VaultStore(auth_dir)
         self.agent_chat = AgentChat(self.bridge, self.stt_secrets.auth_dir)
+        self.effect_queue = EffectQueue(state_dir=self.dropbox_dir)
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None
@@ -5861,7 +5863,11 @@ class CockpitServices:
         if isinstance(on, str) and on.strip() and "/" not in target:
             target = f"{on.strip()}/{target}"
         try:
-            result = await self.bridge.send_terminal(target, text, force=force)
+            result = await self.effect_queue.run(
+                target,
+                "send",
+                lambda: self.bridge.send_terminal(target, text, force=force),
+            )
             if isinstance(result, dict):
                 if result.get("error"):
                     error = str(result["error"])

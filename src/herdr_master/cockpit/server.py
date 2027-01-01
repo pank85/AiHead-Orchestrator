@@ -24,7 +24,15 @@ from herdr_master.herdr.core_delegation import CoreDelegationError
 from .auth import AuthError, CockpitAuthStore, RateLimitError
 from .connections import ConnectionManager
 from .crons import CRON_LABEL, CronError, CronScheduler, CronStore, terminal_status
+from .effect_queue import EffectQueue
 from .experts import ExpertStore
+from .git_checkpoints import (
+    GitCheckpointError,
+    create_checkpoint,
+    get_diff,
+    list_checkpoints,
+    rollback_to_checkpoint,
+)
 from .mcp import (
     CockpitMCPDispatcher,
     JSONRPC_PARSE_ERROR,
@@ -168,6 +176,7 @@ class CockpitServer:
         )
         self._jobs_task: asyncio.Task | None = None
         self._onboarding_tasks: set[asyncio.Task] = set()
+        self.effect_queue = EffectQueue(state_dir=self.config.auth_dir)
         # ``finished`` events seen for an address no run is registered under yet
         # (bounded; consumed by the post-launch reconcile in ``_run_cron``).
         self._early_finished: dict[str, str] = {}
@@ -1268,6 +1277,46 @@ class CockpitServer:
         if path == "/api/crons" or raw_segments[1:3] == ["api", "crons"]:
             return await self._dispatch_crons(method, raw_segments, data)
 
+        if path == "/api/git/diff":
+            if method != "GET":
+                raise HTTPError(405, "Method not allowed", "method_not_allowed")
+            cwd = (query.get("cwd") or [""])[0]
+            base = (query.get("base") or ["HEAD"])[0] or "HEAD"
+            try:
+                result = await asyncio.to_thread(get_diff, cwd, base)
+            except GitCheckpointError as exc:
+                raise HTTPError(400, str(exc), "git_error") from exc
+            return result, 200
+
+        if path == "/api/git/checkpoints":
+            if method == "GET":
+                cwd = (query.get("cwd") or [""])[0]
+                try:
+                    items = await asyncio.to_thread(list_checkpoints, cwd)
+                except GitCheckpointError as exc:
+                    raise HTTPError(400, str(exc), "git_error") from exc
+                return {"checkpoints": items}, 200
+            if method == "POST":
+                cwd = data.get("cwd")
+                label = data.get("label") if isinstance(data.get("label"), str) else ""
+                try:
+                    created = await asyncio.to_thread(create_checkpoint, cwd, label)
+                except GitCheckpointError as exc:
+                    raise HTTPError(400, str(exc), "git_error") from exc
+                return {"checkpoint": created}, 201
+            raise HTTPError(405, "Method not allowed", "method_not_allowed")
+
+        if path == "/api/git/rollback":
+            if method != "POST":
+                raise HTTPError(405, "Method not allowed", "method_not_allowed")
+            cwd = data.get("cwd")
+            ref = data.get("ref")
+            try:
+                restored = await asyncio.to_thread(rollback_to_checkpoint, cwd, ref)
+            except GitCheckpointError as exc:
+                raise HTTPError(400, str(exc), "git_error") from exc
+            return restored, 200
+
         b, s = await self._resolve_target(query)
         on_query = self._parse_on(query)
 
@@ -1585,8 +1634,10 @@ class CockpitServer:
                 return await b.get_terminal(addr), 200
             if method == "GET" and action == "read":
                 return await b.read_terminal(addr, lines=int(q("lines", "200"))), 200
+            if method == "GET" and action == "effects":
+                return self.effect_queue.status(addr, limit=int(q("limit", "50"))), 200
             if method == "DELETE" and not action:
-                return await b.remove_terminal(addr), 200
+                return await self.effect_queue.run(addr, "remove", lambda: b.remove_terminal(addr)), 200
             if method == "POST":
                 if action == "put":
                     encoded = required("data_base64", str)
@@ -1596,26 +1647,43 @@ class CockpitServer:
                         raise HTTPError(400, "Invalid base64") from exc
                     if len(content) > 10 * 1024 * 1024:
                         raise HTTPError(413, "File too large")
-                    return await b.put_file(addr, required("filename", str), content), 200
+                    filename = required("filename", str)
+                    return await self.effect_queue.run(
+                        addr, "put", lambda: b.put_file(addr, filename, content)
+                    ), 200
                 if action == "send":
                     if not isinstance(data.get("force", False), bool):
                         raise HTTPError(400, "force must be a boolean")
-                    return await b.send_terminal(
-                        addr, required("text", str), force=data.get("force", False)
+                    text = required("text", str)
+                    force = data.get("force", False)
+                    return await self.effect_queue.run(
+                        addr, "send", lambda: b.send_terminal(addr, text, force=force)
                     ), 200
                 if action == "keys":
                     keys = required("keys", list)
                     if not all(isinstance(key, str) for key in keys):
                         raise HTTPError(400, "keys must contain strings")
-                    return await b.send_keys(addr, keys), 200
+                    return await self.effect_queue.run(
+                        addr, "keys", lambda: b.send_keys(addr, keys)
+                    ), 200
                 if action == "interrupt":
-                    return await b.interrupt_terminal(addr), 200
+                    return await self.effect_queue.run(
+                        addr, "interrupt", lambda: b.interrupt_terminal(addr)
+                    ), 200
                 if action == "kill":
-                    return await b.kill_terminal(addr), 200
+                    return await self.effect_queue.run(
+                        addr, "kill", lambda: b.kill_terminal(addr)
+                    ), 200
                 if action == "keep":
-                    return await b.keep_terminal(addr, required("keep", bool)), 200
+                    keep_val = required("keep", bool)
+                    return await self.effect_queue.run(
+                        addr, "keep", lambda: b.keep_terminal(addr, keep_val)
+                    ), 200
                 if action == "label":
-                    return await b.label_terminal(addr, required("labels", dict)), 200
+                    labels_val = required("labels", dict)
+                    return await self.effect_queue.run(
+                        addr, "label", lambda: b.label_terminal(addr, labels_val)
+                    ), 200
         try:
             if method == "POST":
                 if path == "/api/mcp/wire":

@@ -3876,6 +3876,28 @@ tbody tr:hover > td { background: var(--row-hover); }
   padding: 0.15rem 0.45rem;
   font-size: 0.75rem;
 }
+.task-git-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.task-git-status {
+  font: 0.75rem var(--font-mono);
+  color: var(--text-muted);
+}
+.task-git-diff {
+  margin: 0.4rem 0 0;
+  padding: 0.6rem 0.75rem;
+  max-height: 18rem;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 6px);
+  background: rgba(0, 0, 0, 0.25);
+  font: 0.75rem/1.4 var(--font-mono);
+  color: var(--text-primary);
+  white-space: pre;
+}
 @media (max-width: 900px) {
   .task-card-main {
     grid-template-columns: auto minmax(0, 1fr);
