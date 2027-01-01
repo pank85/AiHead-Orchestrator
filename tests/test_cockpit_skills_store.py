@@ -200,7 +200,21 @@ def _init_git_repo(repo_dir: Path, files: dict[str, str]) -> str:
     ).stdout.strip()
 
 
-def test_git_import_and_sync_preserves_state(tmp_path: Path) -> None:
+def test_git_url_rejects_file_and_local_path(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    repo_dir = tmp_path / "skill-repo"
+    _init_git_repo(repo_dir, {"SKILL.md": "---\ndescription: local\n---\n"})
+
+    with pytest.raises(skills_store.SkillStoreError) as exc_file:
+        skills_store.install_git(state_dir, url=f"file://{repo_dir}")
+    assert exc_file.value.code == "invalid_url"
+
+    with pytest.raises(skills_store.SkillStoreError) as exc_path:
+        skills_store.install_git(state_dir, url=str(repo_dir))
+    assert exc_path.value.code == "invalid_url"
+
+
+def test_git_import_and_sync_preserves_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
 
     state_dir = tmp_path / "state"
@@ -213,9 +227,22 @@ def test_git_import_and_sync_preserves_state(tmp_path: Path) -> None:
         },
     )
 
+    def _fake_clone(url: str, dest: Path, ref: str | None = None) -> str:
+        assert url == "https://example.com/skill-repo.git"
+        subprocess.run(
+            ["git", "clone", "--depth", "1", str(repo_dir), str(dest)],
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=dest, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    monkeypatch.setattr(skills_store, "_clone_git_repo", _fake_clone)
+
     installed = skills_store.install_git(
         state_dir,
-        url=f"file://{repo_dir}",
+        url="https://example.com/skill-repo.git",
         ref="main",
         subdir="skills/demo",
         name="git-demo",
@@ -430,3 +457,33 @@ def test_cli_skill_list_and_skill_read(tmp_path: Path, monkeypatch) -> None:
     assert res_read.exit_code == 0, res_read.output
     assert "# Guide" in res_read.output
     assert ("GET", "/api/skills/ref-skill", {"path": "references/guide.md"}) in calls
+
+
+def test_skill_discovery_read_skill_rejects_disabled_third_party(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    skills_store.install_inline(
+        state_dir,
+        name="disabled-read",
+        content="---\ndescription: Hidden\n---\n\nHidden body",
+        enabled=False,
+    )
+    discovery = SkillDiscovery(project_root=tmp_path / "empty", state_dir=state_dir)
+    with pytest.raises((FileNotFoundError, KeyError, ValueError)):
+        discovery.read_skill("disabled-read")
+
+
+def test_copy_bounded_enforces_total_byte_cap() -> None:
+    import io
+
+    src = io.BytesIO(b"a" * 1024)
+    dst = io.BytesIO()
+    with pytest.raises(skills_store.SkillStoreError) as exc:
+        skills_store._copy_bounded(src, dst, max_file_bytes=2048, remaining_total_bytes=512)
+    assert exc.value.code == "file_too_large"
+
+    # Exactly at the limit succeeds.
+    src_ok = io.BytesIO(b"b" * 512)
+    dst_ok = io.BytesIO()
+    copied = skills_store._copy_bounded(src_ok, dst_ok, max_file_bytes=2048, remaining_total_bytes=512)
+    assert copied == 512
+    assert dst_ok.getvalue() == b"b" * 512

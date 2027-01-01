@@ -107,3 +107,40 @@ def test_rejects_non_git_directory(tmp_path: Path) -> None:
         list_checkpoints(tmp_path)
     with pytest.raises(GitCheckpointError):
         get_diff(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_api_git_allows_live_terminal_cwd_dict_and_rejects_outside(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from herdr_master.cockpit.server import CockpitConfig, CockpitServer, HTTPError
+
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    class _FakeBridge:
+        async def list_terminals(self):
+            return {"terminals": [{"address": "t1", "cwd": str(temp_repo)}]}
+
+    class _FakeServices:
+        def __init__(self, root: Path):
+            self.project_root = root
+            self.effect_queue = None
+
+    server = CockpitServer(
+        CockpitConfig(project_root=project_root, auth_dir=tmp_path / "auth"),
+        bridge=_FakeBridge(),
+        services=_FakeServices(project_root),
+    )
+
+    # Live terminal worktree CWD is allowed (list_terminals returns {"terminals": [...]}).
+    res, status = await server._dispatch("GET", "/api/git/checkpoints", {"cwd": [str(temp_repo)]}, {})
+    assert status == 200
+    assert res == {"checkpoints": []}
+
+    # Directory outside allowed roots and live terminals is rejected with 403.
+    with pytest.raises(HTTPError) as exc:
+        await server._dispatch("GET", "/api/git/checkpoints", {"cwd": [str(outside)]}, {})
+    assert exc.value.status_code == 403

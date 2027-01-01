@@ -168,7 +168,10 @@ class CockpitServer:
             task_store=self.tasks,
         )
         self.mcp = CockpitMCPDispatcher(
-            skills=SkillDiscovery(project_root=self.config.project_root),
+            skills=SkillDiscovery(
+                project_root=self.config.project_root,
+                state_dir=self.auth_store.auth_dir,
+            ),
             experts_store=self.experts,
             task_store=self.tasks,
             services_getter=lambda: self.services,
@@ -176,7 +179,9 @@ class CockpitServer:
         )
         self._jobs_task: asyncio.Task | None = None
         self._onboarding_tasks: set[asyncio.Task] = set()
-        self.effect_queue = EffectQueue(state_dir=self.config.auth_dir)
+        self.effect_queue = EffectQueue(state_dir=self.auth_store.auth_dir)
+        if self._services is not None:
+            self._services.effect_queue = self.effect_queue
         # ``finished`` events seen for an address no run is registered under yet
         # (bounded; consumed by the post-launch reconcile in ``_run_cron``).
         self._early_finished: dict[str, str] = {}
@@ -198,6 +203,7 @@ class CockpitServer:
                 connect_command=self.config.connect_command,
                 default_bridge=bridge,
                 default_services=services,
+                effect_queue=self.effect_queue,
             )
         )
 
@@ -1282,6 +1288,7 @@ class CockpitServer:
                 raise HTTPError(405, "Method not allowed", "method_not_allowed")
             cwd = (query.get("cwd") or [""])[0]
             base = (query.get("base") or ["HEAD"])[0] or "HEAD"
+            await self._assert_allowed_git_cwd(cwd)
             try:
                 result = await asyncio.to_thread(get_diff, cwd, base)
             except GitCheckpointError as exc:
@@ -1291,6 +1298,7 @@ class CockpitServer:
         if path == "/api/git/checkpoints":
             if method == "GET":
                 cwd = (query.get("cwd") or [""])[0]
+                await self._assert_allowed_git_cwd(cwd)
                 try:
                     items = await asyncio.to_thread(list_checkpoints, cwd)
                 except GitCheckpointError as exc:
@@ -1299,6 +1307,7 @@ class CockpitServer:
             if method == "POST":
                 cwd = data.get("cwd")
                 label = data.get("label") if isinstance(data.get("label"), str) else ""
+                await self._assert_allowed_git_cwd(cwd)
                 try:
                     created = await asyncio.to_thread(create_checkpoint, cwd, label)
                 except GitCheckpointError as exc:
@@ -1311,6 +1320,7 @@ class CockpitServer:
                 raise HTTPError(405, "Method not allowed", "method_not_allowed")
             cwd = data.get("cwd")
             ref = data.get("ref")
+            await self._assert_allowed_git_cwd(cwd)
             try:
                 restored = await asyncio.to_thread(rollback_to_checkpoint, cwd, ref)
             except GitCheckpointError as exc:
@@ -1977,19 +1987,81 @@ class CockpitServer:
             if method == "PATCH" and path == "/api/aihead/settings":
                 return await s.update_aihead_settings(**data), 200
             if method == "POST" and path == "/api/skills":
-                return s.install_skill(data), 201
+                return await asyncio.to_thread(s.install_skill, data), 201
             if method == "POST" and path.startswith("/api/skills/") and path.endswith("/sync"):
                 skill_name = path[len("/api/skills/") : -len("/sync")]
-                return s.sync_skill(skill_name), 200
+                return await asyncio.to_thread(s.sync_skill, skill_name), 200
             if method == "PATCH" and path.startswith("/api/skills/"):
                 skill_name = path[len("/api/skills/") :]
-                return s.update_skill(skill_name, data), 200
+                return await asyncio.to_thread(s.update_skill, skill_name, data), 200
             if method == "DELETE" and path.startswith("/api/skills/"):
                 skill_name = path[len("/api/skills/") :]
-                return s.delete_skill(skill_name), 200
+                return await asyncio.to_thread(s.delete_skill, skill_name), 200
         except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
             raise HTTPError(400, str(exc)) from exc
         raise HTTPError(404, "Not found", "not_found")
+
+    async def _assert_allowed_git_cwd(self, cwd: Any) -> Path:
+        if not isinstance(cwd, (str, Path)) or not str(cwd).strip():
+            raise HTTPError(400, "cwd must be a non-empty path", "git_error")
+        try:
+            candidate = Path(cwd).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPError(400, f"Invalid cwd: {cwd!r}", "git_error") from exc
+
+        allowed_roots: list[Path] = []
+        services = self.services
+        if services is not None:
+            project_root = getattr(services, "project_root", None)
+            if project_root:
+                try:
+                    allowed_roots.append(Path(project_root).expanduser().resolve())
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            try:
+                from ..config import load_effective_project_config
+
+                cfg = await asyncio.to_thread(load_effective_project_config, services.project_root)
+                projects = getattr(cfg, "projects", None)
+                if projects is not None:
+                    for raw in [
+                        getattr(projects, "default_folder", None),
+                        *(getattr(f, "path", None) for f in getattr(projects, "favorites", ()) or ()),
+                    ]:
+                        if not raw:
+                            continue
+                        try:
+                            allowed_roots.append(Path(raw).expanduser().resolve())
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+            except Exception:
+                pass
+        bridge = self.bridge
+        if bridge is not None:
+            list_fn = getattr(bridge, "list_terminals", None)
+            if callable(list_fn):
+                try:
+                    listing = await list_fn()
+                    terms = listing.get("terminals", ()) if isinstance(listing, dict) else (listing or ())
+                    for term in terms:
+                        term_cwd = term.get("cwd") if isinstance(term, dict) else getattr(term, "cwd", None)
+                        if not term_cwd:
+                            continue
+                        try:
+                            allowed_roots.append(Path(term_cwd).expanduser().resolve())
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+                except Exception:
+                    pass
+
+        for root in allowed_roots:
+            if candidate == root or candidate.is_relative_to(root):
+                return candidate
+        raise HTTPError(
+            403,
+            f"Folder is outside allowed project roots: {candidate}",
+            "folder_forbidden",
+        )
 
     async def _dispatch_crons(self, method, raw_segments, data):
         """GET/POST /api/crons, GET/PATCH/DELETE /api/crons/{id}, POST .../run."""

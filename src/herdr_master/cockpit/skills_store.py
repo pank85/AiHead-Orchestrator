@@ -28,7 +28,7 @@ _MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file safety cap
 _MAX_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MiB total archive extraction cap
 _MAX_SKILL_FILES = 200
 _GIT_TIMEOUT_SECONDS = 60
-_ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://", "git://", "file://", "git@")
+_ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://", "git://", "git@")
 
 
 class SkillStoreError(ValueError):
@@ -205,6 +205,13 @@ def _safe_copy_tree(src_dir: Path, dst_dir: Path) -> None:
             status_code=400,
             code="file_too_large",
         )
+    total_bytes = skill_size
+    if total_bytes > _MAX_TOTAL_BYTES:
+        raise SkillStoreError(
+            "Skill exceeds maximum allowed total size.",
+            status_code=400,
+            code="file_too_large",
+        )
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(skill_md, dst_dir / "SKILL.md")
@@ -235,9 +242,17 @@ def _safe_copy_tree(src_dir: Path, dst_dir: Path) -> None:
                     continue
                 if not resolved.is_relative_to(src_root):
                     continue
-                if file_path.stat().st_size > _MAX_FILE_BYTES:
+                file_size = file_path.stat().st_size
+                if file_size > _MAX_FILE_BYTES:
                     raise SkillStoreError(
                         f"File exceeds maximum allowed size: {rel_dir / fname}",
+                        status_code=400,
+                        code="file_too_large",
+                    )
+                total_bytes += file_size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise SkillStoreError(
+                        "Skill exceeds maximum allowed total size.",
                         status_code=400,
                         code="file_too_large",
                     )
@@ -590,9 +605,9 @@ def _validate_git_url(url: str) -> str:
         raise SkillStoreError("Git URL contains invalid characters.", status_code=400, code="invalid_url")
     if cleaned.startswith("-"):
         raise SkillStoreError("Git URL must not start with '-'.", status_code=400, code="invalid_url")
-    if not cleaned.startswith(_ALLOWED_GIT_SCHEMES) and not Path(cleaned).exists():
+    if not cleaned.startswith(_ALLOWED_GIT_SCHEMES):
         raise SkillStoreError(
-            "Unsupported git URL scheme. Use https://, http://, ssh://, git://, file://, git@, or a local repo path.",
+            "Unsupported git URL scheme. Use https://, http://, ssh://, git://, or git@.",
             status_code=400,
             code="invalid_url",
         )
@@ -630,6 +645,10 @@ def _clone_git_repo(url: str, dest: Path, ref: str | None = None) -> str:
         "git",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
         "clone",
         "--depth",
         "1",
@@ -786,6 +805,25 @@ def _is_unsafe_archive_member_path(member_name: str) -> bool:
     return any(p == ".." for p in parts)
 
 
+def _copy_bounded(src, dst, max_file_bytes: int, remaining_total_bytes: int) -> int:
+    """Copy bytes from ``src`` to ``dst`` while enforcing per-file and total byte caps."""
+    copied = 0
+    chunk_size = 64 * 1024
+    while True:
+        chunk = src.read(chunk_size)
+        if not chunk:
+            break
+        copied += len(chunk)
+        if copied > max_file_bytes or copied > remaining_total_bytes:
+            raise SkillStoreError(
+                "Archive exceeds maximum allowed size.",
+                status_code=400,
+                code="file_too_large",
+            )
+        dst.write(chunk)
+    return copied
+
+
 def _safe_extract_zip(archive_file: Path, dest_dir: Path) -> None:
     dest_root = dest_dir.resolve()
     total_bytes = 0
@@ -819,12 +857,12 @@ def _safe_extract_zip(archive_file: Path, dest_dir: Path) -> None:
             file_count += 1
             if file_count > _MAX_SKILL_FILES * 2:
                 raise SkillStoreError("Archive contains too many files.", status_code=400, code="too_many_files")
-            total_bytes += info.file_size
-            if info.file_size > _MAX_FILE_BYTES or total_bytes > _MAX_TOTAL_BYTES:
+            remaining = _MAX_TOTAL_BYTES - total_bytes
+            if info.file_size > _MAX_FILE_BYTES or info.file_size > remaining:
                 raise SkillStoreError("Archive exceeds maximum allowed size.", status_code=400, code="file_too_large")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                total_bytes += _copy_bounded(src, dst, _MAX_FILE_BYTES, remaining)
 
 
 def _safe_extract_tar(archive_file: Path, dest_dir: Path) -> None:
@@ -832,7 +870,7 @@ def _safe_extract_tar(archive_file: Path, dest_dir: Path) -> None:
     total_bytes = 0
     file_count = 0
     with tarfile.open(archive_file, "r:*") as tf:
-        for member in tf.getmembers():
+        for member in tf:
             if _is_unsafe_archive_member_path(member.name):
                 raise SkillStoreError(
                     f"Unsafe path in tar archive: {member.name!r}",
@@ -858,15 +896,15 @@ def _safe_extract_tar(archive_file: Path, dest_dir: Path) -> None:
             file_count += 1
             if file_count > _MAX_SKILL_FILES * 2:
                 raise SkillStoreError("Archive contains too many files.", status_code=400, code="too_many_files")
-            total_bytes += member.size
-            if member.size > _MAX_FILE_BYTES or total_bytes > _MAX_TOTAL_BYTES:
+            remaining = _MAX_TOTAL_BYTES - total_bytes
+            if member.size > _MAX_FILE_BYTES or member.size > remaining:
                 raise SkillStoreError("Archive exceeds maximum allowed size.", status_code=400, code="file_too_large")
             target.parent.mkdir(parents=True, exist_ok=True)
             extracted = tf.extractfile(member)
             if extracted is None:
                 continue
             with extracted, open(target, "wb") as dst:
-                shutil.copyfileobj(extracted, dst)
+                total_bytes += _copy_bounded(extracted, dst, _MAX_FILE_BYTES, remaining)
 
 
 def _locate_skill_root(extracted_dir: Path) -> Path:
@@ -1028,16 +1066,20 @@ def sync_skill(state_dir: Path | str, name: str) -> dict[str, Any]:
             code="not_syncable",
         )
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="aihead-skill-sync-"))
+    root = installed_root(state_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".sync-", dir=os.fspath(root)))
     try:
         new_commit: str | None = None
         new_sha256: str | None = None
         if origin == "git":
             if not origin_url:
                 raise SkillStoreError("Skill is missing origin_url.", status_code=400, code="not_syncable")
+            clean_url = _validate_git_url(origin_url)
+            clean_subdir = _validate_subdir(origin_subdir)
             clone_dir = tmp_dir / "repo"
-            new_commit = _clone_git_repo(origin_url, clone_dir, ref=origin_ref)
-            src_dir = _resolve_git_source_dir(clone_dir, origin_subdir)
+            new_commit = _clone_git_repo(clean_url, clone_dir, ref=origin_ref)
+            src_dir = _resolve_git_source_dir(clone_dir, clean_subdir)
         elif origin == "local":
             if not origin_path:
                 raise SkillStoreError("Skill is missing origin_path.", status_code=400, code="not_syncable")
@@ -1055,6 +1097,12 @@ def sync_skill(state_dir: Path | str, name: str) -> dict[str, Any]:
                     f"Archive file is no longer available: {origin_path}",
                     status_code=400,
                     code="invalid_source",
+                )
+            if src_file.stat().st_size > _MAX_TOTAL_BYTES:
+                raise SkillStoreError(
+                    "Archive exceeds maximum allowed size.",
+                    status_code=400,
+                    code="file_too_large",
                 )
             raw_bytes = src_file.read_bytes()
             new_sha256 = hashlib.sha256(raw_bytes).hexdigest()

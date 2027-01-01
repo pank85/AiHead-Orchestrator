@@ -636,6 +636,7 @@ class ConnectionManager:
         connect_command: Sequence[str] | None = None,
         default_bridge: Any = None,
         default_services: Any = None,
+        effect_queue: Any = None,
         bridge_factory: Callable[[ConnectionProfile], Any] | None = None,
         services_factory: Callable[[ConnectionProfile, Any], Any] | None = None,
     ) -> None:
@@ -646,6 +647,7 @@ class ConnectionManager:
         self.executable = executable
         self.rpc_timeout = rpc_timeout
         self.auth_dir = Path(auth_dir) if auth_dir is not None else None
+        self.effect_queue = effect_queue
         self._bridge_factory = bridge_factory
         self._services_factory = services_factory
         self._lock = asyncio.Lock()
@@ -731,6 +733,7 @@ class ConnectionManager:
             bridge=bridge,
             executable=self.executable,
             auth_dir=self.auth_dir,
+            effect_queue=self.effect_queue,
         )
 
     async def ensure_ready(

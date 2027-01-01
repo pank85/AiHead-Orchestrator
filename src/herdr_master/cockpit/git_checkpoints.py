@@ -45,7 +45,8 @@ def _validate_repo(cwd: str | Path) -> Path:
     res = _run_git(repo, ["rev-parse", "--show-toplevel"])
     if res.returncode != 0:
         raise GitCheckpointError(f"Not a git repository: {repo}")
-    return repo
+    toplevel = res.stdout.strip()
+    return Path(toplevel).resolve() if toplevel else repo
 
 
 def _validate_base_ref(base_ref: str) -> str:
@@ -156,11 +157,11 @@ def get_diff(
     repo = _validate_repo(cwd)
     ref = _validate_base_ref(base_ref)
 
-    stat_res = _run_git(repo, ["diff", "--stat", ref])
+    stat_res = _run_git(repo, ["diff", "--stat", ref, "--"])
     if stat_res.returncode != 0:
         raise GitCheckpointError(stat_res.stderr.strip() or f"git diff failed for {ref}")
 
-    ns_res = _run_git(repo, ["diff", "--name-status", ref])
+    ns_res = _run_git(repo, ["diff", "--name-status", ref, "--"])
     files: list[dict[str, str]] = []
     if ns_res.returncode == 0:
         for line in ns_res.stdout.splitlines():
@@ -170,7 +171,7 @@ def get_diff(
             if len(parts) == 2:
                 files.append({"status": parts[0].strip(), "path": parts[1].strip()})
 
-    diff_res = _run_git(repo, ["diff", ref])
+    diff_res = _run_git(repo, ["diff", ref, "--"])
     raw_diff = diff_res.stdout or ""
     raw_bytes = raw_diff.encode("utf-8", errors="replace")
     truncated = len(raw_bytes) > max_bytes

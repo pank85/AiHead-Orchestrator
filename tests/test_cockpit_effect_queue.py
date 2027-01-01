@@ -128,3 +128,26 @@ def test_retires_stale_in_flight_effects_on_startup(tmp_path):
     assert by_id["e1"]["status"] == "retired"
     assert by_id["e2"]["status"] == "retired"
     assert by_id["e3"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_connection_manager_forwards_effect_queue_when_services_none(tmp_path):
+    from herdr_master.cockpit.server import CockpitConfig, CockpitServer
+
+    class _FakeBridge:
+        async def start(self):
+            return None
+
+    server = CockpitServer(
+        CockpitConfig(
+            project_root=tmp_path / "project",
+            auth_dir=tmp_path / "auth",
+            connections_dir=tmp_path / "connections",
+        ),
+        bridge=_FakeBridge(),
+        services=None,
+    )
+    entry = await server.connections.ensure_ready(start_stream=False)
+    assert entry.services is not None
+    assert server.services is entry.services
+    assert server.services.effect_queue is server.effect_queue
