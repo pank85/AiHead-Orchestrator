@@ -6453,6 +6453,7 @@ function bindUninstallLocalSkillsDialog() {
       head.className = 'local-skill-preview-head';
 
       const nameSpan = document.createElement('strong');
+      nameSpan.className = 'local-skill-preview-name';
       nameSpan.textContent = item.name || '';
 
       const badge = document.createElement('span');
@@ -6464,6 +6465,7 @@ function bindUninstallLocalSkillsDialog() {
       const pathCode = document.createElement('code');
       pathCode.className = 'local-skill-preview-path';
       pathCode.textContent = item.path || '';
+      pathCode.title = item.path || '';
 
       meta.append(head, pathCode);
       label.append(cb, meta);

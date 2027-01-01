@@ -284,21 +284,24 @@ def uninstall_local_skills(
         raise ValueError("paths_or_names must be an iterable of skill paths or names")
 
     allowed_roots = _resolve_local_skill_roots(roots)
-    allowed_roots_set = set(allowed_roots)
+    allowed_roots_by_norm = {
+        os.path.normcase(str(r)): r for r in allowed_roots
+    }
 
     removed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    seen_targets: set[Path] = set()
+    seen_targets: set[str] = set()
 
     def _remove_direct_child(raw_input: str, root: Path, name: str) -> None:
         target = root / name
-        if target in seen_targets:
+        norm_target = os.path.normcase(str(target))
+        if norm_target in seen_targets:
             skipped.append(
                 {"input": raw_input, "path": str(target), "reason": "duplicate"}
             )
             return
-        seen_targets.add(target)
+        seen_targets.add(norm_target)
 
         is_symlink = target.is_symlink()
         if not is_symlink and not target.exists():
@@ -336,7 +339,9 @@ def uninstall_local_skills(
         except OSError as exc:
             errors.append({"input": raw_input, "path": str(target), "error": str(exc)})
             return
-        if resolved_target.parent != root or resolved_target.name != name:
+        if os.path.normcase(str(resolved_target.parent)) != os.path.normcase(
+            str(root)
+        ) or os.path.normcase(resolved_target.name) != os.path.normcase(name):
             errors.append(
                 {
                     "input": raw_input,
@@ -395,8 +400,14 @@ def uninstall_local_skills(
             continue
 
         # Path-like input: strictly validate no traversal and direct child of an allowed root.
+        # Allow backslash separators on Windows (os.sep == "\\"), reject on POSIX.
+        normalized_parts = raw_str.replace("\\", "/").split("/")
         candidate_raw = Path(raw_str)
-        if ".." in candidate_raw.parts or "\\" in raw_str:
+        if (
+            ".." in candidate_raw.parts
+            or ".." in normalized_parts
+            or (os.sep != "\\" and "\\" in raw_str)
+        ):
             errors.append(
                 {"input": raw_str, "error": "Path traversal is not allowed"}
             )
@@ -427,13 +438,16 @@ def uninstall_local_skills(
             )
             continue
 
-        if parent_resolved not in allowed_roots_set:
+        canonical_root = allowed_roots_by_norm.get(
+            os.path.normcase(str(parent_resolved))
+        )
+        if canonical_root is None:
             errors.append(
                 {"input": raw_str, "error": "Path is outside allowed user skill roots"}
             )
             continue
 
-        _remove_direct_child(raw_str, parent_resolved, safe_name)
+        _remove_direct_child(raw_str, canonical_root, safe_name)
 
     return {"removed": removed, "skipped": skipped, "errors": errors}
 

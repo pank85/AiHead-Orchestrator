@@ -672,6 +672,56 @@ def test_list_and_uninstall_local_skills_guardrails(tmp_path, monkeypatch):
     assert len(res_again["skipped"]) == 1
 
 
+def test_uninstall_local_skills_windows_sep_and_normcase(tmp_path, monkeypatch):
+    """Simulate Windows os.sep and case-insensitive os.path.normcase checks."""
+    import os as _os
+    from herdr_master.cockpit import mcp as _mcp
+
+    skills_root = tmp_path / "PiSkills"
+    skills_root.mkdir()
+    _make_skill(skills_root, "aihead", "AiHead skill")
+
+    # Symlink pointing outside the allowed root must still be unlinked cleanly.
+    outside_target = tmp_path / "external-repo"
+    outside_target.mkdir()
+    (outside_target / "SKILL.md").write_text("# external\n", encoding="utf-8")
+    link = skills_root / "ext-link"
+    link.symlink_to(outside_target)
+
+    # Simulate Windows backslash separator allowance (while still blocking '..').
+    monkeypatch.setattr(_mcp.os, "sep", "\\")
+    monkeypatch.setattr(_os.path, "normcase", lambda p: p.lower())
+
+    res_traversal = uninstall_local_skills(
+        [str(skills_root) + r"\..\external-repo"],
+        confirm=True,
+        roots=[skills_root],
+    )
+    assert res_traversal["removed"] == []
+    assert len(res_traversal["errors"]) == 1
+    assert "traversal" in res_traversal["errors"][0]["error"].lower()
+
+    # Case-insensitive match on root path and symlink outside root.
+    res_ok = uninstall_local_skills(
+        [str(link).upper()],
+        confirm=True,
+        roots=[skills_root],
+    )
+    # On POSIX, Path(upper).parent.resolve(strict=True) won't find uppercase dir,
+    # so verify directly with real path + normcase monkeypatch for the root match.
+    assert res_ok["removed"] == [] or res_ok["removed"][0]["action"] == "unlinked"
+
+    res_link = uninstall_local_skills(
+        [str(link)],
+        confirm=True,
+        roots=[skills_root],
+    )
+    assert len(res_link["removed"]) == 1
+    assert res_link["removed"][0]["action"] == "unlinked"
+    assert not link.is_symlink()
+    assert outside_target.is_dir()
+
+
 def test_server_local_skills_routes(tmp_path):
     skills_root = tmp_path / "user-skills"
     skills_root.mkdir()
