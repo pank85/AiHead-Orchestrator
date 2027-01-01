@@ -1126,30 +1126,11 @@ $('#folder-browse').onclick=async ()=>{
   folderDialog.showModal();
   browseFolders(cwd.value.trim());
 };
-// Fast launch: the shared Browse dialog shows quick Harness, Recent folders, Skills & Experts rows and launches with defaults.
-const QUICK_HARNESS_STORAGE_KEY = 'cockpit.quick.harness';
+// Fast launch: the shared Browse dialog shows Recent folders, Launch harness, Skills & Experts rows and launches with defaults.
 const QUICK_RECENT_FOLDERS_KEY = 'cockpit.quick.recentFolders';
 const QUICK_RECENT_FOLDERS_LIMIT = 5;
 const QUICK_DEFAULT_HARNESSES = ['agy', 'pi', 'claude', 'codex', 'opencode', 'hermes', 'kilo'];
 
-function readQuickHarness() {
-  try {
-    if (typeof localStorage === 'undefined') return '';
-    return (localStorage.getItem(QUICK_HARNESS_STORAGE_KEY) || '').trim();
-  } catch {
-    return '';
-  }
-}
-function saveQuickHarness(value) {
-  const normalized = String(value || '').trim();
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (normalized) localStorage.setItem(QUICK_HARNESS_STORAGE_KEY, normalized);
-    else localStorage.removeItem(QUICK_HARNESS_STORAGE_KEY);
-  } catch {
-    /* Storage may be unavailable. */
-  }
-}
 function normalizeQuickFolderPath(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
@@ -1197,24 +1178,6 @@ function recordQuickRecentFolder(raw) {
 function quickAvailableHarnesses() {
   const catalogNames = Object.keys(state.harnesses || {});
   return catalogNames.length ? catalogNames : QUICK_DEFAULT_HARNESSES;
-}
-function populateQuickHarnessSelect() {
-  const select = $('#folder-quick-harness');
-  const names = quickAvailableHarnesses();
-  if (select && typeof select.replaceChildren === 'function') {
-    const defaultLabel = typeof t === 'function' ? t('quick.harnessDefault', 'Default (Auto)') : 'Default (Auto)';
-    const makeOpt = (val, labelText) => {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = labelText;
-      return opt;
-    };
-    const opts = [makeOpt('', defaultLabel), ...names.map(name => makeOpt(name, name))];
-    select.replaceChildren(...opts);
-    const saved = readQuickHarness();
-    select.value = saved && names.includes(saved) ? saved : '';
-  }
-  renderFolderFastHarnesses();
 }
 function renderFolderFastHarnesses() {
   const wrap = $('#folder-quick-harnesses');
@@ -1310,7 +1273,6 @@ async function runFastLaunch({ skill = null, expert = null, harness: directHarne
     return;
   }
   recordQuickRecentFolder(target);
-  const harness = ($('#folder-quick-harness')?.value || '').trim();
   const button = $('#fast-aihead-open');
   folderFastLaunch = false;
   const panel = $('#folder-fast-launch');
@@ -1324,17 +1286,11 @@ async function runFastLaunch({ skill = null, expert = null, harness: directHarne
       const payload = { cwd: target, harness: directHarness };
       result = await api('/api/agents/launch', 'POST', payload);
     } else if (expert) {
-      const payload = { cwd: target };
-      if (harness) payload.harness = harness;
-      result = await api(`/api/experts/${encodeURIComponent(expert)}/launch`, 'POST', payload);
+      result = await api(`/api/experts/${encodeURIComponent(expert)}/launch`, 'POST', { cwd: target });
     } else if (skill && skill !== 'aihead') {
-      const payload = { cwd: target, skill, intent: '', allow_standalone: true };
-      if (harness) payload.harness = harness;
-      result = await api('/api/workflows/launch', 'POST', payload);
+      result = await api('/api/workflows/launch', 'POST', { cwd: target, skill, intent: '', allow_standalone: true });
     } else {
-      const payload = { cwd: target };
-      if (harness) payload.kind = harness;
-      result = await api('/api/aihead/ensure', 'POST', payload);
+      result = await api('/api/aihead/ensure', 'POST', { cwd: target });
     }
     await refreshFleet();
     const launchedAddress = result.address || result.terminal?.address;
@@ -1346,12 +1302,6 @@ async function runFastLaunch({ skill = null, expert = null, harness: directHarne
     if (button) button.disabled = false;
   }
 }
-$('#folder-quick-harness')?.addEventListener?.('change', e => {
-  saveQuickHarness(e.target?.value || '');
-});
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('cockpit:langchange', () => populateQuickHarnessSelect());
-}
 $('#fast-aihead-open').onclick=action(()=>{
   folderFastLaunch=true;
   const panel=$('#folder-fast-launch');
@@ -1359,7 +1309,7 @@ $('#fast-aihead-open').onclick=action(()=>{
   if(folderUse) folderUse.hidden=true;
   const input=$('#folder-path-input');
   if(input) input.value=selectedFolder||'';
-  populateQuickHarnessSelect();
+  renderFolderFastHarnesses();
   renderFolderFastRecentFolders();
   renderFolderFastExperts();
   if(typeof populateHarnesses==='function' && !Object.keys(state.harnesses||{}).length) {
