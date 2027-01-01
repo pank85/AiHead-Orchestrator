@@ -2343,6 +2343,7 @@ function renderThirdPartySkills(items) {
     const delBtn = text('button', 'Delete');
     delBtn.type = 'button';
     delBtn.onclick = action(async () => {
+      if (!await confirmDeletion(`Delete third-party skill "/${item.name}"? This cannot be undone.`)) return;
       await api(`/api/skills/${encodeURIComponent(item.name)}`, 'DELETE');
       notice(`Skill /${item.name} deleted.`);
       if (state.skill === item.name) state.skill = 'aihead';
@@ -3420,20 +3421,36 @@ function showInboxNotification(item) {
   const rawBody = String(item.body || '').replace(/\s+/g, ' ').trim();
   const body = rawBody.length > 160 ? `${rawBody.slice(0, 157)}...` : rawBody;
   const options = { body, tag: `inbox-${item.id}`, icon: '/static/icon-192.png', data: { view: 'inbox', id: item.id } };
+  const fallbackNotify = () => {
+    try {
+      const n = new Notification(title, options);
+      n.onclick = () => {
+        if (typeof window.focus === 'function') window.focus();
+        switchView('inbox');
+        if (typeof n.close === 'function') n.close();
+      };
+    } catch {}
+  };
   if (typeof navigator !== 'undefined' && navigator.serviceWorker && window.isSecureContext) {
+    if (typeof navigator.serviceWorker.getRegistration === 'function') {
+      navigator.serviceWorker.getRegistration()
+        .then(existing => {
+          if (!existing) {
+            fallbackNotify();
+            return null;
+          }
+          return navigator.serviceWorker.ready
+            .then(reg => (typeof reg?.showNotification === 'function' ? reg.showNotification(title, options) : fallbackNotify()));
+        })
+        .catch(() => fallbackNotify());
+      return;
+    }
     navigator.serviceWorker.ready
-      .then(reg => (typeof reg?.showNotification === 'function' ? reg.showNotification(title, options) : null))
-      .catch(() => {});
+      .then(reg => (typeof reg?.showNotification === 'function' ? reg.showNotification(title, options) : fallbackNotify()))
+      .catch(() => fallbackNotify());
     return;
   }
-  try {
-    const n = new Notification(title, options);
-    n.onclick = () => {
-      if (typeof window.focus === 'function') window.focus();
-      switchView('inbox');
-      if (typeof n.close === 'function') n.close();
-    };
-  } catch {}
+  fallbackNotify();
 }
 function notifyNewInboxItems(items) {
   const list = Array.isArray(items) ? items : [];
@@ -6085,34 +6102,50 @@ function renderTasks() {
         diffBtn.type = 'button';
         diffBtn.className = 'cron-action';
         diffBtn.onclick = action(async () => {
+          diffBtn.disabled = true;
           gitStatus.textContent = tr('tasks.git.loading', 'Loading diff…');
-          const res = await api(`/api/git/diff?cwd=${encodeURIComponent(termCwd)}`);
-          const files = Array.isArray(res.files) ? res.files : [];
-          const header = files.length
-            ? files.map((f) => `${f.status}\t${f.path}`).join('\n')
-            : tr('tasks.git.clean', 'No uncommitted changes.');
-          const body = res.diff ? `\n\n${res.diff}` : '';
-          const trunc = res.truncated ? '\n\n[diff truncated at 50KB]' : '';
-          gitOutput.textContent = `${header}${body}${trunc}`;
-          gitOutput.hidden = false;
-          gitStatus.textContent = files.length
-            ? `${files.length} file${files.length === 1 ? '' : 's'} changed${res.truncated ? ' (truncated)' : ''}`
-            : tr('tasks.git.clean', 'No uncommitted changes.');
+          try {
+            const res = await api(`/api/git/diff?cwd=${encodeURIComponent(termCwd)}`);
+            const files = Array.isArray(res.files) ? res.files : [];
+            const header = files.length
+              ? files.map((f) => `${f.status}\t${f.path}`).join('\n')
+              : tr('tasks.git.clean', 'No uncommitted changes.');
+            const body = res.diff ? `\n\n${res.diff}` : '';
+            const trunc = res.truncated ? '\n\n[diff truncated at 50KB]' : '';
+            gitOutput.textContent = `${header}${body}${trunc}`;
+            gitOutput.hidden = false;
+            gitStatus.textContent = files.length
+              ? `${files.length} file${files.length === 1 ? '' : 's'} changed${res.truncated ? ' (truncated)' : ''}`
+              : tr('tasks.git.clean', 'No uncommitted changes.');
+          } catch (err) {
+            gitStatus.textContent = '';
+            throw err;
+          } finally {
+            diffBtn.disabled = false;
+          }
         });
 
         const cpBtn = text('button', tr('tasks.git.checkpoint', 'Checkpoint'));
         cpBtn.type = 'button';
         cpBtn.className = 'cron-action';
         cpBtn.onclick = action(async () => {
+          cpBtn.disabled = true;
           gitStatus.textContent = tr('tasks.git.saving', 'Creating checkpoint…');
-          const res = await api('/api/git/checkpoints', 'POST', {
-            cwd: termCwd,
-            label: String(task.id || '').slice(0, 16),
-          });
-          const cp = res.checkpoint || {};
-          gitStatus.textContent = cp.ref
-            ? `Saved ${cp.ref}`
-            : tr('tasks.git.saved', 'Checkpoint saved');
+          try {
+            const res = await api('/api/git/checkpoints', 'POST', {
+              cwd: termCwd,
+              label: String(task.id || '').slice(0, 16),
+            });
+            const cp = res.checkpoint || {};
+            gitStatus.textContent = cp.ref
+              ? `Saved ${cp.ref}`
+              : tr('tasks.git.saved', 'Checkpoint saved');
+          } catch (err) {
+            gitStatus.textContent = '';
+            throw err;
+          } finally {
+            cpBtn.disabled = false;
+          }
         });
 
         gitControls.append(diffBtn, cpBtn, gitStatus);

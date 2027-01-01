@@ -422,6 +422,7 @@ class CockpitServices:
         auth_dir: Path | None = None,
         experts_dir: Path | None = None,
         experts_store: ExpertStore | None = None,
+        effect_queue: EffectQueue | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.bridge = bridge
@@ -451,7 +452,11 @@ class CockpitServices:
         self.stt_secrets = STTSecretsStore(auth_dir)
         self.vault = VaultStore(auth_dir)
         self.agent_chat = AgentChat(self.bridge, self.stt_secrets.auth_dir)
-        self.effect_queue = EffectQueue(state_dir=self.dropbox_dir)
+        self.effect_queue = (
+            effect_queue
+            if effect_queue is not None
+            else EffectQueue(state_dir=self.dropbox_dir)
+        )
         self.digest = hashlib.sha256(str(self.project_root).encode()).hexdigest()
         self._config_lock = asyncio.Lock()
         self._host_capabilities: dict[str, Any] | None = None

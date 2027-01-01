@@ -769,6 +769,16 @@ class SkillDiscovery:
             skill_file = self._safe_skill_file(root, safe_name)
             if skill_file is None:
                 continue
+            if source == "third_party":
+                from . import skills_store
+
+                effective_state_dir = (
+                    self._state_dir
+                    if self._state_dir is not None
+                    else Path.home() / ".herdr-master" / "cockpit"
+                )
+                if not skills_store.is_skill_enabled(effective_state_dir, safe_name):
+                    continue
             if path is not None and path.strip():
                 target = self._safe_subpath_file(root, skill_file.parent, path)
                 rel_path = target.resolve().relative_to(skill_file.parent.resolve()).as_posix()

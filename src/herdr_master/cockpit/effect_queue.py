@@ -60,10 +60,16 @@ class EffectQueue:
         self.default_timeout = default_timeout
         self.max_history = max_history
         self._terminal_locks: dict[str, asyncio.Lock] = {}
+        self._persist_lock: asyncio.Lock | None = None
         self._effects: list[dict[str, Any]] = []
         self._load()
         if retire_on_init:
             self.retire_stale_effects()
+
+    def _get_persist_lock(self) -> asyncio.Lock:
+        if self._persist_lock is None:
+            self._persist_lock = asyncio.Lock()
+        return self._persist_lock
 
     def _get_lock(self, terminal: str) -> asyncio.Lock:
         lock = self._terminal_locks.get(terminal)
@@ -89,14 +95,11 @@ class EffectQueue:
         else:
             self._effects = []
 
-    def _persist(self) -> None:
+    def _persist_snapshot(self, snapshot: list[dict[str, Any]]) -> None:
         if self.state_path is None:
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        # Keep only the most recent max_history entries.
-        if len(self._effects) > self.max_history:
-            self._effects = self._effects[-self.max_history :]
-        payload = json.dumps({"effects": self._effects}, indent=2, sort_keys=True)
+        payload = json.dumps({"effects": snapshot}, indent=2, sort_keys=True)
         with file_lock(self.lock_path):
             fd, tmp_name = tempfile.mkstemp(
                 prefix=".effects-", suffix=".tmp", dir=os.fspath(self.state_dir)
@@ -114,6 +117,24 @@ class EffectQueue:
                     pass
                 raise
 
+    def _persist(self) -> None:
+        if self.state_path is None:
+            return
+        # Keep only the most recent max_history entries.
+        if len(self._effects) > self.max_history:
+            self._effects = self._effects[-self.max_history :]
+        snapshot = [dict(e) for e in self._effects]
+        self._persist_snapshot(snapshot)
+
+    async def _persist_async(self) -> None:
+        if self.state_path is None:
+            return
+        async with self._get_persist_lock():
+            if len(self._effects) > self.max_history:
+                self._effects = self._effects[-self.max_history :]
+            snapshot = [dict(e) for e in self._effects]
+            await asyncio.to_thread(self._persist_snapshot, snapshot)
+
     def _record(
         self,
         terminal: str,
@@ -121,6 +142,7 @@ class EffectQueue:
         *,
         priority: bool,
         timeout: float | None,
+        persist: bool = True,
     ) -> dict[str, Any]:
         now = _now_iso()
         entry: dict[str, Any] = {
@@ -137,7 +159,8 @@ class EffectQueue:
             "finished_at": None,
         }
         self._effects.append(entry)
-        self._persist()
+        if persist:
+            self._persist()
         return entry
 
     def _update(
@@ -146,6 +169,7 @@ class EffectQueue:
         *,
         status: str,
         error: str | None = None,
+        persist: bool = True,
     ) -> None:
         now = _now_iso()
         entry["status"] = status
@@ -156,7 +180,8 @@ class EffectQueue:
             entry["finished_at"] = now
         if error is not None:
             entry["error"] = error
-        self._persist()
+        if persist:
+            self._persist()
 
     def retire_stale_effects(self, reason: str = "retired on startup/restart") -> int:
         """Mark any leftover ``pending``/``running`` effects as ``retired``."""
@@ -193,10 +218,18 @@ class EffectQueue:
         norm_action = str(action).strip().lower()
         is_priority = (norm_action in PRIORITY_ACTIONS) if priority is None else bool(priority)
         eff_timeout = self.default_timeout if timeout is None else timeout
-        entry = self._record(terminal, action, priority=is_priority, timeout=eff_timeout)
+        entry = self._record(
+            terminal,
+            action,
+            priority=is_priority,
+            timeout=eff_timeout,
+            persist=False,
+        )
+        await self._persist_async()
 
         async def _execute() -> T:
-            self._update(entry, status="running")
+            self._update(entry, status="running", persist=False)
+            await self._persist_async()
             try:
                 if eff_timeout is not None and eff_timeout > 0:
                     result = await asyncio.wait_for(coro_factory(), timeout=eff_timeout)
@@ -207,15 +240,25 @@ class EffectQueue:
                     entry,
                     status="failed",
                     error=f"timeout after {eff_timeout}s",
+                    persist=False,
                 )
+                await self._persist_async()
                 raise
             except asyncio.CancelledError:
-                self._update(entry, status="failed", error="cancelled")
+                self._update(entry, status="failed", error="cancelled", persist=False)
+                await self._persist_async()
                 raise
             except Exception as exc:
-                self._update(entry, status="failed", error=str(exc) or exc.__class__.__name__)
+                self._update(
+                    entry,
+                    status="failed",
+                    error=str(exc) or exc.__class__.__name__,
+                    persist=False,
+                )
+                await self._persist_async()
                 raise
-            self._update(entry, status="done")
+            self._update(entry, status="done", persist=False)
+            await self._persist_async()
             return result
 
         if is_priority:
