@@ -12,7 +12,7 @@
 
 AiHead Orchestrator has two halves that work together:
 
-1. **The Cockpit UI for Herdr Core (`hc`)** — supervise all your live coding-agent sessions (local, WSL2, or remote over SSH) from a Windows desktop app, Docker web server, or mobile PWA. Watch parent and worker terminals in **Fleet** and **Split View**, answer agent questions in **Inbox**, review and approve proposals in **Plans**, and manage reusable specialist **Experts** across all connected devices. (A [standalone CLI](docs/cli-and-config.md) is also included.)
+1. **The Cockpit UI for Herdr Core (`hc`)** — supervise all your live coding-agent sessions (local, WSL2, or remote over SSH) from a Windows desktop app, Docker web server, or mobile PWA. Watch parent and worker terminals in **Fleet** and **Split View**, answer agent questions in **Inbox**, review and approve proposals in **Plans**, inspect inline git diffs and checkpoints in **Tasks**, and manage reusable specialist **Experts** and **Skills** across all connected devices. (A [standalone CLI](docs/cli-and-config.md) is also included.)
 2. **Built-in autonomous AI skills** — instead of staying locked to one AI CLI or one model, install five structured workflows onto your coding harnesses:
    - **`/aihead`** — your autonomous AI tech lead. Give it a task and it handles the rest: picks the best skill for the job (`/ergo`, `/council`, `/orchestration`, or direct delegation), consults your **Persona** for architectural decisions, brings in saved **Experts**, delegates execution to background workers, reviews the result, and merges and pushes when approved—keeping your main chat free.
    - **`/council`** — ask a multi-model council to debate and design a solution for hard or ambiguous problems before anyone writes code.
@@ -20,7 +20,16 @@ AiHead Orchestrator has two halves that work together:
    - **`/orchestration`** — the same structured Scout → Architect → Coders → Reviewer pipeline as `/ergo`, running inside a single harness with smart per-role model picks via its own subagents.
    - **`/expertcreator`** — save any successful workflow or specialist role as a reusable [Cockpit Expert](docs/experts.md).
 
-[How It Works](#how-it-works--real-example) · [Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation index](#documentation-index)
+[What's New](#whats-new-v0722v0725) · [How It Works](#how-it-works--real-example) · [Windows Desktop App](#windows-desktop-app-easy-install--single-pc) · [Install with Docker](#install-with-docker) · [Run your first task](#run-your-first-task) · [Documentation](#documentation)
+
+## What's New (v0.7.22–v0.7.25)
+
+- **Centralized Multi-Agent & Third-Party Skills** — keep one central skill library in Cockpit served to every connected harness via MCP (`skills_list` / `skills_read`) with `references/` progressive disclosure and REST/CLI fallback. Import skills inline, from local folders, Git repositories, or zip/tar archives with commit and SHA-256 pinning, sync across devices, and optionally push to host harnesses. See [Centralized Skills](docs/centralized-skills.md).
+- **Redesigned New Terminal Launcher** — cleaner spawn dialog with an **Advanced** `<details>` section, **Refresh models** straight from each harness, and a **Show all** toggle to switch between all discovered models and your TOML allowlist.
+- **2-Pane Browse Folders Modal** — faster project selection with a roots / favorites / recent rail, clickable breadcrumbs, and live directory filtering.
+- **Redesigned Tasks / Jobs View** — scannable card list with expandable details, filter bar, inline git diff viewer, and optional lightweight checkpoint/rollback snapshots (`refs/aihead/checkpoints/*`).
+- **Browser / PWA Notifications for Inbox** — get alerted when an agent is waiting on an approval or question in Inbox without keeping the tab focused.
+- **Durable Per-Terminal Effect Queue** — outbound `hc` actions run FIFO per terminal and persist in `effects.json`, while **Kill / Stop / Interrupt / Remove** bypass the queue immediately so a stuck call never blocks teardown.
 
 ## How It Works — Real Example
 
@@ -93,20 +102,25 @@ With the [CLI installed on the host](docs/cli-and-config.md), you can also start
 aihead --automode --task "Find why the CSV importer drops the last row, fix it, and add a regression test."
 ```
 
-## Documentation index
+## Documentation
+
+Start at the **[Documentation Index](docs/README.md)**, or jump straight to a topic:
 
 | Topic | Document |
 | :--- | :--- |
-| **Web Cockpit & Docker Setup** (Docker Compose, `hc` host discovery, skill sync, TOTP/pairing, Nginx/NPM HTTPS) | [docs/web-cockpit.md](docs/web-cockpit.md) |
-| **Cockpit Experts** (reusable Markdown specialists shared via `hc`, `New → Expert`, Export/Import, CLI, auto-discovery) | [docs/experts.md](docs/experts.md) |
-| **AI Install Prompts** (ready-to-paste prompts for Docker or native systemd install) | [docs/web-cockpit-install-prompt.md](docs/web-cockpit-install-prompt.md) |
-| **Autonomous AiHead & Workflows** (automode architecture, 2-stage triage, dynamic workers, modes, invariants) | [docs/autonomous-aihead.md](docs/autonomous-aihead.md) |
-| **Model Evaluation & Controlled Dispatch** (6-dimension ratings, zero-auth benchmarks, manifest/approval dispatch) | [docs/model-evaluation.md](docs/model-evaluation.md) |
-| **CLI, Local Install & `.herdr-master.toml` Reference** (native `uv` install, TUI setup, full CLI & TOML reference) | [docs/cli-and-config.md](docs/cli-and-config.md) |
-| **Supported Harnesses & Herdr Core Matrix** (8 harnesses, skill destinations, Core capability matrix) | [docs/harnesses-and-core.md](docs/harnesses-and-core.md) |
+| **Architecture** (Herdr Core, Cockpit, MCP, `EffectQueue`, Ergo flow) | [docs/architecture.md](docs/architecture.md) |
+| **Centralized Skills** (canonical vs third-party, registry, import modes, MCP/CLI) | [docs/centralized-skills.md](docs/centralized-skills.md) |
+| **Cockpit Guide** (Fleet, Launcher, Browse Folders, Tasks/Diff/Checkpoints, Inbox, Crons, Experts, Vault) | [docs/cockpit-guide.md](docs/cockpit-guide.md) |
+| **Security Model** (auth, workspace allowlist, archive limits, hookless git clone, zero cloud relay) | [docs/security.md](docs/security.md) |
+| **Web Cockpit & Docker Setup** (Docker Compose, `hc` host discovery, skill sync, TOTP/pairing, HTTPS) | [docs/web-cockpit.md](docs/web-cockpit.md) |
+| **Cockpit Experts** (reusable Markdown specialists shared via `hc`, Export/Import, CLI) | [docs/experts.md](docs/experts.md) |
+| **CLI, Local Install & `.herdr-master.toml` Reference** | [docs/cli-and-config.md](docs/cli-and-config.md) |
+| **Supported Harnesses & Herdr Core Matrix** | [docs/harnesses-and-core.md](docs/harnesses-and-core.md) |
+| **Autonomous AiHead & Workflows** | [docs/autonomous-aihead.md](docs/autonomous-aihead.md) |
+| **Model Evaluation & Controlled Dispatch** | [docs/model-evaluation.md](docs/model-evaluation.md) |
 | **Council & AiHead Guide** | [docs/council-aihead.md](docs/council-aihead.md) |
-| **Tests and lint** | [Verification commands](docs/cli-and-config.md#testing--verification) |
-| **Skill guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) · [ExpertCreator](docs/skills/expertcreator.md) |
+| **AI Install Prompts** (Docker or native systemd) | [docs/web-cockpit-install-prompt.md](docs/web-cockpit-install-prompt.md) |
+| **Skill Guides** | [AiHead](skills/aihead/README.md) · [Orchestration](skills/orchestration/README.md) · [Ergo](skills/ergo/README.md) · [Council](skills/council/README.md) · [ExpertCreator](docs/skills/expertcreator.md) |
 
 The Core backend supports Antigravity, Pi, Claude Code, OpenCode, Hermes, Codex, Gemini and Kilo in simulations. Live interactive verification remains pending (`route_verified=false`).
 

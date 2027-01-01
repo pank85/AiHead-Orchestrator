@@ -1627,6 +1627,16 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
 #workspace { padding: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { padding: 24px clamp(18px, 3vw, 48px); }
 .card-head-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.skills-tabs { display: flex; gap: 0.4rem; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0.85rem; padding-bottom: 0.4rem; }
+.skills-tabs [role="tab"] { background: transparent; border-color: transparent; padding: 0.4rem 0.75rem; font-size: 0.9375rem; }
+.skills-tabs [role="tab"][aria-selected="true"] { background: var(--bg-elevated); border-color: var(--accent); color: #fff; }
+.skill-install-guide { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border, #333); border-radius: 8px; background: var(--bg-elevated, rgba(255,255,255,0.02)); font-size: 0.9rem; }
+.skill-install-guide summary { cursor: pointer; font-weight: 600; }
+.skill-install-guide ol { margin: 8px 0 8px 18px; padding: 0; }
+.skill-install-guide p { margin: 6px 0 0; }
+.skill-install-example { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 6px 0 0; }
+.skill-install-example dt { font-weight: 600; opacity: 0.85; }
+.skill-install-example dd { margin: 0; }
 .skill-install-form { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid var(--border, #333); border-radius: 8px; }
 .skill-install-form textarea { width: 100%; font-family: monospace; }
 .third-party-skills-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
