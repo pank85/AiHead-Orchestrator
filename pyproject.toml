@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "herdr-master"
-version = "0.7.26"
+version = "0.7.27"
 description = "Universal multi-master, multi-worker cross-harness AI orchestrator and TUI built on Herdr"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -90,6 +90,22 @@ packages = ["src/herdr_master"]
 "skills/orchestration/SKILL.md" = "herdr_master/_skills/orchestration/SKILL.md"
 "skills/orchestration/backends/core.md" = "herdr_master/_skills/orchestration/backends/core.md"
 "skills/orchestration/harnesses/agy.md" = "herdr_master/_skills/orchestration/harnesses/agy.md"
+"docs/README.md" = "herdr_master/_docs/README.md"
+"docs/TODO-unused-settings.md" = "herdr_master/_docs/TODO-unused-settings.md"
+"docs/architecture.md" = "herdr_master/_docs/architecture.md"
+"docs/autonomous-aihead.md" = "herdr_master/_docs/autonomous-aihead.md"
+"docs/centralized-skills.md" = "herdr_master/_docs/centralized-skills.md"
+"docs/cli-and-config.md" = "herdr_master/_docs/cli-and-config.md"
+"docs/cockpit-guide.md" = "herdr_master/_docs/cockpit-guide.md"
+"docs/council-aihead.md" = "herdr_master/_docs/council-aihead.md"
+"docs/experts.md" = "herdr_master/_docs/experts.md"
+"docs/harnesses-and-core.md" = "herdr_master/_docs/harnesses-and-core.md"
+"docs/model-evaluation.md" = "herdr_master/_docs/model-evaluation.md"
+"docs/security.md" = "herdr_master/_docs/security.md"
+"docs/settings-skipped-on-launch.md" = "herdr_master/_docs/settings-skipped-on-launch.md"
+"docs/settings-unused.md" = "herdr_master/_docs/settings-unused.md"
+"docs/web-cockpit-install-prompt.md" = "herdr_master/_docs/web-cockpit-install-prompt.md"
+"docs/web-cockpit.md" = "herdr_master/_docs/web-cockpit.md"
 
 [tool.ruff]
 line-length = 100

@@ -218,7 +218,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault'].includes(name)); closeFleetSettings(); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault','help'].includes(name)); closeFleetSettings(); if(name==='help') loadHelpDocsView().catch(e=>notice(e.message)); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -2542,6 +2542,31 @@ $('#skills-manage-harnesses')?.addEventListener('click', () => {
   card?.scrollIntoView({block: 'start'});
   $('#host-harnesses-refresh')?.focus({preventScroll: true});
 });
+$('#host-wire-mcp')?.addEventListener('click', action(async () => {
+  const btn = $('#host-wire-mcp'), statusEl = $('#host-sync-status');
+  btn.disabled = true;
+  if (statusEl) statusEl.textContent = 'Wiring harnesses to Cockpit MCP...';
+  try {
+    const res = await api('/api/mcp/wire', 'POST', {});
+    const wired = (res.wired || []).map((w) => (typeof w === 'string' ? w : w.harness)).filter(Boolean);
+    const errors = res.errors || [];
+    if (errors.length) {
+      const msg = `Wired ${wired.length} harness(es); ${errors.length} error(s).`;
+      if (statusEl) statusEl.textContent = msg;
+      notice(msg);
+    } else {
+      const msg = wired.length
+        ? `Wired MCP for: ${wired.join(', ')}.`
+        : `MCP wiring complete (${res.url || 'endpoint configured'}).`;
+      if (statusEl) statusEl.textContent = msg;
+      notice(msg);
+    }
+  } catch (err) {
+    const msg = `Failed to wire harnesses to MCP: ${err?.message || err}`;
+    if (statusEl) statusEl.textContent = msg;
+    throw err;
+  } finally { btn.disabled = false; }
+}));
 
 const hostHarnessesState = {
   data: null,
@@ -7205,4 +7230,118 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       if (pauseBtn) pauseBtn.textContent = state.eventsPaused ? tr('btn.resume', 'Resume') : tr('btn.pause', 'Pause');
     } catch { /* Ignore partial DOM states during tests. */ }
   });
+}
+
+$('#docs-refresh')?.addEventListener('click', () => loadHelpDocsView(true).catch(e => notice(e.message)));
+
+const docsState = { loaded: false, items: [], active: null };
+
+function escapeDocHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+function renderSafeMarkdown(markdown) {
+  const escaped = escapeDocHtml(markdown);
+  const lines = escaped.split(/\r?\n/);
+  const out = [];
+  let inCode = false;
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  const inline = s => s
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      closeList();
+      if (!inCode) { out.push('<pre><code>'); inCode = true; }
+      else { out.push('</code></pre>'); inCode = false; }
+      continue;
+    }
+    if (inCode) { out.push(`${line}\n`); continue; }
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
+      closeList();
+      const lvl = heading[1].length;
+      out.push(`<h${lvl}>${inline(heading[2])}</h${lvl}>`);
+      continue;
+    }
+    const bullet = line.match(/^\s*[-*]\s+(.*)$/);
+    if (bullet) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${inline(bullet[1])}</li>`);
+      continue;
+    }
+    if (!line.trim()) {
+      closeList();
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inline(line)}</p>`);
+  }
+  closeList();
+  if (inCode) out.push('</code></pre>');
+  return out.join('\n');
+}
+
+async function loadHelpDocsView(force = false) {
+  const listEl = $('#docs-list');
+  if (!listEl) return;
+  if (!docsState.loaded || force) {
+    listEl.innerHTML = '<p class="empty">Loading guides…</p>';
+    const data = await api('/api/docs');
+    docsState.items = Array.isArray(data?.docs) ? data.docs : [];
+    docsState.loaded = true;
+  }
+  if (!docsState.items.length) {
+    listEl.innerHTML = '<p class="empty">No documentation files found.</p>';
+    return;
+  }
+  listEl.innerHTML = '';
+  for (const item of docsState.items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'docs-item' + (docsState.active === item.filename ? ' is-active' : '');
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(docsState.active === item.filename));
+    btn.dataset.filename = item.filename;
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'docs-item-title';
+    titleSpan.textContent = item.title || item.name;
+    const fileSpan = document.createElement('span');
+    fileSpan.className = 'docs-item-file';
+    fileSpan.textContent = item.filename;
+    btn.append(titleSpan, fileSpan);
+    btn.addEventListener('click', () => loadHelpDoc(item.filename).catch(e => notice(e.message)));
+    listEl.appendChild(btn);
+  }
+  if (!docsState.active) {
+    const initial = docsState.items.find(d => d.filename === 'README.md') || docsState.items[0];
+    if (initial) await loadHelpDoc(initial.filename);
+  }
+}
+
+async function loadHelpDoc(filename) {
+  const titleEl = $('#docs-title');
+  const fileEl = $('#docs-filename');
+  const contentEl = $('#docs-content');
+  if (!contentEl) return;
+  docsState.active = filename;
+  $$('#docs-list .docs-item').forEach(btn => {
+    const active = btn.dataset.filename === filename;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  if (titleEl) titleEl.textContent = 'Loading…';
+  if (fileEl) fileEl.textContent = filename;
+  const doc = await api(`/api/docs/${encodeURIComponent(filename)}`);
+  if (titleEl) titleEl.textContent = doc.title || doc.name || filename;
+  if (fileEl) fileEl.textContent = doc.filename || filename;
+  contentEl.innerHTML = renderSafeMarkdown(doc.content || '');
 }

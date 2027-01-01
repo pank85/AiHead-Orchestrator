@@ -98,6 +98,14 @@ _SECURITY = {
 _COOKIE = "aihead_cockpit_session"
 _LIMIT = 1024 * 1024
 _STATIC = Path(__file__).parent / "static"
+def _resolve_docs_dir(repo_docs: Path | None = None, bundled_docs: Path | None = None) -> Path:
+    repo = repo_docs if repo_docs is not None else Path(__file__).resolve().parents[3] / "docs"
+    if repo.is_dir():
+        return repo
+    return bundled_docs if bundled_docs is not None else Path(__file__).resolve().parents[1] / "_docs"
+
+
+_DOCS_DIR = _resolve_docs_dir()
 _PUBLIC_INSTALL_ASSETS = {
     "/static/manifest.webmanifest": "manifest.webmanifest",
     "/static/icon-192.png": "icon-192.png",
@@ -1219,6 +1227,65 @@ class CockpitServer:
         if path == "/api/machines" and method == "GET":
             return await self.connections.list_machines(q("conn")), 200
 
+        if path == "/api/docs" and method == "GET":
+            docs_root = _DOCS_DIR.resolve()
+            items = []
+            if docs_root.is_dir():
+                for entry in sorted(docs_root.iterdir(), key=lambda p: p.name.lower()):
+                    if entry.suffix.lower() != ".md" or not entry.is_file():
+                        continue
+                    try:
+                        resolved = entry.resolve()
+                    except OSError:
+                        continue
+                    if not resolved.is_relative_to(docs_root):
+                        continue
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                    title = resolved.stem
+                    for line in text.splitlines():
+                        stripped = line.strip()
+                        if stripped.startswith("# "):
+                            title = stripped[2:].strip() or title
+                            break
+                    items.append({"name": resolved.stem, "title": title, "filename": resolved.name})
+            return {"docs": items}, 200
+        if (
+            len(raw_segments) == 4
+            and raw_segments[0] == ""
+            and raw_segments[1:3] == ["api", "docs"]
+            and method == "GET"
+        ):
+            raw_name = unquote(raw_segments[3])
+            if (
+                not raw_name
+                or "/" in raw_name
+                or "\\" in raw_name
+                or ".." in raw_name
+                or "\x00" in raw_name
+                or Path(raw_name).name != raw_name
+                or not raw_name.lower().endswith(".md")
+            ):
+                raise HTTPError(400, "Invalid documentation filename", "bad_request")
+            docs_root = _DOCS_DIR.resolve()
+            target = (docs_root / raw_name).resolve()
+            if not target.is_relative_to(docs_root):
+                raise HTTPError(400, "Invalid documentation path", "bad_request")
+            if not target.is_file():
+                raise HTTPError(404, "Documentation file not found", "not_found")
+            content = target.read_text(encoding="utf-8", errors="replace")
+            title = target.stem
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("# "):
+                    title = stripped[2:].strip() or title
+                    break
+            return {
+                "name": target.stem,
+                "filename": target.name,
+                "title": title,
+                "content": content,
+            }, 200
+
         if path == "/api/experts":
             on_target = self._parse_on(query, data if method != "GET" else None)
             on_kw = {"on": on_target} if on_target is not None else {}
@@ -1700,17 +1767,49 @@ class CockpitServer:
                     if not isinstance(data, dict):
                         raise HTTPError(400, "Payload must be an object")
                     harness = data.get("harness")
-                    if not isinstance(harness, str) or not harness.strip():
-                        raise HTTPError(400, "harness must be a non-empty string")
                     override_url = data.get("override_url")
                     if override_url is not None and not isinstance(override_url, str):
                         raise HTTPError(400, "override_url must be a string")
-                    auto_register = bool(data.get("auto_register", False))
                     remote_url = self.config.public_origin
                     if not remote_url:
                         advertised = os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
                         if advertised:
                             remote_url = advertised
+                    if harness is None or (isinstance(harness, str) and not harness.strip()):
+                        wired: list[str] = []
+                        skipped: list[str] = []
+                        errors: dict[str, str] = {}
+                        resolved_url = ""
+                        for h in SUPPORTED_MCP_HARNESSES:
+                            try:
+                                wiring = build_launch_mcp_wiring(
+                                    harness=h,
+                                    override_url=override_url,
+                                    remote_cockpit_url=remote_url,
+                                    local_port=self.port,
+                                    local_host=self.config.host,
+                                    token=self.config.token,
+                                    auto_register=True,
+                                    project_root=self.config.project_root,
+                                    redact_token=True,
+                                )
+                                if not resolved_url and wiring.get("url"):
+                                    resolved_url = str(wiring["url"])
+                                if wiring.get("registered"):
+                                    wired.append(h)
+                                else:
+                                    skipped.append(h)
+                            except Exception as exc:
+                                errors[h] = str(exc)
+                        return {
+                            "url": resolved_url,
+                            "wired": wired,
+                            "skipped": skipped,
+                            "errors": errors,
+                        }, 200
+                    if not isinstance(harness, str):
+                        raise HTTPError(400, "harness must be a non-empty string")
+                    auto_register = bool(data.get("auto_register", False))
                     try:
                         wiring = build_launch_mcp_wiring(
                             harness=harness,

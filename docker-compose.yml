@@ -15,6 +15,7 @@ services:
       AIHEAD_COCKPIT_HOST: "0.0.0.0"
       AIHEAD_COCKPIT_PORT: "7420"
       AIHEAD_COCKPIT_ALLOW_REMOTE: "1"
+      AIHEAD_COCKPIT_ADVERTISE_URL: "${AIHEAD_COCKPIT_ADVERTISE_URL:-http://127.0.0.1:7420}"
       AIHEAD_COCKPIT_NO_OPEN: "1"
       AIHEAD_COCKPIT_SOCKET: "/run/user/${UID:-1000}/herdr-core/default.sock"
       AIHEAD_COCKPIT_AUTH_DIR: "/data/home/.herdr-master/cockpit"

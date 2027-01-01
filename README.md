@@ -1,6 +1,9 @@
 # AiHead Orchestrator
 
-**A Web & Desktop Cockpit for [Herdr Core (`hc`)](https://herdr.dev), paired with built-in skills for autonomous, multi-agent software engineering.**
+**Tired of reinstalling skills and MCPs on every harness? Be harness-free.**
+Switch harnesses—and all your **skills**, **experts**, and **MCPs** are already there.
+
+**A Web & Desktop Cockpit for [Herdr Core (`hc`)](https://herdr.dev) that runs autonomous, multi-agent coding teams across 8 harnesses.**
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-pank85%2FAiHead--Orchestrator-181717?style=flat&logo=github)](https://github.com/pank85/AiHead-Orchestrator)
 [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-pank85%2Faihead--cockpit-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/pank85/aihead-cockpit)
@@ -10,13 +13,13 @@
 [![Herdr: v0.9.5+](https://img.shields.io/badge/herdr-v0.9.5+-8A2BE2.svg)](https://herdr.dev)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 
-AiHead Orchestrator has two halves that work together:
+AiHead Orchestrator brings together one harness-agnostic hub and autonomous multi-agent workflows:
 
-1. **The Cockpit UI for Herdr Core (`hc`)** — supervise all your live coding-agent sessions (local, WSL2, or remote over SSH) from a Windows desktop app, Docker web server, or mobile PWA. Watch parent and worker terminals in **Fleet** and **Split View**, answer agent questions in **Inbox**, review and approve proposals in **Plans**, inspect inline git diffs and checkpoints in **Tasks**, and manage reusable specialist **Experts** and **Skills** across all connected devices. (A [standalone CLI](docs/cli-and-config.md) is also included.)
-2. **Built-in autonomous AI skills** — instead of staying locked to one AI CLI or one model, install five structured workflows onto your coding harnesses:
+1. **Be Harness-Free with One Cockpit** — connect your coding harnesses (Antigravity, Pi, Claude Code, OpenCode, Hermes, Codex, Gemini, and Kilo) to [Herdr Core (`hc`)](https://herdr.dev) and supervise them from a Windows desktop app, Docker web server, or mobile PWA. Wire each harness once to Cockpit's MCP server (or use the REST/CLI fallback) and your centralized **Skills**, **Experts**, **Tasks**, **Crons**, **Inbox**, and **Vault** travel with you across every harness and device—local, WSL2, or remote over SSH. (A [standalone CLI](docs/cli-and-config.md) is also included.)
+2. **Autonomous Multi-Agent Teams** — don't stay locked to one AI CLI or one model. Run structured workflows that pick the best harness and model for each job:
    - **`/aihead`** — your autonomous AI tech lead. Give it a task and it handles the rest: picks the best skill for the job (`/ergo`, `/council`, `/orchestration`, or direct delegation), consults your **Persona** for architectural decisions, brings in saved **Experts**, delegates execution to background workers, reviews the result, and merges and pushes when approved—keeping your main chat free.
-   - **`/council`** — ask a multi-model council to debate and design a solution for hard or ambiguous problems before anyone writes code.
    - **`/ergo`** — multi-harness orchestration for completing complex tasks: pick the strongest harness and model for each role (Scout, Architect, parallel Coders, blind Reviewer) rather than staying inside one tool.
+   - **`/council`** — ask a multi-model council to debate and design a solution for hard or ambiguous problems before anyone writes code.
    - **`/orchestration`** — the same structured Scout → Architect → Coders → Reviewer pipeline as `/ergo`, running inside a single harness with smart per-role model picks via its own subagents.
    - **`/expertcreator`** — save any successful workflow or specialist role as a reusable [Cockpit Expert](docs/experts.md).
 

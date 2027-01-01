@@ -758,7 +758,7 @@ class SkillDiscovery:
         safe_backend = (
             validate_skill_name(backend.strip().lower())
             if isinstance(backend, str) and backend.strip()
-            else None
+            else "core"
         )
         safe_harness = (
             validate_skill_name(harness.strip().lower())

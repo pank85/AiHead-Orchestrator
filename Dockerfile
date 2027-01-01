@@ -17,6 +17,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY skills ./skills
 COPY scripts ./scripts
+COPY docs ./docs
 
 RUN pip install --no-cache-dir . && mkdir -p /data/home/.herdr-master/cockpit && chmod 777 /data/home /data/home/.herdr-master /data/home/.herdr-master/cockpit
 
