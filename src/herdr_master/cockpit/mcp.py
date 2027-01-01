@@ -964,6 +964,72 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "memory_add",
+        "description": "Store a cross-harness memory drawer (max 16 KB, deduplicated, rejects secrets).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+                "title": {"type": "string", "default": ""},
+                "wing": {"type": "string", "default": "general"},
+                "room": {"type": "string", "default": "notes"},
+                "source": {"type": "string", "default": ""},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_search",
+        "description": "Search cross-harness memory drawers using FTS5.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "wing": {"type": "string"},
+                "room": {"type": "string"},
+                "limit": {"type": "integer", "default": 20},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_get",
+        "description": "Retrieve a single memory drawer by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "drawer_id": {"type": "string"},
+            },
+            "required": ["drawer_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_list_rooms",
+        "description": "List wings and rooms with drawer counts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wing": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_delete",
+        "description": "Delete a memory drawer by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "drawer_id": {"type": "string"},
+            },
+            "required": ["drawer_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -989,12 +1055,22 @@ class CockpitMCPDispatcher:
         skills: SkillDiscovery | None = None,
         experts_store: Any = None,
         task_store: Any = None,
+        memory_store: Any = None,
+        state_dir: Path | str | None = None,
         services_getter: Callable[[], Any] | None = None,
         experts_service_resolver: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self.skills = skills if skills is not None else SkillDiscovery()
         self.experts_store = experts_store
         self.task_store = task_store
+        if memory_store is not None:
+            self.memory_store = memory_store
+        elif state_dir is not None:
+            from .memory import SqliteMemoryStore
+
+            self.memory_store = SqliteMemoryStore(Path(state_dir) / "memory")
+        else:
+            self.memory_store = None
         self._services_getter = services_getter
         self._experts_service_resolver = experts_service_resolver
 
@@ -1363,7 +1439,76 @@ class CockpitMCPDispatcher:
                 raise FileNotFoundError(f"Task {task_id.strip()!r} not found")
             return {"deleted": task_id.strip()}
 
+        if name == "memory_add":
+            store = self._require_memory_store()
+            content = args.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("content must be a non-empty string")
+            tags = args.get("tags")
+            if tags is not None and not isinstance(tags, list):
+                raise ValueError("tags must be a list of strings")
+            drawer = store.add_drawer(
+                content=content,
+                title=str(args.get("title") or ""),
+                wing=str(args.get("wing") or "general"),
+                room=str(args.get("room") or "notes"),
+                source=str(args.get("source") or "mcp"),
+                tags=tags,
+            )
+            return {"drawer": drawer}
+
+        if name == "memory_search":
+            store = self._require_memory_store()
+            query = str(args.get("query") or "")
+            wing = args.get("wing")
+            room = args.get("room")
+            limit = args.get("limit", 20)
+            if not isinstance(limit, int) or isinstance(limit, bool):
+                raise ValueError("limit must be an integer")
+            drawers = store.search_drawers(
+                query,
+                wing=str(wing) if isinstance(wing, str) and wing.strip() else None,
+                room=str(room) if isinstance(room, str) and room.strip() else None,
+                limit=limit,
+            )
+            return {"drawers": drawers}
+
+        if name == "memory_get":
+            store = self._require_memory_store()
+            drawer_id = args.get("drawer_id")
+            if not isinstance(drawer_id, str) or not drawer_id.strip():
+                raise ValueError("drawer_id must be a non-empty string")
+            drawer = store.get_drawer(drawer_id.strip())
+            if drawer is None:
+                raise FileNotFoundError(f"Memory drawer {drawer_id.strip()!r} not found")
+            return {"drawer": drawer}
+
+        if name == "memory_list_rooms":
+            store = self._require_memory_store()
+            wing = args.get("wing")
+            rooms = store.list_rooms(
+                wing=str(wing) if isinstance(wing, str) and wing.strip() else None
+            )
+            return {"rooms": rooms}
+
+        if name == "memory_delete":
+            store = self._require_memory_store()
+            drawer_id = args.get("drawer_id")
+            if not isinstance(drawer_id, str) or not drawer_id.strip():
+                raise ValueError("drawer_id must be a non-empty string")
+            deleted = store.delete_drawer(drawer_id.strip())
+            if not deleted:
+                raise FileNotFoundError(f"Memory drawer {drawer_id.strip()!r} not found")
+            return {"deleted": drawer_id.strip()}
+
         raise ValueError(f"Unknown tool: {name}")
+
+    def _require_memory_store(self) -> Any:
+        if self.memory_store is None:
+            from .memory import SqliteMemoryStore
+
+            self.memory_store = SqliteMemoryStore()
+        return self.memory_store
 
     def _require_services(self) -> Any:
         svc = self._services()

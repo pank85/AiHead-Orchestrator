@@ -218,7 +218,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault','help'].includes(name)); closeFleetSettings(); if(name==='help') loadHelpDocsView().catch(e=>notice(e.message)); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault','memory','help'].includes(name)); closeFleetSettings(); if(name==='help') loadHelpDocsView().catch(e=>notice(e.message)); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='memory') loadMemoryView().catch(e=>showMemoryError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -7345,3 +7345,151 @@ async function loadHelpDoc(filename) {
   if (fileEl) fileEl.textContent = doc.filename || filename;
   contentEl.innerHTML = renderSafeMarkdown(doc.content || '');
 }
+
+// --- Cross-Harness Memory view ---
+function showMemoryError(message) {
+  const el = $('#memory-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+}
+
+function renderMemoryDrawers(drawers) {
+  const list = $('#memory-list');
+  if (!list) return;
+  list.textContent = '';
+  if (!drawers || !drawers.length) {
+    const empty = document.createElement('p');
+    empty.className = 'settings-hint';
+    empty.textContent = 'No memory drawers found.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const d of drawers) {
+    const details = document.createElement('details');
+    details.className = 'memory-item';
+    const summary = document.createElement('summary');
+    const title = document.createElement('strong');
+    title.textContent = d.title || (d.content || '').split('\n')[0].slice(0, 72) || d.id;
+    const meta = document.createElement('span');
+    meta.className = 'memory-item-meta';
+    meta.textContent = `[${d.wing}/${d.room}]${(d.tags && d.tags.length) ? ' #' + d.tags.join(' #') : ''}`;
+    summary.appendChild(title);
+    summary.appendChild(meta);
+    details.appendChild(summary);
+
+    const pre = document.createElement('pre');
+    pre.className = 'memory-item-content';
+    pre.textContent = d.content || '';
+    details.appendChild(pre);
+
+    const actions = document.createElement('div');
+    actions.className = 'button-row';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', async () => {
+      const ok = await confirmDeletion(`Delete memory drawer "${title.textContent}"?`);
+      if (!ok) return;
+      try {
+        showMemoryError('');
+        await api(`/api/memory/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+        await loadMemoryView();
+      } catch (err) {
+        showMemoryError(err.message);
+      }
+    });
+    actions.appendChild(delBtn);
+    details.appendChild(actions);
+    list.appendChild(details);
+  }
+}
+
+function populateMemoryFilters(rooms) {
+  const wingSel = $('#memory-wing-filter');
+  const roomSel = $('#memory-room-filter');
+  if (!wingSel || !roomSel) return;
+  const curWing = wingSel.value;
+  const curRoom = roomSel.value;
+  const wings = [...new Set((rooms || []).map(r => r.wing))];
+  const roomNames = [...new Set((rooms || []).map(r => r.room))];
+  wingSel.textContent = '';
+  const allW = document.createElement('option');
+  allW.value = '';
+  allW.textContent = 'All wings';
+  wingSel.appendChild(allW);
+  for (const w of wings) {
+    const opt = document.createElement('option');
+    opt.value = w;
+    opt.textContent = w;
+    wingSel.appendChild(opt);
+  }
+  wingSel.value = wings.includes(curWing) ? curWing : '';
+
+  roomSel.textContent = '';
+  const allR = document.createElement('option');
+  allR.value = '';
+  allR.textContent = 'All rooms';
+  roomSel.appendChild(allR);
+  for (const r of roomNames) {
+    const opt = document.createElement('option');
+    opt.value = r;
+    opt.textContent = r;
+    roomSel.appendChild(opt);
+  }
+  roomSel.value = roomNames.includes(curRoom) ? curRoom : '';
+}
+
+async function loadMemoryView() {
+  showMemoryError('');
+  const statusEl = $('#memory-status');
+  const overview = await api('/api/memory');
+  const st = overview.status || {};
+  if (statusEl) {
+    statusEl.textContent = `${st.drawer_count || 0} drawers across ${st.wing_count || 0} wings / ${st.room_count || 0} rooms (${st.journal_mode || 'sqlite'}).`;
+  }
+  populateMemoryFilters(overview.rooms || []);
+  const q = ($('#memory-search-input')?.value || '').trim();
+  const wing = $('#memory-wing-filter')?.value || '';
+  const room = $('#memory-room-filter')?.value || '';
+  if (q || wing || room) {
+    const params = new URLSearchParams({ q, limit: '50' });
+    if (wing) params.set('wing', wing);
+    if (room) params.set('room', room);
+    const res = await api(`/api/memory/search?${params.toString()}`);
+    renderMemoryDrawers(res.drawers || []);
+  } else {
+    renderMemoryDrawers(overview.drawers || []);
+  }
+}
+
+$('#memory-refresh')?.addEventListener('click', () => loadMemoryView().catch(e => showMemoryError(e.message)));
+$('#memory-wing-filter')?.addEventListener('change', () => loadMemoryView().catch(e => showMemoryError(e.message)));
+$('#memory-room-filter')?.addEventListener('change', () => loadMemoryView().catch(e => showMemoryError(e.message)));
+$('#memory-search-form')?.addEventListener('submit', e => {
+  e.preventDefault();
+  loadMemoryView().catch(err => showMemoryError(err.message));
+});
+$('#memory-add-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const content = $('#memory-add-content')?.value || '';
+  const title = $('#memory-add-title')?.value || '';
+  const wing = $('#memory-add-wing')?.value || 'general';
+  const room = $('#memory-add-room')?.value || 'notes';
+  const rawTags = $('#memory-add-tags')?.value || '';
+  const tags = rawTags.split(',').map(t => t.trim()).filter(Boolean);
+  try {
+    showMemoryError('');
+    await api('/api/memory', {
+      method: 'POST',
+      body: JSON.stringify({ content, title, wing, room, source: 'ui', tags }),
+    });
+    if ($('#memory-add-content')) $('#memory-add-content').value = '';
+    if ($('#memory-add-title')) $('#memory-add-title').value = '';
+    if ($('#memory-add-tags')) $('#memory-add-tags').value = '';
+    await loadMemoryView();
+  } catch (err) {
+    showMemoryError(err.message);
+  }
+});

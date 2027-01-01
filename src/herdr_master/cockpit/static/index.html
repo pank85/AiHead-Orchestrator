@@ -59,6 +59,7 @@
         <button id="tab-system" type="button" role="menuitem" aria-controls="view-system" data-view="system" data-i18n="nav.system">System / Tools</button>
         <button id="tab-persona" type="button" role="menuitem" aria-controls="view-persona" data-view="persona" data-i18n="nav.persona">Persona</button>
         <button id="tab-vault" type="button" role="menuitem" aria-controls="view-vault" data-view="vault" data-i18n="nav.vault">Vault</button>
+        <button id="tab-memory" type="button" role="menuitem" aria-controls="view-memory" data-view="memory">Memory</button>
         <button id="tab-help" type="button" role="menuitem" aria-controls="view-help" data-view="help">Help &amp; Docs</button>
       </div>
     </div>
@@ -610,6 +611,37 @@
       </div>
     </article>
   </div>
+</section>
+<section id="view-memory" class="view memory-view" role="tabpanel" aria-labelledby="tab-memory" aria-label="Memory" hidden>
+  <div class="center-header">
+    <div>
+      <h2>Memory</h2>
+      <p id="memory-status" class="settings-hint">Cross-harness SQLite + FTS5 memory store.</p>
+    </div>
+    <div class="button-row">
+      <button type="button" id="memory-refresh">Refresh</button>
+    </div>
+  </div>
+  <p id="memory-error" class="field-error" role="alert" hidden></p>
+  <form id="memory-search-form" class="memory-toolbar">
+    <input type="search" id="memory-search-input" placeholder="Search memory (FTS5)…" aria-label="Search memory">
+    <select id="memory-wing-filter" aria-label="Filter by wing"><option value="">All wings</option></select>
+    <select id="memory-room-filter" aria-label="Filter by room"><option value="">All rooms</option></select>
+    <button type="submit">Search</button>
+  </form>
+  <form id="memory-add-form" class="memory-add-form">
+    <div class="memory-add-row">
+      <input type="text" id="memory-add-title" placeholder="Title (optional)">
+      <input type="text" id="memory-add-wing" placeholder="Wing" value="general">
+      <input type="text" id="memory-add-room" placeholder="Room" value="notes">
+      <input type="text" id="memory-add-tags" placeholder="Tags (comma-separated)">
+    </div>
+    <textarea id="memory-add-content" rows="3" placeholder="Memory content (max 16 KB; no secrets)…" required></textarea>
+    <div class="button-row">
+      <button type="submit" class="primary">Add drawer</button>
+    </div>
+  </form>
+  <div id="memory-list" class="memory-list"></div>
 </section>
 </main></div>
 <dialog id="spawn-dialog" aria-labelledby="spawn-title">
