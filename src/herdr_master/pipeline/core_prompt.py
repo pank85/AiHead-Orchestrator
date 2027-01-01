@@ -194,6 +194,9 @@ def build_core_aihead_prompt(
         "`GET $AIHEAD_COCKPIT_URL/api/tasks` "
         "(with `-H \"X-Cockpit-Token: $AIHEAD_COCKPIT_TOKEN\"`).",
         "COCKPIT INBOX & PLANS:\n"
+        "Before escalating questions or decisions to the user (as parent/coordinator, NOT in "
+        "delegated child workers), consult the `human-architect` Persona via "
+        "`aihead persona run human-architect --task \"<question>\" --cwd <dir>`.\n"
         "By default, whenever requesting user approval, decisions, or clarifications, post "
         "an interactive item via MCP `inbox_post` (if connected) or CLI "
         "`aihead cockpit inbox-post --terminal $HC_TERMINAL_ID "

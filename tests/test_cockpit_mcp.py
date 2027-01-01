@@ -593,14 +593,21 @@ def test_list_and_uninstall_local_skills_guardrails(tmp_path, monkeypatch):
     for root in (agents_root, pi_root, hermes_root, gemini_root, builtin_root):
         root.mkdir(parents=True)
 
-    # Regular local skill directory
-    _make_skill(agents_root, "regular-skill", "Regular installed skill")
-    # Symlinked local skill pointing to an external repository directory
+    # Regular AiHead-owned local skill directories (including legacy alias)
+    _make_skill(agents_root, "aihead", "Regular installed AiHead skill")
+    _make_skill(hermes_root, "council", "Council skill")
+    _make_skill(gemini_root, "herdr-master", "Legacy AiHead skill alias")
+    # Third-party / unrelated user skills that must NEVER be listed or removed.
+    _make_skill(agents_root, "brand", "User brand skill")
+    _make_skill(agents_root, "ui-ux-pro-max", "User UI/UX skill")
+    _make_skill(pi_root, "banner-design", "User banner design skill")
+    _make_skill(hermes_root, "bettips", "User bettips skill")
+    # Symlinked AiHead-owned local skill pointing to an external repository directory
     target_repo = tmp_path / "my-skill-repo"
     target_repo.mkdir()
     target_marker = target_repo / "SKILL.md"
     target_marker.write_text("# Important Repo Skill\n", encoding="utf-8")
-    symlink_skill = pi_root / "linked-skill"
+    symlink_skill = pi_root / "ergo"
     symlink_skill.symlink_to(target_repo)
     # Built-in skill that must be excluded
     _make_skill(builtin_root, "system-builtin", "Should never appear")
@@ -613,20 +620,37 @@ def test_list_and_uninstall_local_skills_guardrails(tmp_path, monkeypatch):
 
     discovered = list_local_skills()
     by_name = {item["name"]: item for item in discovered}
-    assert set(by_name.keys()) == {"regular-skill", "linked-skill"}
-    assert by_name["regular-skill"]["is_symlink"] is False
-    assert by_name["regular-skill"]["root"] == str(agents_root.resolve())
-    assert by_name["regular-skill"]["path"] == str(agents_root.resolve() / "regular-skill")
-    assert by_name["linked-skill"]["is_symlink"] is True
-    assert by_name["linked-skill"]["root"] == str(pi_root.resolve())
-    assert by_name["linked-skill"]["path"] == str(pi_root.resolve() / "linked-skill")
+    assert set(by_name.keys()) == {"aihead", "council", "ergo", "herdr-master"}
+    for user_skill in ("brand", "ui-ux-pro-max", "banner-design", "bettips"):
+        assert user_skill not in by_name
+    assert by_name["aihead"]["is_symlink"] is False
+    assert by_name["aihead"]["root"] == str(agents_root.resolve())
+    assert by_name["aihead"]["path"] == str(agents_root.resolve() / "aihead")
+    assert by_name["ergo"]["is_symlink"] is True
+    assert by_name["ergo"]["root"] == str(pi_root.resolve())
+    assert by_name["ergo"]["path"] == str(pi_root.resolve() / "ergo")
 
     # 1. confirm=False must be rejected without touching anything.
     with pytest.raises(ValueError, match="confirm=True"):
-        uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=False)
-    assert (agents_root / "regular-skill").is_dir()
+        uninstall_local_skills([by_name["aihead"]["path"]], confirm=False)
+    assert (agents_root / "aihead").is_dir()
 
-    # 2. Path traversal, outside roots, and symlink-parent escapes must be rejected.
+    # 2. Unrelated user skills (by path or by name) must be rejected and untouched.
+    user_skill_inputs = [
+        str(agents_root / "brand"),
+        str(agents_root / "ui-ux-pro-max"),
+        "banner-design",
+        "bettips",
+    ]
+    res_user = uninstall_local_skills(user_skill_inputs, confirm=True)
+    assert res_user["removed"] == []
+    assert len(res_user["errors"]) == len(user_skill_inputs)
+    assert (agents_root / "brand").is_dir()
+    assert (agents_root / "ui-ux-pro-max").is_dir()
+    assert (pi_root / "banner-design").is_dir()
+    assert (hermes_root / "bettips").is_dir()
+
+    # 3. Path traversal, outside roots, and symlink-parent escapes must be rejected.
     nested_link = agents_root / "escape-parent"
     nested_link.symlink_to(outside_dir)
     traversal_inputs = [
@@ -646,27 +670,35 @@ def test_list_and_uninstall_local_skills_guardrails(tmp_path, monkeypatch):
     # Clean up helper symlink
     nested_link.unlink()
 
-    # 3. Symlink must be unlinked ONLY — target repository MUST remain untouched!
-    res_sym = uninstall_local_skills([by_name["linked-skill"]["path"]], confirm=True)
+    # 4. Symlink must be unlinked ONLY — target repository MUST remain untouched!
+    res_sym = uninstall_local_skills([by_name["ergo"]["path"]], confirm=True)
     assert len(res_sym["removed"]) == 1
-    assert res_sym["removed"][0]["name"] == "linked-skill"
+    assert res_sym["removed"][0]["name"] == "ergo"
     assert res_sym["removed"][0]["is_symlink"] is True
     assert res_sym["removed"][0]["action"] == "unlinked"
     assert not symlink_skill.is_symlink() and not symlink_skill.exists()
     assert target_repo.is_dir()
     assert target_marker.read_text(encoding="utf-8") == "# Important Repo Skill\n"
 
-    # 4. Regular skill directory is removed safely inside the allowed root.
-    res_dir = uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=True)
+    # 5. Regular AiHead skill directory is removed safely inside the allowed root.
+    res_dir = uninstall_local_skills([by_name["aihead"]["path"]], confirm=True)
     assert len(res_dir["removed"]) == 1
-    assert res_dir["removed"][0]["name"] == "regular-skill"
+    assert res_dir["removed"][0]["name"] == "aihead"
     assert res_dir["removed"][0]["is_symlink"] is False
     assert res_dir["removed"][0]["action"] == "removed"
-    assert not (agents_root / "regular-skill").exists()
+    assert not (agents_root / "aihead").exists()
     assert agents_root.is_dir()
+    # Unrelated user skills still untouched.
+    assert (agents_root / "brand").is_dir()
+    assert (agents_root / "ui-ux-pro-max").is_dir()
 
-    # 5. Re-uninstalling an already removed skill is skipped cleanly.
-    res_again = uninstall_local_skills([by_name["regular-skill"]["path"]], confirm=True)
+    # 6. Legacy alias skill is also removable; re-uninstalling an already removed skill is skipped cleanly.
+    res_legacy = uninstall_local_skills([by_name["herdr-master"]["path"]], confirm=True)
+    assert len(res_legacy["removed"]) == 1
+    assert res_legacy["removed"][0]["name"] == "herdr-master"
+    assert not (gemini_root / "herdr-master").exists()
+
+    res_again = uninstall_local_skills([by_name["aihead"]["path"]], confirm=True)
     assert res_again["removed"] == []
     assert res_again["errors"] == []
     assert len(res_again["skipped"]) == 1
@@ -685,7 +717,7 @@ def test_uninstall_local_skills_windows_sep_and_normcase(tmp_path, monkeypatch):
     outside_target = tmp_path / "external-repo"
     outside_target.mkdir()
     (outside_target / "SKILL.md").write_text("# external\n", encoding="utf-8")
-    link = skills_root / "ext-link"
+    link = skills_root / "ergo"
     link.symlink_to(outside_target)
 
     # Simulate Windows backslash separator allowance (while still blocking '..').
@@ -725,11 +757,12 @@ def test_uninstall_local_skills_windows_sep_and_normcase(tmp_path, monkeypatch):
 def test_server_local_skills_routes(tmp_path):
     skills_root = tmp_path / "user-skills"
     skills_root.mkdir()
-    _make_skill(skills_root, "local-dir-skill", "Local directory skill")
+    _make_skill(skills_root, "aihead", "Local AiHead directory skill")
+    _make_skill(skills_root, "brand", "Third-party user skill")
     repo_target = tmp_path / "repo-target"
     repo_target.mkdir()
     (repo_target / "SKILL.md").write_text("# Target Repo\n", encoding="utf-8")
-    link_path = skills_root / "local-link-skill"
+    link_path = skills_root / "ergo"
     link_path.symlink_to(repo_target)
 
     async def _run():
@@ -754,7 +787,7 @@ def test_server_local_skills_routes(tmp_path):
             status, _, _ = await _raw_request(server.port, "GET", "/api/mcp/local-skills")
             assert status == 401
 
-            # Authenticated GET returns both discovered local skills.
+            # Authenticated GET returns only AiHead-owned skills (excludes third-party user skill).
             status, _, body = await _raw_request(
                 server.port,
                 "GET",
@@ -764,9 +797,10 @@ def test_server_local_skills_routes(tmp_path):
             assert status == 200
             payload = json.loads(body)
             by_name = {s["name"]: s for s in payload["skills"]}
-            assert set(by_name.keys()) == {"local-dir-skill", "local-link-skill"}
-            assert by_name["local-link-skill"]["is_symlink"] is True
-            assert by_name["local-dir-skill"]["is_symlink"] is False
+            assert set(by_name.keys()) == {"aihead", "ergo"}
+            assert "brand" not in by_name
+            assert by_name["ergo"]["is_symlink"] is True
+            assert by_name["aihead"]["is_symlink"] is False
 
             # POST without confirm=true is rejected with 400.
             status, _, _ = await _raw_request(
@@ -778,11 +812,11 @@ def test_server_local_skills_routes(tmp_path):
                     "X-Cockpit-Token": token,
                 },
                 body=json.dumps(
-                    {"confirm": False, "paths": [by_name["local-dir-skill"]["path"]]}
+                    {"confirm": False, "paths": [by_name["aihead"]["path"]]}
                 ).encode(),
             )
             assert status == 400
-            assert (skills_root / "local-dir-skill").is_dir()
+            assert (skills_root / "aihead").is_dir()
 
             # Cross-origin POST is rejected by CSRF/Origin guard (403).
             status, _, _ = await _raw_request(
@@ -795,12 +829,12 @@ def test_server_local_skills_routes(tmp_path):
                     "Origin": "https://evil.example",
                 },
                 body=json.dumps(
-                    {"confirm": True, "paths": [by_name["local-dir-skill"]["path"]]}
+                    {"confirm": True, "paths": [by_name["aihead"]["path"]]}
                 ).encode(),
             )
             assert status == 403
 
-            # Valid POST with confirm=true unlinks symlink (preserving repo_target) & removes regular dir.
+            # Valid POST refuses unrelated user skill while unlinking symlink & removing AiHead dir.
             status, _, body = await _raw_request(
                 server.port,
                 "POST",
@@ -813,8 +847,9 @@ def test_server_local_skills_routes(tmp_path):
                     {
                         "confirm": True,
                         "paths": [
-                            by_name["local-link-skill"]["path"],
-                            by_name["local-dir-skill"]["path"],
+                            by_name["ergo"]["path"],
+                            by_name["aihead"]["path"],
+                            str(skills_root / "brand"),
                         ],
                     }
                 ).encode(),
@@ -822,10 +857,11 @@ def test_server_local_skills_routes(tmp_path):
             assert status == 200
             result = json.loads(body)
             assert len(result["removed"]) == 2
-            assert result["errors"] == []
+            assert len(result["errors"]) == 1
             assert not link_path.is_symlink() and not link_path.exists()
             assert repo_target.is_dir() and (repo_target / "SKILL.md").is_file()
-            assert not (skills_root / "local-dir-skill").exists()
+            assert not (skills_root / "aihead").exists()
+            assert (skills_root / "brand").is_dir()
         finally:
             await server.stop()
 
@@ -1485,10 +1521,13 @@ def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path
 
     fake_home = tmp_path / "home"
     for parts in expected_roots:
-        _make_skill(fake_home.joinpath(*parts), f"skill-{parts[-2]}", "local")
+        _make_skill(fake_home.joinpath(*parts), "aihead", "local")
+        _make_skill(fake_home.joinpath(*parts), "ui-ux-pro-max", "user skill")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-    discovered_roots = {item["root"] for item in list_local_skills()}
+    discovered = list_local_skills()
+    assert {item["name"] for item in discovered} == {"aihead"}
+    discovered_roots = {item["root"] for item in discovered}
     for parts in expected_roots:
         assert str(fake_home.joinpath(*parts).resolve()) in discovered_roots
 
@@ -1496,7 +1535,7 @@ def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path
     target_dir = tmp_path / "real-target"
     _make_skill(tmp_path, "real-target", "must survive")
     junction_root = fake_home / ".claude" / "skills"
-    junction_path = junction_root / "win-junction"
+    junction_path = junction_root / "orchestration"
     junction_path.mkdir()
 
     monkeypatch.setattr(
@@ -1512,7 +1551,8 @@ def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path
 
     listed = list_local_skills(roots=[junction_root])
     by_name = {item["name"]: item for item in listed}
-    assert by_name["win-junction"]["is_symlink"] is True
+    assert by_name["orchestration"]["is_symlink"] is True
+    assert "ui-ux-pro-max" not in by_name
 
     res = uninstall_local_skills([str(junction_path)], confirm=True, roots=[junction_root])
     assert res["errors"] == []

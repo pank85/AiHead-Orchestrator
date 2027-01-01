@@ -61,6 +61,40 @@ LOCAL_SKILL_ROOT_RELATIVES: tuple[tuple[str, ...], ...] = (
     (".claude", "skills"),
 )
 
+# Legacy AiHead skill directory aliases eligible alongside bundled canonical skills.
+LEGACY_AIHEAD_SKILL_NAMES: frozenset[str] = frozenset({"herdr-master"})
+
+
+def aihead_owned_skill_names() -> frozenset[str]:
+    """Return skill directory names owned/installed by AiHead-Orchestrator.
+
+    Includes bundled skills from ``skill_resources._skills_root()``,
+    ``CANONICAL_SKILLS``, and any legacy AiHead skill alias (e.g.
+    ``herdr-master``). Third-party/user skills are never included.
+    """
+    names: set[str] = set(LEGACY_AIHEAD_SKILL_NAMES)
+    try:
+        from herdr_master.core import skill_resources
+
+        names.update(skill_resources.CANONICAL_SKILLS)
+        skills_root = skill_resources._skills_root()
+        if skills_root.is_dir():
+            for entry in skills_root.iterdir():
+                try:
+                    safe = validate_skill_name(entry.name)
+                except ValueError:
+                    continue
+                if entry.is_dir() and (entry / "SKILL.md").is_file():
+                    names.add(safe)
+    except Exception:
+        try:
+            from herdr_master.core.catalog import CANONICAL_SKILLS
+
+            names.update(CANONICAL_SKILLS)
+        except Exception:
+            pass
+    return frozenset(names)
+
 
 def _is_junction(path: Path) -> bool:
     """Return True if path is a Windows directory junction (Python 3.12+)."""
@@ -263,11 +297,14 @@ def _resolve_local_skill_roots(
 def list_local_skills(
     roots: Iterable[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
-    """List discovered user skill entries across allowed local skill roots.
+    """List AiHead-owned local skill entries across allowed local skill roots.
 
     Returns entries of the form ``{name, root, path, is_symlink}``.
-    Built-in and system skill directories are strictly excluded.
+    Only skills owned/installed by AiHead-Orchestrator (bundled canonical skills
+    plus legacy aliases like ``herdr-master``) are returned. Unrelated user
+    skills and built-in/system skill directories are strictly excluded.
     """
+    owned_norm = {n.casefold() for n in aihead_owned_skill_names()}
     discovered: list[dict[str, Any]] = []
     for root in _resolve_local_skill_roots(roots):
         try:
@@ -278,6 +315,8 @@ def list_local_skills(
             try:
                 name = validate_skill_name(entry.name)
             except ValueError:
+                continue
+            if name.casefold() not in owned_norm:
                 continue
             is_symlink = entry.is_symlink()
             is_junction = _is_junction(entry)
@@ -307,10 +346,13 @@ def uninstall_local_skills(
     *,
     roots: Iterable[Path | str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Safely uninstall discovered local skills from allowed user skill roots.
+    """Safely uninstall AiHead-owned local skills from allowed user skill roots.
 
     Guardrails:
       * Requires ``confirm=True`` (raises ``ValueError`` otherwise).
+      * Only removes skills owned/installed by AiHead-Orchestrator (bundled
+        canonical skills plus legacy aliases like ``herdr-master``). Any
+        unrelated user skill is rejected with an error and never touched.
       * Every target must resolve to a direct child inside an allowed user skill root
         (rejects path traversal, relative paths, non-direct children, and symlinks
         escaping the root via parent traversal).
@@ -322,6 +364,7 @@ def uninstall_local_skills(
     if isinstance(paths_or_names, (str, bytes, Path)):
         raise ValueError("paths_or_names must be an iterable of skill paths or names")
 
+    owned_norm = {n.casefold() for n in aihead_owned_skill_names()}
     allowed_roots = _resolve_local_skill_roots(roots)
     allowed_roots_by_norm = {
         os.path.normcase(str(r)): r for r in allowed_roots
@@ -334,6 +377,15 @@ def uninstall_local_skills(
 
     def _remove_direct_child(raw_input: str, root: Path, name: str) -> None:
         target = root / name
+        if name.casefold() not in owned_norm:
+            errors.append(
+                {
+                    "input": raw_input,
+                    "path": str(target),
+                    "error": f"Skill {name!r} is not owned by AiHead-Orchestrator",
+                }
+            )
+            return
         norm_target = os.path.normcase(str(target))
         if norm_target in seen_targets:
             skipped.append(
@@ -432,6 +484,14 @@ def uninstall_local_skills(
                 safe_name = validate_skill_name(raw_str)
             except ValueError as exc:
                 errors.append({"input": raw_str, "error": str(exc)})
+                continue
+            if safe_name.casefold() not in owned_norm:
+                errors.append(
+                    {
+                        "input": raw_str,
+                        "error": f"Skill {safe_name!r} is not owned by AiHead-Orchestrator",
+                    }
+                )
                 continue
             matched_any = False
             for root in allowed_roots:

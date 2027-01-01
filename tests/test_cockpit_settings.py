@@ -546,12 +546,9 @@ async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Pa
             b'id="system-refresh-all-models"',
             b'id="system-refresh-harness-models"',
             b'id="system-evaluate-models"',
-            b'id="system-coder-diagnostics"',
             b'id="system-stt-api-key"',
             b'id="system-stt-test-btn"',
             b'id="devices-card"',
-            b'id="system-aihead-status-slot"',
-            b'id="system-orch-profile"',
         ):
             assert marker in html_resp[2]
         for removed_marker in (
@@ -563,6 +560,15 @@ async def test_settings_http_auth_csrf_and_validation_error_payload(tmp_path: Pa
             b'id="host-harnesses-goto-models"',
             b'id="diag-goto-aihead"',
             b'id="diag-goto-persona-launch"',
+            b'id="system-tab-voice"',
+            b'id="system-panel-voice"',
+            b'id="system-tab-diagnostics"',
+            b'id="system-panel-diagnostics"',
+            b'id="system-models-summary-slot"',
+            b'id="system-coder-diagnostics"',
+            b'id="system-ratings-body"',
+            b'id="system-aihead-status-slot"',
+            b'id="system-orch-profile"',
         ):
             assert removed_marker not in html_resp[2]
 
@@ -1372,6 +1378,13 @@ def test_settings_toml_only_and_system_view_separation():
         'id="settings-panel-delegation"',
         'id="settings-panel-available"',
         'id="settings-panel-stt"',
+        'id="system-stt-api-key"',
+        'id="system-stt-key-status"',
+        'id="system-stt-key-set"',
+        'id="system-stt-key-clear"',
+        'id="system-stt-test-btn"',
+        "Test Connection",
+        "stt_secrets.json",
     ):
         assert required_in_settings in settings_html
 
@@ -1387,8 +1400,6 @@ def test_settings_toml_only_and_system_view_separation():
         'id="host-harnesses-refresh-models"',
         'id="host-harnesses-card"',
         'id="devices-card"',
-        "Test Connection",
-        "stt_secrets.json",
         "Evaluate Unrated",
     ):
         assert forbidden_in_settings not in settings_html, f"Unexpected in #view-settings: {forbidden_in_settings}"
@@ -1397,31 +1408,18 @@ def test_settings_toml_only_and_system_view_separation():
         'id="system-tabs"',
         'id="system-panel-harnesses"',
         'id="system-panel-catalog"',
-        'id="system-panel-voice"',
         'id="system-panel-devices"',
-        'id="system-panel-diagnostics"',
         'id="host-harnesses-card"',
         'id="host-harnesses-refresh"',
         'id="host-harness-sync-btn"',
         'id="system-refresh-all-models"',
         'id="system-refresh-harness-models"',
         'id="system-evaluate-models"',
-        'id="system-coder-diagnostics"',
-        'id="system-models-summary-slot"',
-        'id="system-ratings-body"',
-        'id="system-stt-api-key"',
-        'id="system-stt-key-status"',
-        'id="system-stt-key-set"',
-        'id="system-stt-key-clear"',
-        'id="system-stt-test-btn"',
         'id="devices-card"',
         'id="totp-status"',
         'id="devices-list"',
         'id="pair-code-generate"',
         'id="auth-logout"',
-        'id="system-aihead-status-slot"',
-        'id="system-orch-profile"',
-        'id="system-grid"',
     ):
         assert required_in_system in system_html, f"Missing in #view-system: {required_in_system}"
 
@@ -1431,12 +1429,24 @@ def test_settings_toml_only_and_system_view_separation():
         'id="host-harnesses-goto-models"',
         'id="diag-goto-aihead"',
         'id="diag-goto-persona-launch"',
+        'id="system-tab-voice"',
+        'id="system-panel-voice"',
+        'id="system-tab-diagnostics"',
+        'id="system-panel-diagnostics"',
+        'id="system-models-summary-slot"',
+        'id="system-coder-diagnostics"',
+        'id="system-ratings-body"',
+        'id="system-aihead-status-slot"',
+        'id="system-orch-profile"',
+        'id="system-grid"',
+        'id="system-stt-api-key"',
+        'id="system-stt-test-btn"',
     ):
         assert forbidden_in_system not in system_html, f"Unexpected in #view-system: {forbidden_in_system}"
 
     # Verify switchView('settings') does not eagerly call host/device/aihead/skills loaders
     assert (
-        "if(name==='settings') {settingsController.load().catch(e=>notice(e.message));}"
+        "if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));}"
         in app_js
     )
     assert "if(name==='system')" in app_js
@@ -1675,7 +1685,6 @@ for (const [legacy, expected] of [
   ['system', 'harnesses'],
   ['harnesses', 'harnesses'],
   ['devices', 'devices'],
-  ['diagnostics', 'diagnostics'],
 ]) {{
   ctrl.switchTab(legacy);
   assert.equal(openedSystem.at(-1), expected);

@@ -789,6 +789,12 @@ def _build_core_workflow_prompt(
             f"DIRECT-PARENT REPORTING: Report completion, blockers, or decisions to your direct "
             f'parent terminal {parent} using: hc send {parent} "<message>"'
         )
+    else:
+        lines.append(
+            "PERSONA CHECK (standalone/parent session): Before escalating questions or decisions "
+            "to the user, consult the `human-architect` Persona via "
+            '`aihead persona run human-architect --task "<question>" --cwd <dir>`.'
+        )
     if intent.strip():
         lines.append(f"OBJECTIVE:\n{intent.strip()}")
     else:

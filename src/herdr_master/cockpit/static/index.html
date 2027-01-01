@@ -68,9 +68,12 @@
   <button id="fleet-toggle" class="icon-button" aria-label="Toggle fleet sidebar" data-i18n-aria-label="fleet.toggle" aria-expanded="false"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
   <div id="notice" role="status" aria-live="polite"></div>
   <section id="view-terminals" class="view" role="tabpanel" aria-labelledby="tab-terminals" aria-label="Terminal workspace">
-    <div id="terminal-skills-warning" hidden>
+    <div id="terminal-skills-warning" class="terminal-skills-warning" hidden>
       <span id="terminal-skills-message" class="warning" role="status"></span>
-      <button id="terminal-skills-install" type="button" data-i18n="terminals.goToSkills">Go to skill installation</button>
+      <div class="terminal-skills-actions">
+        <button id="terminal-skills-install" type="button" data-i18n="terminals.goToSkills">Go to skill installation</button>
+        <button id="terminal-skills-dismiss" type="button" class="terminal-skills-dismiss" aria-label="Dismiss" title="Dismiss" data-i18n="btn.dismiss" data-i18n-aria-label="btn.dismiss" data-i18n-title="btn.dismiss">Dismiss</button>
+      </div>
     </div>
     <div class="page-heading"><div class="terminal-title-row"><h2 data-i18n="terminals.title">Terminal workspace</h2><button id="terminal-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="terminal-help-panel" aria-label="Toggle terminal help" title="Terminal help" data-i18n-aria-label="terminals.helpToggle" data-i18n-title="terminals.help">?</button></div><div class="button-row terminal-header-actions">
       <div class="terminal-font-controls" role="group" aria-label="Terminal font size">
@@ -123,7 +126,7 @@
   </form>
   <div id="tasks-list" class="card task-list" aria-live="polite"></div>
 </section>
-  <section id="view-skills" class="view" role="tabpanel" aria-labelledby="tab-skills" aria-label="Skills Hub" hidden><div class="page-heading"><div><span class="eyebrow" data-i18n="skills.eyebrow">KNOWLEDGE &amp; DELEGATION</span><h2 data-i18n="skills.title">Skills Hub</h2><p data-i18n="skills.subtitle">Inspect the playbook. Launch with intent.</p></div></div><details class="help" open><summary>? Skills Hub help</summary><p>Explore /aihead (AiHead), /ergo (delivery pipeline), /council (collaborative planning), and /orchestration (native agent pipeline). Squad Preview shows the proposed team; launch workflows or individual workers below. The Core Capability Matrix compares eight harnesses.</p></details><div class="grid two"><article class="card wide"><h3>Canonical skills</h3><div id="skill-buttons" class="button-row"></div><p id="skill-description"></p><button id="skill-launch" type="button" class="primary">Launch with /aihead</button><label>Harness overlay <select id="skill-harness"><option value="">None</option></select></label><div class="button-row" id="skill-parts"><button data-part="body">SKILL.md</button><button data-part="core_overlay">Core overlay</button><button data-part="harness_overlay">Harness overlay</button><button data-part="rendered">Rendered</button></div><pre id="skill-content" class="reader">Select a skill.</pre></article><article class="card wide"><h3>Host harnesses &amp; skill sync (via hc)</h3><p>Detect harnesses installed on the connected <code>hc</code> host and install or update all canonical skills directly onto it — works seamlessly when the Cockpit runs in Docker.</p><div id="host-capabilities">Click "Detect host harnesses" to probe the connected <code>hc</code> host.</div><label class="check"><input id="host-sync-all" type="checkbox"> Install for all catalog harnesses (not only detected)</label><div class="button-row"><button id="host-detect" type="button">Detect host harnesses</button><button id="host-sync-skills" type="button" class="primary">Install / Sync Skills to Host</button><button id="skills-manage-harnesses" type="button">Manage / Install Harnesses</button></div><p id="host-sync-status" role="status" aria-live="polite"></p></article><article class="card"><h3>Workflow launcher</h3><details class="help"><summary>? Workflows and squad</summary><p>Launch a named workflow for an objective. Squad Preview shows the configured roles and worker pool.</p></details><form id="workflow-form" class="form-grid"><label>Skill<select name="skill"><option>ergo</option><option>council</option><option>orchestration</option></select></label><label>Intent<textarea name="intent" required></textarea></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Parent<input name="parent"></label><label class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label><button class="primary">Launch workflow</button></form><h4>Core squad preview</h4><div id="squad">Loading...</div></article><article class="card"><h3>Core worker launcher</h3><details class="help"><summary>? Worker launch</summary><p>Start a worker under a selected parent terminal; optional harness and model choices override defaults.</p></details><form id="worker-form" class="form-grid"><label>Objective<textarea name="objective" required></textarea></label><label>Parent terminal<select name="parent" id="worker-parent" required></select></label><label>Harness<select name="harness" class="harness-options"><option value="">Default</option></select></label><label>Model<input name="model" list="model-options"></label><label>Effort<select name="effort"><option value="">Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label><label>Name<input name="name"></label><button class="primary">Launch worker</button></form></article><article class="card wide"><h3>Core capability matrix</h3><details class="help"><summary>? Capability matrix</summary><p>Compare which harnesses support head and worker roles, prompt delivery and verified routing.</p></details><div class="table-wrap"><table><thead><tr><th>Harness</th><th>Head</th><th>Worker</th><th>Delivery</th><th>Visibility</th><th>Route verified</th></tr></thead><tbody id="capabilities"></tbody></table></div></article></div></section>
+  <section id="view-skills" class="view" role="tabpanel" aria-labelledby="tab-skills" aria-label="Skills Hub" hidden><div class="page-heading"><div><span class="eyebrow" data-i18n="skills.eyebrow">KNOWLEDGE &amp; DELEGATION</span><h2 data-i18n="skills.title">Skills Hub</h2><p data-i18n="skills.subtitle">Inspect the playbook. Launch with intent.</p></div></div><details class="help" open><summary>? Skills Hub help</summary><p>Explore /aihead (AiHead), /ergo (delivery pipeline), /council (collaborative planning), and /orchestration (native agent pipeline), and sync canonical skills to harnesses on the connected <code>hc</code> host.</p></details><div class="grid two"><article class="card wide"><h3>Canonical skills</h3><div id="skill-buttons" class="button-row"></div><p id="skill-description"></p><button id="skill-launch" type="button" class="primary">Launch with /aihead</button><label>Harness overlay <select id="skill-harness"><option value="">None</option></select></label><div class="button-row" id="skill-parts"><button data-part="body">SKILL.md</button><button data-part="core_overlay">Core overlay</button><button data-part="harness_overlay">Harness overlay</button><button data-part="rendered">Rendered</button></div><pre id="skill-content" class="reader">Select a skill.</pre></article><article class="card wide"><h3>Host harnesses &amp; skill sync (via hc)</h3><p>Detect harnesses installed on the connected <code>hc</code> host and install or update all canonical skills directly onto it — works seamlessly when the Cockpit runs in Docker.</p><div id="host-capabilities">Click "Detect host harnesses" to probe the connected <code>hc</code> host.</div><label class="check"><input id="host-sync-all" type="checkbox"> Install for all catalog harnesses (not only detected)</label><div class="button-row"><button id="host-detect" type="button">Detect host harnesses</button><button id="host-sync-skills" type="button" class="primary">Install / Sync Skills to Host</button><button id="skills-manage-harnesses" type="button">Manage / Install Harnesses</button></div><p id="host-sync-status" role="status" aria-live="polite"></p></article></div></section>
   <section id="legacy-runs" class="view" aria-label="Runs and artifacts" hidden><div class="page-heading"><div><span class="eyebrow">ORCHESTRATION ARCHIVE</span><h2>Runs &amp; artifacts</h2><p>Trace decisions back to their source.</p></div><button id="runs-refresh">Refresh</button></div><details class="help" open><summary>? Runs &amp; artifacts help</summary><p>The .orchestration/ directory holds durable run artifacts such as scout_report.md, spec.md, plan.md, review_report.md and handoff.md. Select a run and click a file to inspect it safely.</p></details><div class="grid archive"><article class="card"><h3>Runs</h3><details class="help"><summary>? Run archive</summary><p>Select a run to browse its durable orchestration files in the viewer.</p></details><div id="runs-list"></div></article><article class="card"><h3 id="artifact-title">Artifact viewer</h3><pre id="artifact-content" class="reader">Choose an artifact to inspect.</pre></article></div></section>
 <section id="view-settings" class="view" role="tabpanel" aria-labelledby="tab-settings" aria-label="Settings" hidden>
   <div class="page-heading">
@@ -136,7 +139,7 @@
       <button type="button" id="settings-uninstall-local-skills-btn" class="danger-subtle" data-i18n="settings.uninstallLocalSkills">Uninstall local skills</button>
     </div>
   </div>
-  <details class="help"><summary>? Settings help</summary><p>Every field in <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> maps to <code>.herdr-master.toml</code> and shares one revisioned draft (Ctrl+S). Host maintenance, secrets, auth, and diagnostics live under <strong>System / Tools</strong> in the gear menu.</p></details>
+  <details class="help"><summary>? Settings help</summary><p>Every field in <strong>AiHead</strong>, <strong>Workflows</strong>, <strong>Models</strong>, and <strong>Voice</strong> maps to <code>.herdr-master.toml</code> and shares one revisioned draft (Ctrl+S). Host maintenance, model catalog refresh, and auth live under <strong>System / Tools</strong> in the gear menu.</p></details>
   <nav id="settings-tabs" class="settings-nav settings-tabs" aria-label="Settings destinations"></nav>
   <div id="settings-save-bar" class="settings-save-bar" role="region" aria-label="Settings save controls">
     <div class="settings-save-meta">
@@ -172,6 +175,29 @@
   </section>
   <section id="settings-dest-voice" class="settings-dest" aria-label="Voice settings" hidden>
     <div id="settings-panel-stt" class="settings-panel"></div>
+    <div class="grid two">
+      <article class="card">
+        <h3>API Key (<code>stt_secrets.json</code>, write-only)</h3>
+        <p class="settings-hint">Stored separately in <code>stt_secrets.json</code> (mode <code>0600</code>). Never written to <code>.herdr-master.toml</code> and never returned to the browser. Environment variables take precedence.</p>
+        <div class="settings-info-row">
+          <span id="system-stt-key-status" class="chip muted" role="status">Status: unknown</span>
+        </div>
+        <div class="settings-custom-model">
+          <input type="password" id="system-stt-api-key" autocomplete="new-password" placeholder="Paste OpenAI-compatible API key" aria-label="STT API key">
+          <button type="button" id="system-stt-key-set" class="primary">Set Key</button>
+          <button type="button" id="system-stt-key-clear" class="danger">Clear Stored Key</button>
+        </div>
+        <p id="system-stt-key-message" class="settings-hint" role="status" aria-live="polite"></p>
+      </article>
+      <article class="card">
+        <h3>Connectivity Test</h3>
+        <p class="settings-hint">Tests the current Voice settings (plus any key typed in the API Key box) immediately without saving TOML changes.</p>
+        <div class="button-row">
+          <button type="button" id="system-stt-test-btn">Test Connection</button>
+        </div>
+        <p id="system-stt-test-result" class="stt-test-result" role="status" aria-live="polite" hidden></p>
+      </article>
+    </div>
   </section>
 </section>
 <section id="view-system" class="view" role="tabpanel" aria-labelledby="tab-system" aria-label="System / Tools" hidden>
@@ -179,15 +205,13 @@
     <div>
       <span class="eyebrow" data-i18n="system.eyebrow">TOOLS &amp; MAINTENANCE</span>
       <h2 data-i18n="system.title">System / Tools</h2>
-      <p class="settings-config-path">Immediate host actions, separate credential stores (<code>stt_secrets.json</code>, <code>auth.json</code>), and read-only diagnostics. Changes here do not edit <code>.herdr-master.toml</code> unless explicitly noted.</p>
+      <p class="settings-config-path">Immediate host actions, model catalog refresh, and credential store (<code>auth.json</code>). Changes here do not edit <code>.herdr-master.toml</code> unless explicitly noted.</p>
     </div>
   </div>
   <nav id="system-tabs" class="settings-nav settings-tabs" role="tablist" aria-label="System tools sections">
     <button type="button" id="system-tab-harnesses" role="tab" aria-controls="system-panel-harnesses" aria-selected="true" data-system-view-tab="harnesses" tabindex="0" data-i18n="system.tab.harnesses">Host maintenance</button>
     <button type="button" id="system-tab-catalog" role="tab" aria-controls="system-panel-catalog" aria-selected="false" data-system-view-tab="catalog" tabindex="-1" data-i18n="system.tab.catalog">Catalog &amp; Ratings</button>
-    <button type="button" id="system-tab-voice" role="tab" aria-controls="system-panel-voice" aria-selected="false" data-system-view-tab="voice" tabindex="-1" data-i18n="system.tab.voice">Voice secrets &amp; test</button>
     <button type="button" id="system-tab-devices" role="tab" aria-controls="system-panel-devices" aria-selected="false" data-system-view-tab="devices" tabindex="-1" data-i18n="system.tab.devices">Devices &amp; auth</button>
-    <button type="button" id="system-tab-diagnostics" role="tab" aria-controls="system-panel-diagnostics" aria-selected="false" data-system-view-tab="diagnostics" tabindex="-1" data-i18n="system.tab.diagnostics">Diagnostics</button>
   </nav>
   <div id="system-panel-harnesses" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-harnesses">
     <article class="card wide" id="host-harnesses-card">
@@ -230,73 +254,6 @@
         </div>
         <p id="system-evaluate-status" class="settings-hint" role="status" aria-live="polite"></p>
       </article>
-      <article class="card" id="system-models-summary-slot">
-        <h3>Models &amp; Ratings Summary</h3>
-      </article>
-      <article class="card">
-        <h3>Coder Scope Diagnostics</h3>
-        <p class="settings-hint">Read-only resolution preview from <code>POST /api/settings/coder-scope-preview</code>.</p>
-        <div class="system-inline-grid">
-          <label for="system-coder-mode">Mode
-            <select id="system-coder-mode" aria-label="Coder diagnostics mode">
-              <option value="herdr">herdr</option>
-              <option value="native">native</option>
-              <option value="core">core</option>
-            </select>
-          </label>
-          <label for="system-coder-harness">Harness
-            <select id="system-coder-harness" aria-label="Coder diagnostics harness"></select>
-          </label>
-        </div>
-        <div id="system-coder-diagnostics"></div>
-      </article>
-      <article class="card wide">
-        <h3>Model Ratings Inspector</h3>
-        <div class="settings-models-toolbar">
-          <input type="search" id="system-ratings-filter" placeholder="Filter by harness or model..." aria-label="Filter model ratings">
-        </div>
-        <div class="table-wrap">
-          <table aria-label="Model ratings">
-            <thead>
-              <tr>
-                <th scope="col">Harness</th>
-                <th scope="col">Model</th>
-                <th scope="col">Rating</th>
-                <th scope="col">Tier</th>
-                <th scope="col">Details</th>
-              </tr>
-            </thead>
-            <tbody id="system-ratings-body">
-              <tr><td colspan="5">Open Catalog &amp; Ratings to inspect model ratings.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </article>
-    </div>
-  </div>
-  <div id="system-panel-voice" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-voice" hidden>
-    <div class="grid two">
-      <article class="card">
-        <h3>API Key (<code>stt_secrets.json</code>, write-only)</h3>
-        <p class="settings-hint">Stored separately in <code>stt_secrets.json</code> (mode <code>0600</code>). Never written to <code>.herdr-master.toml</code> and never returned to the browser. Environment variables take precedence.</p>
-        <div class="settings-info-row">
-          <span id="system-stt-key-status" class="chip muted" role="status">Status: unknown</span>
-        </div>
-        <div class="settings-custom-model">
-          <input type="password" id="system-stt-api-key" autocomplete="new-password" placeholder="Paste OpenAI-compatible API key" aria-label="STT API key">
-          <button type="button" id="system-stt-key-set" class="primary">Set Key</button>
-          <button type="button" id="system-stt-key-clear" class="danger">Clear Stored Key</button>
-        </div>
-        <p id="system-stt-key-message" class="settings-hint" role="status" aria-live="polite"></p>
-      </article>
-      <article class="card">
-        <h3>Connectivity Test</h3>
-        <p class="settings-hint">Tests the current Voice settings (plus any key typed in the API Key box) immediately without saving TOML changes.</p>
-        <div class="button-row">
-          <button type="button" id="system-stt-test-btn">Test Connection</button>
-        </div>
-        <p id="system-stt-test-result" class="stt-test-result" role="status" aria-live="polite" hidden></p>
-      </article>
     </div>
   </div>
   <div id="system-panel-devices" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-devices" hidden>
@@ -308,18 +265,6 @@
       <div class="button-row"><button type="button" id="pair-code-generate">Generate Pairing Code</button><button type="button" id="auth-logout">Sign Out</button></div>
       <p id="pair-code" class="pair-code" role="status" hidden></p>
     </article>
-  </div>
-  <div id="system-panel-diagnostics" class="settings-panel system-panel" role="tabpanel" aria-labelledby="system-tab-diagnostics" hidden>
-    <div id="system-grid" class="grid two">
-      <article class="card" id="system-aihead-status-slot">
-        <h3>AiHead Runtime Status</h3>
-      </article>
-      <article class="card" id="system-orch-profile-card">
-        <h3>Orchestration Role Profile</h3>
-        <p class="settings-hint">Read-only preview of <code>[orchestration.harnesses.&lt;harness&gt;]</code>.</p>
-        <div id="system-orch-profile"></div>
-      </article>
-    </div>
   </div>
 </section>
 <section id="view-persona" class="view persona-view" role="tabpanel" aria-labelledby="tab-persona" hidden>
@@ -915,10 +860,10 @@
     <h2 id="uninstall-local-skills-title" data-i18n="dialog.uninstallLocalSkillsTitle">Uninstall local skills</h2>
     <button type="button" id="uninstall-local-skills-close" class="icon-button" data-close aria-label="Close uninstall local skills dialog">&times;</button>
   </div>
-  <p class="settings-hint" data-i18n="dialog.uninstallLocalSkillsNote">Removes only user skills from local roots (~/.pi/agent/skills, ~/.agents/skills, ~/.hermes/skills, ~/.gemini/config/skills). Built-in system skills are never touched. Symlinks are unlinked only — target repositories remain untouched.</p>
+  <p class="settings-hint" data-i18n="dialog.uninstallLocalSkillsNote">Removes only AiHead-installed skills (aihead, council, crons, ergo, expertcreator, orchestration, and legacy herdr-master) from local harness roots. Other user skills and built-in system skills are never touched. Symlinks are unlinked only — target repositories remain untouched.</p>
   <p id="uninstall-local-skills-status" class="settings-hint" role="status" aria-live="polite" hidden></p>
   <p id="uninstall-local-skills-error" class="field-error" role="alert" hidden></p>
-  <ul id="uninstall-local-skills-list" class="local-skills-preview-list" aria-label="Discovered local skills" hidden></ul>
+  <ul id="uninstall-local-skills-list" class="local-skills-preview-list" aria-label="Discovered AiHead local skills" hidden></ul>
   <div class="button-row">
     <button type="button" data-close data-i18n="btn.cancel">Cancel</button>
     <button type="button" id="uninstall-local-skills-confirm" class="danger" disabled data-i18n="dialog.uninstallLocalSkillsConfirm">Uninstall</button>
