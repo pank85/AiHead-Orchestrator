@@ -605,6 +605,11 @@
         <label>Model<select name="model_select" id="spawn-model-select" aria-label="Model" aria-controls="spawn-model-custom-wrap"><option value="">Default / Auto</option></select></label>
         <label>Effort<select name="effort" aria-label="Effort" aria-describedby="spawn-effort-hint"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label>
       </div>
+      <div class="spawn-model-controls">
+        <label class="check"><input id="spawn-model-show-all" type="checkbox"> Show all</label>
+        <button type="button" id="spawn-model-refresh" class="spawn-model-refresh">Refresh models</button>
+        <span id="spawn-model-status" class="spawn-model-status" aria-live="polite" hidden></span>
+      </div>
       <p id="spawn-effort-hint" hidden>This harness does not support effort without a skill.</p>
       <label id="spawn-model-custom-wrap" hidden>Custom model<input name="model_custom" placeholder="e.g. provider/model-id" autocomplete="off"></label>
       <div id="spawn-skill" hidden>

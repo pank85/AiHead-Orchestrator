@@ -1059,6 +1059,16 @@ dialog h2 {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
   gap: 0 0.6rem;
 }
+.spawn-model-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  margin: 0.25rem 0 0.45rem;
+}
+.spawn-model-controls .check { margin: 0; font-size: 0.8125rem; }
+.spawn-model-refresh { font-size: 0.8125rem; padding: 0.25rem 0.55rem; white-space: nowrap; }
+.spawn-model-status { font-size: 0.8125rem; color: var(--text-muted); }
 #spawn-effort-hint { color: var(--text-muted); font-size: 0.8125rem; }
 #spawn-dialog { max-width: min(580px, 92vw); }
 .spawn-tabs { display: flex; gap: 0.4rem; border-bottom: 1px solid var(--border-subtle); margin-bottom: 0.85rem; padding-bottom: 0.4rem; }
