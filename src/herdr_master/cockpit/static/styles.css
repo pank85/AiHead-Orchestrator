@@ -1626,6 +1626,18 @@ body { height: 100vh; height: 100dvh; height: var(--app-height, 100dvh); max-hei
 
 #workspace { padding: 0; }
 #view-inbox, #view-plans, #view-skills, #view-settings, #view-persona { padding: 24px clamp(18px, 3vw, 48px); }
+.card-head-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.skill-install-form { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid var(--border, #333); border-radius: 8px; }
+.skill-install-form textarea { width: 100%; font-family: monospace; }
+.third-party-skills-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.third-party-skills-toolbar input[type="search"] { flex: 1; min-width: 180px; }
+.third-party-tag-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.third-party-tag-filters .chip { cursor: pointer; }
+.third-party-tag-filters .chip.active { background: var(--accent, #4f8cff); color: #fff; border-color: transparent; }
+.skill-hash { font-family: monospace; font-size: 0.78em; }
+.third-party-skills-list { display: grid; gap: 10px; margin-top: 10px; }
+.third-party-skill-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border, #333); border-radius: 8px; }
+.third-party-skill-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .folder-field { display: flex; align-items: flex-end; gap: 8px; }
 .folder-field label { flex: 1; min-width: 0; }

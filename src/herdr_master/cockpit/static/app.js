@@ -2221,7 +2221,210 @@ function renderProposal(result) { const node=$('#proposal-result'); node.replace
 for(const [id,url] of [['proposal-submit','/api/proposal'],['route-submit','/api/route/validate']]) $(`#${id}`).onclick=action(async()=>{const override=$('#proposal-input').value.trim(); const plan={workflow:$('#proposal-workflow').value,worker_mode:$('#proposal-mode').value}; for(const role of ['scout','architect','reviewer']) {const value=$(`#proposal-${role}`).value.trim();if(value) plan[role]=value;} const reason=$('#proposal-reason').value.trim(), reasons={}; if(reason) for(const key of ['workflow','worker_mode','scout','architect','reviewer']) reasons[key]=reason; const payload=override?JSON.parse(override):id==='proposal-submit'?{plan,planning_only:plan.workflow==='council',trivial:plan.workflow==='direct',reasons}:plan; renderProposal(await api(url,'POST',payload));});
 $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path($('#reply-target').value)}/send`,'POST',{text:$('#reply-text').value,force:false});$('#reply-text').value='';notice('Reply sent.');});
 
-async function loadSkills() { try {const [skills,catalog]=await Promise.all([api('/api/skills'),api('/api/catalog')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');if(buttons) { buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} } const harnesses=catalog.core_capabilities?.harnesses||{}; const select=$('#skill-harness');const previous=select?select.value:'';if(select) select.replaceChildren(new Option('None',''));for(const name of Object.keys(harnesses)) {if(select) select.add(new Option(name,name));}if(select) select.value=previous;await loadSkillDetail();}catch(e){notice(e.message);} }
+async function loadSkills() {
+  try {
+    const [skills, catalog] = await Promise.all([api('/api/skills'), api('/api/catalog')]);
+    const allSkills = skills.skills || [];
+    state.skills = allSkills;
+    const canonical = allSkills.filter(item => (typeof item === 'string' ? true : item.source !== 'third_party'));
+    const thirdParty = allSkills.filter(item => typeof item === 'object' && item && item.source === 'third_party');
+    const buttons = $('#skill-buttons');
+    if (buttons) {
+      buttons.replaceChildren();
+      for (const item of canonical) {
+        const name = typeof item === 'string' ? item : item.name;
+        const b = text('button', `/${name}`);
+        b.title = item.description || '';
+        b.onclick = () => { state.skill = name; loadSkillDetail(); };
+        buttons.append(b);
+      }
+    }
+    renderThirdPartySkills(thirdParty);
+    const harnesses = catalog.core_capabilities?.harnesses || {};
+    const select = $('#skill-harness');
+    const previous = select ? select.value : '';
+    if (select) select.replaceChildren(new Option('None', ''));
+    for (const name of Object.keys(harnesses)) {
+      if (select) select.add(new Option(name, name));
+    }
+    if (select) select.value = previous;
+    await loadSkillDetail();
+  } catch (e) {
+    notice(e.message);
+  }
+}
+
+const thirdPartyFilter = { query: '', tag: '' };
+let thirdPartyCache = [];
+
+function renderThirdPartySkills(items) {
+  if (Array.isArray(items)) thirdPartyCache = items;
+  const sourceItems = thirdPartyCache;
+  const host = $('#third-party-skills-list');
+  const tagsHost = $('#third-party-skills-tags');
+  if (!host) return;
+  if (tagsHost) {
+    const allTags = [...new Set(sourceItems.flatMap(i => i.tags || []))].sort((a, b) => a.localeCompare(b));
+    tagsHost.replaceChildren();
+    if (allTags.length) {
+      const allBtn = text('button', 'All', `chip ${!thirdPartyFilter.tag ? 'active' : ''}`);
+      allBtn.type = 'button';
+      allBtn.onclick = () => { thirdPartyFilter.tag = ''; renderThirdPartySkills(); };
+      tagsHost.append(allBtn);
+      for (const tag of allTags) {
+        const b = text('button', tag, `chip ${thirdPartyFilter.tag === tag ? 'active' : ''}`);
+        b.type = 'button';
+        b.onclick = () => { thirdPartyFilter.tag = thirdPartyFilter.tag === tag ? '' : tag; renderThirdPartySkills(); };
+        tagsHost.append(b);
+      }
+    }
+  }
+  const q = thirdPartyFilter.query.trim().toLowerCase();
+  const filtered = sourceItems.filter(item => {
+    if (thirdPartyFilter.tag && !(item.tags || []).includes(thirdPartyFilter.tag)) return false;
+    if (!q) return true;
+    const hay = [item.name, item.description, item.origin, ...(item.tags || [])].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+  host.replaceChildren();
+  if (!sourceItems.length) {
+    host.append(text('p', 'No third-party skills installed yet.', 'muted'));
+    return;
+  }
+  if (!filtered.length) {
+    host.append(text('p', 'No skills match the current filter.', 'muted'));
+    return;
+  }
+  for (const item of filtered) {
+    const row = document.createElement('div');
+    row.className = 'third-party-skill-row';
+    const info = document.createElement('div');
+    info.className = 'third-party-skill-info';
+    const head = document.createElement('div');
+    head.className = 'third-party-skill-head';
+    head.append(text('strong', `/${item.name}`));
+    head.append(text('span', item.enabled ? 'Enabled' : 'Disabled', `chip ${item.enabled ? 'good' : 'warning'}`));
+    if (item.origin) head.append(text('span', item.origin, 'chip'));
+    if (item.commit) {
+      const c = text('span', `@${String(item.commit).slice(0, 7)}`, 'chip skill-hash');
+      c.title = `Pinned commit: ${item.commit}`;
+      head.append(c);
+    } else if (item.sha256) {
+      const h = text('span', `sha256:${String(item.sha256).slice(0, 8)}`, 'chip skill-hash');
+      h.title = `SHA-256: ${item.sha256}`;
+      head.append(h);
+    }
+    for (const tag of item.tags || []) head.append(text('span', tag, 'chip'));
+    info.append(head);
+    if (item.description) info.append(text('p', item.description, 'muted'));
+    const actions = document.createElement('div');
+    actions.className = 'button-row';
+    const previewBtn = text('button', 'Preview');
+    previewBtn.type = 'button';
+    previewBtn.onclick = () => { state.skill = item.name; loadSkillDetail(); };
+    const canSync = item.origin === 'git' || item.origin === 'local' || (item.origin === 'archive' && Boolean(item.origin_path));
+    if (canSync) {
+      const syncBtn = text('button', 'Sync');
+      syncBtn.type = 'button';
+      syncBtn.onclick = action(async () => {
+        await api(`/api/skills/${encodeURIComponent(item.name)}/sync`, 'POST', {});
+        notice(`Skill /${item.name} synced.`);
+        await loadSkills();
+      });
+      actions.append(syncBtn);
+    }
+    const toggleBtn = text('button', item.enabled ? 'Disable' : 'Enable');
+    toggleBtn.type = 'button';
+    toggleBtn.onclick = action(async () => {
+      await api(`/api/skills/${encodeURIComponent(item.name)}`, 'PATCH', { enabled: !item.enabled });
+      notice(`Skill /${item.name} ${item.enabled ? 'disabled' : 'enabled'}.`);
+      await loadSkills();
+    });
+    const delBtn = text('button', 'Delete');
+    delBtn.type = 'button';
+    delBtn.onclick = action(async () => {
+      await api(`/api/skills/${encodeURIComponent(item.name)}`, 'DELETE');
+      notice(`Skill /${item.name} deleted.`);
+      if (state.skill === item.name) state.skill = 'aihead';
+      await loadSkills();
+    });
+    actions.append(previewBtn, toggleBtn, delBtn);
+    row.append(info, actions);
+    host.append(row);
+  }
+}
+
+(function wireThirdPartySkillsForm() {
+  const toggle = $('#skill-install-toggle');
+  const form = $('#skill-install-form');
+  const cancel = $('#skill-install-cancel');
+  const statusEl = $('#skill-install-status');
+  const inlineFields = $('#skill-install-inline-fields');
+  const localFields = $('#skill-install-local-fields');
+  const gitFields = $('#skill-install-git-fields');
+  const archiveFields = $('#skill-install-archive-fields');
+  const searchInput = $('#third-party-skills-search');
+  if (searchInput) {
+    searchInput.oninput = () => {
+      thirdPartyFilter.query = searchInput.value || '';
+      renderThirdPartySkills();
+    };
+  }
+  if (!toggle || !form) return;
+  const syncMode = () => {
+    const mode = form.querySelector('input[name="skill-install-mode"]:checked')?.value || 'inline';
+    if (inlineFields) inlineFields.hidden = mode !== 'inline';
+    if (localFields) localFields.hidden = mode !== 'local';
+    if (gitFields) gitFields.hidden = mode !== 'git';
+    if (archiveFields) archiveFields.hidden = mode !== 'archive';
+  };
+  toggle.onclick = () => { form.hidden = !form.hidden; syncMode(); };
+  if (cancel) cancel.onclick = () => { form.hidden = true; if (statusEl) statusEl.textContent = ''; };
+  form.querySelectorAll('input[name="skill-install-mode"]').forEach(r => { r.onchange = syncMode; });
+  form.onsubmit = action(async e => {
+    e.preventDefault();
+    const mode = form.querySelector('input[name="skill-install-mode"]:checked')?.value || 'inline';
+    const name = ($('#skill-install-name')?.value || '').trim();
+    const tagsRaw = ($('#skill-install-tags')?.value || '').trim();
+    const tags = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
+    let payload;
+    if (mode === 'local') {
+      payload = { mode: 'local', name: name || undefined, path: ($('#skill-install-path')?.value || '').trim(), tags };
+    } else if (mode === 'git') {
+      payload = {
+        mode: 'git',
+        name: name || undefined,
+        url: ($('#skill-install-git-url')?.value || '').trim(),
+        ref: ($('#skill-install-git-ref')?.value || '').trim() || undefined,
+        subdir: ($('#skill-install-git-subdir')?.value || '').trim() || undefined,
+        tags,
+      };
+    } else if (mode === 'archive') {
+      payload = {
+        mode: 'archive',
+        name: name || undefined,
+        archive_path: ($('#skill-install-archive-path')?.value || '').trim(),
+        tags,
+      };
+    } else {
+      payload = { mode: 'inline', name, description: ($('#skill-install-desc')?.value || '').trim(), content: $('#skill-install-content')?.value || '', tags };
+    }
+    if (statusEl) statusEl.textContent = 'Installing...';
+    try {
+      const created = await api('/api/skills', 'POST', payload);
+      if (statusEl) statusEl.textContent = `Installed /${created.name}`;
+      form.reset();
+      syncMode();
+      form.hidden = true;
+      state.skill = created.name;
+      await loadSkills();
+      notice(`Installed third-party skill /${created.name}.`);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err.message || 'Install failed.';
+      throw err;
+    }
+  });
+})();
 function renderTerminalSkillWarning(data) {
   const missingByHarness = data?.missing_skills || {};
   const harnesses = Object.keys(missingByHarness);

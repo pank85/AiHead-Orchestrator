@@ -204,7 +204,11 @@ def _extract_skill_description(content: str) -> str:
     return ""
 
 
-def _default_skill_root_entries(project_root: Path | None = None) -> list[tuple[Path, str]]:
+def _default_skill_root_entries(
+    project_root: Path | None = None,
+    *,
+    state_dir: Path | None = None,
+) -> list[tuple[Path, str]]:
     """Return existing default ``(root, source)`` pairs in discovery priority order."""
     candidates: list[tuple[Path, str]] = []
     env_roots = os.environ.get(MCP_SKILL_ROOTS_ENV, "").strip()
@@ -212,6 +216,12 @@ def _default_skill_root_entries(project_root: Path | None = None) -> list[tuple[
         for raw in env_roots.split(os.pathsep):
             if raw.strip():
                 candidates.append((Path(raw.strip()).expanduser(), "custom"))
+    if state_dir is not None:
+        candidates.append((Path(state_dir) / "skills" / "installed", "third_party"))
+    else:
+        candidates.append(
+            (Path.home() / ".herdr-master" / "cockpit" / "skills" / "installed", "third_party")
+        )
     if project_root is not None:
         candidates.extend(
             [
@@ -587,11 +597,13 @@ class SkillDiscovery:
         roots: Iterable[Path | str] | None = None,
         *,
         project_root: Path | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self._explicit_roots = (
             [Path(r).expanduser() for r in roots] if roots is not None else None
         )
         self._project_root = project_root
+        self._state_dir = Path(state_dir) if state_dir is not None else None
 
     def _root_entries(self) -> list[tuple[Path, str]]:
         if self._explicit_roots is not None:
@@ -607,7 +619,7 @@ class SkillDiscovery:
                 seen.add(resolved)
                 out.append((resolved, "custom"))
             return out
-        return _default_skill_root_entries(self._project_root)
+        return _default_skill_root_entries(self._project_root, state_dir=self._state_dir)
 
     def roots(self) -> list[Path]:
         return [root for root, _ in self._root_entries()]
@@ -658,6 +670,16 @@ class SkillDiscovery:
                     continue
                 if name in found:
                     continue
+                if source == "third_party":
+                    from herdr_master.cockpit import skills_store
+
+                    effective_state_dir = (
+                        self._state_dir
+                        if self._state_dir is not None
+                        else (Path.home() / ".herdr-master" / "cockpit")
+                    )
+                    if not skills_store.is_skill_enabled(effective_state_dir, name):
+                        continue
                 skill_file = self._safe_skill_file(root, name)
                 if skill_file is None:
                     continue
@@ -694,12 +716,43 @@ class SkillDiscovery:
             return None
         return resolved
 
+    @staticmethod
+    def _safe_subpath_file(root: Path, skill_dir: Path, subpath: str) -> Path:
+        raw = subpath.replace("\\", "/").strip()
+        if not raw or raw.startswith("/") or "\x00" in raw:
+            raise ValueError(f"Invalid skill subpath: {subpath!r}")
+        parts = [p for p in raw.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
+            raise ValueError(f"Path traversal rejected in skill subpath: {subpath!r}")
+        try:
+            root_resolved = root.resolve()
+            skill_resolved = skill_dir.resolve()
+        except OSError as exc:
+            raise FileNotFoundError(f"Skill directory unavailable: {skill_dir}") from exc
+        if not skill_resolved.is_relative_to(root_resolved):
+            raise ValueError(f"Skill directory escapes root: {skill_dir}")
+        cur = skill_resolved
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Symlink rejected in skill subpath: {subpath!r}")
+        try:
+            resolved = cur.resolve()
+        except OSError as exc:
+            raise FileNotFoundError(f"Skill subpath not found: {subpath!r}") from exc
+        if not resolved.is_relative_to(skill_resolved) or not resolved.is_relative_to(root_resolved):
+            raise ValueError(f"Path traversal rejected in skill subpath: {subpath!r}")
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Skill subpath not found: {subpath!r}")
+        return resolved
+
     def read_skill(
         self,
         name: str,
         *,
         harness: str | None = None,
         backend: str | None = None,
+        path: str | None = None,
     ) -> dict[str, Any]:
         safe_name = validate_skill_name(name)
         safe_backend = (
@@ -716,6 +769,18 @@ class SkillDiscovery:
             skill_file = self._safe_skill_file(root, safe_name)
             if skill_file is None:
                 continue
+            if path is not None and path.strip():
+                target = self._safe_subpath_file(root, skill_file.parent, path)
+                rel_path = target.resolve().relative_to(skill_file.parent.resolve()).as_posix()
+                content = target.read_text(encoding="utf-8")
+                return {
+                    "name": safe_name,
+                    "path": rel_path,
+                    "uri": f"{_SKILL_URI_PREFIX}{safe_name}{_SKILL_URI_SUFFIX}",
+                    "content": content,
+                    "line_count": len(content.splitlines()),
+                    "source": source,
+                }
             text = skill_file.read_text(encoding="utf-8")
             description = _extract_skill_description(text)
             parts = [text.rstrip()]
@@ -771,11 +836,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "skills_read",
-        "description": "Read the full SKILL.md content of a named skill (optionally composed with backend/harness overlays).",
+        "description": "Read the full SKILL.md content of a named skill (optionally composed with backend/harness overlays), or a specific file inside the skill directory via 'path'.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Skill directory name."},
+                "path": {"type": "string", "description": "Optional relative subpath inside the skill directory (e.g. 'references/guide.md')."},
                 "backend": {"type": "string", "description": "Optional backend overlay (e.g. 'core')."},
                 "harness": {"type": "string", "description": "Optional harness overlay (e.g. 'claude')."},
             },
@@ -1149,13 +1215,18 @@ class CockpitMCPDispatcher:
             skill_name = args.get("name")
             if not isinstance(skill_name, str):
                 raise ValueError("name must be a string")
+            subpath = args.get("path")
             backend = args.get("backend")
             harness = args.get("harness")
+            if subpath is not None and not isinstance(subpath, str):
+                raise ValueError("path must be a string")
             if backend is not None and not isinstance(backend, str):
                 raise ValueError("backend must be a string")
             if harness is not None and not isinstance(harness, str):
                 raise ValueError("harness must be a string")
-            return self.skills.read_skill(skill_name, harness=harness, backend=backend)
+            return self.skills.read_skill(
+                skill_name, harness=harness, backend=backend, path=subpath
+            )
 
         if name == "experts_list":
             q = args.get("q")

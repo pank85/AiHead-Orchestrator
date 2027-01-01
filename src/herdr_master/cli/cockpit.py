@@ -705,6 +705,68 @@ def cron_list(
         )
 
 
+@cockpit_app.command("skill-list")
+def skill_list(
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """List Cockpit skills (requires AIHEAD_COCKPIT_URL + AIHEAD_COCKPIT_TOKEN)."""
+    try:
+        http_cfg = _resolve_cockpit_http_config(None)
+        if http_cfg is None:
+            typer.echo("AIHEAD_COCKPIT_URL and AIHEAD_COCKPIT_TOKEN are not set.", err=True)
+            raise typer.Exit(1)
+        base_url, token = http_cfg
+        payload = _cockpit_http_json(base_url, token, "GET", "/api/skills")
+    except (_CockpitClientError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    items = payload.get("skills", [])
+    if not items:
+        typer.echo("No skills found.")
+        return
+    for item in items:
+        source = item.get("source") or "unknown"
+        state = "enabled" if item.get("enabled", True) else "disabled"
+        desc = f" — {item['description']}" if item.get("description") else ""
+        typer.echo(f"{item['name']}  [{source}, {state}]{desc}")
+
+
+@cockpit_app.command("skill-read")
+def skill_read(
+    name: str = typer.Argument(..., help="Skill name."),
+    path: Optional[str] = typer.Option(
+        None, "--path", help="Optional relative subpath inside the skill directory (e.g. references/guide.md)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Read a Cockpit skill or one of its reference files (requires AIHEAD_COCKPIT_URL + AIHEAD_COCKPIT_TOKEN)."""
+    try:
+        http_cfg = _resolve_cockpit_http_config(None)
+        if http_cfg is None:
+            typer.echo("AIHEAD_COCKPIT_URL and AIHEAD_COCKPIT_TOKEN are not set.", err=True)
+            raise typer.Exit(1)
+        base_url, token = http_cfg
+        query: dict[str, str] = {}
+        if path:
+            query["path"] = path
+        payload = _cockpit_http_json(
+            base_url, token, "GET", f"/api/skills/{urllib.parse.quote(name, safe='')}", query=query or None
+        )
+    except (_CockpitClientError, ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    content = payload.get("content") if path else (payload.get("rendered") or payload.get("body") or "")
+    typer.echo(content)
+
+
 @cockpit_app.command("expert-show")
 def expert_show(
     expert_id: str = typer.Argument(..., help="Expert slug id."),

@@ -1553,7 +1553,8 @@ class CockpitServer:
                 if len(parts) == 1 and parts[0]:
                     return await s.get_harness_job(parts[0]), 200
             if path.startswith("/api/skills/"):
-                return s.get_skill_detail(path[12:], harness=q("harness")), 200
+                subpath = q("path")
+                return s.get_skill_detail(path[12:], harness=q("harness"), path=subpath), 200
             if path == "/api/catalog":
                 return s.get_catalog(), 200
             if path == "/api/squad":
@@ -1907,6 +1908,17 @@ class CockpitServer:
                 return await s.save_settings(data), 200
             if method == "PATCH" and path == "/api/aihead/settings":
                 return await s.update_aihead_settings(**data), 200
+            if method == "POST" and path == "/api/skills":
+                return s.install_skill(data), 201
+            if method == "POST" and path.startswith("/api/skills/") and path.endswith("/sync"):
+                skill_name = path[len("/api/skills/") : -len("/sync")]
+                return s.sync_skill(skill_name), 200
+            if method == "PATCH" and path.startswith("/api/skills/"):
+                skill_name = path[len("/api/skills/") :]
+                return s.update_skill(skill_name, data), 200
+            if method == "DELETE" and path.startswith("/api/skills/"):
+                skill_name = path[len("/api/skills/") :]
+                return s.delete_skill(skill_name), 200
         except (TypeError, KeyError, ValueError, CoreAiHeadError, CoreDelegationError) as exc:
             raise HTTPError(400, str(exc)) from exc
         raise HTTPError(404, "Not found", "not_found")
