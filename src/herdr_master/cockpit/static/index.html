@@ -42,7 +42,7 @@
     <button id="tab-crons" role="tab" aria-controls="view-crons" data-view="crons"><span data-i18n="nav.crons">Crons</span> <span id="crons-badge" class="count-badge" hidden></span></button>
     <button id="tab-tasks" role="tab" aria-controls="view-tasks" data-view="tasks"><span data-i18n="nav.tasks">Tasks</span> <span id="tasks-badge" class="count-badge" hidden></span></button>
   </nav>
-  <div class="fleet-heading"><div><span class="eyebrow" data-i18n="fleet.eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1><span data-i18n="fleet.title">Fleet</span> <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help" data-i18n-aria-label="fleet.helpToggle" data-i18n-title="fleet.help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command" title="Run a command" data-i18n-aria-label="fleet.runCommand" data-i18n-title="fleet.runCommand"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6.5 16.5l1.4-1.4L10.3 12.7 7.9 10.3 6.5 11.7l1 1-1 1zm5.5.5h5v-2h-5v2z"/></svg></button><button id="spawn-open" class="icon-button" aria-label="New terminal" title="New terminal" data-i18n-aria-label="fleet.newTerminal" data-i18n-title="fleet.newTerminal"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></button><button id="fast-aihead-open" class="icon-button icon-button-accent" aria-label="Fast launch: pick folder, launch with defaults" title="Fast launch: pick folder, launch with defaults" data-i18n-aria-label="fleet.fastLaunch" data-i18n-title="fleet.fastLaunch"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v11h3v9l7-12h-4l4-8z"/></svg></button></div></div>
+  <div class="fleet-heading"><div><span class="eyebrow" data-i18n="fleet.eyebrow">COMMAND NETWORK</span><div class="fleet-title-row"><h1><span data-i18n="fleet.title">Fleet</span> <span id="fleet-count">0</span></h1><button id="fleet-help-toggle" type="button" class="help-icon-button" aria-expanded="false" aria-controls="fleet-help-panel" aria-label="Toggle fleet help" title="Fleet help" data-i18n-aria-label="fleet.helpToggle" data-i18n-title="fleet.help">?</button></div></div><div class="fleet-heading-actions"><button id="spawn-command-open" class="icon-button" aria-label="Run a command — open a shell or custom command terminal" title="Run a command — open a shell or custom command terminal" data-i18n-aria-label="fleet.runCommand" data-i18n-title="fleet.runCommand"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6.5 16.5l1.4-1.4L10.3 12.7 7.9 10.3 6.5 11.7l1 1-1 1zm5.5.5h5v-2h-5v2z"/></svg></button><button id="spawn-open" class="icon-button" aria-label="New terminal — launch a shell, AI agent, or saved expert" title="New terminal — launch a shell, AI agent, or saved expert" data-i18n-aria-label="fleet.newTerminal" data-i18n-title="fleet.newTerminal"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg></button><button id="fast-aihead-open" class="icon-button icon-button-accent" aria-label="Fast launch — pick a folder and launch with defaults" title="Fast launch — pick a folder and launch with defaults" data-i18n-aria-label="fleet.fastLaunch" data-i18n-title="fleet.fastLaunch"><svg class="md-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v11h3v9l7-12h-4l4-8z"/></svg></button></div></div>
   <div id="fleet-help-panel" class="help fleet-help-panel" hidden><p>AiHead sessions manage workers. Child terminals belong to a parent; standalone terminals have no parent. Inspectors surface plans and questions. Finished terminals are hidden until enabled. Click any row to open it.</p></div><div id="health" class="health" title="Connecting to Herdr Core" aria-label="Connecting to Herdr Core"><span class="health-dot" aria-hidden="true"></span><span class="health-label" data-i18n="fleet.connectingEllipsis">Connecting…</span><span class="health-meta"></span></div>
   <div class="fleet-filter-row"><label class="sr-only" for="fleet-search" data-i18n="fleet.filterLabel">Filter terminals</label><input id="fleet-search" type="search" placeholder="Filter… (/)" data-i18n-placeholder="fleet.filterPlaceholder" aria-keyshortcuts="/"><label class="fleet-finished-toggle" title="Show finished terminals" data-i18n-title="fleet.showFinished"><input id="show-finished" type="checkbox" aria-label="Show finished terminals" data-i18n-aria-label="fleet.showFinished"><span data-i18n="fleet.fin">Fin</span><span id="hidden-count"></span></label></div>
   <div id="fleet-list" class="fleet-list"></div>
@@ -124,6 +124,10 @@
     <label><span data-i18n="tasks.field.status">Status</span> <select id="task-status-input" name="status"><option value="pending" selected data-i18n="status.pending">Pending</option><option value="running" data-i18n="status.running">Running</option></select></label>
     <div class="button-row"><button type="submit" class="primary" data-i18n="btn.saveTask">Save task</button><button id="task-add-cancel" type="button" data-i18n="btn.cancel">Cancel</button></div>
   </form>
+  <div id="tasks-toolbar" class="task-toolbar">
+    <div id="tasks-filters" class="task-filter-pills" role="group" aria-label="Filter tasks by status"></div>
+    <input id="tasks-search" class="task-search" type="search" placeholder="Search tasks…" aria-label="Search tasks" data-i18n-placeholder="tasks.searchPlaceholder">
+  </div>
   <div id="tasks-list" class="card task-list" aria-live="polite"></div>
 </section>
   <section id="view-skills" class="view" role="tabpanel" aria-labelledby="tab-skills" aria-label="Skills Hub" hidden><div class="page-heading"><div><span class="eyebrow" data-i18n="skills.eyebrow">KNOWLEDGE &amp; DELEGATION</span><h2 data-i18n="skills.title">Skills Hub</h2><p data-i18n="skills.subtitle">Inspect the playbook. Launch with intent.</p></div></div><details class="help" open><summary>? Skills Hub help</summary><p>Explore /aihead (AiHead), /ergo (delivery pipeline), /council (collaborative planning), and /orchestration (native agent pipeline), and sync canonical skills to harnesses on the connected <code>hc</code> host.</p></details><div class="grid two"><article class="card wide"><h3>Canonical skills</h3><div id="skill-buttons" class="button-row"></div><p id="skill-description"></p><button id="skill-launch" type="button" class="primary">Launch with /aihead</button><label>Harness overlay <select id="skill-harness"><option value="">None</option></select></label><div class="button-row" id="skill-parts"><button data-part="body">SKILL.md</button><button data-part="core_overlay">Core overlay</button><button data-part="harness_overlay">Harness overlay</button><button data-part="rendered">Rendered</button></div><pre id="skill-content" class="reader">Select a skill.</pre></article><article class="card wide"><h3>Host harnesses &amp; skill sync (via hc)</h3><p>Detect harnesses installed on the connected <code>hc</code> host and install or update all canonical skills directly onto it — works seamlessly when the Cockpit runs in Docker.</p><div id="host-capabilities">Click "Detect host harnesses" to probe the connected <code>hc</code> host.</div><label class="check"><input id="host-sync-all" type="checkbox"> Install for all catalog harnesses (not only detected)</label><div class="button-row"><button id="host-detect" type="button">Detect host harnesses</button><button id="host-sync-skills" type="button" class="primary">Install / Sync Skills to Host</button><button id="skills-manage-harnesses" type="button">Manage / Install Harnesses</button></div><p id="host-sync-status" role="status" aria-live="polite"></p></article></div></section>
@@ -568,9 +572,9 @@
     <label id="spawn-type-field">Terminal type (required)
       <select name="terminal_type" required autofocus aria-label="Terminal type (required)" aria-controls="spawn-folder spawn-agent spawn-expert-section">
         <option value="" disabled selected>Choose terminal type</option>
-        <option value="shell">Shell</option>
-        <option value="agent">Harness</option>
-        <option value="expert">Expert</option>
+        <option value="shell">Shell (terminal)</option>
+        <option value="agent">AI Agent (harness)</option>
+        <option value="expert">Saved Expert</option>
       </select>
     </label>
     <div id="spawn-expert-section" hidden>
@@ -590,33 +594,16 @@
       <datalist id="folder-options"></datalist>
       <div id="folder-chips" class="folder-chips" role="group" aria-label="Favorite and recent folders"></div>
     </div>
-    <label id="spawn-name" hidden>Session name<input name="name" placeholder="e.g. aihead-myproject" autocomplete="off"></label>
     <div id="spawn-command" hidden>
-      <label>Template<select name="template"><option value="">Custom command</option></select></label>
       <label>Command (optional)<textarea name="argv" placeholder="Leave empty for the default shell, or enter a command"></textarea></label>
-      <label class="check"><input name="keep" type="checkbox"> Keep after exit</label>
     </div>
     <fieldset id="spawn-agent" hidden disabled>
       <legend>Harness options</legend>
       <label id="spawn-skill-select-wrap">Skill (optional)<select name="skill" aria-label="Skill (optional)" aria-controls="spawn-skill"><option value="">No skill</option><option value="aihead">/aihead — Autonomous Technical AiHead</option><option value="ergo">/ergo — Full Feature Pipeline</option><option value="council">/council — Multi-Model Planning Council (Plan Only)</option><option value="orchestration">/orchestration — Single-Harness Native Pipeline</option></select></label>
+      <p id="spawn-skill-helper" class="spawn-skill-helper">Leave empty for a plain agent session, or pick a workflow skill.</p>
       <p id="spawn-defaults" class="chip" hidden></p>
-      <div class="spawn-agent-options">
-        <label>Harness<select name="harness" class="harness-options" aria-label="Harness"><option value="">Default</option></select></label>
-        <label>Model<select name="model_select" id="spawn-model-select" aria-label="Model" aria-controls="spawn-model-custom-wrap"><option value="">Default / Auto</option></select></label>
-        <label>Effort<select name="effort" aria-label="Effort" aria-describedby="spawn-effort-hint"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label>
-      </div>
-      <div class="spawn-model-controls">
-        <label class="check"><input id="spawn-model-show-all" type="checkbox"> Show all</label>
-        <button type="button" id="spawn-model-refresh" class="spawn-model-refresh">Refresh models</button>
-        <span id="spawn-model-status" class="spawn-model-status" aria-live="polite" hidden></span>
-      </div>
-      <p id="spawn-effort-hint" hidden>This harness does not support effort without a skill.</p>
-      <label id="spawn-model-custom-wrap" hidden>Custom model<input name="model_custom" placeholder="e.g. provider/model-id" autocomplete="off"></label>
       <div id="spawn-skill" hidden>
         <label><span id="spawn-intent-label">Task / Objective / Intent</span><textarea name="intent"></textarea></label>
-        <label id="spawn-automode" class="check" hidden><input name="automode" type="checkbox"> Automode</label>
-        <label id="spawn-merge-requests" class="check" hidden><input name="use_merge_requests" type="checkbox" checked> Use Merge Requests</label>
-        <label id="spawn-standalone" class="check"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label>
       </div>
       <div id="spawn-expert-task-wrap" hidden>
         <label for="spawn-expert-task">Initial task (optional)
@@ -624,6 +611,38 @@
         </label>
       </div>
     </fieldset>
+    <details id="spawn-advanced" class="spawn-advanced" hidden>
+      <summary class="spawn-advanced-summary">
+        <span>Advanced options</span>
+        <span id="spawn-advanced-summary" class="spawn-advanced-meta"></span>
+      </summary>
+      <div class="spawn-advanced-body">
+        <label id="spawn-name" hidden>Session name<input name="name" placeholder="e.g. aihead-myproject" autocomplete="off"></label>
+        <div id="spawn-command-advanced" hidden>
+          <label>Template<select name="template"><option value="">Custom command</option></select></label>
+          <label class="check"><input name="keep" type="checkbox"> Keep after exit</label>
+        </div>
+        <div id="spawn-agent-advanced" hidden>
+          <div class="spawn-agent-options">
+            <label>Harness<select name="harness" class="harness-options" aria-label="Harness"><option value="">Default</option></select></label>
+            <label>Model<select name="model_select" id="spawn-model-select" aria-label="Model" aria-controls="spawn-model-custom-wrap"><option value="">Default / Auto</option></select></label>
+            <label>Effort<select name="effort" aria-label="Effort" aria-describedby="spawn-effort-hint"><option value="">Default / Auto</option><option>low</option><option>medium</option><option>high</option><option>max</option></select></label>
+          </div>
+          <div class="spawn-model-controls">
+            <label class="check"><input id="spawn-model-show-all" type="checkbox"> Show all</label>
+            <button type="button" id="spawn-model-refresh" class="spawn-model-refresh">Refresh models</button>
+            <span id="spawn-model-status" class="spawn-model-status" aria-live="polite" hidden></span>
+          </div>
+          <p id="spawn-effort-hint" hidden>This harness does not support effort without a skill.</p>
+          <label id="spawn-model-custom-wrap" hidden>Custom model<input name="model_custom" placeholder="e.g. provider/model-id" autocomplete="off"></label>
+          <div class="spawn-flag-checks">
+            <label id="spawn-automode" class="check" hidden title="Run AiHead autonomously without pausing for confirmation"><input name="automode" type="checkbox"> Automode</label>
+            <label id="spawn-merge-requests" class="check" hidden title="Create merge/pull requests for completed work"><input name="use_merge_requests" type="checkbox" checked> Use Merge Requests</label>
+            <label id="spawn-standalone" class="check" title="Allow running this workflow standalone without a parent AiHead"><input name="allow_standalone" type="checkbox" checked> Allow standalone</label>
+          </div>
+        </div>
+      </div>
+    </details>
     </div>
     <div id="spawn-panel-run-config" role="tabpanel" aria-labelledby="spawn-tab-run-config" hidden>
       <div class="run-config-header">
@@ -659,15 +678,41 @@
   </form>
 </dialog>
 <dialog id="folder-dialog" aria-labelledby="folder-title">
-  <h2 id="folder-title" data-i18n="dialog.browseFolders">Browse folders</h2>
-  <div class="folder-navigation">
-    <button type="button" id="folder-roots" autofocus>Browse roots</button>
-    <button type="button" id="folder-parent" disabled>Up to parent</button>
+  <div class="folder-dialog-head">
+    <h2 id="folder-title" data-i18n="dialog.browseFolders">Browse folders</h2>
+    <div id="folder-mode-tabs" class="folder-mode-tabs" role="tablist" aria-label="Folder dialog mode" hidden>
+      <button type="button" id="folder-tab-browse" role="tab" aria-selected="true" aria-controls="folder-pane-browse">Pick folder</button>
+      <button type="button" id="folder-tab-quick" role="tab" aria-selected="false" aria-controls="folder-fast-launch">Quick launch</button>
+    </div>
   </div>
-  <input id="folder-path-input" type="text" placeholder="Type or paste a folder path and press Enter" autocomplete="off" spellcheck="false" aria-label="Folder path">
-  <p id="folder-path" hidden></p>
-  <p id="folder-status" role="status"></p>
-  <ul id="folder-entries" aria-label="Folders"></ul>
+  <div id="folder-pane-browse" class="folder-browser-layout">
+    <aside class="folder-sidebar" aria-label="Folder shortcuts">
+      <div class="folder-sidebar-group">
+        <span class="folder-sidebar-label">Locations</span>
+        <button type="button" id="folder-roots" class="folder-sidebar-btn" autofocus>Browse roots</button>
+        <button type="button" id="folder-parent" class="folder-sidebar-btn" disabled>Up to parent</button>
+      </div>
+      <div id="folder-sidebar-favorites-group" class="folder-sidebar-group" hidden>
+        <span class="folder-sidebar-label">Favorites</span>
+        <div id="folder-sidebar-favorites" class="folder-sidebar-list"></div>
+      </div>
+      <div id="folder-sidebar-recent-group" class="folder-sidebar-group" hidden>
+        <span class="folder-sidebar-label">Recent</span>
+        <div id="folder-sidebar-recent" class="folder-sidebar-list"></div>
+      </div>
+    </aside>
+    <div class="folder-main">
+      <div class="folder-path-bar">
+        <nav id="folder-breadcrumbs" class="folder-breadcrumbs" aria-label="Current path"></nav>
+        <button type="button" id="folder-path-toggle" class="folder-path-toggle" title="Edit path manually" aria-label="Edit path manually" aria-expanded="false">Edit</button>
+      </div>
+      <input id="folder-path-input" type="text" placeholder="Type or paste a folder path and press Enter" autocomplete="off" spellcheck="false" aria-label="Folder path" hidden>
+      <input id="folder-filter" class="folder-filter-input" type="search" placeholder="Filter folders..." autocomplete="off" spellcheck="false" aria-label="Filter folders">
+      <p id="folder-path" hidden></p>
+      <p id="folder-status" role="status"></p>
+      <ul id="folder-entries" aria-label="Folders"></ul>
+    </div>
+  </div>
   <div id="folder-fast-launch" hidden>
     <div id="folder-quick-recent-group" class="folder-fast-group" hidden>
       <span class="folder-fast-label" data-i18n="quick.recentFolders">Recent folders</span>
