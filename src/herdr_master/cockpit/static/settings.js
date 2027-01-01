@@ -22,7 +22,6 @@ const LEGACY_SYSTEM_TAB_MAP = {
   harnesses: 'harnesses',
   catalog: 'catalog',
   devices: 'devices',
-  diagnostics: 'diagnostics',
 };
 
 const LEGACY_TAB_MAP = {

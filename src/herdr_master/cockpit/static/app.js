@@ -218,7 +218,7 @@ $('#attach-file').addEventListener('click', () => $('#attachment-input').click()
 $('#attachment-input').addEventListener('change', event => { const file=event.target.files[0]; const view=state.views.get(state.selected); if (file && view) view.attach(file); event.target.value=''; });
 function fields(form) { const result={}; for(const [key,value] of new FormData(form)) if(value !== '') result[key]=value; return result; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
-function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault'].includes(name)); closeFleetSettings(); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
+function switchView(name, opts = {}) { if(name!=='agent-chat') agentChatSTTController.cancel(); else sttController.cancel(); $$('.view').forEach(el => {el.hidden=el.id!==`view-${name}`;}); $$('[data-view]').forEach(el=>{const isActive=el.dataset.view===name; el.classList.toggle('active',isActive); if(el.getAttribute('role')==='tab'){el.setAttribute('aria-selected',String(isActive)); el.tabIndex=isActive?0:-1;} else if(isActive){el.setAttribute('aria-current','page');} else {el.removeAttribute('aria-current');}}); $('#fleet-settings-toggle')?.classList.toggle('has-active',['skills','experts','settings','system','persona','vault'].includes(name)); closeFleetSettings(); if(name==='vault') loadVaultView().catch(e=>showVaultError(e.message)); if(name==='persona' && !personaLoaded) loadPersona().catch(e=>notice(e.message)); if(name==='experts') loadExpertsView().catch(e=>notice(e.message)); if(name==='inbox') {refreshInbox().catch(e=>notice(e.message));refreshReminders().catch(e=>notice(e.message));} if(name==='agent-chat') {markAgentChatRead();const list=$('#agent-chat-list');list.scrollTop=list.scrollHeight;refreshAgentChat().catch(e=>notice(e.message));} if(name==='plans') refreshPlans().catch(e=>notice(e.message)); if(name==='crons') refreshCrons().catch(e=>notice(e.message)); if(name==='tasks') refreshTasks().catch(e=>notice(e.message)); if(name==='terminals') {requestAnimationFrame(()=>state.views.forEach(view=>view.resize()));refreshTerminalSkillWarning();} if(name==='settings') {settingsController.load().then(()=>renderSystemVoice()).catch(e=>notice(e.message));} if(name==='system') {if(opts.subtab) setSystemTab(opts.subtab); ensureSystemTabLoaded(systemState.activeTab).catch(e=>notice(e.message));} if(name==='skills') {loadSkills();loadRuns();} closeMobileFleet(); }
 $$('[data-view]').forEach(el=>el.addEventListener('click',()=>switchView(el.dataset.view)));
 const fleetMedia=matchMedia('(max-width: 959px)');
 const shell=$('.shell'), fleet=$('#fleet'), resizer=$('#fleet-resizer');
@@ -513,7 +513,7 @@ function renderFleet() {
     container.append(hostSection);
   }
   if(!container.children.length) container.append(text('p',tr('fleet.noMatching','No matching terminals.'),'fleet-empty'));
-  $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); const current=select.value; select.replaceChildren(new Option(tr('fleet.selectTerminal','Select terminal'),'')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current;
+  $('#fleet-count').textContent=all.length; const select=$('#worker-parent'); if(select) { const current=select.value; select.replaceChildren(new Option(tr('fleet.selectTerminal','Select terminal'),'')); for(const t of live) select.add(new Option(label(t),addr(t))); select.value=current; }
 }
 async function refreshFleet() {
   if (refreshFleet.flight) { refreshFleet.again = true; return refreshFleet.flight; }
@@ -2049,8 +2049,7 @@ function renderProposal(result) { const node=$('#proposal-result'); node.replace
 for(const [id,url] of [['proposal-submit','/api/proposal'],['route-submit','/api/route/validate']]) $(`#${id}`).onclick=action(async()=>{const override=$('#proposal-input').value.trim(); const plan={workflow:$('#proposal-workflow').value,worker_mode:$('#proposal-mode').value}; for(const role of ['scout','architect','reviewer']) {const value=$(`#proposal-${role}`).value.trim();if(value) plan[role]=value;} const reason=$('#proposal-reason').value.trim(), reasons={}; if(reason) for(const key of ['workflow','worker_mode','scout','architect','reviewer']) reasons[key]=reason; const payload=override?JSON.parse(override):id==='proposal-submit'?{plan,planning_only:plan.workflow==='council',trivial:plan.workflow==='direct',reasons}:plan; renderProposal(await api(url,'POST',payload));});
 $('#reply-form').onsubmit=action(async e=>{e.preventDefault();await api(`${path($('#reply-target').value)}/send`,'POST',{text:$('#reply-text').value,force:false});$('#reply-text').value='';notice('Reply sent.');});
 
-function renderSquad(data) { const node=$('#squad');if(!node)return;node.replaceChildren(); const squad=data.squad||{}, sources=data.sources||{}; const rows=[]; for(const role of ['scout','architect','reviewer']) {const b=squad[role]||{};rows.push([role,b.harness||b.kind,b.model,b.effort,sources[role]]);} const pool=squad.worker_pool||data.worker_pool||[]; for(const b of Array.isArray(pool)?pool:(pool.shortlist||pool.workers||[])) rows.push(['worker pool',b.harness||b.kind,b.model,b.effort,sources.worker_pool]);table(node,['Role','Harness','Model','Effort','Source'],rows); }
-async function loadSkills() { try {const [skills,catalog,squad]=await Promise.all([api('/api/skills'),api('/api/catalog'),api('/api/squad?mode=core')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');if(buttons) { buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} } const harnesses=catalog.core_capabilities?.harnesses||{}; const tbody=$('#capabilities');if(tbody) tbody.replaceChildren();const select=$('#skill-harness');const previous=select?select.value:'';if(select) select.replaceChildren(new Option('None',''));for(const [name,cap] of Object.entries(harnesses)) {if(select) select.add(new Option(name,name));if(tbody) { const row=document.createElement('tr');for(const v of [name,cap.head_supported,cap.worker_supported,cap.prompt_delivery,cap.prompt_visibility,cap.route_verified])row.append(text('td',v??'—'));tbody.append(row);} }if(select) select.value=previous;renderSquad(squad);await loadSkillDetail();}catch(e){notice(e.message);} }
+async function loadSkills() { try {const [skills,catalog]=await Promise.all([api('/api/skills'),api('/api/catalog')]);state.skills=skills.skills||[];const buttons=$('#skill-buttons');if(buttons) { buttons.replaceChildren();for(const item of skills.skills||[]) {const name=typeof item==='string'?item:item.name;const b=text('button',`/${name}`);b.title=item.description||'';b.onclick=()=>{state.skill=name;loadSkillDetail();};buttons.append(b);} } const harnesses=catalog.core_capabilities?.harnesses||{}; const select=$('#skill-harness');const previous=select?select.value:'';if(select) select.replaceChildren(new Option('None',''));for(const name of Object.keys(harnesses)) {if(select) select.add(new Option(name,name));}if(select) select.value=previous;await loadSkillDetail();}catch(e){notice(e.message);} }
 function renderTerminalSkillWarning(data) {
   const missingByHarness = data?.missing_skills || {};
   const harnesses = Object.keys(missingByHarness);
@@ -2525,12 +2524,11 @@ async function cancelHostHarnessJob(jobId) {
   await refreshFleet().catch(() => {});
 }
 
-const SYSTEM_TABS = ['harnesses', 'catalog', 'voice', 'devices', 'diagnostics'];
-const LEGACY_SYSTEM_ROUTES = new Set(['system', 'harnesses', 'catalog', 'voice-tools', 'devices', 'diagnostics']);
+const SYSTEM_TABS = ['harnesses', 'catalog', 'devices'];
+const LEGACY_SYSTEM_ROUTES = new Set(['system', 'harnesses', 'catalog', 'devices']);
 const SETTINGS_SUBROUTES = new Set(['aihead', 'workflows', 'ergo', 'orchestration', 'council', 'delegation', 'models', 'available', 'voice', 'stt']);
 const systemState = {
   activeTab: 'harnesses',
-  coderPreviewReq: 0,
   sttTesting: false,
   sttBusy: false,
 };
@@ -2627,81 +2625,10 @@ function populateSystemHarnessSelect(selectEl, harnesses) {
   else if (harnesses.length) selectEl.value = harnesses[0].value;
 }
 
-function renderSystemRatingsTable() {
-  const tbody = $('#system-ratings-body');
-  if (!tbody) return;
-  const query = ($('#system-ratings-filter')?.value || '').trim().toLowerCase();
-  const entries = settingsController.getRatingsEntries().filter(item => {
-    if (!query) return true;
-    return item.harness.toLowerCase().includes(query) || item.model_id.toLowerCase().includes(query);
-  });
-  tbody.replaceChildren();
-  if (!entries.length) {
-    const tr = document.createElement('tr');
-    const td = text('td', 'No matching models.');
-    td.colSpan = 5;
-    tr.append(td);
-    tbody.append(tr);
-    return;
-  }
-  for (const item of entries) {
-    const tr = document.createElement('tr');
-    const r = item.rating;
-    const tierText = r
-      ? `T${r.effective_worker_tier ?? r.worker_tier ?? '?'}${r.worker_tier_override ? ' (manual)' : ''}`
-      : (item.default_worker_tier ? `T${item.default_worker_tier} (preset)` : '—');
-    const scoreText = r ? `I:${r.intelligence} C:${r.coding} S:${r.speed}` : 'unrated';
-    const inspectBtn = text('button', 'Inspect');
-    inspectBtn.type = 'button';
-    inspectBtn.setAttribute('aria-label', `Inspect rating for ${item.harness}:${item.model_id}`);
-    inspectBtn.addEventListener('click', () => settingsController.openRatingInspector(item.harness, item.model_id, r));
-    const btnTd = document.createElement('td');
-    btnTd.append(inspectBtn);
-    tr.append(
-      text('td', item.harness),
-      (() => { const td = document.createElement('td'); td.append(text('code', item.model_id)); return td; })(),
-      (() => { const td = document.createElement('td'); td.append(text('span', scoreText, `chip ${r ? 'good' : 'muted'}`)); return td; })(),
-      text('td', tierText),
-      btnTd,
-    );
-    tbody.append(tr);
-  }
-}
-
-async function refreshSystemCoderPreview() {
-  const box = $('#system-coder-diagnostics');
-  const mode = $('#system-coder-mode')?.value || 'herdr';
-  const harness = $('#system-coder-harness')?.value || '';
-  if (!box || !harness) return;
-  const reqId = ++systemState.coderPreviewReq;
-  box.replaceChildren(text('p', 'Loading coder scope preview...', 'settings-hint'));
-  try {
-    const p = await settingsController.previewCoderScope({mode, harness});
-    if (reqId !== systemState.coderPreviewReq) return;
-    const fmt = list => (list === null || list === undefined ? 'inherit' : list.length ? list.join(', ') : 'empty ([])');
-    const dl = document.createElement('dl');
-    dl.className = 'settings-diag-list';
-    for (const [labelText, valueText, cls] of [
-      ['Source', p?.source || '—', ''],
-      ['Saved key', fmt(p?.saved_key), ''],
-      ['Effective', fmt(p?.effective), ''],
-      ['Advisory', p?.advisories?.length ? p.advisories.join('; ') : 'none', p?.advisories?.length ? 'warning' : ''],
-    ]) {
-      dl.append(text('dt', labelText), text('dd', valueText, cls));
-    }
-    box.replaceChildren(dl);
-  } catch (err) {
-    if (reqId !== systemState.coderPreviewReq) return;
-    box.replaceChildren(text('p', err.message || 'Failed to load coder scope preview.', 'field-error'));
-  }
-}
-
 function renderSystemCatalog() {
   const harnesses = settingsController.getHarnesses();
   populateSystemHarnessSelect($('#system-catalog-harness'), harnesses);
-  populateSystemHarnessSelect($('#system-coder-harness'), harnesses);
   renderSystemRefreshButtons();
-  renderSystemRatingsTable();
 }
 
 function renderSystemVoice() {
@@ -2721,19 +2648,6 @@ function renderSystemVoice() {
   if (clearBtn) clearBtn.disabled = systemState.sttBusy || stt.api_key_source !== 'stored';
 }
 
-function renderSystemOrchProfile() {
-  const box = $('#system-orch-profile');
-  if (!box) return;
-  const info = settingsController.getOrchestrationProfile();
-  box.replaceChildren();
-  if (!info) {
-    box.append(text('p', 'Orchestration profile unavailable.', 'settings-hint'));
-    return;
-  }
-  box.append(text('p', `Active native harness: ${info.harness}`, 'settings-hint'));
-  table(box, ['Role', 'Model', 'Effort'], info.rows.map(r => [r.role, r.model, r.effort]));
-}
-
 async function ensureSystemTabLoaded(tabId) {
   if (tabId === 'harnesses') {
     await Promise.all([settingsController.ensureLoaded().catch(() => {}), loadHostHarnesses(false)]);
@@ -2742,22 +2656,11 @@ async function ensureSystemTabLoaded(tabId) {
   if (tabId === 'catalog') {
     await settingsController.ensureLoaded();
     renderSystemCatalog();
-    await Promise.all([loadAihead(), refreshSystemCoderPreview()]);
-    return;
-  }
-  if (tabId === 'voice') {
-    await settingsController.ensureLoaded();
-    renderSystemVoice();
+    await loadAihead();
     return;
   }
   if (tabId === 'devices') {
     await loadDevices();
-    return;
-  }
-  if (tabId === 'diagnostics') {
-    await settingsController.ensureLoaded().catch(() => {});
-    renderSystemOrchProfile();
-    await Promise.all([loadAihead(), loadSkills()]);
   }
 }
 
@@ -2791,10 +2694,6 @@ $('#system-evaluate-models')?.addEventListener('click', action(async () => {
     if (btn) btn.disabled = false;
   }
 }));
-$('#system-coder-mode')?.addEventListener('change', () => refreshSystemCoderPreview());
-$('#system-coder-harness')?.addEventListener('change', () => refreshSystemCoderPreview());
-$('#system-ratings-filter')?.addEventListener('input', () => renderSystemRatingsTable());
-
 $('#system-stt-key-set')?.addEventListener('click', async () => {
   const input = $('#system-stt-api-key');
   const msg = $('#system-stt-key-message');
@@ -2889,8 +2788,6 @@ $('#host-harness-sync-btn')?.addEventListener('click', action(async () => {
 async function loadSkillDetail() {try {const harness=$('#skill-harness').value;state.skillDetail=await api(`/api/skills/${encodeURIComponent(state.skill)}${harness?`?harness=${encodeURIComponent(harness)}`:''}`);renderSkill();}catch(e){notice(e.message);}}
 function renderSkill() {$('#skill-description').textContent=state.skills.find(s=>s.name===state.skill)?.description||'';$('#skill-launch').textContent=`Launch with /${state.skill}`;$('#skill-content').textContent=state.skillDetail?.[state.part]||'No content available.';}
 $('#skill-harness').onchange=loadSkillDetail;$('#skill-parts').onclick=e=>{const b=e.target.closest('[data-part]');if(b){state.part=b.dataset.part;renderSkill();}};
-$('#workflow-form').onsubmit=action(async e=>{e.preventDefault();const data=fields(e.currentTarget);data.allow_standalone=e.currentTarget.elements.allow_standalone.checked;const result=await api('/api/workflows/launch','POST',data);notice(`Workflow ${result.state}: ${result.reason||result.address||''}`);await refreshFleet();if(result.address)openTerminal(result.address);});
-$('#worker-form').onsubmit=action(async e=>{e.preventDefault();const result=await api('/api/workers/launch','POST',fields(e.currentTarget));notice(`Worker ${result.state}: ${result.reason||result.address||''}`);await refreshFleet();if(result.address)openTerminal(result.address);});
 async function readArtifact(relative) { const result=await api(`/api/runs/artifact?path=${encodeURIComponent(relative)}`);$('#artifact-title').textContent=result.path;$('#artifact-content').textContent=result.content;switchView('skills');$('#reports').open=true; }
 async function loadRuns() {try {const data=await api('/api/runs');const list=$('#runs-list'), inspector=$('#inspector-artifacts');list.replaceChildren();inspector.replaceChildren();for(const run of data.runs||[]) {const details=document.createElement('details');const summary=text('summary',run.run_id);details.append(summary);for(const file of run.files||[]) {const name=typeof file==='string'?file:(file.path||file.name);if(!name)continue;const relative=name.startsWith(`${run.run_id}/`)?name:`${run.run_id}/${name}`;const b=text('button',name);b.onclick=action(()=>readArtifact(relative));details.append(b);if(/(?:^|\/)(?:plan|scout_report|final_plan|review_report)\.md$/.test(name)){const link=text('button',`${run.run_id} / ${name}`);link.onclick=action(()=>readArtifact(relative));inspector.append(link);}}list.append(details);}if(!(data.runs||[]).length)list.append(text('p','No runs found.'));}catch(e){notice(e.message);}}
 $('#runs-refresh').onclick=loadRuns;
@@ -2929,7 +2826,6 @@ const settingsController = createSettingsController({
     await Promise.all([loadAihead(), loadSkills(), refreshSTTStatus()]);
     renderHostHarnesses();
     renderSystemVoice();
-    renderSystemOrchProfile();
   },
   onHarnessesChanged: () => renderHostHarnesses(),
   onModelsRefreshed: async () => {
@@ -2952,10 +2848,11 @@ function resolveInitialRoute(pathname = location.pathname, hash = location.hash)
   if (parts[0] === 'experts' || candidate === 'experts' || pathname === '/experts') {
     return {view: 'experts'};
   }
+  if ((parts[0] === 'system' && (parts[1] === 'voice' || parts[1] === 'voice-tools')) || candidate === 'voice-tools') {
+    return {view: 'settings', settingsTab: 'voice'};
+  }
   if (parts[0] === 'system' || LEGACY_SYSTEM_ROUTES.has(candidate)) {
-    const mapped = candidate === 'voice-tools' || candidate === 'voice' && parts[0] === 'system'
-      ? 'voice'
-      : (SYSTEM_TABS.includes(candidate) ? candidate : 'harnesses');
+    const mapped = SYSTEM_TABS.includes(candidate) ? candidate : 'harnesses';
     return {view: 'system', subtab: mapped};
   }
   if (parts[0] === 'settings' || pathname === '/aihead') {
@@ -2969,17 +2866,7 @@ function resolveInitialRoute(pathname = location.pathname, hash = location.hash)
 }
 
 function setupViews() {
-  const grid=$('#system-grid');
-  function card(title,...nodes) {const article=document.createElement('article');article.className='card';article.append(text('h3',title),...nodes);grid.append(article);}
-  const aiheadSlot=$('#system-aihead-status-slot');
-  if(aiheadSlot) aiheadSlot.append($('#aihead-status'));
-  const modelsSlot=$('#system-models-summary-slot');
-  if(modelsSlot) modelsSlot.append($('#models'));
-  card('Squad Preview',$('#squad'));
-  grid.append($('#capabilities').closest('article'));
-  const advanced=$('#proposal-result').closest('details.advanced'); advanced.querySelector('summary').textContent='Advanced: Proposal & Route Validator';grid.append(advanced);
   const reports=document.createElement('details');reports.id='reports';reports.className='card wide';reports.append(text('summary','Saved Reports (.orchestration/)'));const old=$('#legacy-runs');reports.append($('#runs-refresh'),old.querySelector('.archive'));$('#view-skills .grid').append(reports);
-  $('#workflow-form').closest('article').hidden=true;
   initSystemTabs();
   settingsController.init();
 }
