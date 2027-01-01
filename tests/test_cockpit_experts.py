@@ -1302,6 +1302,8 @@ async def test_api_experts_launch_overrides_404_and_env_token_safety(tmp_path, m
     from herdr_master.cockpit.services import CockpitServices
 
     monkeypatch.setattr("herdr_master.cockpit.services._in_docker", lambda: False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_MCP_URL", raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
     token = "launch-secret-token-123456"
     run_calls: list[dict] = []
 
@@ -1466,6 +1468,8 @@ async def test_api_experts_launch_overrides_404_and_env_token_safety(tmp_path, m
             "AIHEAD_COCKPIT_URL": "https://cockpit.internal:7420",
             "AIHEAD_COCKPIT_TOKEN": token,
             "X-Cockpit-Token": token,
+            "AIHEAD_COCKPIT_MCP_URL": "https://cockpit.internal:7420/mcp",
+            "AIHEAD_COCKPIT_MCP_TOKEN": token,
         }
     finally:
         await server_pub.stop()

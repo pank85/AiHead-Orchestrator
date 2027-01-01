@@ -1522,3 +1522,113 @@ def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path
     assert rmdir_calls == [junction_path]
     assert rmtree_calls == []
     assert (target_dir / "SKILL.md").is_file()
+
+
+def test_review_remote_target_does_not_leak_loopback_mcp_override_or_orphan_tokens(
+    tmp_path, monkeypatch
+):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+    from herdr_master.herdr import core_delegation
+
+    token = "review-secret-token-xyz"
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+    monkeypatch.setenv(MCP_URL_ENV, "http://127.0.0.1:7420/mcp")
+
+    local_bridge = _FakeBridge()
+    srv_loopback = CockpitServer(
+        CockpitConfig(
+            host="127.0.0.1",
+            port=7420,
+            token=token,
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth1",
+            connections_dir=tmp_path / "conns1",
+            experts_dir=tmp_path / "experts1",
+        ),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    # Remote peer must NOT receive loopback AIHEAD_COCKPIT_MCP_URL or token.
+    assert srv_loopback._prepare_launch_mcp_env(local_bridge, harness="claude", on="devbox") is None
+
+    # With public_origin set, remote peer must use public_origin/mcp, not loopback env override.
+    srv_pub = CockpitServer(
+        CockpitConfig(
+            host="127.0.0.1",
+            port=7420,
+            token=token,
+            project_root=tmp_path,
+            auth_dir=tmp_path / "auth2",
+            connections_dir=tmp_path / "conns2",
+            experts_dir=tmp_path / "experts2",
+            public_origin="https://cockpit.internal:7420",
+        ),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    remote_env = srv_pub._prepare_launch_mcp_env(local_bridge, harness="claude", on="devbox")
+    assert remote_env is not None
+    assert remote_env[MCP_URL_ENV] == "https://cockpit.internal:7420/mcp"
+    assert remote_env[MCP_TOKEN_ENV] == token
+
+    # Core delegation must NOT leak loopback URLs or orphan tokens to remote targets.
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "http://127.0.0.1:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_TOKEN", "loopback-tok")
+    monkeypatch.setenv("X-Cockpit-Token", "loopback-tok")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "http://127.0.0.1:7420/mcp")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_TOKEN", "loopback-mcp-tok")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(state="live", address="t-rem", reason="ok")
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "remote check",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+            on="devbox",
+        )
+    )
+    assert captured["kwargs"]["env"] is None
+
+    # Orphan token without URL must NOT leak even locally.
+    monkeypatch.delenv("AIHEAD_COCKPIT_URL", raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_MCP_URL", raising=False)
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "local check",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+        )
+    )
+    assert captured["kwargs"]["env"] is None
+
+    # Non-loopback URLs propagate cleanly to both remote workers and workflows.
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "https://cockpit.internal:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "https://cockpit.internal:7420/mcp")
+    asyncio.run(
+        core_delegation.launch_core_workflow(
+            "ergo",
+            "",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            allow_standalone=True,
+            on="devbox",
+        )
+    )
+    wf_env = captured["kwargs"]["env"]
+    assert wf_env is not None
+    assert wf_env["AIHEAD_COCKPIT_URL"] == "https://cockpit.internal:7420"
+    assert wf_env["AIHEAD_COCKPIT_MCP_URL"] == "https://cockpit.internal:7420/mcp"
+    assert wf_env["AIHEAD_COCKPIT_MCP_TOKEN"] == "loopback-mcp-tok"

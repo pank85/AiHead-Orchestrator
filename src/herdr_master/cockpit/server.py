@@ -276,6 +276,24 @@ class CockpitServer:
         cleaned = raw.strip()
         return cleaned or None
 
+    def _safe_mcp_override_url(self, *, is_remote_host: bool) -> str | None:
+        """Return a validated AIHEAD_COCKPIT_MCP_URL override safe for the target host."""
+        raw = os.environ.get(MCP_URL_ENV, "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return None
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"http", "https"} or not host:
+            return None
+        if host in {"0.0.0.0", "::"}:
+            return None
+        if is_remote_host and host in {"127.0.0.1", "localhost", "::1"}:
+            return None
+        return raw
+
     def _cockpit_env_for_target(
         self, bridge, *, on: str | None = None
     ) -> dict[str, str] | None:
@@ -312,7 +330,9 @@ class CockpitServer:
                 url = f"http://{bind_host}:{self.port}"
         if not url:
             return None
+        safe_mcp_override = self._safe_mcp_override_url(is_remote_host=is_remote_host)
         endpoint = resolve_mcp_endpoint(
+            override_url=safe_mcp_override or "",
             remote_cockpit_url=url,
             local_port=self.port,
             local_host=self.config.host,
@@ -334,17 +354,17 @@ class CockpitServer:
         on: str | None = None,
     ) -> dict[str, str] | None:
         """Build Cockpit + MCP env vars for a launched terminal without mutating disk."""
+        is_remote_host = (
+            on is not None or getattr(bridge, "is_remote", False) is True
+        )
         base_env = self._cockpit_env_for_target(bridge, on=on)
         token = self.config.token.strip()
-        env_override = os.environ.get(MCP_URL_ENV, "").strip()
-        if base_env is None and not env_override:
+        safe_mcp_override = self._safe_mcp_override_url(is_remote_host=is_remote_host)
+        if base_env is None and not safe_mcp_override:
             return None
         env: dict[str, str] = dict(base_env) if base_env is not None else {}
         remote_url = (
-            (base_env.get("AIHEAD_COCKPIT_URL") if base_env is not None else None)
-            or self.config.public_origin
-            or os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
-            or None
+            base_env.get("AIHEAD_COCKPIT_URL") if base_env is not None else None
         )
         harness_key = (
             str(harness).strip().lower()
@@ -354,6 +374,7 @@ class CockpitServer:
         if harness_key in SUPPORTED_MCP_HARNESSES:
             wiring = build_launch_mcp_wiring(
                 harness=harness_key,
+                override_url=safe_mcp_override or "",
                 remote_cockpit_url=remote_url,
                 local_port=self.port,
                 local_host=self.config.host,
@@ -363,6 +384,7 @@ class CockpitServer:
             env.update(wiring["env"])
         else:
             endpoint = resolve_mcp_endpoint(
+                override_url=safe_mcp_override or "",
                 remote_cockpit_url=remote_url,
                 local_port=self.port,
                 local_host=self.config.host,

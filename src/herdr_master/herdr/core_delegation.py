@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
+from urllib.parse import urlsplit
 
 from herdr_master.herdr import core_client
 
@@ -455,6 +456,48 @@ _COCKPIT_PROPAGATED_ENV_KEYS: tuple[str, ...] = (
     "AIHEAD_COCKPIT_TOKEN",
     "X-Cockpit-Token",
 )
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::"})
+
+
+def _is_propagatable_cockpit_url(raw_url: str | None, *, is_remote: bool) -> bool:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or not host:
+        return False
+    if host in _WILDCARD_HOSTS:
+        return False
+    if is_remote and host in _LOOPBACK_HOSTS:
+        return False
+    return True
+
+
+def _inherited_cockpit_env(*, is_remote: bool) -> dict[str, str]:
+    """Inherit safe Cockpit/MCP env vars from os.environ for child sessions.
+
+    Never leaks loopback/wildcard URLs or orphan bearer tokens to remote targets
+    (or from a Cockpit server process that only holds a token in os.environ).
+    """
+    inherited: dict[str, str] = {}
+    cockpit_url = (os.environ.get("AIHEAD_COCKPIT_URL") or "").strip()
+    if _is_propagatable_cockpit_url(cockpit_url, is_remote=is_remote):
+        inherited["AIHEAD_COCKPIT_URL"] = cockpit_url
+        for token_key in ("AIHEAD_COCKPIT_TOKEN", "X-Cockpit-Token"):
+            token_val = (os.environ.get(token_key) or "").strip()
+            if token_val:
+                inherited[token_key] = token_val
+    mcp_url = (os.environ.get("AIHEAD_COCKPIT_MCP_URL") or "").strip()
+    if _is_propagatable_cockpit_url(mcp_url, is_remote=is_remote):
+        inherited["AIHEAD_COCKPIT_MCP_URL"] = mcp_url
+        mcp_token = (os.environ.get("AIHEAD_COCKPIT_MCP_TOKEN") or "").strip()
+        if mcp_token:
+            inherited["AIHEAD_COCKPIT_MCP_TOKEN"] = mcp_token
+    return inherited
 
 
 async def delegate_core_task(
@@ -647,13 +690,10 @@ async def delegate_core_task(
         on=on,
         verify_cwd=verify_cwd,
     )
-    child_env_map: dict[str, str] = {}
+    is_remote_target = on is not None or getattr(bridge, "is_remote", False) is True
+    child_env_map: dict[str, str] = _inherited_cockpit_env(is_remote=is_remote_target)
     if active_run is not None:
         child_env_map[RUN_CONFIG_ENV] = active_run.to_env_json()
-    for key in _COCKPIT_PROPAGATED_ENV_KEYS:
-        raw_val = os.environ.get(key)
-        if isinstance(raw_val, str) and raw_val.strip():
-            child_env_map[key] = raw_val.strip()
     if env:
         child_env_map.update(dict(env))
     child_env: dict[str, str] | None = child_env_map or None
@@ -1189,17 +1229,19 @@ async def launch_core_workflow(
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent
 
-    child_env: dict[str, str] | None = dict(env) if env else None
+    is_remote_target = on is not None or getattr(bridge, "is_remote", False) is True
+    child_env_map: dict[str, str] = _inherited_cockpit_env(is_remote=is_remote_target)
+    if env:
+        child_env_map.update(dict(env))
     if active_run is not None:
-        child_env = dict(child_env or {})
-        child_env[RUN_CONFIG_ENV] = active_run.to_env_json()
+        child_env_map[RUN_CONFIG_ENV] = active_run.to_env_json()
     if startup_snapshot is not None:
         from herdr_master.pipeline.startup_binding import STARTUP_BINDING_ENV
 
         binding_path = os.environ.get(STARTUP_BINDING_ENV)
         if binding_path:
-            child_env = dict(child_env or {})
-            child_env[STARTUP_BINDING_ENV] = binding_path
+            child_env_map[STARTUP_BINDING_ENV] = binding_path
+    child_env: dict[str, str] | None = child_env_map or None
     return await delegate_core_child(
         argv,
         cwd=project,
