@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,17 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "aihead-cockpit"
 MCP_SERVER_VERSION = "1.0.0"
 MCP_URL_ENV = "AIHEAD_COCKPIT_MCP_URL"
+MCP_TOKEN_ENV = "AIHEAD_COCKPIT_MCP_TOKEN"
 MCP_SKILL_ROOTS_ENV = "AIHEAD_COCKPIT_SKILL_ROOTS"
+SUPPORTED_MCP_HARNESSES: tuple[str, ...] = (
+    "claude",
+    "codex",
+    "opencode",
+    "kilo",
+    "hermes",
+    "agy",
+    "pi",
+)
 
 # JSON-RPC 2.0 standard error codes
 JSONRPC_PARSE_ERROR = -32700
@@ -1101,3 +1112,280 @@ class _RPCError(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+# --- Phase 2: Harness MCP Auto-Wiring & Non-Destructive Config Registration ---
+
+
+def _normalize_harness(harness: str) -> str:
+    if not isinstance(harness, str):
+        raise ValueError("harness must be a string")
+    cleaned = harness.strip().lower()
+    if cleaned not in SUPPORTED_MCP_HARNESSES:
+        raise ValueError(
+            f"Unsupported harness {harness!r}; expected one of: {', '.join(SUPPORTED_MCP_HARNESSES)}"
+        )
+    return cleaned
+
+
+def build_mcp_env(
+    endpoint_url: str,
+    *,
+    token: str | None = None,
+    token_env_var: str = MCP_TOKEN_ENV,
+) -> dict[str, str]:
+    """Build environment variables for a launched harness to reach Cockpit MCP."""
+    normalized_url = _normalize_mcp_url(endpoint_url, preserve_explicit_path=True)
+    env: dict[str, str] = {MCP_URL_ENV: normalized_url}
+    if isinstance(token, str) and token.strip():
+        env[token_env_var] = token.strip()
+    return env
+
+
+def build_mcp_server_entry(
+    harness: str,
+    endpoint_url: str,
+    *,
+    token_env_var: str = MCP_TOKEN_ENV,
+) -> dict[str, Any]:
+    """Build a harness-specific MCP server config entry referencing an env var token.
+
+    Raw bearer tokens are intentionally NOT embedded in config entries so they
+    are never persisted to disk or leaked into logs/UI.
+    """
+    h = _normalize_harness(harness)
+    normalized_url = _normalize_mcp_url(endpoint_url, preserve_explicit_path=True)
+    if h == "codex":
+        return {
+            "url": normalized_url,
+            "bearer_token_env_var": token_env_var,
+        }
+    if h in {"opencode", "kilo"}:
+        return {
+            "type": "remote",
+            "url": normalized_url,
+            "headers": {"Authorization": f"Bearer {{env:{token_env_var}}}"},
+            "enabled": True,
+        }
+    if h in {"claude", "agy"}:
+        return {
+            "type": "http",
+            "url": normalized_url,
+            "headers": {"Authorization": f"Bearer ${{{token_env_var}}}"},
+        }
+    # hermes, pi
+    return {
+        "url": normalized_url,
+        "headers": {"Authorization": f"Bearer ${{{token_env_var}}}"},
+    }
+
+
+def harness_mcp_config_path(
+    harness: str,
+    *,
+    home: Path | None = None,
+    project_root: Path | None = None,
+) -> tuple[Path, str, str]:
+    """Return ``(config_path, format, servers_key)`` for a supported harness."""
+    h = _normalize_harness(harness)
+    base = home if home is not None else Path.home()
+    if h == "claude":
+        return base / ".claude.json", "json", "mcpServers"
+    if h == "agy":
+        return base / ".gemini" / "antigravity" / "mcp_config.json", "json", "mcpServers"
+    if h == "hermes":
+        return base / ".hermes" / "mcp.json", "json", "mcpServers"
+    if h == "pi":
+        return base / ".pi" / "agent" / "mcp.json", "json", "mcpServers"
+    if h == "opencode":
+        root = project_root if project_root is not None else (base / ".config" / "opencode")
+        return root / "opencode.json", "json", "mcp"
+    if h == "kilo":
+        root = project_root if project_root is not None else (base / ".config" / "kilo")
+        return root / "kilo.json", "json", "mcp"
+    # codex
+    return base / ".codex" / "config.toml", "toml", "mcp_servers"
+
+
+def merge_mcp_config_dict(
+    existing: Mapping[str, Any] | None,
+    *,
+    servers_key: str,
+    server_name: str,
+    entry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Non-destructively merge an MCP server entry into an existing JSON config dict."""
+    merged: dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    existing_servers = merged.get(servers_key)
+    if isinstance(existing_servers, Mapping):
+        servers_copy: dict[str, Any] = dict(existing_servers)
+    else:
+        servers_copy = {}
+    servers_copy[server_name] = dict(entry)
+    merged[servers_key] = servers_copy
+    return merged
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to ``path`` via a sibling temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _upsert_codex_toml_section(
+    existing_text: str,
+    *,
+    server_name: str,
+    endpoint_url: str,
+    token_env_var: str,
+) -> str:
+    """Non-destructively insert or update ``[mcp_servers.<server_name>]`` in TOML text."""
+    header = f"[mcp_servers.{server_name}]"
+    new_block = (
+        f"{header}\n"
+        f'url = {json.dumps(endpoint_url)}\n'
+        f'bearer_token_env_var = {json.dumps(token_env_var)}\n'
+    )
+    if not existing_text.strip():
+        return new_block
+
+    pattern = re.compile(
+        rf"(?ms)^{re.escape(header)}\s*\n.*?(?=^\[|\Z)"
+    )
+    if pattern.search(existing_text):
+        return pattern.sub(new_block, existing_text, count=1)
+
+    sep = "" if existing_text.endswith("\n\n") else ("\n" if existing_text.endswith("\n") else "\n\n")
+    return f"{existing_text}{sep}{new_block}"
+
+
+def register_harness_mcp_config(
+    harness: str,
+    endpoint_url: str,
+    *,
+    home: Path | None = None,
+    project_root: Path | None = None,
+    server_name: str = MCP_SERVER_NAME,
+    token_env_var: str = MCP_TOKEN_ENV,
+) -> dict[str, Any]:
+    """Non-destructively register Cockpit's MCP server in a harness config file.
+
+    Preserves all unrelated top-level keys and existing MCP server entries.
+    Writes atomically via temp file + ``os.replace``. Never persists raw tokens.
+    """
+    h = _normalize_harness(harness)
+    normalized_url = _normalize_mcp_url(endpoint_url, preserve_explicit_path=True)
+    config_path, fmt, servers_key = harness_mcp_config_path(
+        h, home=home, project_root=project_root
+    )
+    entry = build_mcp_server_entry(h, normalized_url, token_env_var=token_env_var)
+
+    if fmt == "json":
+        existing: dict[str, Any] = {}
+        if config_path.exists():
+            raw = config_path.read_text(encoding="utf-8")
+            if raw.strip():
+                loaded = json.loads(raw)
+                if not isinstance(loaded, dict):
+                    raise ValueError(f"Expected JSON object in {config_path}")
+                existing = loaded
+        merged = merge_mcp_config_dict(
+            existing,
+            servers_key=servers_key,
+            server_name=server_name,
+            entry=entry,
+        )
+        _atomic_write_text(config_path, json.dumps(merged, indent=2) + "\n")
+    else:
+        existing_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        updated = _upsert_codex_toml_section(
+            existing_text,
+            server_name=server_name,
+            endpoint_url=normalized_url,
+            token_env_var=token_env_var,
+        )
+        _atomic_write_text(config_path, updated)
+
+    return {
+        "harness": h,
+        "config_path": str(config_path),
+        "format": fmt,
+        "server_name": server_name,
+        "servers_key": servers_key,
+        "url": normalized_url,
+        "registered": True,
+    }
+
+
+def build_launch_mcp_wiring(
+    *,
+    harness: str,
+    override_url: str | None = None,
+    remote_cockpit_url: str | None = None,
+    local_port: int = 7420,
+    local_host: str = "127.0.0.1",
+    token: str | None = None,
+    auto_register: bool = False,
+    home: Path | None = None,
+    project_root: Path | None = None,
+    server_name: str = MCP_SERVER_NAME,
+    token_env_var: str = MCP_TOKEN_ENV,
+    redact_token: bool = False,
+) -> dict[str, Any]:
+    """Resolve endpoint (Docker-first) and build MCP wiring for a launched harness."""
+    h = _normalize_harness(harness)
+    endpoint = resolve_mcp_endpoint(
+        override_url=override_url,
+        remote_cockpit_url=remote_cockpit_url,
+        local_port=local_port,
+        local_host=local_host,
+    )
+    entry = build_mcp_server_entry(h, endpoint["url"], token_env_var=token_env_var)
+    env = build_mcp_env(
+        endpoint["url"],
+        token=None if redact_token else token,
+        token_env_var=token_env_var,
+    )
+    config_path: str | None = None
+    registered = False
+    if auto_register:
+        reg = register_harness_mcp_config(
+            h,
+            endpoint["url"],
+            home=home,
+            project_root=project_root,
+            server_name=server_name,
+            token_env_var=token_env_var,
+        )
+        config_path = reg["config_path"]
+        registered = True
+    else:
+        path, _, _ = harness_mcp_config_path(h, home=home, project_root=project_root)
+        config_path = str(path)
+
+    return {
+        "harness": h,
+        "url": endpoint["url"],
+        "mode": endpoint["mode"],
+        "server_name": server_name,
+        "token_env_var": token_env_var,
+        "token_configured": bool(isinstance(token, str) and token.strip()),
+        "env": env,
+        "entry": entry,
+        "config_path": config_path,
+        "registered": registered,
+    }

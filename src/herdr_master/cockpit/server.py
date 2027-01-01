@@ -31,7 +31,9 @@ from .mcp import (
     MCP_PROTOCOL_VERSION,
     MCP_SERVER_NAME,
     MCP_SERVER_VERSION,
+    SUPPORTED_MCP_HARNESSES,
     SkillDiscovery,
+    build_launch_mcp_wiring,
     default_local_skill_roots,
     list_local_skills,
     resolve_mcp_endpoint,
@@ -1414,6 +1416,7 @@ class CockpitServer:
                     "protocol_version": MCP_PROTOCOL_VERSION,
                     "server": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
                     "tools": self.mcp.tool_names(),
+                    "supported_harnesses": list(SUPPORTED_MCP_HARNESSES),
                 }, 200
             if path == "/api/mcp/local-skills":
                 local_roots = getattr(self, "local_skill_roots", None)
@@ -1521,6 +1524,36 @@ class CockpitServer:
                     return await b.label_terminal(addr, required("labels", dict)), 200
         try:
             if method == "POST":
+                if path == "/api/mcp/wire":
+                    if not isinstance(data, dict):
+                        raise HTTPError(400, "Payload must be an object")
+                    harness = data.get("harness")
+                    if not isinstance(harness, str) or not harness.strip():
+                        raise HTTPError(400, "harness must be a non-empty string")
+                    override_url = data.get("override_url")
+                    if override_url is not None and not isinstance(override_url, str):
+                        raise HTTPError(400, "override_url must be a string")
+                    auto_register = bool(data.get("auto_register", False))
+                    remote_url = self.config.public_origin
+                    if not remote_url:
+                        advertised = os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "").strip()
+                        if advertised:
+                            remote_url = advertised
+                    try:
+                        wiring = build_launch_mcp_wiring(
+                            harness=harness,
+                            override_url=override_url,
+                            remote_cockpit_url=remote_url,
+                            local_port=self.port,
+                            local_host=self.config.host,
+                            token=self.config.token,
+                            auto_register=auto_register,
+                            project_root=self.config.project_root,
+                            redact_token=True,
+                        )
+                    except ValueError as exc:
+                        raise HTTPError(400, str(exc)) from exc
+                    return wiring, 200
                 if path == "/api/mcp/local-skills/uninstall":
                     if not isinstance(data, dict):
                         raise HTTPError(400, "Payload must be an object")

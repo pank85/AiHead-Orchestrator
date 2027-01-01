@@ -830,3 +830,192 @@ def test_server_local_skills_routes(tmp_path):
             await server.stop()
 
     asyncio.run(_run())
+
+
+# --- Phase 2: Harness auto-wiring & non-destructive registration tests -----
+
+
+def test_phase2_build_launch_mcp_wiring_docker_first_and_redaction(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import (
+        MCP_TOKEN_ENV,
+        SUPPORTED_MCP_HARNESSES,
+        build_launch_mcp_wiring,
+    )
+
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    secret = "super-secret-bearer-token-123"
+
+    # Docker/central wins over local_sidecar.
+    wiring = build_launch_mcp_wiring(
+        harness="claude",
+        remote_cockpit_url="http://172.16.0.50:7421",
+        local_port=7420,
+        token=secret,
+        auto_register=True,
+        home=fake_home,
+    )
+    assert wiring["mode"] == "docker_central"
+    assert wiring["url"] == "http://172.16.0.50:7421/mcp"
+    assert wiring["registered"] is True
+    assert wiring["env"][MCP_URL_ENV] == "http://172.16.0.50:7421/mcp"
+    assert wiring["env"][MCP_TOKEN_ENV] == secret
+    assert wiring["token_configured"] is True
+
+    # Config file MUST NOT contain the raw bearer token.
+    cfg_text = Path(wiring["config_path"]).read_text(encoding="utf-8")
+    assert secret not in cfg_text
+    assert MCP_TOKEN_ENV in cfg_text
+
+    # Redacted mode strips raw token from env.
+    redacted = build_launch_mcp_wiring(
+        harness="opencode",
+        remote_cockpit_url="http://172.16.0.50:7421",
+        token=secret,
+        redact_token=True,
+        home=fake_home,
+        project_root=tmp_path,
+    )
+    assert MCP_TOKEN_ENV not in redacted["env"]
+    assert secret not in json.dumps(redacted)
+    assert redacted["token_configured"] is True
+
+    # All supported harnesses can generate entries without error.
+    for h in SUPPORTED_MCP_HARNESSES:
+        res = build_launch_mcp_wiring(
+            harness=h,
+            local_port=7420,
+            home=fake_home,
+            project_root=tmp_path,
+        )
+        assert res["harness"] == h
+        assert res["mode"] == "local_sidecar"
+
+
+def test_phase2_non_destructive_json_and_toml_registration(tmp_path):
+    from herdr_master.cockpit.mcp import register_harness_mcp_config
+
+    fake_home = tmp_path / "home"
+    claude_cfg = fake_home / ".claude.json"
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    claude_cfg.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "otherSetting": True,
+                "mcpServers": {
+                    "existing-tool": {"type": "stdio", "command": "npx", "args": ["foo"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = register_harness_mcp_config(
+        "claude", "http://172.16.0.50:7421/mcp", home=fake_home
+    )
+    assert reg["registered"] is True
+    data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    # Unrelated keys and existing servers are preserved intact.
+    assert data["theme"] == "dark"
+    assert data["otherSetting"] is True
+    assert data["mcpServers"]["existing-tool"] == {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["foo"],
+    }
+    assert data["mcpServers"]["aihead-cockpit"]["url"] == "http://172.16.0.50:7421/mcp"
+
+    # Codex TOML non-destructive upsert preserves existing sections.
+    codex_cfg = fake_home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        'model = "o3"\n\n[mcp_servers.other]\nurl = "http://localhost:9999/mcp"\n',
+        encoding="utf-8",
+    )
+    register_harness_mcp_config(
+        "codex", "http://172.16.0.50:7421/mcp", home=fake_home
+    )
+    toml_text = codex_cfg.read_text(encoding="utf-8")
+    assert 'model = "o3"' in toml_text
+    assert "[mcp_servers.other]" in toml_text
+    assert "[mcp_servers.aihead-cockpit]" in toml_text
+    assert 'url = "http://172.16.0.50:7421/mcp"' in toml_text
+
+    # Re-registering updates in place without duplicating the section.
+    register_harness_mcp_config(
+        "codex", "http://10.0.0.9:7421/mcp", home=fake_home
+    )
+    toml_updated = codex_cfg.read_text(encoding="utf-8")
+    assert toml_updated.count("[mcp_servers.aihead-cockpit]") == 1
+    assert 'url = "http://10.0.0.9:7421/mcp"' in toml_updated
+
+
+def test_server_mcp_wire_route_and_token_redaction(tmp_path, monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    async def _run():
+        token = "test-wire-secret-token-xyz"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        await server.start()
+        try:
+            # Unauthenticated POST /api/mcp/wire is rejected with 401.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"harness": "claude"}).encode(),
+            )
+            assert status == 401
+
+            # Authenticated POST /api/mcp/wire resolves endpoint and redacts raw token.
+            status, _, body = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps({"harness": "claude", "auto_register": False}).encode(),
+            )
+            assert status == 200
+            raw_text = body.decode("utf-8")
+            assert token not in raw_text
+            payload = json.loads(raw_text)
+            assert payload["harness"] == "claude"
+            assert payload["mode"] == "local_sidecar"
+            assert payload["token_configured"] is True
+            assert payload["registered"] is False
+
+            # Unsupported harness returns 400.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/api/mcp/wire",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Cockpit-Token": token,
+                },
+                body=json.dumps({"harness": "nonexistent"}).encode(),
+            )
+            assert status == 400
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
