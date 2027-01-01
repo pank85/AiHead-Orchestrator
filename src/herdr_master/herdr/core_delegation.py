@@ -448,6 +448,15 @@ def _reference_dict(frozen_run: dict[str, Any] | None) -> dict[str, Any] | None:
     return parse_frozen_run_reference(frozen_run).to_dict()
 
 
+_COCKPIT_PROPAGATED_ENV_KEYS: tuple[str, ...] = (
+    "AIHEAD_COCKPIT_MCP_URL",
+    "AIHEAD_COCKPIT_MCP_TOKEN",
+    "AIHEAD_COCKPIT_URL",
+    "AIHEAD_COCKPIT_TOKEN",
+    "X-Cockpit-Token",
+)
+
+
 async def delegate_core_task(
     objective: str,
     *,
@@ -638,9 +647,16 @@ async def delegate_core_task(
         on=on,
         verify_cwd=verify_cwd,
     )
-    child_env = {RUN_CONFIG_ENV: active_run.to_env_json()} if active_run is not None else None
+    child_env_map: dict[str, str] = {}
+    if active_run is not None:
+        child_env_map[RUN_CONFIG_ENV] = active_run.to_env_json()
+    for key in _COCKPIT_PROPAGATED_ENV_KEYS:
+        raw_val = os.environ.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            child_env_map[key] = raw_val.strip()
     if env:
-        child_env = {**(child_env or {}), **dict(env)}
+        child_env_map.update(dict(env))
+    child_env: dict[str, str] | None = child_env_map or None
     labels: dict[str, str] = {"aihead.role": "worker", "aihead.harness": spec.kind}
     if resolved_parent:
         labels["aihead.parent"] = resolved_parent

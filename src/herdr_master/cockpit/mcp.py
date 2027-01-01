@@ -55,7 +55,22 @@ LOCAL_SKILL_ROOT_RELATIVES: tuple[tuple[str, ...], ...] = (
     (".agents", "skills"),
     (".hermes", "skills"),
     (".gemini", "config", "skills"),
+    (".gemini", "antigravity-cli", "skills"),
+    (".config", "opencode", "skills"),
+    (".config", "kilo", "skills"),
+    (".claude", "skills"),
 )
+
+
+def _is_junction(path: Path) -> bool:
+    """Return True if path is a Windows directory junction (Python 3.12+)."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return False
 
 
 def _normalize_mcp_url(raw_url: str, *, preserve_explicit_path: bool = False) -> str:
@@ -265,8 +280,10 @@ def list_local_skills(
             except ValueError:
                 continue
             is_symlink = entry.is_symlink()
-            if is_symlink:
-                # Include symlinks pointing to directories (or broken symlinks),
+            is_junction = _is_junction(entry)
+            is_link = is_symlink or is_junction
+            if is_link:
+                # Include symlinks/junctions pointing to directories (or broken links),
                 # skip symlinks to plain regular files.
                 if entry.exists() and not entry.is_dir():
                     continue
@@ -278,7 +295,7 @@ def list_local_skills(
                     "name": name,
                     "root": str(root),
                     "path": str(entry_path),
-                    "is_symlink": is_symlink,
+                    "is_symlink": is_link,
                 }
             )
     return discovered
@@ -326,15 +343,20 @@ def uninstall_local_skills(
         seen_targets.add(norm_target)
 
         is_symlink = target.is_symlink()
-        if not is_symlink and not target.exists():
+        is_junction = _is_junction(target)
+        is_link = is_symlink or is_junction
+        if not is_link and not target.exists():
             skipped.append(
                 {"input": raw_input, "path": str(target), "reason": "not_found"}
             )
             return
 
-        if is_symlink:
+        if is_link:
             try:
-                target.unlink()
+                if is_junction and not is_symlink:
+                    os.rmdir(target)
+                else:
+                    target.unlink()
             except OSError as exc:
                 errors.append({"input": raw_input, "path": str(target), "error": str(exc)})
                 return
@@ -414,7 +436,7 @@ def uninstall_local_skills(
             matched_any = False
             for root in allowed_roots:
                 candidate = root / safe_name
-                if candidate.is_symlink() or candidate.exists():
+                if candidate.is_symlink() or _is_junction(candidate) or candidate.exists():
                     matched_any = True
                     _remove_direct_child(raw_str, root, safe_name)
             if not matched_any:

@@ -1280,3 +1280,245 @@ def test_phase_b_server_launch_routes_inject_mcp_env(tmp_path, monkeypatch):
             await server.stop()
 
     asyncio.run(_run())
+
+
+# --- Phases D, E, F: Docker-first, worker env propagation, uninstall safety ---
+
+
+def test_phase_d_cockpit_env_docker_wildcard_and_mcp_vars(tmp_path, monkeypatch):
+    from herdr_master.cockpit.mcp import MCP_TOKEN_ENV
+
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: True if str(self) == "/.dockerenv" else orig_is_file(self),
+    )
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.delenv("AIHEAD_COCKPIT_ADVERTISE_URL", raising=False)
+
+    token = "docker-phase-d-secret-token"
+    cfg_base = dict(
+        host="0.0.0.0",
+        port=7420,
+        allow_remote=True,
+        token=token,
+        project_root=tmp_path,
+        auth_dir=tmp_path / "auth",
+        connections_dir=tmp_path / "conns",
+        experts_dir=tmp_path / "experts",
+    )
+    local_bridge = _FakeBridge()
+
+    # 1. No public_origin / advertise URL in Docker with 0.0.0.0 -> None (no bogus loopback).
+    srv_none = CockpitServer(CockpitConfig(**cfg_base), bridge=local_bridge, services=_FakeServices())
+    assert srv_none._cockpit_env_for_target(local_bridge) is None
+
+    # 2. Same-host Docker with loopback AIHEAD_COCKPIT_ADVERTISE_URL -> usable URL + MCP vars.
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://127.0.0.1:7421")
+    env_local_docker = srv_none._cockpit_env_for_target(local_bridge)
+    assert env_local_docker == {
+        "AIHEAD_COCKPIT_URL": "http://127.0.0.1:7421",
+        "AIHEAD_COCKPIT_TOKEN": token,
+        "X-Cockpit-Token": token,
+        MCP_URL_ENV: "http://127.0.0.1:7421/mcp",
+        MCP_TOKEN_ENV: token,
+    }
+    # Loopback advertise URL must STILL never leak to a truly remote SSH host (on=...).
+    assert srv_none._cockpit_env_for_target(local_bridge, on="devbox") is None
+
+    # 3. Non-loopback advertise URL works for both local and remote hosts.
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://172.16.0.50:7421")
+    env_lan = srv_none._cockpit_env_for_target(local_bridge, on="devbox")
+    assert env_lan is not None
+    assert env_lan["AIHEAD_COCKPIT_URL"] == "http://172.16.0.50:7421"
+    assert env_lan[MCP_URL_ENV] == "http://172.16.0.50:7421/mcp"
+    assert env_lan[MCP_TOKEN_ENV] == token
+
+    # 4. public_origin takes precedence over AIHEAD_COCKPIT_ADVERTISE_URL.
+    srv_pub = CockpitServer(
+        CockpitConfig(**{**cfg_base, "public_origin": "https://cockpit.lan.example"}),
+        bridge=local_bridge,
+        services=_FakeServices(),
+    )
+    env_pub = srv_pub._cockpit_env_for_target(local_bridge, on="devbox")
+    assert env_pub is not None
+    assert env_pub["AIHEAD_COCKPIT_URL"] == "https://cockpit.lan.example"
+    assert env_pub[MCP_URL_ENV] == "https://cockpit.lan.example/mcp"
+
+
+def test_phase_d_check_host_origin_accepts_configured_mcp_hosts_only(tmp_path, monkeypatch):
+    monkeypatch.delenv(MCP_URL_ENV, raising=False)
+    monkeypatch.setenv("AIHEAD_COCKPIT_ADVERTISE_URL", "http://172.16.0.50:7421")
+
+    async def _run():
+        token = "phase-d-host-check-token"
+        server = CockpitServer(
+            CockpitConfig(
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                project_root=tmp_path,
+                auth_dir=tmp_path / "auth",
+                connections_dir=tmp_path / "conns",
+                experts_dir=tmp_path / "experts",
+                public_origin="http://cockpit.internal:7422",
+            ),
+            bridge=_FakeBridge(),
+            services=_FakeServices(),
+        )
+        await server.start()
+        try:
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+            for allowed_host in ("172.16.0.50:7421", "cockpit.internal:7422"):
+                status, _, _ = await _raw_request(
+                    server.port,
+                    "POST",
+                    "/mcp",
+                    headers={
+                        "Host": allowed_host,
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    body=body,
+                )
+                assert status == 200, f"expected 200 for {allowed_host}, got {status}"
+
+            # Arbitrary Host and wrong port must remain rejected with 403.
+            for bad_host in ("evil.example", "172.16.0.50:9999"):
+                status, _, _ = await _raw_request(
+                    server.port,
+                    "POST",
+                    "/mcp",
+                    headers={
+                        "Host": bad_host,
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    body=body,
+                )
+                assert status == 403, f"expected 403 for {bad_host}, got {status}"
+
+            # Evil Origin must remain rejected even when Host is allowed.
+            status, _, _ = await _raw_request(
+                server.port,
+                "POST",
+                "/mcp",
+                headers={
+                    "Host": "172.16.0.50:7421",
+                    "Origin": "https://evil.example",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                body=body,
+            )
+            assert status == 403
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_phase_e_delegate_core_task_propagates_cockpit_mcp_env(tmp_path, monkeypatch):
+    from herdr_master.herdr import core_delegation
+
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_URL", "http://127.0.0.1:7420/mcp")
+    monkeypatch.setenv("AIHEAD_COCKPIT_MCP_TOKEN", "parent-mcp-tok")
+    monkeypatch.setenv("AIHEAD_COCKPIT_URL", "http://127.0.0.1:7420")
+    monkeypatch.setenv("AIHEAD_COCKPIT_TOKEN", "parent-tok")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+
+    captured: dict = {}
+
+    async def _fake_delegate(argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return core_delegation.CoreDelegationResult(
+            state="live", address="t-worker", reason="ok"
+        )
+
+    monkeypatch.setattr(core_delegation, "delegate_core_child", _fake_delegate)
+
+    # 1. Inherits all four vars from parent environment when env is omitted.
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "check status",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+        )
+    )
+    env_out = captured["kwargs"]["env"]
+    assert env_out["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+    assert env_out["AIHEAD_COCKPIT_MCP_TOKEN"] == "parent-mcp-tok"
+    assert env_out["AIHEAD_COCKPIT_URL"] == "http://127.0.0.1:7420"
+    assert env_out["AIHEAD_COCKPIT_TOKEN"] == "parent-tok"
+
+    # 2. Explicit env overrides inherited values.
+    asyncio.run(
+        core_delegation.delegate_core_task(
+            "check status",
+            cwd=tmp_path,
+            harness="pi",
+            model="provider/model",
+            parent="t-parent",
+            env={"AIHEAD_COCKPIT_MCP_TOKEN": "override-tok"},
+        )
+    )
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_TOKEN"] == "override-tok"
+    assert captured["kwargs"]["env"]["AIHEAD_COCKPIT_MCP_URL"] == "http://127.0.0.1:7420/mcp"
+
+
+def test_phase_f_expanded_local_skill_roots_and_windows_junction_safety(tmp_path, monkeypatch):
+    import os as _os
+    import shutil as _shutil
+
+    from herdr_master.cockpit.mcp import LOCAL_SKILL_ROOT_RELATIVES
+
+    expected_roots = {
+        (".gemini", "antigravity-cli", "skills"),
+        (".config", "opencode", "skills"),
+        (".config", "kilo", "skills"),
+        (".claude", "skills"),
+    }
+    assert expected_roots.issubset(set(LOCAL_SKILL_ROOT_RELATIVES))
+
+    fake_home = tmp_path / "home"
+    for parts in expected_roots:
+        _make_skill(fake_home.joinpath(*parts), f"skill-{parts[-2]}", "local")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    discovered_roots = {item["root"] for item in list_local_skills()}
+    for parts in expected_roots:
+        assert str(fake_home.joinpath(*parts).resolve()) in discovered_roots
+
+    # Simulate a Windows directory junction pointing to a real non-empty target dir.
+    target_dir = tmp_path / "real-target"
+    _make_skill(tmp_path, "real-target", "must survive")
+    junction_root = fake_home / ".claude" / "skills"
+    junction_path = junction_root / "win-junction"
+    junction_path.mkdir()
+
+    monkeypatch.setattr(
+        _os.path,
+        "isjunction",
+        lambda p: Path(p) == junction_path,
+        raising=False,
+    )
+    rmdir_calls: list[Path] = []
+    rmtree_calls: list[Path] = []
+    monkeypatch.setattr(_os, "rmdir", lambda p: rmdir_calls.append(Path(p)))
+    monkeypatch.setattr(_shutil, "rmtree", lambda p, *a, **kw: rmtree_calls.append(Path(p)))
+
+    listed = list_local_skills(roots=[junction_root])
+    by_name = {item["name"]: item for item in listed}
+    assert by_name["win-junction"]["is_symlink"] is True
+
+    res = uninstall_local_skills([str(junction_path)], confirm=True, roots=[junction_root])
+    assert res["errors"] == []
+    assert len(res["removed"]) == 1
+    assert res["removed"][0]["action"] == "unlinked"
+    assert res["removed"][0]["is_symlink"] is True
+    assert rmdir_calls == [junction_path]
+    assert rmtree_calls == []
+    assert (target_dir / "SKILL.md").is_file()

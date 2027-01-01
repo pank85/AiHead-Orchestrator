@@ -279,17 +279,16 @@ class CockpitServer:
     def _cockpit_env_for_target(
         self, bridge, *, on: str | None = None
     ) -> dict[str, str] | None:
-        """Return safe AIHEAD_COCKPIT_URL/TOKEN env vars for a spawned terminal, or None."""
+        """Return safe AIHEAD_COCKPIT_URL/TOKEN and MCP env vars for a spawned terminal."""
         token = self.config.token.strip()
         if not token:
             return None
         loopback_hosts = {"127.0.0.1", "localhost", "::1"}
         wildcard_hosts = {"0.0.0.0", "::"}
-        is_remote_target = (
-            on is not None
-            or getattr(bridge, "is_remote", False) is True
-            or Path("/.dockerenv").is_file()
+        is_remote_host = (
+            on is not None or getattr(bridge, "is_remote", False) is True
         )
+        in_docker = Path("/.dockerenv").is_file()
         advertised = (
             self.config.public_origin
             or os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL", "")
@@ -299,12 +298,12 @@ class CockpitServer:
         if advertised:
             parsed = urlsplit(advertised)
             host = (parsed.hostname or "").lower()
-            if parsed.scheme in {"http", "https"} and host:
-                if not is_remote_target or host not in (loopback_hosts | wildcard_hosts):
+            if parsed.scheme in {"http", "https"} and host and host not in wildcard_hosts:
+                if not is_remote_host or host not in loopback_hosts:
                     url = advertised.rstrip("/")
         if url is None:
             bind_host = self.config.host.strip().lower()
-            if not is_remote_target:
+            if not is_remote_host and not in_docker:
                 effective_host = (
                     "127.0.0.1" if bind_host in (loopback_hosts | wildcard_hosts) else bind_host
                 )
@@ -313,13 +312,19 @@ class CockpitServer:
                 url = f"http://{bind_host}:{self.port}"
         if not url:
             return None
-        token_env = self.config.token.strip()
-        return {
+        endpoint = resolve_mcp_endpoint(
+            remote_cockpit_url=url,
+            local_port=self.port,
+            local_host=self.config.host,
+        )
+        env = {
             "AIHEAD_COCKPIT_URL": url,
-            "AIHEAD_COCKPIT_TOKEN": token_env,
+            "AIHEAD_COCKPIT_TOKEN": token,
             # Header-style alias so spawned AI sessions can call /api/crons, /api/tasks.
-            "X-Cockpit-Token": token_env,
+            "X-Cockpit-Token": token,
         }
+        env.update(build_mcp_env(endpoint["url"], token=token))
+        return env
 
     def _prepare_launch_mcp_env(
         self,
@@ -595,10 +600,28 @@ class CockpitServer:
             self.auth_store.validate_device_token(token)
         )
 
+    def _configured_origin_urls(self) -> list:
+        """Return parsed http(s) URLs from public_origin, advertise URL, and MCP URL override."""
+        parsed_origins = []
+        for raw in (
+            self.config.public_origin,
+            os.environ.get("AIHEAD_COCKPIT_ADVERTISE_URL"),
+            os.environ.get(MCP_URL_ENV),
+        ):
+            if not raw or not str(raw).strip():
+                continue
+            try:
+                parsed = urlsplit(str(raw).strip())
+            except ValueError:
+                continue
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                parsed_origins.append(parsed)
+        return parsed_origins
+
     def _check_host_origin(self, headers, method, websocket):
         https = self.config.behind_proxy or headers.get("x-forwarded-proto", "").lower() == "https"
         scheme = "https" if https else "http"
-        public = urlsplit(self.config.public_origin) if self.config.public_origin else None
+        configured = self._configured_origin_urls()
         allowed = {self.config.host.lower()}
         if self.config.host in {"127.0.0.1", "localhost", "::1"}:
             allowed = {"127.0.0.1", "localhost", "::1"}
@@ -615,8 +638,8 @@ class CockpitServer:
                 raise ValueError
             host_key = _norm_origin(scheme, host.hostname, host.port)
             valid = {_norm_origin(scheme, h, self.port) for h in allowed}
-            if public and public.scheme in {"http", "https"} and public.hostname:
-                valid.add(_norm_origin(scheme, public.hostname, public.port))
+            for pub in configured:
+                valid.add(_norm_origin(scheme, pub.hostname, pub.port))
             if host_key not in valid:
                 raise ValueError
         except ValueError:
@@ -638,8 +661,8 @@ class CockpitServer:
                 valid_origins = {_norm_origin("http", host.hostname, host.port)}
                 if https:
                     valid_origins.add(_norm_origin("https", host.hostname, host.port))
-                if public and public.scheme in {"http", "https"} and public.hostname:
-                    valid_origins.add(_norm_origin(public.scheme, public.hostname, public.port))
+                for pub in configured:
+                    valid_origins.add(_norm_origin(pub.scheme, pub.hostname, pub.port))
                 if _norm_origin(parsed.scheme, parsed.hostname, parsed.port) not in valid_origins:
                     raise ValueError
             except ValueError:
